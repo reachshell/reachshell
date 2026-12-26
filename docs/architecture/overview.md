@@ -65,6 +65,12 @@ Diagnostic logging (`tracing`) is separate and never contains secrets, command t
 
 Stateless beyond an in-memory table of waiting and active sessions. It authenticates nobody; knowledge of a session ID lets a connection join, and SSH authentication at the host decides the rest. It enforces resource limits and, if configured, an access token. It logs connection metadata only.
 
+It bounds how long a side waits, how long a session lasts and how many bytes it carries, and it ends a pair when one peer does not accept a message within 30 seconds. Connections are limited in three ways:
+
+- **In total**, 4096 by default, counting those in the handshake, waiting and paired. Beyond that, new connections are dropped unanswered.
+- **Per client**, 20 by default. An IPv4 address is one client, and so is an IPv6 /64; an IPv4-mapped IPv6 address counts as its IPv4 address.
+- **Where the client address comes from** is configured. By default it is the TCP peer, and `X-Forwarded-For` is ignored. Behind a TLS terminator that would count every user as the terminator, so the relay can instead take the right-most `X-Forwarded-For` entry, falling back to the TCP peer if it is absent or not an address. This is only safe when the relay is reachable exclusively through a proxy that sets the header. In this mode the per-client limit applies once the request headers are in; before that only the total and the handshake timeout apply.
+
 ## Crates
 
 ```

@@ -8,11 +8,14 @@
 //! The listener speaks plain WebSocket. TLS is terminated in front of it.
 #![forbid(unsafe_code)]
 
+mod address;
 mod admission;
 mod limits;
 mod server;
 mod table;
 
 pub use admission::{Admission, OpenAdmission, TokenAdmission};
-pub use limits::RelayLimits;
+pub use limits::{ClientAddress, RelayLimits};
+#[doc(hidden)]
+pub use server::Usage;
 pub use server::{Relay, RelayCore};

@@ -30,8 +30,9 @@ use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 use tracing::{debug, info, warn};
 
+use crate::address::{address_key, forwarded_address};
 use crate::admission::Admission;
-use crate::limits::RelayLimits;
+use crate::limits::{ClientAddress, RelayLimits};
 use crate::table::{Join, Table, Ticket};
 
 const BEARER: &str = "Bearer ";
@@ -52,36 +53,70 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 
 type Socket = WebSocketStream<Box<dyn Io>>;
 
-/// An upgraded connection together with its place in the per-address count.
+/// An upgraded connection together with its places in the counts.
 struct Conn {
-    // Declared before the socket, so that the place is free by the time the
+    // Declared before the socket, so that the places are free by the time the
     // peer sees the connection close.
-    _permit: Permit,
+    _place: AddressPermit,
+    _connection: ConnectionPermit,
     ws: Socket,
 }
 
-/// Connections of one address: those let in, and those being told they are
-/// one too many.
+/// How many connections there are, in total and by client.
 #[derive(Default)]
+struct Counts {
+    connections: u32,
+    addresses: HashMap<IpAddr, Count>,
+}
+
+/// Connections of one client: those let in, and those being told they are one
+/// too many.
+#[derive(Clone, Copy, Default)]
 struct Count {
     admitted: u32,
     refused: u32,
 }
 
-/// One place in the per-address count, given back on drop.
-struct Permit {
+/// One place under the global cap, given back on drop.
+struct ConnectionPermit {
     shared: Arc<Shared>,
-    peer: IpAddr,
+}
+
+impl ConnectionPermit {
+    fn acquire(shared: &Arc<Shared>) -> Option<Self> {
+        let mut counts = lock(&shared.counts);
+        if counts.connections >= shared.limits.max_connections {
+            return None;
+        }
+        counts.connections = counts.connections.saturating_add(1);
+        Some(Self {
+            shared: Arc::clone(shared),
+        })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut counts = lock(&self.shared.counts);
+        counts.connections = counts.connections.saturating_sub(1);
+    }
+}
+
+/// One place in a client's count, given back on drop.
+struct AddressPermit {
+    shared: Arc<Shared>,
+    key: IpAddr,
     refused: bool,
 }
 
-impl Permit {
-    /// `None` if the address is so far over its limit that the connection is
-    /// not even worth a handshake.
-    fn acquire(shared: &Arc<Shared>, peer: IpAddr) -> Option<Self> {
+impl AddressPermit {
+    /// `None` if the client is so far over its limit that the connection is not
+    /// even worth an answer.
+    fn acquire(shared: &Arc<Shared>, address: IpAddr) -> Option<Self> {
+        let key = address_key(address);
         let limit = shared.limits.per_address;
-        let mut addresses = lock(&shared.addresses);
-        let count = addresses.entry(peer).or_default();
+        let mut counts = lock(&shared.counts);
+        let mut count = counts.addresses.get(&key).copied().unwrap_or_default();
         let refused = count.admitted >= limit;
         let used = if refused {
             &mut count.refused
@@ -92,18 +127,19 @@ impl Permit {
             return None;
         }
         *used = used.saturating_add(1);
+        counts.addresses.insert(key, count);
         Some(Self {
             shared: Arc::clone(shared),
-            peer,
+            key,
             refused,
         })
     }
 }
 
-impl Drop for Permit {
+impl Drop for AddressPermit {
     fn drop(&mut self) {
-        let mut addresses = lock(&self.shared.addresses);
-        if let Entry::Occupied(mut entry) = addresses.entry(self.peer) {
+        let mut counts = lock(&self.shared.counts);
+        if let Entry::Occupied(mut entry) = counts.addresses.entry(self.key) {
             let count = entry.get_mut();
             let used = if self.refused {
                 &mut count.refused
@@ -135,10 +171,10 @@ struct Shared {
     admission: Arc<dyn Admission>,
     limits: RelayLimits,
     table: Mutex<Table<oneshot::Sender<Conn>>>,
-    addresses: Mutex<HashMap<IpAddr, Count>>,
+    counts: Mutex<Counts>,
 }
 
-/// Neither map can be left half-updated, so a poisoned lock is still usable.
+/// Nothing behind these locks can be left half-updated, so a poisoned lock is still usable.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -149,6 +185,19 @@ struct Hello {
     session: SessionId,
     role: Role,
     admitted: bool,
+    place: AddressPermit,
+}
+
+/// What a relay currently holds, for tests.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Usage {
+    /// Occupied session IDs.
+    pub slots: usize,
+    /// Connections under the global cap.
+    pub connections: u32,
+    /// Clients with at least one counted connection.
+    pub addresses: usize,
 }
 
 /// The relay's state, without a listener. Clones share it.
@@ -165,8 +214,20 @@ impl RelayCore {
                 admission,
                 limits,
                 table: Mutex::default(),
-                addresses: Mutex::default(),
+                counts: Mutex::default(),
             }),
+        }
+    }
+
+    /// What is held right now, for tests.
+    #[doc(hidden)]
+    pub fn usage(&self) -> Usage {
+        let slots = lock(&self.shared.table).len();
+        let counts = lock(&self.shared.counts);
+        Usage {
+            slots,
+            connections: counts.connections,
+            addresses: counts.addresses.len(),
         }
     }
 
@@ -177,16 +238,26 @@ impl RelayCore {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let Some(permit) = Permit::acquire(&self.shared, peer.to_canonical()) else {
+        let Some(connection) = ConnectionPermit::acquire(&self.shared) else {
             return;
         };
-        let refused = permit.refused;
-        let Ok(Some(hello)) = timeout(CONNECT_TIMEOUT, self.handshake(Box::new(stream))).await
-        else {
+        // A client known by its TCP peer is counted before it says anything;
+        // one behind a proxy only once the proxy's header is in.
+        let place = match self.shared.limits.client_address {
+            ClientAddress::Peer => match AddressPermit::acquire(&self.shared, peer) {
+                Some(place) => Some(place),
+                None => return,
+            },
+            ClientAddress::ForwardedFor => None,
+        };
+        let handshake = self.handshake(Box::new(stream), peer, place);
+        let Ok(Some(hello)) = timeout(CONNECT_TIMEOUT, handshake).await else {
             return;
         };
+        let refused = hello.place.refused;
         let conn = Conn {
-            _permit: permit,
+            _place: hello.place,
+            _connection: connection,
             ws: hello.ws,
         };
         let code = if refused {
@@ -200,7 +271,14 @@ impl RelayCore {
         finish(conn, code).await;
     }
 
-    async fn handshake(&self, stream: Box<dyn Io>) -> Option<Hello> {
+    /// `place` is the one already taken for `peer`, if the client is counted by
+    /// its TCP peer.
+    async fn handshake(
+        &self,
+        stream: Box<dyn Io>,
+        peer: IpAddr,
+        mut place: Option<AddressPermit>,
+    ) -> Option<Hello> {
         let mut request_said = None;
         // The error type is tungstenite's.
         #[allow(clippy::result_large_err)]
@@ -211,6 +289,10 @@ impl RelayCore {
                 *not_found.status_mut() = StatusCode::NOT_FOUND;
                 return Err(not_found);
             };
+            if self.shared.limits.client_address == ClientAddress::ForwardedFor {
+                let client = forwarded_address(request.headers()).unwrap_or(peer);
+                place = AddressPermit::acquire(&self.shared, client);
+            }
             let token = bearer_token(request.headers());
             let admitted = self.shared.admission.admit(token, role);
             request_said = Some((session, role, admitted));
@@ -234,6 +316,7 @@ impl RelayCore {
             session,
             role,
             admitted,
+            place: place?,
         })
     }
 
@@ -337,7 +420,7 @@ impl RelayCore {
         let started = Instant::now();
         let copied = AtomicU64::new(0);
         let pumping = async {
-            let announced = timeout(CONNECT_TIMEOUT, async {
+            let announced = timeout(limits.forward_send_timeout, async {
                 tokio::join!(
                     first.ws.send(Message::text(PAIRED)),
                     second.ws.send(Message::text(PAIRED))
@@ -352,8 +435,8 @@ impl RelayCore {
             let (first_sink, first_stream) = (&mut first.ws).split();
             let (second_sink, second_stream) = (&mut second.ws).split();
             tokio::select! {
-                code = forward(first_stream, second_sink, &copied, limits.max_bytes) => code,
-                code = forward(second_stream, first_sink, &copied, limits.max_bytes) => code,
+                code = forward(first_stream, second_sink, &copied, limits) => code,
+                code = forward(second_stream, first_sink, &copied, limits) => code,
             }
         };
         let code = timeout(limits.max_session, pumping)
@@ -373,7 +456,10 @@ impl RelayCore {
 }
 
 /// Copies binary messages until the session must end, and says with which code.
-async fn forward<R, W>(mut from: R, mut to: W, copied: &AtomicU64, max_bytes: u64) -> u16
+///
+/// While a send is blocked `from` is not read, so its peer leaving goes
+/// unnoticed: every send is therefore bounded.
+async fn forward<R, W>(mut from: R, mut to: W, copied: &AtomicU64, limits: RelayLimits) -> u16
 where
     R: Stream<Item = Result<Message, Error>> + Unpin,
     W: Sink<Message> + Unpin,
@@ -383,12 +469,15 @@ where
             Ok(Message::Binary(payload)) => {
                 let length = payload.len() as u64;
                 let within = copied.try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
-                    sum.checked_add(length).filter(|sum| *sum <= max_bytes)
+                    sum.checked_add(length)
+                        .filter(|sum| *sum <= limits.max_bytes)
                 });
                 if within.is_err() {
                     return close::SESSION_LIMIT;
                 }
-                if to.send(Message::Binary(payload)).await.is_err() {
+                let sending = to.send(Message::Binary(payload));
+                let sent = timeout(limits.forward_send_timeout, sending).await;
+                if !matches!(sent, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -488,5 +577,59 @@ impl Relay {
         }
         connections.shutdown().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::OpenAdmission;
+    use reach_proto::relay::relay_path;
+    use tokio::io::duplex;
+    use tokio::time::advance;
+    use tokio_tungstenite::client_async;
+    use tokio_tungstenite::tungstenite::protocol::Role as Side;
+
+    /// The waiter's deadline passes after the partner has joined the table but
+    /// before its socket has arrived. No schedule reaches that moment reliably,
+    /// so the partner's two steps are taken here by hand.
+    #[tokio::test(start_paused = true)]
+    async fn a_deadline_between_join_and_hand_over_still_pairs() {
+        let core = RelayCore::new(Arc::new(OpenAdmission), RelayLimits::default());
+        let peer = IpAddr::from([192, 0, 2, 1]);
+        let session = SessionId::from_bytes([1; 16]);
+
+        let (ours, theirs) = duplex(4096);
+        let serving = core.clone();
+        tokio::spawn(async move { serving.serve(theirs, peer).await });
+        let url = format!("ws://relay.test{}", relay_path(&session, Role::Host));
+        let (mut host, _) = client_async(url, ours).await.unwrap();
+        tokio::task::yield_now().await;
+
+        let (unused, _) = oneshot::channel();
+        let Join::Pair { waiter, .. } =
+            lock(&core.shared.table).join(session, Role::Helper, unused)
+        else {
+            panic!("the host is not waiting");
+        };
+        advance(core.shared.limits.invite_wait).await;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+
+        let (ours, theirs) = duplex(4096);
+        let theirs: Box<dyn Io> = Box::new(theirs);
+        let partner = Conn {
+            _place: AddressPermit::acquire(&core.shared, peer).unwrap(),
+            _connection: ConnectionPermit::acquire(&core.shared).unwrap(),
+            ws: WebSocketStream::from_raw_socket(theirs, Side::Server, None).await,
+        };
+        assert!(waiter.send(partner).is_ok(), "the waiter gave up");
+        let mut helper = WebSocketStream::from_raw_socket(ours, Side::Client, None).await;
+
+        for ws in [&mut host, &mut helper] {
+            let message = ws.next().await.unwrap().unwrap();
+            assert_eq!(message, Message::text(PAIRED));
+        }
     }
 }

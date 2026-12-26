@@ -75,6 +75,11 @@ pub const KEEPALIVE_MAX: usize = 3;
 /// Extra time allowed around pairing at the relay.
 pub const PAIRING_GRACE: Duration = Duration::from_secs(10);
 
+/// How long the relay waits for one peer to take a message before it gives up
+/// on the pair. A sender that leaves meanwhile cannot be heard, so this bounds
+/// how long a peer that stops reading can hold a session.
+pub const FORWARD_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Exit code reported for a command that was stopped by its timeout.
 pub const EXIT_TIMED_OUT: u8 = 124;
 

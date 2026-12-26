@@ -19,7 +19,9 @@ use futures_util::{FutureExt, SinkExt, StreamExt};
 use reach_proto::ids::{AccessToken, SessionId};
 use reach_proto::limits::{CONNECT_TIMEOUT, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE, PAIRING_GRACE};
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
-use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission};
+use reach_relay::{
+    ClientAddress, OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission, Usage,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -376,11 +378,15 @@ async fn session_ends_at_max_bytes_and_max_duration() {
     assert_eq!(expect_close(&mut helper).await, close::SESSION_LIMIT);
 }
 
+/// A peer that stops reading must not hold the session once the other side has
+/// left: the relay is then blocked sending and hears nothing from that side.
 #[tokio::test(start_paused = true)]
-async fn max_duration_also_ends_a_session_that_is_stuck_sending() {
-    let core = open(RelayLimits::default());
-    let (mut host, helper) = pair(&core, sid(1)).await;
-    // The helper stops reading; the host fills every buffer on the way.
+async fn a_stuck_send_ends_the_pair_after_the_send_timeout() {
+    let core = open(RelayLimits {
+        per_address: 2,
+        ..RelayLimits::default()
+    });
+    let (mut host, _helper_unread) = pair(&core, sid(1)).await;
     let flood = tokio::spawn(async move {
         while host
             .send(Message::binary(vec![0; MAX_WS_MESSAGE]))
@@ -390,16 +396,21 @@ async fn max_duration_also_ends_a_session_that_is_stuck_sending() {
     });
     settle().await;
     assert!(!flood.is_finished());
-    advance(Duration::from_secs(8 * 60 * 60)).await;
-    // The session ID is free at once, while the old sockets are still closing.
+    // The host vanishes.
+    flood.abort();
+    let _ = flood.await;
     settle().await;
-    pair(&core, sid(1)).await;
-    // Closing is bounded even though the host never stops sending, which also
-    // means the runtime is never idle and the clock has to be moved by hand.
-    advance(Duration::from_secs(10)).await;
+
+    advance(Duration::from_secs(30)).await;
     settle().await;
-    assert!(flood.is_finished());
-    drop(helper);
+    let mut again = join_from(&core, OTHER_PEER, sid(1), Role::Host).await;
+    assert!(again.next().now_or_never().is_none(), "session still held");
+    // Both places of the first pair's address are free again once the close
+    // frame to the unread peer has been given up on.
+    advance(Duration::from_secs(5)).await;
+    settle().await;
+    pair(&core, sid(2)).await;
+    assert_eq!(core.usage().connections, 3);
 }
 
 /// A relay that waited for one direction's send before reading the other would
@@ -572,6 +583,8 @@ async fn oversized_and_text_messages_close_the_pair() {
         .send(Message::binary(vec![5; MAX_WS_MESSAGE + 1]))
         .await;
     assert_eq!(expect_close(&mut helper).await, TOO_BIG);
+    // The offender is told the same.
+    assert_eq!(expect_close(&mut host).await, TOO_BIG);
 
     let (mut host, mut helper) = pair(&core, sid(2)).await;
     helper.send(Message::text("paired")).await.unwrap();
@@ -611,6 +624,202 @@ async fn host_can_register_again_after_pair_ends() {
     drop(waiting);
     settle().await;
     pair(&core, sid(2)).await;
+}
+
+/// Connects with `X-Forwarded-For` header lines and says whether the relay let
+/// the connection wait or turned it away as one too many.
+async fn admitted(core: &RelayCore, peer: IpAddr, n: u8, forwarded: &[&str]) -> Option<Client> {
+    let mut request = url(sid(n), Role::Host).into_client_request().unwrap();
+    for value in forwarded {
+        request
+            .headers_mut()
+            .append("x-forwarded-for", HeaderValue::from_str(value).unwrap());
+    }
+    let mut client = upgrade(serve_duplex(core, peer), request).await;
+    settle().await;
+    match client.next().now_or_never() {
+        None => Some(client),
+        Some(_) => None,
+    }
+}
+
+fn one_per_address(client_address: ClientAddress) -> RelayCore {
+    open(RelayLimits {
+        per_address: 1,
+        client_address,
+        ..RelayLimits::default()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn by_default_x_forwarded_for_is_ignored() {
+    assert_eq!(RelayLimits::default().client_address, ClientAddress::Peer);
+    let core = one_per_address(ClientAddress::Peer);
+    let _first = admitted(&core, PEER, 1, &["203.0.113.1"]).await.unwrap();
+    assert!(admitted(&core, PEER, 2, &["203.0.113.2"]).await.is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn behind_a_proxy_each_forwarded_client_is_counted_separately() {
+    let core = one_per_address(ClientAddress::ForwardedFor);
+    let _one = admitted(&core, PEER, 1, &["203.0.113.1"]).await.unwrap();
+    let _two = admitted(&core, PEER, 2, &["203.0.113.2"]).await.unwrap();
+    // Earlier entries are whatever the client claimed.
+    let spoofed = ["198.51.100.7, 203.0.113.1"];
+    assert!(admitted(&core, PEER, 3, &spoofed).await.is_none());
+    let two_lines = ["198.51.100.8", "203.0.113.2"];
+    assert!(admitted(&core, PEER, 4, &two_lines).await.is_none());
+    // Without a usable entry the connection counts as the proxy's own.
+    let _three = admitted(&core, PEER, 5, &["garbage"]).await.unwrap();
+    assert!(admitted(&core, PEER, 6, &[]).await.is_none());
+    assert!(
+        admitted(&core, OTHER_PEER, 7, &["203.0.113.1"])
+            .await
+            .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn ipv6_clients_are_counted_by_their_64_prefix() {
+    let core = one_per_address(ClientAddress::Peer);
+    let address = |text: &str| text.parse::<IpAddr>().unwrap();
+    let _one = admitted(&core, address("2001:db8:0:1::1"), 1, &[])
+        .await
+        .unwrap();
+    assert!(
+        admitted(&core, address("2001:db8:0:1::2"), 2, &[])
+            .await
+            .is_none()
+    );
+    let _two = admitted(&core, address("2001:db8:0:2::1"), 3, &[])
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_limit_of_zero_drops_everything_and_keeps_no_record() {
+    let core = open(RelayLimits {
+        per_address: 0,
+        ..RelayLimits::default()
+    });
+    let mut stream = serve_duplex(&core, PEER);
+    assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+    settle().await;
+    assert_eq!(core.usage(), Usage::default());
+}
+
+/// The global cap counts handshaking, waiting and paired connections.
+#[tokio::test(start_paused = true)]
+async fn all_connections_together_are_capped() {
+    assert_eq!(RelayLimits::default().max_connections, 4096);
+    for client_address in [ClientAddress::Peer, ClientAddress::ForwardedFor] {
+        let core = open(RelayLimits {
+            max_connections: 2,
+            client_address,
+            ..RelayLimits::default()
+        });
+        let started = Instant::now();
+        let expect_dropped = async |peer| {
+            let mut stream = serve_duplex(&core, peer);
+            assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
+        };
+
+        // Handshaking and waiting.
+        let waiting = join(&core, sid(1), Role::Host).await;
+        let handshaking = serve_duplex(&core, OTHER_PEER);
+        settle().await;
+        expect_dropped("192.0.2.3".parse().unwrap()).await;
+        drop((waiting, handshaking));
+        settle().await;
+        assert_eq!(core.usage(), Usage::default());
+
+        // Paired.
+        let (mut host, mut helper) = pair(&core, sid(2)).await;
+        expect_dropped(OTHER_PEER).await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        host.close(None).await.unwrap();
+        assert_eq!(expect_close(&mut helper).await, NORMAL);
+        while let Some(Ok(_)) = host.next().await {}
+        settle().await;
+        assert_eq!(core.usage(), Usage::default());
+    }
+}
+
+/// Connects and says whether the relay paired this side. A side that is not
+/// paired must be refused with the code for a wait that ran out.
+async fn paired_or_timed_out(stream: DuplexStream, session: SessionId, role: Role) -> bool {
+    let mut client = upgrade(stream, url(session, role)).await;
+    let paired = match next_message(&mut client).await {
+        Message::Text(text) => {
+            assert_eq!(text.as_str(), PAIRED);
+            client.close(None).await.unwrap();
+            true
+        }
+        Message::Close(Some(frame)) => {
+            let expected = match role {
+                Role::Host => close::WAIT_TIMEOUT,
+                Role::Helper => close::NO_HOST,
+            };
+            assert_eq!(u16::from(frame.code), expected);
+            false
+        }
+        other => panic!("unexpected {other:?}"),
+    };
+    while let Some(Ok(_)) = client.next().await {}
+    paired
+}
+
+/// Deadlines race the hand-over of the second socket to the waiting side. The
+/// interleaving differs from run to run; that both sides of a session get the
+/// same answer, and that nothing is left behind, must not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn racing_deadlines_never_split_a_pair() {
+    const WAIT: Duration = Duration::from_millis(3);
+    let core = open(RelayLimits {
+        invite_wait: WAIT,
+        pairing_grace: WAIT,
+        per_address: u32::MAX,
+        ..RelayLimits::default()
+    });
+    for batch in 0..25_u64 {
+        let mut sessions = Vec::new();
+        for n in 0..16_u64 {
+            let i = batch * 16 + n;
+            let mut bytes = [0; 16];
+            bytes[..8].copy_from_slice(&i.to_le_bytes());
+            let session = SessionId::from_bytes(bytes);
+            // The late side arrives around the moment the early one gives up.
+            let late = Duration::from_millis(i % 6);
+            let roles = if i % 2 == 0 {
+                [Role::Host, Role::Helper]
+            } else {
+                [Role::Helper, Role::Host]
+            };
+            let sides = roles.into_iter().zip([Duration::ZERO, late]);
+            let sides: Vec<_> = sides
+                .map(|(role, delay)| {
+                    let core = core.clone();
+                    tokio::spawn(async move {
+                        tokio::time::sleep(delay).await;
+                        let (ours, theirs) = duplex(4096);
+                        let served = tokio::spawn(async move { core.serve(theirs, PEER).await });
+                        let paired = paired_or_timed_out(ours, session, role).await;
+                        served.await.unwrap();
+                        paired
+                    })
+                })
+                .collect();
+            sessions.push(sides);
+        }
+        for sides in sessions {
+            let mut paired = Vec::new();
+            for side in sides {
+                paired.push(side.await.unwrap());
+            }
+            assert_eq!(paired[0], paired[1], "one side paired, the other not");
+        }
+    }
+    assert_eq!(core.usage(), Usage::default());
 }
 
 /// Invariant 8: the relay cannot parse what it carries, because it does not

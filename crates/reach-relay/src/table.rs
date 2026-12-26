@@ -108,9 +108,9 @@ impl<T> Table<T> {
         waiting
     }
 
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+    /// Occupied session IDs.
+    pub(crate) fn len(&self) -> usize {
+        self.slots.len()
     }
 }
 
@@ -192,12 +192,12 @@ mod tests {
         let mut table = Table::default();
         let t = ticket(table.join(sid(1), Role::Host, "host"));
         table.leave(sid(1), t);
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
 
         let t = ticket(table.join(sid(1), Role::Host, "host"));
         table.join(sid(1), Role::Helper, "helper");
         table.leave(sid(1), t);
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
     }
 
     #[test]
@@ -216,7 +216,7 @@ mod tests {
         let mut table = Table::default();
         let t = ticket(table.join(sid(1), Role::Host, "host"));
         assert!(table.expire(sid(1), t));
-        assert!(table.is_empty());
+        assert_eq!(table.len(), 0);
 
         let t = ticket(table.join(sid(1), Role::Helper, "helper"));
         table.join(sid(1), Role::Host, "host");

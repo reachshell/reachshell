@@ -19,6 +19,11 @@ unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
+skip = [
+    # tokio 1.55 depends on windows-link 0.101 directly, while the windows-sys
+    # 0.61 used by mio, socket2 and errno still brings 0.2.
+    { crate = "windows-link@0.2.1", reason = "older copy behind windows-sys 0.61" },
+]
 wildcards = "deny"
 # Covers path dependencies of private (`publish = false`) crates only. Publishable
 # crates need a version, so internal crates declare one in [workspace.dependencies].
