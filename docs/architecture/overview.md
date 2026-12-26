@@ -57,7 +57,7 @@ One file per session on each side, JSON Lines. Every record contains the SHA-256
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so `reachshell audit compare` can line the two files up record by record. `reachshell audit verify` checks one file's chain.
 
-The chain proves that a log was not edited in the middle. It does not stop someone with full control of a machine from rewriting that machine's whole log; the other side's copy is the cross-check.
+The chain proves that a log was not edited in the middle. It does not cover the last record, which no later record hashes, or show that the end was cut off. Nor does it stop someone with full control of a machine from rewriting that machine's whole log; the other side's copy is the cross-check.
 
 Diagnostic logging (`tracing`) is separate and never contains secrets, command text, or command output.
 

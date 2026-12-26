@@ -33,10 +33,10 @@ Living document. A change that adds a network message, a parser, a stored secret
 | 10 | Agent error damages the host (`rm -rf`, wrong machine) | Session names in every command; `info` shows which machine; live view; disconnect kills the process tree; audit log. | Damage done before the host person reacts. No undo. |
 | 11 | Other local user on the helper's machine drives the session | Local IPC endpoint restricted to the owning user. Device key file readable by owner only. | Same-user malware (out of scope). |
 | 12 | Processes outlive the session | Host kills the whole process group / Job Object on session end, window close, or crash of the host core where the OS allows. | Processes that deliberately escape their group. |
-| 13 | Malformed input crashes or exploits a parser (invite, relay path and frames, authentication password, command header, IPC, SSH) | Safe Rust, `unsafe` forbidden outside reviewed platform modules; parsers fuzzed; size limits on every length field. | Bugs in dependencies. |
+| 13 | Malformed input crashes or exploits a parser (invite, relay path and frames, authentication password, command header, IPC, SSH, audit log) | Safe Rust, `unsafe` forbidden outside reviewed platform modules; parsers fuzzed; size limits on every length field. | Bugs in dependencies. |
 | 14 | Compromised dependency or build | Lockfile committed; `cargo-deny` and `cargo-audit` in CI; minimal dependency set with a written reason per crate; signed release artifacts with checksums. | Residual supply-chain risk is the largest standing risk of the Rust choice. |
 | 15 | Secrets leak through logs or crash output | Secrets held in zeroizing types with no `Display` and only a redacted `Debug`; diagnostic logs carry no secrets, commands or output. | Audit logs deliberately contain command output, which may include secrets from the host. Stated to both people. |
-| 16 | Tampering with the audit log | Hash chain per log; the two sides' logs can be compared record by record. | Whole-file rewrite on one machine; the other side's copy is the check. |
+| 16 | Tampering with the audit log | Hash chain per log; the two sides' logs can be compared record by record. | Whole-file rewrite, a cut-off end, or a well-formed change to the last record on one machine; the other side's copy is the check. |
 | 17 | Relay abuse (free bandwidth, flooding) | Limits on waiting time, session length, bytes, connections per address; optional access token. | A public relay needs an operator who watches it. |
 
 ## Security invariants
