@@ -1,0 +1,66 @@
+//! Every size, count and time limit of the protocol, in one place.
+//!
+//! Lengths read from outside are checked against these before anything is
+//! sliced or allocated for them.
+
+use std::time::Duration;
+
+/// Bytes in a session ID.
+pub const SESSION_ID_LEN: usize = 16;
+
+/// Bytes in a one-time secret.
+pub const SECRET_LEN: usize = 32;
+
+/// How long an unused invite stays valid.
+pub const INVITE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Failed authentications after which an invite is spent.
+pub const MAX_AUTH_FAILURES: u8 = 5;
+
+/// How long the host person has to give approval.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Run time allowed to a command that names no timeout.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Longest timeout a command may ask for.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest command text, in bytes.
+pub const MAX_COMMAND_LEN: usize = 1024 * 1024;
+
+/// Longest invite, in characters, after removing what chat programs add.
+pub const MAX_INVITE_LEN: usize = 2048;
+
+/// Longest relay URL, in bytes.
+pub const MAX_RELAY_URL_LEN: usize = 512;
+
+/// Longest relay access token, in bytes.
+pub const MAX_ACCESS_TOKEN_LEN: usize = 128;
+
+/// Largest WebSocket message, in bytes.
+pub const MAX_WS_MESSAGE: usize = 64 * 1024;
+
+/// Largest local IPC message, in bytes.
+pub const MAX_IPC_MESSAGE: usize = 1024 * 1024;
+
+/// Most output of one command that the audit log keeps, in bytes.
+pub const AUDIT_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// How long opening a network connection may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time between keepalive messages.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Unanswered keepalives after which the connection counts as lost.
+pub const KEEPALIVE_MAX: usize = 3;
+
+/// Extra time allowed around pairing at the relay.
+pub const PAIRING_GRACE: Duration = Duration::from_secs(10);
+
+/// Exit code reported for a command that was stopped by its timeout.
+pub const EXIT_TIMED_OUT: u8 = 124;
+
+/// Exit code for a failure of reachshell itself, not of the command.
+pub const EXIT_REACHSHELL_ERROR: u8 = 125;

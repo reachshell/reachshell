@@ -23,7 +23,7 @@ Rules for this codebase where they differ from, or go beyond, ordinary good Rust
 
 ## Secrets
 
-- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement neither `Debug` nor `Display`. This makes logging one a compile error.
+- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
 - Secrets are compared with `subtle::ConstantTimeEq`.
 - Randomness comes from the operating system (`getrandom`). There is one function for it per crate, so tests can see every use.
 - Key files are created with owner-only permissions at creation, not fixed up afterwards.

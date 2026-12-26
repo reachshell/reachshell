@@ -1,7 +1,7 @@
+//! Pure foundation types of reachshell: no I/O, no async, no clock.
 #![forbid(unsafe_code)]
 
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn workspace_builds() {}
-}
+pub mod code;
+pub mod ids;
+pub mod invite;
+pub mod limits;

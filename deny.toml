@@ -12,7 +12,7 @@ ignore = []
 
 # Extended only when `cargo deny check` names a licence.
 [licenses]
-allow = ["Apache-2.0", "MIT"]
+allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
 confidence-threshold = 0.8
 # MIT is allowed up front; without this an empty dependency graph warns.
 unused-allowed-license = "allow"
