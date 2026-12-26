@@ -40,9 +40,11 @@ mod tests {
         assert!(socket.keepalive().unwrap());
         #[cfg(not(windows))]
         assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_INTERVAL);
+        // Windows can set the interval but socket2 cannot read it back there.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
         #[cfg(any(target_os = "linux", target_os = "macos", windows))]
         {
-            assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
             let retries = usize::try_from(socket.tcp_keepalive_retries().unwrap()).unwrap();
             assert_eq!(retries, KEEPALIVE_MAX);
         }
