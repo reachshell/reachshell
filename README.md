@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" width="96" alt="reachshell logo"></p>
+
 # reachshell
 
 Remote support for AI coding agents.
@@ -25,7 +27,7 @@ TeamViewer and AnyDesk let one person help another at their computer. reachshell
 
 ## Security
 
-This tool hands out remote command execution, so flaws matter. Until a security policy with a private contact is published here, please do not open public issues for vulnerabilities in anything beyond the design documents.
+This tool hands out remote command execution, so flaws matter. Please report vulnerabilities privately through GitHub's **Report a vulnerability** button on the repository's Security tab, not in public issues. See the [security policy](https://github.com/reachshell/.github/blob/main/SECURITY.md).
 
 ## Licence
 
