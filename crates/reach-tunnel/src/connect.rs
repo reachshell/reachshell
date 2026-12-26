@@ -20,6 +20,7 @@ use tokio_tungstenite::tungstenite::{Error, Message};
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
 use zeroize::Zeroizing;
 
+use crate::platform::enable_keepalive;
 use crate::stream::{Socket, TunnelStream};
 
 const BEARER: &str = "Bearer ";
@@ -63,8 +64,14 @@ pub enum TunnelError {
 ///
 /// A `wss://` relay is verified against the operating system's trust store.
 /// Reaching the relay is bounded by [`CONNECT_TIMEOUT`]. Waiting to be paired
-/// is not bounded here: a host waits for its helper as long as the relay
-/// allows. Dropping the future gives up.
+/// is not bounded in time: a host waits for its helper as long as the relay
+/// allows. It is protected against a network that dies without a word by TCP
+/// keepalive, which ends the wait with [`TunnelError::Unreachable`] after about
+/// a minute of silence
+/// ([`KEEPALIVE_INTERVAL`](reach_proto::limits::KEEPALIVE_INTERVAL) idle, then
+/// [`KEEPALIVE_MAX`](reach_proto::limits::KEEPALIVE_MAX) unanswered probes as
+/// far apart; a system that does not let these be set takes longer). Dropping
+/// the future gives up.
 pub async fn connect(
     relay: &RelayUrl,
     token: Option<&AccessToken>,
@@ -135,6 +142,7 @@ async fn dial(
         .map_err(|error| io_failure("could not connect", &error))?;
     // Keystrokes and short replies must not wait for more to send.
     tcp.set_nodelay(true)
+        .and_then(|()| enable_keepalive(&tcp))
         .map_err(|error| io_failure("could not connect", &error))?;
 
     let config = WebSocketConfig::default()
@@ -202,11 +210,9 @@ fn bearer(token: &AccessToken) -> Result<HeaderValue, TunnelError> {
 /// TLS that trusts what the operating system trusts. The provider is named
 /// here, not taken from the process-wide default.
 fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
-    // Deprecated in favour of aws-lc-rs for its lack of post-quantum key
-    // exchange. This TLS only covers the way to the relay; the session inside
-    // it is SSH with its own post-quantum key exchange.
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    // Its first key-exchange group is the post-quantum hybrid X25519MLKEM768,
+    // so that the access token cannot be recorded now and decrypted later.
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?
         .with_platform_verifier()?
@@ -246,4 +252,53 @@ fn io_failure(what: &str, error: &io::Error) -> TunnelError {
 
 fn protocol(why: &str) -> TunnelError {
     TunnelError::Protocol(why.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::SinkExt;
+    use rustls::NamedGroup;
+    use socket2::SockRef;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{MaybeTlsStream, accept_async};
+
+    use super::*;
+
+    #[test]
+    fn tls_offers_the_post_quantum_hybrid_first() {
+        let config = tls_config().unwrap();
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        assert_eq!(
+            groups.first(),
+            Some(&NamedGroup::X25519MLKEM768),
+            "{groups:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tunnel_socket_has_keepalive_on() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = RelayUrl::parse(&format!("ws://{}", listener.local_addr().unwrap())).unwrap();
+        let relay = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(tcp).await.unwrap();
+            socket.send(Message::text(PAIRED)).await.unwrap();
+            socket
+        });
+        let session = SessionId::from_bytes([1; 16]);
+        let tunnel = timeout(CONNECT_TIMEOUT, connect(&url, None, &session, Role::Host))
+            .await
+            .unwrap()
+            .unwrap();
+        let MaybeTlsStream::Plain(tcp) = tunnel.socket().get_ref() else {
+            panic!("ws:// is plain TCP");
+        };
+        assert!(SockRef::from(tcp).keepalive().unwrap());
+        drop(relay);
+    }
 }

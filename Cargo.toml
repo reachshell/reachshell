@@ -20,8 +20,9 @@ reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
 
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
-rustls = { version = "0.23.27", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", default-features = false }
+socket2 = { version = "0.6", features = ["all"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2.6", default-features = false }
@@ -31,6 +32,8 @@ tokio-tungstenite = { version = "0.30", default-features = false, features = ["h
 tracing = { version = "0.1", default-features = false }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false }
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 tempfile = { version = "3.27", default-features = false }

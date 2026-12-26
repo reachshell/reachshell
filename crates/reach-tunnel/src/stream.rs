@@ -20,11 +20,15 @@ pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 ///
 /// **Reading** yields the payloads of the binary messages in order. At most one
 /// message is held; what a small buffer leaves of it comes with the next read.
-/// A close from the other end, or the end of the connection, is end of stream
-/// (a read of zero bytes). The WebSocket layer cannot tell whether the bytes
-/// before it were all there were, so what runs inside must notice truncation
-/// itself, as SSH does. A text message, an oversized one or anything else that
-/// breaks the protocol is an [`io::ErrorKind::InvalidData`] error.
+/// A close frame from the other end is end of stream (a read of zero bytes).
+/// So is, over `ws://`, a TCP connection that ends without one. Over `wss://` a
+/// TCP connection that ends without the TLS `close_notify` is an
+/// [`io::ErrorKind::UnexpectedEof`] error instead, because it may have been cut.
+/// Neither end of stream proves that all bytes arrived, so what runs inside
+/// must notice truncation itself, as SSH does. A text message, an oversized one
+/// or anything else that breaks the protocol is an
+/// [`io::ErrorKind::InvalidData`] error. After an error every later read is an
+/// error of the same kind.
 ///
 /// **Writing** sends each call as one binary message of at most
 /// [`MAX_WS_MESSAGE`] bytes and reports how many bytes it took. Bytes are only
@@ -45,6 +49,9 @@ enum End {
     Stream,
     /// The other side broke the protocol; nothing it sends counts any more.
     Protocol,
+    /// The connection failed. Without this a later read would find the socket
+    /// finished and report a clean end of stream.
+    Failed(io::ErrorKind),
 }
 
 impl fmt::Debug for TunnelStream {
@@ -63,6 +70,11 @@ impl TunnelStream {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn socket(&self) -> &Socket {
+        &self.socket
+    }
+
     /// Ends reading for good and says so.
     fn finish(&mut self, end: End) -> Poll<io::Result<()>> {
         self.end = Some(end);
@@ -78,6 +90,7 @@ impl End {
                 io::ErrorKind::InvalidData,
                 "the relay sent something other than tunnel data",
             )),
+            Self::Failed(kind) => Err(kind.into()),
         }
     }
 }
@@ -109,7 +122,10 @@ impl AsyncRead for TunnelStream {
                 None | Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => {
                     return self.finish(End::Stream);
                 }
-                Some(Err(Error::Io(error))) => return Poll::Ready(Err(error)),
+                Some(Err(Error::Io(error))) => {
+                    self.end = Some(End::Failed(error.kind()));
+                    return Poll::Ready(Err(error));
+                }
                 Some(Ok(Message::Text(_) | Message::Frame(_))) | Some(Err(_)) => {
                     return self.finish(End::Protocol);
                 }

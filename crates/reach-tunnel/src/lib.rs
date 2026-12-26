@@ -16,6 +16,7 @@
 #![forbid(unsafe_code)]
 
 mod connect;
+mod platform;
 mod stream;
 
 #[doc(hidden)]

@@ -24,11 +24,14 @@ use reach_proto::limits::MAX_WS_MESSAGE;
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
 use reach_relay::{Admission, OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission};
 use reach_tunnel::{TunnelError, TunnelStream, connect, connect_with};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
@@ -560,6 +563,63 @@ async fn a_dropped_connection_is_eof_on_read() {
     let (mut tunnel, server) = scripted_pair().await;
     drop(server);
     assert_eq!(soon(tunnel.read(&mut [0; 8])).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_broken_connection_stays_an_error() {
+    let (mut tunnel, server) = scripted_pair().await;
+    // Closing with no linger resets the connection instead of ending it.
+    SockRef::from(server.get_ref())
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(server);
+    let first = soon(tunnel.read(&mut [0; 8])).await.unwrap_err();
+    assert_eq!(first.kind(), ErrorKind::ConnectionReset);
+    for _ in 0..2 {
+        let again = soon(tunnel.read(&mut [0; 8])).await.unwrap_err();
+        assert_eq!(again.kind(), first.kind());
+    }
+}
+
+#[tokio::test]
+async fn wss_refuses_a_certificate_the_system_does_not_trust() {
+    let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![made.cert.der().clone()], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let url = RelayUrl::parse(&format!("wss://localhost:{port}")).unwrap();
+    let server = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        // The upgrade request can only follow a completed handshake.
+        acceptor.accept(tcp).await.map(drop)
+    });
+
+    let token = AccessToken::parse("never-shown-to-a-stranger").unwrap();
+    let error = soon(connect(&url, Some(&token), &sid(1), Role::Host))
+        .await
+        .unwrap_err();
+    // A fixed text: nothing of the certificate is quoted.
+    assert_eq!(
+        error,
+        TunnelError::Unreachable("the TLS connection could not be verified".to_owned())
+    );
+
+    let refused = soon(server).await.unwrap().unwrap_err();
+    let cause = refused
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+    assert!(
+        matches!(cause, Some(rustls::Error::AlertReceived(_))),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]

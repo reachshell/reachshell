@@ -11,6 +11,7 @@ unsound = "all"
 ignore = []
 
 # Extended only when `cargo deny check` names a licence.
+# ISC: aws-lc-rs, aws-lc-sys, rustls-webpki and untrusted, all behind TLS.
 [licenses]
 allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
 confidence-threshold = 0.8
@@ -26,9 +27,6 @@ skip = [
     # tokio 1.55 depends on windows-link 0.101 directly, while the windows-sys
     # 0.61 used by mio, socket2 and errno still brings 0.2.
     { crate = "windows-link@0.2.1", reason = "older copy behind windows-sys 0.61" },
-    # ring 0.17 lags behind the versions tungstenite and tokio use.
-    { crate = "getrandom@0.2.17", reason = "older copy behind ring 0.17" },
-    { crate = "windows-sys@0.52.0", reason = "older copy behind ring 0.17" },
     # jni, which rustls-platform-verifier needs on Android only.
     { crate = "syn@2.0.119", reason = "older copy behind jni 0.22" },
     { crate = "windows-link@0.100.0", reason = "older copy behind jni 0.22" },
