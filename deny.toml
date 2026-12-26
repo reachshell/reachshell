@@ -20,7 +20,8 @@ unused-allowed-license = "allow"
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Path dependencies between unpublished workspace crates carry no version.
+# Covers path dependencies of private (`publish = false`) crates only. Publishable
+# crates need a version, so internal crates declare one in [workspace.dependencies].
 allow-wildcard-paths = true
 
 [sources]
