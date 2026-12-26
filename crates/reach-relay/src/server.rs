@@ -1,0 +1,492 @@
+//! Accepting connections, pairing them and copying between them.
+//!
+//! One task owns both sockets of a session: the side that arrived first waits,
+//! and the second hands its socket over to it.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::future::Future;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use reach_proto::ids::SessionId;
+use reach_proto::limits::{CONNECT_TIMEOUT, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE};
+use reach_proto::relay::{PAIRED, Role, close, parse_relay_path};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep, timeout};
+use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
+use tokio_tungstenite::tungstenite::http::StatusCode;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderMap};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
+use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
+use tracing::{debug, info, warn};
+
+use crate::admission::Admission;
+use crate::limits::RelayLimits;
+use crate::table::{Join, Table, Ticket};
+
+const BEARER: &str = "Bearer ";
+const READ_BUFFER: usize = 16 * 1024;
+/// How long a peer gets to take a close frame and answer it.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Pause after a failed `accept`, such as running out of file descriptors.
+const ACCEPT_RETRY: Duration = Duration::from_millis(100);
+
+/// WebSocket close codes of RFC 6455, for what the peer did itself.
+const NORMAL: u16 = 1000;
+const UNSUPPORTED_DATA: u16 = 1003;
+const MESSAGE_TOO_BIG: u16 = 1009;
+
+/// Any byte stream a connection can be served from.
+trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
+
+type Socket = WebSocketStream<Box<dyn Io>>;
+
+/// An upgraded connection together with its place in the per-address count.
+struct Conn {
+    // Declared before the socket, so that the place is free by the time the
+    // peer sees the connection close.
+    _permit: Permit,
+    ws: Socket,
+}
+
+/// Connections of one address: those let in, and those being told they are
+/// one too many.
+#[derive(Default)]
+struct Count {
+    admitted: u32,
+    refused: u32,
+}
+
+/// One place in the per-address count, given back on drop.
+struct Permit {
+    shared: Arc<Shared>,
+    peer: IpAddr,
+    refused: bool,
+}
+
+impl Permit {
+    /// `None` if the address is so far over its limit that the connection is
+    /// not even worth a handshake.
+    fn acquire(shared: &Arc<Shared>, peer: IpAddr) -> Option<Self> {
+        let limit = shared.limits.per_address;
+        let mut addresses = lock(&shared.addresses);
+        let count = addresses.entry(peer).or_default();
+        let refused = count.admitted >= limit;
+        let used = if refused {
+            &mut count.refused
+        } else {
+            &mut count.admitted
+        };
+        if *used >= limit {
+            return None;
+        }
+        *used = used.saturating_add(1);
+        Some(Self {
+            shared: Arc::clone(shared),
+            peer,
+            refused,
+        })
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut addresses = lock(&self.shared.addresses);
+        if let Entry::Occupied(mut entry) = addresses.entry(self.peer) {
+            let count = entry.get_mut();
+            let used = if self.refused {
+                &mut count.refused
+            } else {
+                &mut count.admitted
+            };
+            *used = used.saturating_sub(1);
+            if count.admitted == 0 && count.refused == 0 {
+                entry.remove();
+            }
+        }
+    }
+}
+
+/// A held table slot, freed on drop.
+struct SlotGuard {
+    shared: Arc<Shared>,
+    session: SessionId,
+    ticket: Ticket,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        lock(&self.shared.table).leave(self.session, self.ticket);
+    }
+}
+
+struct Shared {
+    admission: Arc<dyn Admission>,
+    limits: RelayLimits,
+    table: Mutex<Table<oneshot::Sender<Conn>>>,
+    addresses: Mutex<HashMap<IpAddr, Count>>,
+}
+
+/// Neither map can be left half-updated, so a poisoned lock is still usable.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What the handshake of a connection established.
+struct Hello {
+    ws: Socket,
+    session: SessionId,
+    role: Role,
+    admitted: bool,
+}
+
+/// The relay's state, without a listener. Clones share it.
+#[derive(Clone)]
+pub struct RelayCore {
+    shared: Arc<Shared>,
+}
+
+impl RelayCore {
+    /// A relay with no sessions yet.
+    pub fn new(admission: Arc<dyn Admission>, limits: RelayLimits) -> Self {
+        Self {
+            shared: Arc::new(Shared {
+                admission,
+                limits,
+                table: Mutex::default(),
+                addresses: Mutex::default(),
+            }),
+        }
+    }
+
+    /// Serves one connection from `peer`, from the WebSocket handshake to the
+    /// end. The call for the side that waited runs the whole session; the call
+    /// for the second side returns once it has handed its socket over.
+    pub async fn serve<S>(&self, stream: S, peer: IpAddr)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let Some(permit) = Permit::acquire(&self.shared, peer.to_canonical()) else {
+            return;
+        };
+        let refused = permit.refused;
+        let Ok(Some(hello)) = timeout(CONNECT_TIMEOUT, self.handshake(Box::new(stream))).await
+        else {
+            return;
+        };
+        let conn = Conn {
+            _permit: permit,
+            ws: hello.ws,
+        };
+        let code = if refused {
+            close::LIMIT
+        } else if !hello.admitted {
+            close::UNAUTHORIZED
+        } else {
+            return self.rendezvous(conn, hello.session, hello.role).await;
+        };
+        debug!(session = %prefix(hello.session), role = ?hello.role, code, "refused");
+        finish(conn, code).await;
+    }
+
+    async fn handshake(&self, stream: Box<dyn Io>) -> Option<Hello> {
+        let mut request_said = None;
+        // The error type is tungstenite's.
+        #[allow(clippy::result_large_err)]
+        let callback = |request: &Request, response: Response| {
+            let path = request.uri().path_and_query().map(|p| p.as_str());
+            let Some(Ok((session, role))) = path.map(parse_relay_path) else {
+                let mut not_found = ErrorResponse::new(None);
+                *not_found.status_mut() = StatusCode::NOT_FOUND;
+                return Err(not_found);
+            };
+            let token = bearer_token(request.headers());
+            let admitted = self.shared.admission.admit(token, role);
+            request_said = Some((session, role, admitted));
+            Ok(response)
+        };
+        // The request itself is capped at 64 KiB by tungstenite.
+        let config = WebSocketConfig::default()
+            .max_message_size(Some(MAX_WS_MESSAGE))
+            .max_frame_size(Some(MAX_WS_MESSAGE))
+            .read_buffer_size(READ_BUFFER)
+            // Nothing is held back, and no more than a message and the control
+            // frames around it can ever queue.
+            .write_buffer_size(0)
+            .max_write_buffer_size(2 * MAX_WS_MESSAGE);
+        let ws = accept_hdr_async_with_config(stream, callback, Some(config))
+            .await
+            .ok()?;
+        let (session, role, admitted) = request_said?;
+        Some(Hello {
+            ws,
+            session,
+            role,
+            admitted,
+        })
+    }
+
+    /// Brings `conn` together with its partner, or gives up.
+    async fn rendezvous(&self, mut conn: Conn, session: SessionId, role: Role) {
+        let limits = self.shared.limits;
+        let (sender, mut partner) = oneshot::channel();
+        // Bound after `partner`, so that the slot is freed before the channel
+        // goes away, even if this task is cancelled.
+        let slot;
+        let joined = lock(&self.shared.table).join(session, role, sender);
+        let (ticket, wait, expiry_code) = match joined {
+            Join::Pair { waiter, ticket } => {
+                if let Err(conn) = waiter.send(conn) {
+                    lock(&self.shared.table).leave(session, ticket);
+                    finish(conn, NORMAL).await;
+                }
+                return;
+            }
+            Join::Conflict => {
+                debug!(session = %prefix(session), ?role, code = close::CONFLICT, "refused");
+                return finish(conn, close::CONFLICT).await;
+            }
+            Join::Waiting(ticket) => match role {
+                Role::Host => (Some(ticket), limits.invite_wait, close::WAIT_TIMEOUT),
+                Role::Helper => (Some(ticket), limits.pairing_grace, close::NO_HOST),
+            },
+            // A surplus helper waits and leaves exactly like one whose host
+            // never comes, so that it learns nothing about the session.
+            Join::Busy => (None, limits.pairing_grace, close::NO_HOST),
+        };
+        slot = ticket.map(|ticket| SlotGuard {
+            shared: Arc::clone(&self.shared),
+            session,
+            ticket,
+        });
+
+        let waiting_since = Instant::now();
+        let mut deadline = pin!(sleep(wait));
+        let mut may_be_paired = true;
+        let outcome = loop {
+            tokio::select! {
+                biased;
+                arrived = &mut partner, if may_be_paired => match arrived {
+                    Ok(other) => break Ok(other),
+                    Err(_) => may_be_paired = false,
+                },
+                () = &mut deadline => {
+                    let expired = ticket
+                        .is_none_or(|t| lock(&self.shared.table).expire(session, t));
+                    // A slot that is no longer waiting has been paired, and the
+                    // partner's socket is at most a moment away.
+                    if !expired
+                        && may_be_paired
+                        && let Ok(other) = (&mut partner).await
+                    {
+                        break Ok(other);
+                    }
+                    break Err(expiry_code);
+                }
+                message = conn.ws.next() => match message {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                    // Nothing may be sent before `PAIRED`, and nothing is kept.
+                    Some(Ok(Message::Binary(_) | Message::Text(_))) => break Err(UNSUPPORTED_DATA),
+                    Some(Err(Error::Capacity(_))) => break Err(MESSAGE_TOO_BIG),
+                    _ => break Err(NORMAL),
+                },
+            }
+        };
+        match outcome {
+            Ok(other) => self.copy(conn, other, session, slot).await,
+            Err(code) => {
+                drop(slot);
+                debug!(
+                    session = %prefix(session),
+                    ?role,
+                    code,
+                    seconds = waiting_since.elapsed().as_secs(),
+                    "stopped waiting"
+                );
+                // A partner may have arrived while this side was failing. After
+                // `close`, a later one gets its socket back and closes it itself.
+                partner.close();
+                if let Ok(other) = partner.try_recv() {
+                    finish(other, NORMAL).await;
+                }
+                finish(conn, code).await;
+            }
+        }
+    }
+
+    /// Runs a paired session to its end and closes both sides.
+    async fn copy(
+        &self,
+        mut first: Conn,
+        mut second: Conn,
+        session: SessionId,
+        slot: Option<SlotGuard>,
+    ) {
+        let limits = self.shared.limits;
+        let started = Instant::now();
+        let copied = AtomicU64::new(0);
+        let pumping = async {
+            let announced = timeout(CONNECT_TIMEOUT, async {
+                tokio::join!(
+                    first.ws.send(Message::text(PAIRED)),
+                    second.ws.send(Message::text(PAIRED))
+                )
+            })
+            .await;
+            if !matches!(announced, Ok((Ok(()), Ok(())))) {
+                return NORMAL;
+            }
+            // The directions run independently: a slow reader holds back only
+            // what is addressed to it, one message at a time.
+            let (first_sink, first_stream) = (&mut first.ws).split();
+            let (second_sink, second_stream) = (&mut second.ws).split();
+            tokio::select! {
+                code = forward(first_stream, second_sink, &copied, limits.max_bytes) => code,
+                code = forward(second_stream, first_sink, &copied, limits.max_bytes) => code,
+            }
+        };
+        let code = timeout(limits.max_session, pumping)
+            .await
+            .unwrap_or(close::SESSION_LIMIT);
+        info!(
+            session = %prefix(session),
+            bytes = copied.load(Ordering::Relaxed),
+            seconds = started.elapsed().as_secs(),
+            code,
+            "session ended"
+        );
+        // The session ID is free again before either side learns of the end.
+        drop(slot);
+        tokio::join!(finish(first, code), finish(second, code));
+    }
+}
+
+/// Copies binary messages until the session must end, and says with which code.
+async fn forward<R, W>(mut from: R, mut to: W, copied: &AtomicU64, max_bytes: u64) -> u16
+where
+    R: Stream<Item = Result<Message, Error>> + Unpin,
+    W: Sink<Message> + Unpin,
+{
+    while let Some(message) = from.next().await {
+        match message {
+            Ok(Message::Binary(payload)) => {
+                let length = payload.len() as u64;
+                let within = copied.try_update(Ordering::Relaxed, Ordering::Relaxed, |sum| {
+                    sum.checked_add(length).filter(|sum| *sum <= max_bytes)
+                });
+                if within.is_err() {
+                    return close::SESSION_LIMIT;
+                }
+                if to.send(Message::Binary(payload)).await.is_err() {
+                    break;
+                }
+            }
+            Ok(Message::Ping(_) | Message::Pong(_)) => {}
+            Ok(Message::Text(_)) => return UNSUPPORTED_DATA,
+            Err(Error::Capacity(_)) => return MESSAGE_TOO_BIG,
+            Ok(Message::Close(_) | Message::Frame(_)) | Err(_) => break,
+        }
+    }
+    NORMAL
+}
+
+/// Closes with `code` and no reason text: a stranger is told nothing more.
+async fn finish(mut conn: Conn, code: u16) {
+    let frame = CloseFrame {
+        code: code.into(),
+        reason: Utf8Bytes::from_static(""),
+    };
+    let closing = async {
+        // Fails if the peer closed first; reading on completes its handshake.
+        let _ = conn.ws.close(Some(frame)).await;
+        while let Some(Ok(_)) = conn.ws.next().await {}
+    };
+    let _ = timeout(CLOSE_TIMEOUT, closing).await;
+}
+
+/// The token of the one well-formed `Authorization: Bearer` header.
+fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(AUTHORIZATION).iter();
+    let value = values.next()?;
+    if values.next().is_some() || value.len() > BEARER.len() + MAX_ACCESS_TOKEN_LEN {
+        return None;
+    }
+    value.to_str().ok()?.strip_prefix(BEARER)
+}
+
+/// As much of a session ID as logs may hold.
+fn prefix(session: SessionId) -> String {
+    session.to_string().chars().take(8).collect()
+}
+
+/// A relay listening on a TCP port.
+pub struct Relay {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+    core: RelayCore,
+}
+
+impl Relay {
+    /// Listens on `addr`. Port 0 picks a free port.
+    pub async fn bind(
+        addr: SocketAddr,
+        admission: Arc<dyn Admission>,
+        limits: RelayLimits,
+    ) -> io::Result<Relay> {
+        let listener = TcpListener::bind(addr).await?;
+        Ok(Relay {
+            local_addr: listener.local_addr()?,
+            listener,
+            core: RelayCore::new(admission, limits),
+        })
+    }
+
+    /// The address actually listened on.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// The state behind this listener.
+    pub fn core(&self) -> RelayCore {
+        self.core.clone()
+    }
+
+    /// Serves connections until `shutdown` completes, then drops them all.
+    pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        let mut shutdown = pin!(shutdown);
+        let mut connections = JoinSet::new();
+        loop {
+            tokio::select! {
+                () = &mut shutdown => break,
+                Some(_) = connections.join_next() => {}
+                accepted = self.listener.accept() => match accepted {
+                    Ok((stream, peer)) => {
+                        // Keystrokes must not wait for a full packet.
+                        if stream.set_nodelay(true).is_err() {
+                            continue;
+                        }
+                        let core = self.core.clone();
+                        connections.spawn(async move { core.serve(stream, peer.ip()).await });
+                    }
+                    Err(error) => {
+                        warn!(%error, "accept failed");
+                        sleep(ACCEPT_RETRY).await;
+                    }
+                },
+            }
+        }
+        connections.shutdown().await;
+        Ok(())
+    }
+}

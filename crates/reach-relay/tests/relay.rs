@@ -1,0 +1,682 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+//! The relay from the outside.
+//!
+//! Tests that depend on time run with a paused clock over in-memory streams: on
+//! real sockets the paused clock would jump ahead while data is still on its way.
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{FutureExt, SinkExt, StreamExt};
+use reach_proto::ids::{AccessToken, SessionId};
+use reach_proto::limits::{CONNECT_TIMEOUT, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE, PAIRING_GRACE};
+use reach_proto::relay::{PAIRED, Role, close, relay_path};
+use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, duplex};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time::{Instant, advance};
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
+use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::{WebSocketStream, client_async};
+
+type Client = WebSocketStream<DuplexStream>;
+
+const PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+const OTHER_PEER: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+const NORMAL: u16 = 1000;
+const UNSUPPORTED: u16 = 1003;
+const TOO_BIG: u16 = 1009;
+
+fn sid(n: u8) -> SessionId {
+    SessionId::from_bytes([n; 16])
+}
+
+fn open(limits: RelayLimits) -> RelayCore {
+    RelayCore::new(Arc::new(OpenAdmission), limits)
+}
+
+fn url(session: SessionId, role: Role) -> String {
+    format!("ws://relay.test{}", relay_path(&session, role))
+}
+
+/// Lets every task run until all of them wait for something.
+async fn settle() {
+    for _ in 0..200 {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn serve_duplex(core: &RelayCore, peer: IpAddr) -> DuplexStream {
+    let (ours, theirs) = duplex(4 * MAX_WS_MESSAGE);
+    let core = core.clone();
+    tokio::spawn(async move { core.serve(theirs, peer).await });
+    ours
+}
+
+async fn upgrade<S, R>(stream: S, request: R) -> WebSocketStream<S>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+    R: IntoClientRequest + Unpin,
+{
+    client_async(request, stream).await.unwrap().0
+}
+
+async fn join_from(core: &RelayCore, peer: IpAddr, session: SessionId, role: Role) -> Client {
+    let client = upgrade(serve_duplex(core, peer), url(session, role)).await;
+    settle().await;
+    client
+}
+
+async fn join(core: &RelayCore, session: SessionId, role: Role) -> Client {
+    join_from(core, PEER, session, role).await
+}
+
+async fn next_message<S>(ws: &mut WebSocketStream<S>) -> Message
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    ws.next()
+        .await
+        .expect("stream ended")
+        .expect("stream failed")
+}
+
+async fn expect_paired<S>(ws: &mut WebSocketStream<S>)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    assert_eq!(next_message(ws).await, Message::text(PAIRED));
+}
+
+async fn expect_binary<S>(ws: &mut WebSocketStream<S>, payload: &[u8])
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    assert_eq!(next_message(ws).await, Message::binary(payload.to_vec()));
+}
+
+/// The close code, after checking that nothing came before it and that the
+/// relay gave no reason text.
+async fn expect_close<S>(ws: &mut WebSocketStream<S>) -> u16
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let code = match next_message(ws).await {
+        Message::Close(Some(frame)) => {
+            assert_eq!(frame.reason.as_str(), "");
+            u16::from(frame.code)
+        }
+        other => panic!("expected a close frame, got {other:?}"),
+    };
+    while let Some(Ok(_)) = ws.next().await {}
+    code
+}
+
+async fn pair(core: &RelayCore, session: SessionId) -> (Client, Client) {
+    let mut host = join(core, session, Role::Host).await;
+    let mut helper = join(core, session, Role::Helper).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+    (host, helper)
+}
+
+async fn send<S>(ws: &mut WebSocketStream<S>, payload: &[u8])
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    ws.send(Message::binary(payload.to_vec())).await.unwrap();
+}
+
+struct Running {
+    addr: SocketAddr,
+    core: RelayCore,
+    stop: oneshot::Sender<()>,
+    done: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+async fn start(limits: RelayLimits) -> Running {
+    let relay = Relay::bind(
+        "127.0.0.1:0".parse().unwrap(),
+        Arc::new(OpenAdmission),
+        limits,
+    )
+    .await
+    .unwrap();
+    let addr = relay.local_addr();
+    let core = relay.core();
+    let (stop, stopped) = oneshot::channel();
+    let done = tokio::spawn(relay.run(async {
+        let _ = stopped.await;
+    }));
+    Running {
+        addr,
+        core,
+        stop,
+        done,
+    }
+}
+
+async fn tcp(addr: SocketAddr, session: SessionId, role: Role) -> WebSocketStream<TcpStream> {
+    let stream = TcpStream::connect(addr).await.unwrap();
+    let url = format!("ws://{addr}{}", relay_path(&session, role));
+    upgrade(stream, url).await
+}
+
+#[tokio::test]
+async fn pairs_and_copies_both_ways() {
+    let relay = start(RelayLimits::default()).await;
+    let mut host = tcp(relay.addr, sid(1), Role::Host).await;
+    let mut helper = tcp(relay.addr, sid(1), Role::Helper).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+
+    send(&mut host, b"abc").await;
+    expect_binary(&mut helper, b"abc").await;
+    send(&mut helper, b"def").await;
+    expect_binary(&mut host, b"def").await;
+
+    // Ping is answered by the relay and not forwarded.
+    host.send(Message::Ping(vec![7].into())).await.unwrap();
+    assert_eq!(next_message(&mut host).await, Message::Pong(vec![7].into()));
+    send(&mut host, b"ghi").await;
+    expect_binary(&mut helper, b"ghi").await;
+}
+
+#[tokio::test]
+async fn shutdown_ends_run_and_every_connection() {
+    let relay = start(RelayLimits::default()).await;
+    let mut waiting = tcp(relay.addr, sid(1), Role::Host).await;
+    let mut host = tcp(relay.addr, sid(2), Role::Host).await;
+    let mut helper = tcp(relay.addr, sid(2), Role::Helper).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+
+    relay.stop.send(()).unwrap();
+    relay.done.await.unwrap().unwrap();
+    for ws in [&mut waiting, &mut host, &mut helper] {
+        assert!(!matches!(ws.next().await, Some(Ok(_))));
+    }
+    // Cancelled connections gave their slots back.
+    let mut again = upgrade(serve_duplex(&relay.core, PEER), url(sid(2), Role::Host)).await;
+    let mut other = join(&relay.core, sid(2), Role::Helper).await;
+    expect_paired(&mut again).await;
+    expect_paired(&mut other).await;
+}
+
+#[tokio::test]
+async fn both_receive_paired_before_any_payload() {
+    let core = open(RelayLimits::default());
+    let mut host = join(&core, sid(1), Role::Host).await;
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    // Sent before the sender has even read that it is paired.
+    send(&mut helper, b"from helper").await;
+    expect_paired(&mut host).await;
+    send(&mut host, b"from host").await;
+    expect_binary(&mut host, b"from helper").await;
+    expect_paired(&mut helper).await;
+    expect_binary(&mut helper, b"from host").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_without_host_gets_no_host_after_grace() {
+    let core = open(RelayLimits::default());
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    advance(PAIRING_GRACE - Duration::from_millis(1)).await;
+    settle().await;
+    assert!(helper.next().now_or_never().is_none(), "closed too early");
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(expect_close(&mut helper).await, close::NO_HOST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn helper_arriving_first_is_paired_when_host_registers_within_grace() {
+    let core = open(RelayLimits::default());
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    advance(PAIRING_GRACE - Duration::from_millis(1)).await;
+    let mut host = join(&core, sid(1), Role::Host).await;
+    expect_paired(&mut helper).await;
+    expect_paired(&mut host).await;
+
+    // The grace period no longer applies.
+    advance(PAIRING_GRACE * 2).await;
+    send(&mut host, b"abc").await;
+    expect_binary(&mut helper, b"abc").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn second_host_for_same_session_is_conflict() {
+    let core = open(RelayLimits::default());
+    let mut first = join(&core, sid(1), Role::Host).await;
+    let mut second = join(&core, sid(1), Role::Host).await;
+    assert_eq!(expect_close(&mut second).await, close::CONFLICT);
+
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    expect_paired(&mut first).await;
+    expect_paired(&mut helper).await;
+
+    let mut third = join(&core, sid(1), Role::Host).await;
+    assert_eq!(expect_close(&mut third).await, close::CONFLICT);
+    send(&mut first, b"still here").await;
+    expect_binary(&mut helper, b"still here").await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn second_helper_while_paired_is_no_host() {
+    let core = open(RelayLimits::default());
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    let mut second = join(&core, sid(1), Role::Helper).await;
+    advance(PAIRING_GRACE).await;
+    assert_eq!(expect_close(&mut second).await, close::NO_HOST);
+    send(&mut host, b"abc").await;
+    expect_binary(&mut helper, b"abc").await;
+}
+
+/// A stranger cannot tell an unknown session from one that has a helper.
+#[tokio::test(start_paused = true)]
+async fn surplus_helper_looks_like_a_helper_for_an_unknown_session() {
+    let core = open(RelayLimits::default());
+    let (_host, _helper) = pair(&core, sid(1)).await;
+    let mut first_waiting = join(&core, sid(2), Role::Helper).await;
+
+    let started = Instant::now();
+    let mut unknown = join(&core, sid(3), Role::Helper).await;
+    let mut busy = join(&core, sid(1), Role::Helper).await;
+    let mut queued = join(&core, sid(2), Role::Helper).await;
+
+    advance(PAIRING_GRACE - Duration::from_millis(1)).await;
+    settle().await;
+    for ws in [&mut unknown, &mut busy, &mut queued] {
+        assert!(ws.next().now_or_never().is_none(), "closed too early");
+    }
+    advance(Duration::from_millis(1)).await;
+    for ws in [&mut first_waiting, &mut unknown, &mut busy, &mut queued] {
+        assert_eq!(expect_close(ws).await, close::NO_HOST);
+    }
+    assert_eq!(started.elapsed(), PAIRING_GRACE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn surplus_helper_does_not_displace_the_waiting_one() {
+    let core = open(RelayLimits::default());
+    let mut first = join(&core, sid(1), Role::Helper).await;
+    let mut second = join(&core, sid(1), Role::Helper).await;
+    let mut host = join(&core, sid(1), Role::Host).await;
+    expect_paired(&mut first).await;
+    expect_paired(&mut host).await;
+    advance(PAIRING_GRACE).await;
+    assert_eq!(expect_close(&mut second).await, close::NO_HOST);
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_one_side_closes_the_other() {
+    let core = open(RelayLimits::default());
+
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    host.close(None).await.unwrap();
+    assert_eq!(expect_close(&mut helper).await, NORMAL);
+
+    let (mut host, mut helper) = pair(&core, sid(2)).await;
+    helper.close(None).await.unwrap();
+    assert_eq!(expect_close(&mut host).await, NORMAL);
+
+    // Vanishing without a close frame is the same.
+    let (host, mut helper) = pair(&core, sid(3)).await;
+    drop(host);
+    assert_eq!(expect_close(&mut helper).await, NORMAL);
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_host_times_out() {
+    let limits = RelayLimits::default();
+    assert_eq!(limits.invite_wait, Duration::from_secs(15 * 60));
+    let core = open(limits);
+    let mut host = join(&core, sid(1), Role::Host).await;
+    advance(Duration::from_secs(15 * 60) - Duration::from_millis(1)).await;
+    settle().await;
+    assert!(host.next().now_or_never().is_none(), "closed too early");
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(expect_close(&mut host).await, close::WAIT_TIMEOUT);
+
+    pair(&core, sid(1)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn session_ends_at_max_bytes_and_max_duration() {
+    let core = open(RelayLimits {
+        max_bytes: 10,
+        ..RelayLimits::default()
+    });
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    send(&mut host, b"123456").await;
+    expect_binary(&mut helper, b"123456").await;
+    // Both directions count together; the limit itself is still allowed.
+    send(&mut helper, b"7890").await;
+    expect_binary(&mut host, b"7890").await;
+    send(&mut helper, b"x").await;
+    assert_eq!(expect_close(&mut host).await, close::SESSION_LIMIT);
+    assert_eq!(expect_close(&mut helper).await, close::SESSION_LIMIT);
+
+    let core = open(RelayLimits::default());
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    advance(Duration::from_secs(8 * 60 * 60) - Duration::from_millis(1)).await;
+    send(&mut host, b"abc").await;
+    expect_binary(&mut helper, b"abc").await;
+    advance(Duration::from_millis(1)).await;
+    assert_eq!(expect_close(&mut host).await, close::SESSION_LIMIT);
+    assert_eq!(expect_close(&mut helper).await, close::SESSION_LIMIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn max_duration_also_ends_a_session_that_is_stuck_sending() {
+    let core = open(RelayLimits::default());
+    let (mut host, helper) = pair(&core, sid(1)).await;
+    // The helper stops reading; the host fills every buffer on the way.
+    let flood = tokio::spawn(async move {
+        while host
+            .send(Message::binary(vec![0; MAX_WS_MESSAGE]))
+            .await
+            .is_ok()
+        {}
+    });
+    settle().await;
+    assert!(!flood.is_finished());
+    advance(Duration::from_secs(8 * 60 * 60)).await;
+    // The session ID is free at once, while the old sockets are still closing.
+    settle().await;
+    pair(&core, sid(1)).await;
+    // Closing is bounded even though the host never stops sending, which also
+    // means the runtime is never idle and the clock has to be moved by hand.
+    advance(Duration::from_secs(10)).await;
+    settle().await;
+    assert!(flood.is_finished());
+    drop(helper);
+}
+
+/// A relay that waited for one direction's send before reading the other would
+/// deadlock two peers that both write before they read.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_direction_does_not_block_the_other() {
+    let core = open(RelayLimits::default());
+    let (host, helper) = pair(&core, sid(1)).await;
+    let (mut host_tx, _host_rx_unread) = host.split();
+    let flood = tokio::spawn(async move {
+        while host_tx
+            .send(Message::binary(vec![0; MAX_WS_MESSAGE]))
+            .await
+            .is_ok()
+        {}
+    });
+    settle().await;
+    assert!(!flood.is_finished());
+    // Now the helper floods towards the host, which never reads, so that
+    // direction is stuck as well ...
+    let (mut helper_tx, mut helper_rx) = helper.split();
+    let back = tokio::spawn(async move {
+        while helper_tx
+            .send(Message::binary(vec![1; MAX_WS_MESSAGE]))
+            .await
+            .is_ok()
+        {}
+    });
+    settle().await;
+    assert!(!back.is_finished());
+    // ... and host to helper must still flow.
+    let started = Instant::now();
+    for _ in 0..32 {
+        let message = helper_rx.next().await.unwrap().unwrap();
+        assert_eq!(message.len(), MAX_WS_MESSAGE);
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+    back.abort();
+    flood.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wrong_or_missing_token_is_unauthorized() {
+    let token = "t".repeat(MAX_ACCESS_TOKEN_LEN);
+    let core = RelayCore::new(
+        Arc::new(TokenAdmission(AccessToken::parse(&token).unwrap())),
+        RelayLimits::default(),
+    );
+    let connect = async |role: Role, values: &[String]| {
+        let mut request = url(sid(1), role).into_client_request().unwrap();
+        for value in values {
+            request
+                .headers_mut()
+                .append(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        upgrade(serve_duplex(&core, PEER), request).await
+    };
+    let good = format!("Bearer {token}");
+
+    for bad in [
+        vec![],
+        vec!["Bearer wrong".to_owned()],
+        vec![token.clone()],
+        vec![format!("bearer {token}")],
+        vec![format!("Basic {token}")],
+        vec![format!("Bearer  {token}")],
+        vec![format!("{good}x")],
+        vec![format!("Bearer {}", &token[1..])],
+        vec![good.clone(), good.clone()],
+    ] {
+        for role in [Role::Host, Role::Helper] {
+            let mut client = connect(role, &bad).await;
+            assert_eq!(expect_close(&mut client).await, close::UNAUTHORIZED);
+        }
+    }
+
+    let mut host = connect(Role::Host, std::slice::from_ref(&good)).await;
+    settle().await;
+    let mut helper = connect(Role::Helper, &[good]).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+}
+
+#[tokio::test]
+async fn per_address_limit() {
+    assert_eq!(RelayLimits::default().per_address, 20);
+    let relay = start(RelayLimits::default()).await;
+    let mut held = Vec::new();
+    for n in 0..20 {
+        held.push(tcp(relay.addr, sid(n), Role::Host).await);
+    }
+    let mut over = tcp(relay.addr, sid(100), Role::Host).await;
+    assert_eq!(expect_close(&mut over).await, close::LIMIT);
+
+    // Another address is not affected.
+    let mut elsewhere = join_from(&relay.core, OTHER_PEER, sid(101), Role::Host).await;
+    assert!(elsewhere.next().now_or_never().is_none());
+
+    // A connection that ends gives its place back.
+    let mut gone = held.pop().unwrap();
+    gone.close(None).await.unwrap();
+    while let Some(Ok(_)) = gone.next().await {}
+    let mut next = tcp(relay.addr, sid(102), Role::Host).await;
+    let mut helper = join_from(&relay.core, OTHER_PEER, sid(102), Role::Helper).await;
+    expect_paired(&mut next).await;
+    expect_paired(&mut helper).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn refused_connections_are_bounded_too() {
+    let core = open(RelayLimits {
+        per_address: 1,
+        ..RelayLimits::default()
+    });
+    // One admitted and one being refused, both stuck in the handshake.
+    let _admitted = serve_duplex(&core, PEER);
+    let _refused = serve_duplex(&core, PEER);
+    settle().await;
+    let mut dropped = serve_duplex(&core, PEER);
+    let started = Instant::now();
+    assert_eq!(dropped.read(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unfinished_handshake_is_dropped_and_frees_its_place() {
+    let core = open(RelayLimits {
+        per_address: 1,
+        ..RelayLimits::default()
+    });
+    let mut slow = serve_duplex(&core, PEER);
+    slow.write_all(b"GET /v1/session/").await.unwrap();
+    let started = Instant::now();
+    assert_eq!(slow.read(&mut [0; 1]).await.unwrap(), 0);
+    assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+
+    let mut host = join(&core, sid(1), Role::Host).await;
+    assert!(host.next().now_or_never().is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_bad_path_is_not_found() {
+    let core = open(RelayLimits::default());
+    for path in [
+        "/",
+        "/v1/session/00?role=host",
+        "/v1/session/00000000000000000000000000000000?role=admin",
+    ] {
+        let stream = serve_duplex(&core, PEER);
+        match client_async(format!("ws://relay.test{path}"), stream).await {
+            Err(Error::Http(response)) => {
+                assert_eq!(response.status().as_u16(), 404);
+                assert!(response.body().as_ref().is_none_or(Vec::is_empty));
+            }
+            other => panic!("expected 404 for {path}, got {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn oversized_and_text_messages_close_the_pair() {
+    let core = open(RelayLimits::default());
+
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    let largest = vec![5; MAX_WS_MESSAGE];
+    send(&mut host, &largest).await;
+    expect_binary(&mut helper, &largest).await;
+    // The relay may stop reading before the whole message is written.
+    let _ = host
+        .send(Message::binary(vec![5; MAX_WS_MESSAGE + 1]))
+        .await;
+    assert_eq!(expect_close(&mut helper).await, TOO_BIG);
+
+    let (mut host, mut helper) = pair(&core, sid(2)).await;
+    helper.send(Message::text("paired")).await.unwrap();
+    assert_eq!(expect_close(&mut host).await, UNSUPPORTED);
+    assert_eq!(expect_close(&mut helper).await, UNSUPPORTED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_before_pairing_closes_the_connection_and_frees_the_slot() {
+    let core = open(RelayLimits::default());
+    for (n, message) in [Message::binary(vec![1]), Message::text("x")]
+        .into_iter()
+        .enumerate()
+    {
+        let session = sid(u8::try_from(n).unwrap());
+        for role in [Role::Host, Role::Helper] {
+            let mut early = join(&core, session, role).await;
+            early.send(message.clone()).await.unwrap();
+            assert_eq!(expect_close(&mut early).await, UNSUPPORTED);
+        }
+        pair(&core, session).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn host_can_register_again_after_pair_ends() {
+    let core = open(RelayLimits::default());
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    helper.close(None).await.unwrap();
+    assert_eq!(expect_close(&mut host).await, NORMAL);
+    let (mut host, mut helper) = pair(&core, sid(1)).await;
+    send(&mut host, b"abc").await;
+    expect_binary(&mut helper, b"abc").await;
+
+    // A waiting host that vanishes releases the session as well.
+    let waiting = join(&core, sid(2), Role::Host).await;
+    drop(waiting);
+    settle().await;
+    pair(&core, sid(2)).await;
+}
+
+/// Invariant 8: the relay cannot parse what it carries, because it does not
+/// even link the code that could.
+#[test]
+fn relay_has_no_ssh_dependency() {
+    let output = std::process::Command::new(env!("CARGO"))
+        .args(["metadata", "--format-version", "1", "--locked"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let text = |v: &serde_json::Value| v.as_str().unwrap().to_owned();
+
+    let names: HashMap<String, String> = metadata["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (text(&p["id"]), text(&p["name"])))
+        .collect();
+    let nodes: HashMap<String, &serde_json::Value> = metadata["resolve"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| (text(&n["id"]), n))
+        .collect();
+    let root = names
+        .iter()
+        .find(|(_, name)| *name == "reach-relay")
+        .unwrap()
+        .0;
+
+    let mut seen = HashSet::new();
+    let mut todo = vec![root.clone()];
+    while let Some(id) = todo.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        for dep in nodes[&id]["deps"].as_array().unwrap() {
+            // Dev-dependencies count only for the relay itself.
+            let shipped = dep["dep_kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["kind"].as_str() != Some("dev"));
+            if shipped || id == *root {
+                todo.push(text(&dep["pkg"]));
+            }
+        }
+    }
+
+    let tree: HashSet<&str> = seen.iter().map(|id| names[id].as_str()).collect();
+    assert!(tree.contains("reach-proto") && tree.contains("tokio-tungstenite"));
+    for name in &tree {
+        assert!(
+            !name.starts_with("russh") && !name.starts_with("ssh-"),
+            "reach-relay depends on {name}"
+        );
+        assert!(
+            !name.starts_with("reach") || matches!(*name, "reach-relay" | "reach-proto"),
+            "reach-relay depends on {name}"
+        );
+    }
+}

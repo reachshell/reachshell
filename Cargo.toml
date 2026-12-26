@@ -18,11 +18,15 @@ reach-relay = { path = "crates/reach-relay", version = "0.1.0" }
 reach-term = { path = "crates/reach-term", version = "0.1.0" }
 reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
 
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
 serde = { version = "1.0", default-features = false, features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 subtle = { version = "2.6", default-features = false }
 thiserror = { version = "2.0", default-features = false }
+tokio = { version = "1.55", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tracing = { version = "0.1", default-features = false }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }
