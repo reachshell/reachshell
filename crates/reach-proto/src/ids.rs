@@ -8,7 +8,9 @@ use data_encoding::{BASE64_NOPAD, HEXLOWER};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::limits::{MAX_ACCESS_TOKEN_LEN, MAX_RELAY_URL_LEN, SECRET_LEN, SESSION_ID_LEN};
+use crate::limits::{
+    FINGERPRINT_LEN, MAX_ACCESS_TOKEN_LEN, MAX_RELAY_URL_LEN, SECRET_LEN, SESSION_ID_LEN,
+};
 
 /// Longest DNS name and label (RFC 1035).
 const MAX_DNS_NAME_LEN: usize = 253;
@@ -149,13 +151,13 @@ impl fmt::Debug for AccessToken {
 }
 
 /// The OpenSSH way of writing a SHA-256 key fingerprint.
-fn write_fingerprint(f: &mut fmt::Formatter<'_>, digest: &[u8; 32]) -> fmt::Result {
+fn write_fingerprint(f: &mut fmt::Formatter<'_>, digest: &[u8; FINGERPRINT_LEN]) -> fmt::Result {
     write!(f, "SHA256:{}", BASE64_NOPAD.encode(digest))
 }
 
 /// SHA-256 of the host's SSH public key blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct HostKeyFingerprint(pub [u8; 32]);
+pub struct HostKeyFingerprint(pub [u8; FINGERPRINT_LEN]);
 
 impl fmt::Display for HostKeyFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -165,7 +167,7 @@ impl fmt::Display for HostKeyFingerprint {
 
 /// SHA-256 of the SSH public key blob of a device key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct DeviceKeyFingerprint(pub [u8; 32]);
+pub struct DeviceKeyFingerprint(pub [u8; FINGERPRINT_LEN]);
 
 impl fmt::Display for DeviceKeyFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -16,7 +16,8 @@ use crate::ids::{
     AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, RelayUrlError, SessionId,
 };
 use crate::limits::{
-    MAX_ACCESS_TOKEN_LEN, MAX_INVITE_LEN, MAX_RELAY_URL_LEN, SECRET_LEN, SESSION_ID_LEN,
+    FINGERPRINT_LEN, MAX_ACCESS_TOKEN_LEN, MAX_INVITE_LEN, MAX_RELAY_URL_LEN, SECRET_LEN,
+    SESSION_ID_LEN,
 };
 
 const PREFIX: &str = "rs1.";
@@ -45,7 +46,7 @@ pub struct Invite {
 /// Why a text could not be used as an invite. Never quotes the text.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InviteError {
-    /// Something else was pasted.
+    /// Something else was pasted: the text does not start like an invite.
     #[error("this is not a reachshell invite")]
     NotAnInvite,
     /// Changed or cut off on the way.
@@ -63,12 +64,20 @@ pub enum InviteError {
 }
 
 impl Invite {
-    /// The text the host person hands to the helper. It contains the secret.
-    pub fn encode(&self) -> String {
+    /// The text the host person hands to the helper. It contains the secret,
+    /// so it is wiped on drop.
+    pub fn encode(&self) -> Zeroizing<String> {
         let token = self.access_token.as_ref().map_or("", AccessToken::expose);
         let url = self.relay.as_str();
-        let len =
-            1 + SESSION_ID_LEN + SECRET_LEN + 32 + 1 + token.len() + 2 + url.len() + CHECKSUM_LEN;
+        let len = 1
+            + SESSION_ID_LEN
+            + SECRET_LEN
+            + FINGERPRINT_LEN
+            + 1
+            + token.len()
+            + 2
+            + url.len()
+            + CHECKSUM_LEN;
         // Sized once: a growing buffer would leave copies of the secret behind.
         let mut bytes = Zeroizing::new(Vec::with_capacity(len));
         bytes.push(VERSION);
@@ -83,24 +92,32 @@ impl Invite {
         let digest = Sha256::digest(bytes.as_slice());
         bytes.extend(digest.iter().take(CHECKSUM_LEN));
 
-        let mut text = String::with_capacity(PREFIX.len() + BASE64URL_NOPAD.encode_len(len));
+        // Sized once, for the same reason.
+        let mut text = Zeroizing::new(String::with_capacity(
+            PREFIX.len() + BASE64URL_NOPAD.encode_len(len),
+        ));
         text.push_str(PREFIX);
         BASE64URL_NOPAD.encode_append(&bytes, &mut text);
         text
     }
 
-    /// Reads an invite as pasted, ignoring the line breaks and quoting that
-    /// chat programs add.
+    /// Reads an invite as pasted, ignoring the line breaks, quoting and
+    /// invisible characters that chat and mail programs add.
     pub fn decode(text: &str) -> Result<Invite, InviteError> {
         let cleaned = clean(text)?;
         let encoded = cleaned
             .strip_prefix(PREFIX)
             .ok_or(InviteError::NotAnInvite)?;
-        let bytes = Zeroizing::new(
-            BASE64URL_NOPAD
-                .decode(encoded.as_bytes())
-                .map_err(|_| InviteError::NotAnInvite)?,
-        );
+        // From here on the text claims to be an invite, so a fault is damage.
+        // Decoding into our own buffer means a failure leaves no unwiped copy.
+        let len = BASE64URL_NOPAD
+            .decode_len(encoded.len())
+            .map_err(|_| InviteError::Damaged)?;
+        let mut bytes = Zeroizing::new(vec![0; len]);
+        let written = BASE64URL_NOPAD
+            .decode_mut(encoded.as_bytes(), &mut bytes)
+            .map_err(|_| InviteError::Damaged)?;
+        let bytes = bytes.get(..written).ok_or(InviteError::Damaged)?;
 
         // Nothing is interpreted before the checksum has been verified.
         let split = bytes
@@ -150,16 +167,32 @@ impl Invite {
     }
 }
 
-/// Drops ASCII whitespace and quoting characters, stopping at the length limit.
+/// Whitespace, quoting and invisible characters that may be added to a pasted
+/// invite. None of them can be part of one.
+fn is_mangling(c: char) -> bool {
+    c.is_ascii_whitespace()
+        || matches!(c, '"' | '\'' | '`' | '<' | '>')
+        // Typographic quotes and guillemets.
+        || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{AB}' | '\u{BB}')
+        // No-break space, zero-width characters, word joiner, byte order mark.
+        || matches!(c, '\u{A0}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
+}
+
+/// Drops [`is_mangling`] characters, stopping at the length limit.
 fn clean(text: &str) -> Result<Zeroizing<String>, InviteError> {
     let mut cleaned = Zeroizing::new(String::with_capacity(MAX_INVITE_LEN));
     for c in text.chars() {
-        if c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>') {
+        if is_mangling(c) {
             continue;
         }
         // All ASCII from here on, so `len` counts characters.
         if !c.is_ascii() {
-            return Err(InviteError::NotAnInvite);
+            // The prefix, if there is one, has been read by now.
+            return Err(if cleaned.starts_with(PREFIX) {
+                InviteError::Damaged
+            } else {
+                InviteError::NotAnInvite
+            });
         }
         if cleaned.len() >= MAX_INVITE_LEN {
             return Err(InviteError::TooLong);
@@ -248,6 +281,15 @@ mod tests {
         body
     }
 
+    /// Damage inside the prefix leaves nothing that says "this was an invite".
+    fn expected_for_damage_at(position: usize) -> InviteError {
+        if position < "rs1.".len() {
+            InviteError::NotAnInvite
+        } else {
+            InviteError::Damaged
+        }
+    }
+
     const URL: &[u8] = b"wss://relay.example.com/ws";
 
     #[test]
@@ -257,8 +299,14 @@ mod tests {
     }
 
     #[test]
+    fn encoded_text_is_wiped_on_drop() {
+        let text: zeroize::Zeroizing<String> = sample().encode();
+        assert_eq!(Invite::decode(&text), Ok(sample()));
+    }
+
+    #[test]
     fn wire_form_is_as_specified() {
-        assert_eq!(sample().encode(), wire(&body(1, b"relay-token", URL)));
+        assert_eq!(*sample().encode(), wire(&body(1, b"relay-token", URL)));
     }
 
     #[test]
@@ -289,6 +337,37 @@ mod tests {
     }
 
     #[test]
+    fn tolerates_typographic_and_invisible_characters() {
+        let e = sample().encode();
+        for added in [
+            '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{AB}', '\u{BB}', '\u{200B}',
+            '\u{200C}', '\u{200D}', '\u{2060}', '\u{A0}', '\u{FEFF}',
+        ] {
+            // Around the text, inside the prefix and inside the payload.
+            let mangled = format!(
+                "{added}{}{added}{}{added}{}{added}",
+                &e[..2],
+                &e[2..40],
+                &e[40..]
+            );
+            assert_eq!(
+                Invite::decode(&mangled),
+                Ok(sample()),
+                "U+{:04X}",
+                u32::from(added)
+            );
+        }
+    }
+
+    #[test]
+    fn stripped_characters_do_not_count_toward_the_limit() {
+        let padded = format!("{}{}", &sample().encode()[..], "\u{200B}".repeat(3000));
+        assert_eq!(Invite::decode(&padded), Ok(sample()));
+        let long = "rs1.".to_owned() + &"A\u{200B}".repeat(MAX_INVITE_LEN);
+        assert_eq!(Invite::decode(&long), Err(InviteError::TooLong));
+    }
+
+    #[test]
     fn one_flipped_char_is_damaged() {
         let e = sample().encode();
         for position in 0..e.len() {
@@ -299,10 +378,10 @@ mod tests {
                 }
                 chars[position] = replacement;
                 let damaged: String = chars.into_iter().collect();
-                let r = Invite::decode(&damaged);
-                assert!(
-                    matches!(r, Err(InviteError::Damaged | InviteError::NotAnInvite)),
-                    "position {position} {replacement}: {r:?}"
+                assert_eq!(
+                    Invite::decode(&damaged),
+                    Err(expected_for_damage_at(position)),
+                    "position {position} {replacement}"
                 );
             }
         }
@@ -312,22 +391,38 @@ mod tests {
     fn every_truncation_is_rejected() {
         let e = sample().encode();
         for end in 0..e.len() {
-            let r = Invite::decode(&e[..end]);
-            assert!(
-                matches!(r, Err(InviteError::Damaged | InviteError::NotAnInvite)),
-                "length {end}: {r:?}"
+            assert_eq!(
+                Invite::decode(&e[..end]),
+                Err(expected_for_damage_at(end)),
+                "length {end}"
             );
         }
     }
 
     #[test]
     fn other_text_is_not_an_invite() {
-        for text in ["", "hello", "rs2.AAAA", "RS1.AAAA", "rs1.AA=A", "rs1.é"] {
+        for text in ["", "hello", "rs1", "rs2.AAAA", "RS1.AAAA", "é", "rsé1.AAAA"] {
             assert_eq!(
                 Invite::decode(text),
                 Err(InviteError::NotAnInvite),
                 "{text}"
             );
+        }
+    }
+
+    #[test]
+    fn broken_text_after_the_prefix_is_damaged() {
+        // Empty, impossible length, trailing bits, padding, stray characters.
+        for text in [
+            "rs1.",
+            "rs1.A",
+            "rs1.AB",
+            "rs1.AA=A",
+            "rs1.AAA!",
+            "rs1.é",
+            "rs1.AA€A",
+        ] {
+            assert_eq!(Invite::decode(text), Err(InviteError::Damaged), "{text}");
         }
     }
 
@@ -348,7 +443,7 @@ mod tests {
         let at_limit = "rs1.".to_owned() + &"A".repeat(MAX_INVITE_LEN - 4);
         assert_ne!(Invite::decode(&at_limit), Err(InviteError::TooLong));
         assert_eq!(Invite::decode(&(at_limit + "A")), Err(InviteError::TooLong));
-        let padded = sample().encode() + &" ".repeat(3000);
+        let padded = format!("{}{}", &sample().encode()[..], " ".repeat(3000));
         assert_eq!(Invite::decode(&padded).unwrap(), sample());
     }
 

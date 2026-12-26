@@ -11,6 +11,9 @@ pub const SESSION_ID_LEN: usize = 16;
 /// Bytes in a one-time secret.
 pub const SECRET_LEN: usize = 32;
 
+/// Bytes in a key fingerprint (SHA-256).
+pub const FINGERPRINT_LEN: usize = 32;
+
 /// How long an unused invite stays valid.
 pub const INVITE_TTL: Duration = Duration::from_secs(15 * 60);
 
