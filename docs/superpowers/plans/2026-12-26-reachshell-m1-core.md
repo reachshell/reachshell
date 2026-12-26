@@ -15,7 +15,7 @@
 ## Global Constraints
 
 - Toolchain `1.101.0` pinned in `rust-toolchain.toml`; edition 2024; `Cargo.lock` committed; every cargo command in CI uses `--locked`.
-- `russh = "=0.67.1"`, `default-features = false`, features `ring` and `kex-mlkem` plus whatever Ed25519 host/device keys need. Task 7 confirms the minimal set compiles.
+- `russh = "=0.67.1"`, `default-features = false`, features `aws-lc-rs` and `kex-mlkem` plus whatever Ed25519 host/device keys need. Task 7 confirms the minimal set compiles. (Amended during Task 6: rustls deprecates its `ring` provider, so TLS and SSH both use `aws-lc-rs`; one crypto backend in the tree.)
 - Key exchange list on both roles, exactly: `MLKEM768X25519_SHA256`, `EXTENSION_SUPPORT_AS_CLIENT`, `EXTENSION_SUPPORT_AS_SERVER`, `EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT`, `EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER` (all in `russh::kex`). Dropping the strict names silently disables strict key exchange.
 - `#![forbid(unsafe_code)]` in every crate. Workspace lints deny `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented` outside tests.
 - Crate dependency direction as in `overview.md`. `reach-relay` depends on `reach-proto` and no SSH crate. `reach-proto` has no I/O, no async, no clock.
@@ -396,7 +396,7 @@ Component tests in `tests/auth.rs`, over `tokio::io::duplex`, with a raw `russh`
 #[tokio::test] async fn auth_error_text_reveals_nothing()               // same client-visible result for wrong secret, bad format, spent invite
 ```
 
-- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. Confirm here that `russh` builds with `default-features = false, features = ["ring", "kex-mlkem"]`; add only the features the compiler demands. **Step 4:** Run, expect pass.
+- [ ] **Step 2:** Run, expect failure. **Step 3:** Implement. Confirm here that `russh` builds with `default-features = false, features = ["aws-lc-rs", "kex-mlkem"]`; add only the features the compiler demands. **Step 4:** Run, expect pass.
 - [ ] **Step 5:** Commit `feat(reach-host): invite state and two-step SSH authentication`.
 
 ---
