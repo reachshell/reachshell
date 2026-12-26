@@ -11,6 +11,19 @@ pub const SESSION_ID_LEN: usize = 16;
 /// Bytes in a one-time secret.
 pub const SECRET_LEN: usize = 32;
 
+/// Characters of a one-time secret in unpadded base64url.
+pub const SECRET_B64_LEN: usize = (SECRET_LEN * 4).div_ceil(3);
+
+/// Digits in a verification code.
+pub const VERIFICATION_CODE_LEN: usize = 6;
+
+/// Longest authentication password, in bytes: secret, dot, verification code.
+pub const MAX_AUTH_PASSWORD_LEN: usize = SECRET_B64_LEN + 1 + VERIFICATION_CODE_LEN;
+
+/// Longest path and query a relay connection may ask for, in bytes:
+/// `/v1/session/<32 hex>?role=helper`.
+pub const MAX_RELAY_PATH_LEN: usize = "/v1/session/?role=helper".len() + 2 * SESSION_ID_LEN;
+
 /// Bytes in a key fingerprint (SHA-256).
 pub const FINGERPRINT_LEN: usize = 32;
 

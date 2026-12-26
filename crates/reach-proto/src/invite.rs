@@ -172,8 +172,9 @@ impl Invite {
 fn is_mangling(c: char) -> bool {
     c.is_ascii_whitespace()
         || matches!(c, '"' | '\'' | '`' | '<' | '>')
-        // Typographic quotes and guillemets.
-        || matches!(c, '\u{2018}' | '\u{2019}' | '\u{201C}' | '\u{201D}' | '\u{AB}' | '\u{BB}')
+        // Typographic quotes (high and low) and guillemets (double and single).
+        || matches!(c, '\u{2018}'..='\u{201A}' | '\u{201C}'..='\u{201E}')
+        || matches!(c, '\u{AB}' | '\u{BB}' | '\u{2039}' | '\u{203A}')
         // No-break space, zero-width characters, word joiner, byte order mark.
         || matches!(c, '\u{A0}' | '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
 }
@@ -341,7 +342,8 @@ mod tests {
         let e = sample().encode();
         for added in [
             '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{AB}', '\u{BB}', '\u{200B}',
-            '\u{200C}', '\u{200D}', '\u{2060}', '\u{A0}', '\u{FEFF}',
+            '\u{200C}', '\u{200D}', '\u{2060}', '\u{A0}', '\u{FEFF}', '\u{201E}', '\u{201A}',
+            '\u{2039}', '\u{203A}',
         ] {
             // Around the text, inside the prefix and inside the payload.
             let mangled = format!(
@@ -356,6 +358,19 @@ mod tests {
                 "U+{:04X}",
                 u32::from(added)
             );
+        }
+    }
+
+    #[test]
+    fn tolerates_low_and_angle_quotes_around_the_invite() {
+        let e = sample().encode();
+        for (open, close) in [
+            ('\u{201E}', '\u{201C}'),
+            ('\u{201A}', '\u{2018}'),
+            ('\u{2039}', '\u{203A}'),
+        ] {
+            let quoted = format!("{open}{}{close}", &e[..]);
+            assert_eq!(Invite::decode(&quoted), Ok(sample()), "{quoted:.1}");
         }
     }
 
