@@ -12,8 +12,11 @@ ignore = []
 
 # Extended only when `cargo deny check` names a licence.
 [licenses]
-allow = ["Apache-2.0", "BSD-3-Clause", "MIT", "Unicode-3.0"]
+allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
 confidence-threshold = 0.8
+# Root certificates that rustls-platform-verifier builds in for WebAssembly only;
+# the licence covers that data and is allowed for that crate alone.
+exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" }]
 # MIT is allowed up front; without this an empty dependency graph warns.
 unused-allowed-license = "allow"
 
@@ -23,6 +26,12 @@ skip = [
     # tokio 1.55 depends on windows-link 0.101 directly, while the windows-sys
     # 0.61 used by mio, socket2 and errno still brings 0.2.
     { crate = "windows-link@0.2.1", reason = "older copy behind windows-sys 0.61" },
+    # ring 0.17 lags behind the versions tungstenite and tokio use.
+    { crate = "getrandom@0.2.17", reason = "older copy behind ring 0.17" },
+    { crate = "windows-sys@0.52.0", reason = "older copy behind ring 0.17" },
+    # jni, which rustls-platform-verifier needs on Android only.
+    { crate = "syn@2.0.119", reason = "older copy behind jni 0.22" },
+    { crate = "windows-link@0.100.0", reason = "older copy behind jni 0.22" },
 ]
 wildcards = "deny"
 # Covers path dependencies of private (`publish = false`) crates only. Publishable

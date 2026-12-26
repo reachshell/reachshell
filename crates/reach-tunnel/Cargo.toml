@@ -7,3 +7,20 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+futures-util = { workspace = true }
+reach-proto = { workspace = true }
+rustls = { workspace = true }
+rustls-platform-verifier = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["net", "rt", "time"] }
+# `__rustls-tls` is the smallest feature that offers `Connector::Rustls`: the
+# `rustls-tls-*` ones only add root certificate crates, which the platform
+# verifier replaces.
+tokio-tungstenite = { workspace = true, features = ["__rustls-tls"] }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+reach-relay = { workspace = true }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "sync"] }

@@ -1,1 +1,24 @@
+//! Relay client: turns a relay WebSocket into an async byte stream.
+//!
+//! [`connect`] dials the relay, waits until it has paired this side with the
+//! other one and hands back a [`TunnelStream`], on which the end-to-end SSH
+//! connection runs. The relay is not trusted with that connection; TLS only
+//! protects the way to the relay, including the access token.
+//!
+//! # Logging
+//!
+//! This crate logs nothing. The WebSocket library underneath does: at trace
+//! level, `tungstenite` records the upgrade request with its `Authorization`
+//! header, that is, the relay access token, and every message with its content.
+//! A binary that embeds this crate **must not enable trace-level logging for the
+//! `tungstenite` and `tokio_tungstenite` targets**, neither through `log` nor
+//! through a bridge from `log` to `tracing`.
 #![forbid(unsafe_code)]
+
+mod connect;
+mod stream;
+
+#[doc(hidden)]
+pub use connect::connect_with;
+pub use connect::{TunnelError, connect};
+pub use stream::TunnelStream;
