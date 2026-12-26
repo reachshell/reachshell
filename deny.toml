@@ -1,0 +1,30 @@
+# cargo-deny policy. Reasons: docs/engineering/rust-guidelines.md, "Dependencies".
+
+[graph]
+all-features = true
+
+# Vulnerability advisories are always errors in cargo-deny; these cover the rest.
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+# Extended only when `cargo deny check` names a licence.
+[licenses]
+allow = ["Apache-2.0", "MIT"]
+confidence-threshold = 0.8
+# MIT is allowed up front; without this an empty dependency graph warns.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# Path dependencies between unpublished workspace crates carry no version.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
