@@ -1,0 +1,75 @@
+# Rust guidelines
+
+Rules for this codebase where they differ from, or go beyond, ordinary good Rust. Each rule has its reason; when a rule and its reason part ways, raise it instead of quietly bending the rule. Lints and tool configuration in `Cargo.toml`, `deny.toml` and CI are the enforcement; this file is the why.
+
+## Toolchain
+
+- Stable Rust, exact version pinned in `rust-toolchain.toml`. Everyone, and CI, builds with the same compiler.
+- Edition 2024.
+- `Cargo.lock` is committed. CI and release builds use `--locked`.
+
+## Safety
+
+- `#![forbid(unsafe_code)]` at the top of every crate. Where an operating-system API leaves no safe route (Job Objects, process groups, named-pipe permissions), prefer a maintained crate that wraps it. If `unsafe` is truly needed, it goes in that crate's `platform` module, the crate switches to `#![deny(unsafe_code)]` with a scoped `#[allow]`, and every block carries a `// SAFETY:` comment stating the invariant.
+- Code outside tests returns errors instead of panicking. The workspace lints deny `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, and `arithmetic_side_effects` on values that come from the network. A panic in the host core is a remote crash.
+- Every length, count or size read from the network, the invite, or local IPC is checked against a named constant limit before memory is allocated for it.
+
+## Errors
+
+- Library crates define error enums with `thiserror`. Variants say what failed in domain terms (`InviteExpired`, `HostKeyMismatch`), not which library complained.
+- `anyhow` appears only in the `reachshell` executable crate.
+- Error messages shown to the host person are written for a non-technical reader. Error text sent across the connection reveals nothing about why authentication failed.
+
+## Secrets
+
+- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement neither `Debug` nor `Display`. This makes logging one a compile error.
+- Secrets are compared with `subtle::ConstantTimeEq`.
+- Randomness comes from the operating system (`getrandom`). There is one function for it per crate, so tests can see every use.
+- Key files are created with owner-only permissions at creation, not fixed up afterwards.
+
+## Cryptography
+
+- Protocols and primitives come from the libraries named in the architecture. Composing them in a new way (a new derivation, a new handshake message) is a design change: it needs an ADR and a threat-model update before code.
+- Algorithm choices are constants in one module, tested from both roles.
+
+## Dependencies
+
+Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui.md)).
+
+- A new dependency needs a sentence in the pull request: what it is for, why the standard library or an existing dependency does not do, who maintains it.
+- `default-features = false`, then enable what is used.
+- Versions are declared once, in `[workspace.dependencies]`.
+- `cargo deny check` (advisories, licences, banned crates, sources) and `cargo audit` pass in CI. Sources are crates.io only; no git dependencies.
+- Prefer a little code over a small crate.
+
+## Async
+
+- `tokio` is the only runtime.
+- Every network read, write and connect has a timeout. Every channel and buffer is bounded.
+- Blocking work (process waits, file hashing) goes through `spawn_blocking` or a dedicated thread.
+- `reach-proto` has no async, no I/O and no clock, so its logic is tested as plain functions.
+- Time is injected (`tokio::time`, paused in tests), so expiry and timeout tests run instantly and deterministically.
+
+## Structure
+
+- Dependency direction between crates is fixed in the [architecture overview](../architecture/overview.md). A new edge between crates is an architecture change.
+- Operating-system differences sit behind a trait in a `platform` module with one file per OS. `cfg` attributes appear there and nowhere else.
+- `reach-host` knows no UI. It emits events; the GUI and the terminal mode are two consumers of the same events.
+- Types make illegal states unrepresentable where the state is security-relevant: a connection before approval and a connection after approval are different types, and only the second can open a channel.
+- Names follow [GLOSSARY.md](../../GLOSSARY.md).
+
+## Process execution
+
+- The command text from the helper is passed to the shell as data (stdin or an encoded argument), never spliced into a command line the host core builds.
+- Children are started inside the kill group before they run any code.
+
+## Logging
+
+- Diagnostic logs use `tracing`. They contain events and identifiers, never secrets, command text, command output or file content.
+- The audit log is a separate mechanism in `reach-audit` with its own format and its own tests.
+
+## Style
+
+- `cargo fmt` and `cargo clippy --all-targets -- -D warnings` are clean.
+- Public items have doc comments. Comments explain why, and state invariants.
+- Commits follow Conventional Commits (`feat(reach-host): …`).

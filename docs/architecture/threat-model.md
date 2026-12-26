@@ -1,0 +1,58 @@
+# Threat model
+
+Living document. A change that adds a network message, a parser, a stored secret, or a new way to start a session updates this file in the same change. Vocabulary: [GLOSSARY.md](../../GLOSSARY.md).
+
+## What is protected
+
+1. The host: nobody runs a command there without an approval by the host person for that specific connection.
+2. Session content: commands, output and files are readable only at the two endpoints.
+3. The helper's computer: nothing from the host can act on it.
+4. The record: each side can show afterwards what happened.
+
+## Trust assumptions
+
+- The host person trusts the helper. The helper may run anything the host's user account may run; that is the product. The defences against a bad helper are visibility, the disconnect control, and the log — not restriction.
+- Both endpoints' operating systems are uncompromised. Malware already on either machine is out of scope.
+- The relay is **not** trusted for confidentiality or integrity, only (weakly) for availability.
+- The channel that carries the invite and the verification code (chat, phone) is one the two people already trust to identify each other. It need not be confidential forever: see "Invite leaks".
+- The agent's model provider sees everything the agent reads. This is disclosed, not prevented.
+
+## Threats and defences
+
+| # | Threat | Defence | Residual risk |
+|---|---|---|---|
+| 1 | Relay operator or intruder reads or alters traffic | SSH end to end; relay sees ciphertext. Host key pinned from the invite, so the relay cannot substitute itself. | Metadata: addresses, timing, sizes. Denial of service. |
+| 2 | Network attacker between an endpoint and the relay | Same as 1, plus TLS to the relay. | As 1. |
+| 3 | Traffic recorded now, decrypted later with a quantum computer | Hybrid key exchange `mlkem768x25519-sha256`, enforced by both roles. | Depends on ML-KEM and its implementation holding; X25519 still protects against classical attackers. |
+| 4 | Invite leaks before use (wrong chat, shoulder, clipboard sync) | Attacker can connect and authenticate, but the host person must still approve, and the attacker's verification code is not one the real helper can confirm. Invite is single-use and expires. | A host person who gets the code from the attacker instead of from the person they meant to invite. |
+| 5 | Invite leaks after use (chat history, model provider logs) | Spent as defined in the overview ("When an invite is spent"); host key and secret existed only in memory. | None known. |
+| 6 | Guessing or enumerating sessions at the relay | Session ID and secret are long random values; the ID alone only reaches the SSH handshake. Failed authentications are capped and spend the invite. | Someone who learns a session ID can spend the invite (nuisance). |
+| 7 | Second connection during an active session | Host accepts exactly one authenticated, approved connection per invite; relay pairs one helper per session. | — |
+| 8 | Fraud: host person is talked into starting a session by a stranger | No hidden mode. Warning before the invite appears. Approval is given by picking the code the helper named, so it cannot be clicked through. Live view and disconnect always present. | Social engineering cannot be fully engineered away. |
+| 9 | Hostile host feeds the agent instructions through command output or file content (prompt injection), aiming at the helper's computer | Shipped agent instructions mark host output as untrusted data. The helper's agent permissions stay in force. `pull` writes only to the path the helper named. | Depends on the agent and its configuration. Documented prominently for helpers. |
+| 10 | Agent error damages the host (`rm -rf`, wrong machine) | Session names in every command; `info` shows which machine; live view; disconnect kills the process tree; audit log. | Damage done before the host person reacts. No undo. |
+| 11 | Other local user on the helper's machine drives the session | Local IPC endpoint restricted to the owning user. Device key file readable by owner only. | Same-user malware (out of scope). |
+| 12 | Processes outlive the session | Host kills the whole process group / Job Object on session end, window close, or crash of the host core where the OS allows. | Processes that deliberately escape their group. |
+| 13 | Malformed input crashes or exploits a parser (invite, relay frames, IPC, SSH) | Safe Rust, `unsafe` forbidden outside reviewed platform modules; parsers fuzzed; size limits on every length field. | Bugs in dependencies. |
+| 14 | Compromised dependency or build | Lockfile committed; `cargo-deny` and `cargo-audit` in CI; minimal dependency set with a written reason per crate; signed release artifacts with checksums. | Residual supply-chain risk is the largest standing risk of the Rust choice. |
+| 15 | Secrets leak through logs or crash output | Secrets held in zeroizing types that do not implement `Debug`/`Display`; diagnostic logs carry no secrets, commands or output. | Audit logs deliberately contain command output, which may include secrets from the host. Stated to both people. |
+| 16 | Tampering with the audit log | Hash chain per log; the two sides' logs can be compared record by record. | Whole-file rewrite on one machine; the other side's copy is the check. |
+| 17 | Relay abuse (free bandwidth, flooding) | Limits on waiting time, session length, bytes, connections per address; optional access token. | A public relay needs an operator who watches it. |
+
+## Security invariants
+
+These hold in every build and are each covered by a test that fails if they break.
+
+1. The host core opens no SSH channel before approval.
+2. Both roles refuse any key exchange other than `mlkem768x25519-sha256`.
+3. The helper refuses a host key that does not match the invite.
+4. An invite admits at most one approved session, ever.
+5. The host program cannot run without a visible live view and disconnect control. Terminal mode refuses to start unless standard input and standard output are an interactive terminal.
+6. Ending a session terminates every process it started.
+7. One-time secrets and private keys never appear in any log.
+8. The `reach-relay` crate has no dependency on SSH code and no code path that parses session payload.
+
+## Open
+
+- Audit status of the `ml-kem` crate used by `russh` is unconfirmed.
+- Corporate endpoint-protection products may flag a remote-execution tool regardless of signing.
