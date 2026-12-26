@@ -15,7 +15,7 @@ use proptest::prelude::*;
 use reach_audit::{
     AuditError, AuditWriter, Exit, MAX_LINE_LEN, OutputDigest, Record, Side, Verified, verify,
 };
-use reach_proto::limits::AUDIT_OUTPUT_CAP;
+use reach_proto::limits::{AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -153,6 +153,14 @@ fn check_flip(index: usize, bit: u8) {
         shape(&parse(old[last])),
         "undetected: byte {index} bit {bit}"
     );
+    // `shape` blanks all strings; these two the chain and the schema protect.
+    for pointer in ["/prev", "/record/type"] {
+        assert_eq!(
+            parse(new[last]).pointer(pointer),
+            parse(old[last]).pointer(pointer),
+            "undetected: byte {index} bit {bit}"
+        );
+    }
     assert_ne!(
         verified.last_hash,
         verify_bytes(original).unwrap().last_hash
@@ -184,6 +192,86 @@ fn lines_have_the_documented_shape_and_chain() {
     )));
     let second = std::str::from_utf8(all[1]).unwrap();
     assert!(second.starts_with(&format!("{{\"prev\":\"{}\",", hex_sha256(all[0]))));
+}
+
+#[test]
+fn only_a_log_that_ends_with_session_closed_is_closed() {
+    assert!(verify_bytes(sample()).unwrap().closed);
+    let cut = verify_bytes(&join(&lines(sample())[..5])).unwrap();
+    assert!(!cut.closed);
+}
+
+#[test]
+fn longest_command_text_can_be_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    // A control character is six bytes in JSON: the worst case.
+    let record = Record::CommandStarted {
+        seq: u64::MAX,
+        shell: "powershell".into(),
+        text: "\u{1}".repeat(MAX_COMMAND_LEN),
+        text_sha256: "0".repeat(64),
+    };
+    write_log(&path, std::slice::from_ref(&record));
+    assert_eq!(verify(&path).unwrap().records, vec![(1_000, record)]);
+}
+
+/// The on-disk format, byte for byte. A change here breaks existing logs.
+const GOLDEN: &str = concat!(
+    r#"{"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":1000,"record":{"type":"session_opened","side":"helper","session_id":"00112233445566778899aabbccddeeff","host_key":"SHA256:host","device_key":"SHA256:device","helper_label":"Dana","verification_code":"123456","relay":"wss://relay.example","elevated":true,"version":"0.1.0"}}"#,
+    "\n",
+    r#"{"prev":"d0d3f4ebb24696d98841b51a6c8984b2b1f23f320d8e2c615d6a4e0a1402441d","time":1001,"record":{"type":"command_started","seq":1,"shell":"sh","text":"echo hi","text_sha256":"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"}}"#,
+    "\n",
+    r#"{"prev":"cd02c25a5db66c9344ef3418b3e7feea086d1b6514811853bbe3ae1823ee950c","time":1002,"record":{"type":"command_finished","seq":1,"exit":{"code":3},"stdout_sha256":"2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e","stderr_sha256":"3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d","stdout":"aGkK","stderr":"","truncated":false}}"#,
+    "\n",
+    r#"{"prev":"b19cbbfc87c478060e6f881bfaddd27e82f91eb9455d3a9d802070958b46d061","time":1003,"record":{"type":"session_closed","reason":"host disconnected"}}"#,
+    "\n",
+);
+
+fn golden_records() -> Vec<Record> {
+    vec![
+        Record::SessionOpened {
+            side: Side::Helper,
+            session_id: "00112233445566778899aabbccddeeff".into(),
+            host_key: "SHA256:host".into(),
+            device_key: "SHA256:device".into(),
+            helper_label: "Dana".into(),
+            verification_code: "123456".into(),
+            relay: "wss://relay.example".into(),
+            elevated: true,
+            version: "0.1.0".into(),
+        },
+        Record::CommandStarted {
+            seq: 1,
+            shell: "sh".into(),
+            text: "echo hi".into(),
+            text_sha256: "1f".repeat(32),
+        },
+        Record::CommandFinished {
+            seq: 1,
+            exit: Exit::Code(3),
+            stdout_sha256: "2e".repeat(32),
+            stderr_sha256: "3d".repeat(32),
+            stdout: "aGkK".into(),
+            stderr: String::new(),
+            truncated: false,
+        },
+        Record::SessionClosed {
+            reason: "host disconnected".into(),
+        },
+    ]
+}
+
+#[test]
+fn golden_log_is_read_and_reproduced_byte_for_byte() {
+    let verified = verify_bytes(GOLDEN.as_bytes()).unwrap();
+    let expected: Vec<(u64, Record)> = (1_000..).zip(golden_records()).collect();
+    assert_eq!(verified.records, expected);
+    assert!(verified.closed);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    write_log(&path, &golden_records());
+    assert_eq!(fs::read_to_string(&path).unwrap(), GOLDEN);
 }
 
 #[test]

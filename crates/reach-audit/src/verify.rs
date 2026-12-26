@@ -16,6 +16,8 @@ pub struct Verified {
     pub records: Vec<(u64, Record)>,
     /// Hash of the last line: the value that pins the whole log.
     pub last_hash: [u8; 32],
+    /// Whether the final record is [`Record::SessionClosed`].
+    pub closed: bool,
 }
 
 /// Reads a log and checks its form and its chain.
@@ -32,6 +34,11 @@ pub struct Verified {
 /// cutting whole lines off the end or rewriting the whole file. Only comparing
 /// [`Verified::last_hash`], or the records, with a copy kept elsewhere (the
 /// other side's log) shows those.
+///
+/// A log that verifies with [`Verified::closed`] false is either from a
+/// session that did not end cleanly or has been cut off at the end. The chain
+/// is unkeyed: anyone who can write the file can rewrite it from any line
+/// onward, and the other side's copy is the cross-check.
 ///
 /// A changed line is reported as [`AuditError::BrokenChain`] on the line
 /// after it.
@@ -75,5 +82,10 @@ pub fn verify(path: &Path) -> Result<Verified, AuditError> {
     if records.is_empty() {
         return Err(AuditError::Empty);
     }
-    Ok(Verified { records, last_hash })
+    let closed = matches!(records.last(), Some((_, Record::SessionClosed { .. })));
+    Ok(Verified {
+        records,
+        last_hash,
+        closed,
+    })
 }

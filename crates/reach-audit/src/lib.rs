@@ -17,9 +17,14 @@ pub use record::{Exit, OutputDigest, Record, Side};
 pub use verify::{Verified, verify};
 pub use writer::AuditWriter;
 
-/// Longest line of an audit log, in bytes, without its newline. Room for a
-/// [`Record::CommandFinished`] with two full output streams in base64.
-pub const MAX_LINE_LEN: usize = 4 * 1024 * 1024;
+/// Longest line of an audit log, in bytes, without its newline.
+///
+/// Sized for the two largest records. A [`Record::CommandStarted`] carries up
+/// to `MAX_COMMAND_LEN` (1 MiB) of command text, and JSON writes a control
+/// character as six bytes: about 6 MiB at worst. A
+/// [`Record::CommandFinished`] carries two streams of `AUDIT_OUTPUT_CAP`
+/// (1 MiB) in base64: about 2.7 MiB.
+pub const MAX_LINE_LEN: usize = 8 * 1024 * 1024;
 
 /// Why an audit log could not be written or did not verify.
 #[derive(Debug, thiserror::Error)]
