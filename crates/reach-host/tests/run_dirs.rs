@@ -9,7 +9,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
-use std::sync::Barrier;
+use std::sync::{Barrier, Mutex};
 
 use reach_host::{Chunk, Runner};
 use reach_proto::limits::MAX_LEFT_COMMAND_FILES;
@@ -341,12 +341,16 @@ fn every_runner_that_starts_with_others_keeps_its_directory_and_lock() {
     let started = Barrier::new(AT_ONCE + 1);
     let looked = Barrier::new(AT_ONCE + 1);
     let mut incomplete = 0;
+    let failures = Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for _ in 0..AT_ONCE {
             scope.spawn(|| {
                 for _ in 0..ROUNDS {
                     started.wait();
-                    let runner = Runner::in_directory(&parent.path).unwrap();
+                    // Not unwrapped: a thread that panics leaves the others
+                    // waiting for it.
+                    let runner = Runner::in_directory(&parent.path)
+                        .map_err(|error| failures.lock().unwrap().push(error.to_string()));
                     started.wait();
                     looked.wait();
                     drop(runner);
@@ -369,6 +373,8 @@ fn every_runner_that_starts_with_others_keeps_its_directory_and_lock() {
             looked.wait();
         }
     });
+    let failures = failures.into_inner().unwrap();
+    assert_eq!(failures.first(), None, "{} starts failed", failures.len());
     assert_eq!(incomplete, 0, "of {ROUNDS} rounds");
 }
 
