@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use proptest::collection::vec;
 use proptest::prelude::*;
 use reach_client::ipc::frame::{ErrorKind, Reply, Request, State, decode, encode};
-use reach_client::ipc::{IpcError, LocalSockets, validate_name};
+use reach_client::ipc::{IpcError, LocalSockets, Replies, validate_name};
 use reach_client::{ConnectError, DaemonArgs, DaemonError, DeviceKey, Exit, TunnelError};
 use reach_host::{
     Connector, ConnectorError, Decision, Host, HostConfig, HostEvent, HostEvents, HostHandle,
@@ -156,10 +156,21 @@ impl Rig {
     }
 
     async fn active(&mut self, name: &str) -> JoinHandle<ExitCode> {
-        let (code, daemon) = self.pending(name).await;
+        let sockets = self.sockets();
+        self.active_on(&sockets, name).await
+    }
+
+    /// An approved session process that serves `sockets`.
+    async fn active_on(&mut self, sockets: &LocalSockets, name: &str) -> JoinHandle<ExitCode> {
+        let (code, daemon) = self.start(sockets, name).await;
+        let code = code.expect("a code");
+        assert!(matches!(
+            next(&mut self.events).await,
+            HostEvent::ApprovalRequested { .. }
+        ));
         self.handle.decide(Decision::Pick(code)).await;
         assert_eq!(
-            all(&self.sockets(), name, Request::Wait).await,
+            all(sockets, name, Request::Wait).await,
             vec![Reply::Approved]
         );
         assert!(matches!(
@@ -216,6 +227,21 @@ async fn all(sockets: &LocalSockets, name: &str, request: Request) -> Vec<Reply>
     })
     .await
     .expect("the request is answered")
+}
+
+/// Reads a given-up client's replies to their end, which carries no result.
+async fn lost_without_a_result(replies: &mut Replies) {
+    let last = timeout(PATIENCE, async {
+        loop {
+            match replies.next().await {
+                Some(Ok(Reply::Out { .. })) => {}
+                other => break other,
+            }
+        }
+    })
+    .await
+    .expect("the replies end");
+    assert!(matches!(last, Some(Err(IpcError::Lost))), "{last:?}");
 }
 
 fn exec(text: &str) -> Request {
@@ -770,17 +796,7 @@ async fn client_disconnecting_mid_exec_does_not_kill_the_session() {
 async fn a_client_that_does_not_read_does_not_hold_the_session_up() {
     let mut rig = Rig::new().await;
     let sockets = rig.sockets().stall_limit(Duration::from_millis(500));
-    let (code, daemon) = rig.start(&sockets, "one").await;
-    let code = code.unwrap();
-    assert!(matches!(
-        next(&mut rig.events).await,
-        HostEvent::ApprovalRequested { .. }
-    ));
-    rig.handle.decide(Decision::Pick(code)).await;
-    assert_eq!(
-        all(&sockets, "one", Request::Wait).await,
-        vec![Reply::Approved]
-    );
+    let daemon = rig.active_on(&sockets, "one").await;
 
     // Connected, asked, and never read.
     let mut stuck = sockets.request("one", exec(flood())).await.unwrap();
@@ -789,17 +805,27 @@ async fn a_client_that_does_not_read_does_not_hold_the_session_up() {
     assert_eq!(stdout, b"out");
 
     // What it reads now ends without a result.
-    let lost = timeout(PATIENCE, async {
-        loop {
-            match stuck.next().await {
-                Some(Ok(Reply::Out { .. })) => {}
-                other => break other,
-            }
-        }
-    })
-    .await
-    .unwrap();
-    assert!(matches!(lost, Some(Err(IpcError::Lost))), "{lost:?}");
+    lost_without_a_result(&mut stuck).await;
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// One client that is given up must not keep another one waiting.
+#[tokio::test]
+async fn two_clients_that_do_not_read_are_both_dropped() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets().stall_limit(Duration::from_millis(500));
+    let daemon = rig.active_on(&sockets, "one").await;
+    let mut first = sockets.request("one", exec(flood())).await.unwrap();
+    let mut second = sockets.request("one", exec(flood())).await.unwrap();
+    rig.command_finished().await;
+    rig.command_finished().await;
+
+    // The second one reads again while the first still takes nothing.
+    lost_without_a_result(&mut second).await;
+    lost_without_a_result(&mut first).await;
+    let (stdout, _, _) = run(&sockets, "one", hello()).await;
+    assert_eq!(stdout, b"out");
     all(&sockets, "one", Request::Disconnect).await;
     ended(daemon).await;
 }
