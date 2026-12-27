@@ -688,7 +688,7 @@ async fn the_pipe_admits_the_current_user_only() {
     let mut rig = Rig::new().await;
     let sockets = rig.sockets();
     let (_, daemon) = rig.pending("one").await;
-    let pipe = sockets.pipe_name("one").unwrap();
+    let pipe = sockets.endpoint_name("one").unwrap();
     let script = format!(
         "$p = New-Object System.IO.Pipes.NamedPipeClientStream('.', '{pipe}', 'InOut'); \
          $p.Connect(10000); \
@@ -724,7 +724,7 @@ async fn the_pipe_admits_the_current_user_only() {
 async fn a_pipe_that_exists_already_is_not_joined() {
     let rig = Rig::new().await;
     let sockets = rig.sockets();
-    let pipe = sockets.pipe_name("one").unwrap();
+    let pipe = sockets.endpoint_name("one").unwrap();
     let _squatter = tokio::net::windows::named_pipe::ServerOptions::new()
         .create(format!(r"\\.\pipe\{pipe}"))
         .unwrap();
