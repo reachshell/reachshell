@@ -355,8 +355,8 @@ fn disconnect_ends_session_and_host_reports_it() {
     );
 }
 
-/// The session process of `name`, with its arguments and environment.
-fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Process {
+/// Every session process of `name`, with its arguments and environment.
+fn session_processes<'a>(system: &'a mut System, name: &str) -> Vec<&'a sysinfo::Process> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -365,7 +365,7 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
             .with_environ(UpdateKind::Always),
     );
     let name = format!("--name={}", name);
-    let daemons: Vec<_> = system
+    system
         .processes()
         .values()
         // Linux lists threads too, each with the arguments of its process.
@@ -374,7 +374,12 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
             let args = process.cmd();
             args.iter().any(|arg| arg == "session-daemon") && args.iter().any(|arg| *arg == *name)
         })
-        .collect();
+        .collect()
+}
+
+/// The session process of `name`.
+fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Process {
+    let daemons = session_processes(system, name);
     assert_eq!(daemons.len(), 1, "the session process runs");
     assert!(
         daemons[0].environ().iter().any(|value| value
@@ -383,6 +388,78 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
         "the environment was read"
     );
     daemons[0]
+}
+
+/// `connect` run in a real job that ends when its caller does, with these limits
+/// beside that.
+#[cfg(windows)]
+fn connect_in_a_job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Connected {
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    let direct = world.command(&[]);
+    let mut shell = Command::new("powershell");
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => shell.env(variable, value),
+            None => shell.env_remove(variable),
+        };
+    }
+    shell
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/in_a_job.ps1"
+        ))
+        .args([
+            "-Exe",
+            BINARY,
+            "-Invite",
+            &host.invite,
+            "-Name",
+            name,
+            "-Limits",
+        ])
+        .arg((KILL_ON_JOB_CLOSE | limits).to_string());
+    world.remember(name);
+    // PowerShell compiles the calls it needs first.
+    let output = finish(shell, b"", PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    Connected::read(&text(&output.stdout))
+}
+
+#[cfg(windows)]
+#[test]
+fn the_session_process_outlives_a_job_that_permits_leaving() {
+    const BREAKAWAY_OK: u32 = 0x0800;
+    let world = World::new();
+    let mut host = world.host();
+    let connected = connect_in_a_job(&world, &host, "left", BREAKAWAY_OK);
+    host.approve(&world.runtime, &connected.code);
+    let waited = world.run(&["wait", "-s", "left"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+    let ran = world.run(&["exec", "-s", "left", "--", "echo alive"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+}
+
+/// As in a command that a reachshell host runs: the job keeps what is in it.
+/// `connect` still works, and the session ends with the job.
+#[cfg(windows)]
+#[test]
+fn the_session_process_ends_with_a_job_that_forbids_leaving() {
+    let world = World::new();
+    let host = world.host();
+    connect_in_a_job(&world, &host, "kept-in", 0);
+    let mut system = System::new().unwrap();
+    let by = Instant::now() + PATIENCE;
+    while !session_processes(&mut system, "kept-in").is_empty() {
+        assert!(Instant::now() < by, "the session process outlived its job");
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
