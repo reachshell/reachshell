@@ -1239,14 +1239,43 @@ async fn a_slow_link_gets_all_of_a_command() {
 async fn output_leaves_the_last_places_to_what_happens() {
     let mut rig = Rig::new().await;
     let client = rig.session().await;
-    // Many pieces of two bytes each, far below the byte budget.
-    let text = native(
-        "i=0; while [ $i -lt 1500 ]; do echo x; i=$((i+1)); sleep 0.002; done",
-        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); 1..1500 | ForEach-Object { $o.Write($b,0,2); $o.Flush(); Start-Sleep -Milliseconds 2 }",
+    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
+    // Pieces of two bytes, far below the byte budget, until the helper has had
+    // more of them than there are places. How many writes a read of the host
+    // takes together is up to the system, so the command is not told a number:
+    // it writes until the test has seen enough, and its time does not hang on
+    // how long a sleep or the start of a process takes. The empty loop keeps
+    // the pieces small.
+    let enough = places + 50;
+    let stop = rig.audit.path().join("enough");
+    let stop_at = stop.display();
+    let unix = format!(
+        "while [ ! -e '{stop_at}' ]; do echo x; j=0; while [ $j -lt 100 ]; do j=$((j+1)); done; done"
     );
-    let reply = run(&client, &header(1, 600), text.as_bytes()).await;
+    let powershell = format!(
+        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); \
+         while (-not [IO.File]::Exists('{stop_at}')) {{ $o.Write($b,0,2); $o.Flush(); \
+         for ($j = 0; $j -lt 100; $j++) {{ }} }}"
+    );
+    let text = native(&unix, &powershell);
+    let mut channel = start(&client, &header(1, 600), text.as_bytes()).await;
+    let (mut reply, mut pieces) = (Reply::default(), 0);
+    timeout(PATIENCE, async {
+        while let Some(message) = channel.wait().await {
+            if matches!(message, ChannelMsg::Data { .. }) {
+                pieces += 1;
+                if pieces == enough {
+                    std::fs::write(&stop, "").unwrap();
+                }
+            }
+            reply.take(message);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{pieces} pieces of {enough} in time"));
     assert_eq!(reply.exit, Some(0));
-    assert_eq!(reply.stdout.len(), 3000);
+    assert!(pieces >= enough, "{pieces}");
+    let written = reply.stdout.len();
     let mut ran = 1;
     for seq in 2..100 {
         let Ok(mut channel) = client.channel_open_session().await else {
@@ -1262,7 +1291,6 @@ async fn output_leaves_the_last_places_to_what_happens() {
     }
     let events = drain(&mut rig).await;
     assert_eq!(ended_as(&events), Some(EndReason::HostClosed));
-    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
     let shown: Vec<usize> = events
         .iter()
         .filter_map(|event| match event {
@@ -1280,7 +1308,9 @@ async fn output_leaves_the_last_places_to_what_happens() {
         } => Some(*output_skipped),
         _ => None,
     });
-    assert_eq!(skipped, Some((3000 - shown.iter().sum::<usize>()) as u64));
+    let left_out = written - shown.iter().sum::<usize>();
+    assert!(left_out > 0);
+    assert_eq!(skipped, Some(left_out as u64));
     let announced = events
         .iter()
         .filter(|event| matches!(event, HostEvent::CommandStarted { .. }))
