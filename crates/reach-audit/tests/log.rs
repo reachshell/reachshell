@@ -514,9 +514,15 @@ fn nothing_is_appended_to_a_removed_log() {
     let mut writer = AuditWriter::create(&path).unwrap();
     writer.append(1, &closed()).unwrap();
     std::fs::remove_file(&path).unwrap();
-    assert!(matches!(writer.append(2, &closed()), Err(AuditError::Io(_))));
+    assert!(matches!(
+        writer.append(2, &closed()),
+        Err(AuditError::Io(_))
+    ));
     // For good: a file put back later does not revive the writer.
-    assert!(matches!(writer.append(3, &closed()), Err(AuditError::Io(_))));
+    assert!(matches!(
+        writer.append(3, &closed()),
+        Err(AuditError::Io(_))
+    ));
     assert!(!path.exists());
 }
 
@@ -532,7 +538,10 @@ fn nothing_is_appended_once_another_file_has_the_logs_name() {
     // A copy with the same bytes is another file all the same.
     std::fs::copy(&kept, &path).unwrap();
     let before = std::fs::read(&kept).unwrap();
-    assert!(matches!(writer.append(2, &closed()), Err(AuditError::Io(_))));
+    assert!(matches!(
+        writer.append(2, &closed()),
+        Err(AuditError::Io(_))
+    ));
     assert_eq!(std::fs::read(&kept).unwrap(), before);
     assert_eq!(std::fs::read(&path).unwrap(), before);
 }
@@ -547,7 +556,10 @@ fn nothing_is_appended_through_a_link_in_the_logs_place() {
     let kept = dir.path().join("kept");
     std::fs::rename(&path, &kept).unwrap();
     std::os::unix::fs::symlink(&kept, &path).unwrap();
-    assert!(matches!(writer.append(1, &closed()), Err(AuditError::Io(_))));
+    assert!(matches!(
+        writer.append(1, &closed()),
+        Err(AuditError::Io(_))
+    ));
 }
 
 /// Windows keeps the name and the content of an open log from others.

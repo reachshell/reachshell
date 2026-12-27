@@ -17,6 +17,8 @@ pub(crate) fn still_named(file: &File, path: &Path) -> io::Result<()> {
     if open.dev() == named.dev() && open.ino() == named.ino() {
         Ok(())
     } else {
-        Err(io::Error::other("another file has the name of the audit log"))
+        Err(io::Error::other(
+            "another file has the name of the audit log",
+        ))
     }
 }

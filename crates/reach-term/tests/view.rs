@@ -103,7 +103,10 @@ fn invariant_5_every_carriage_return_of_a_command_is_shown() {
         ("rm x\r", "> rm x\u{fffd}\n"),
         ("a\r\nb", "> a\u{fffd}\n> b\n"),
         ("\r", "> \u{fffd}\n"),
-        ("echo a\r\necho b\r\n", "> echo a\u{fffd}\n> echo b\u{fffd}\n"),
+        (
+            "echo a\r\necho b\r\n",
+            "> echo a\u{fffd}\n> echo b\u{fffd}\n",
+        ),
         ("a\r\r\n", "> a\u{fffd}\n>^\u{fffd}\n"),
     ] {
         assert_eq!(
@@ -142,8 +145,8 @@ fn invariant_5_output_shows_line_ends_and_spaces_as_before() {
 /// A shell takes these as part of a word, and a terminal draws them as blanks.
 const ODD_SPACES: [char; 17] = [
     '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
-    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}',
-    '\u{2800}', '\u{3000}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}', '\u{2800}',
+    '\u{3000}',
 ];
 
 #[test]
@@ -526,8 +529,8 @@ fn hostile_bytes() -> impl Strategy<Value = Vec<u8>> {
         any::<u8>().prop_map(|b| vec![b]),
         any::<char>().prop_map(|c| c.to_string().into_bytes()),
         prop::sample::select(vec![
-            "\x1b[2J", "\r", "\n", "\u{9b}", "\u{202e}", "\u{2066}", "\u{2069}", " ",
-            "\u{a0}", "\u{3000}",
+            "\x1b[2J", "\r", "\n", "\u{9b}", "\u{202e}", "\u{2066}", "\u{2069}", " ", "\u{a0}",
+            "\u{3000}",
         ])
         .prop_map(|s| s.as_bytes().to_vec()),
     ];
