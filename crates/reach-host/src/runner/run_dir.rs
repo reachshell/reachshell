@@ -403,6 +403,19 @@ mod tests {
         assert_eq!(looked, 1, "no time to wait and look again");
     }
 
+    /// The time bounds the removing of one directory too.
+    #[test]
+    fn no_file_is_removed_once_the_time_is_up() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let file = temp.path().join("file");
+        fs::write(&file, "").expect("a file");
+        assert!(matches!(
+            remove_dir(temp.path(), Instant::now()),
+            Err(Stays::Left)
+        ));
+        assert!(file.is_file());
+    }
+
     #[test]
     fn nothing_is_cleared_once_the_time_is_up() {
         let parent = tempfile::tempdir().expect("a directory");

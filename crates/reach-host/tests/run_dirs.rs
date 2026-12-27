@@ -416,3 +416,24 @@ async fn runners_that_live_keep_what_they_have_while_others_clear_away() {
     }
     assert_eq!(entries(&parent.path), Vec::<PathBuf>::new());
 }
+
+/// A command of the session can move the run directory away and put a link in
+/// its place. Removing it at the end must not go where the link leads.
+#[test]
+fn a_run_directory_replaced_by_a_link_is_not_followed_at_the_end() {
+    let parent = parent();
+    let outside = tempfile::tempdir().unwrap();
+    let file = outside.path().join("file");
+    fs::write(&file, "keep").unwrap();
+    let runner = Runner::in_directory(&parent.path).unwrap();
+    let dir = entries(&parent.path)
+        .into_iter()
+        .find(|path| path.is_dir())
+        .unwrap();
+    fs::rename(&dir, outside.path().join("moved")).unwrap();
+    if !link(outside.path(), &dir) {
+        return;
+    }
+    drop(runner);
+    assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+}
