@@ -1753,6 +1753,27 @@ async fn a_log_removed_mid_session_ends_the_session_and_its_commands() {
     assert_gone(pid).await;
 }
 
+/// Emptied in place, the file is still the same one under its name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_emptied_mid_session_ends_the_session_and_its_commands() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (_running, pid) = stall(&client, &header(1, 600)).await;
+    std::fs::write(rig.log_path(), "").unwrap();
+    let _next = start(&client, &header(2, 60), b"exit 0").await;
+    let events = rig
+        .ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
+        .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HostEvent::CommandStarted { seq: 2, .. })),
+        "a command ran without its record: {events:?}"
+    );
+    assert_gone(pid).await;
+}
+
 /// With nothing more to record, the end of the session still finds it out, and
 /// says so instead of claiming an end in order.
 #[cfg(unix)]
