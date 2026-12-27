@@ -748,7 +748,16 @@ async fn approved_resolves_after_pick_and_refused_after_deny() {
     let mut picked = Rig::new().await;
     picked.active().await.disconnect().await;
     let (_, reason) = picked.end().await;
-    assert_eq!(reason, EndReason::HelperDisconnected);
+    // The host may still be answering the approval channel when the helper
+    // leaves, and a failed write then tells it "connection lost" before it has
+    // read the goodbye.
+    assert!(
+        matches!(
+            reason,
+            EndReason::HelperDisconnected | EndReason::ConnectionLost
+        ),
+        "{reason:?}"
+    );
     let written = records(&picked.helper_dir(), "-helper.jsonl");
     assert!(matches!(
         written.first(),
