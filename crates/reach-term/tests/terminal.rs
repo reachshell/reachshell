@@ -645,6 +645,9 @@ async fn invariant_5_a_flood_does_not_delay_the_next_command() {
 }
 
 /// A screen that cannot show a command in time means no live view.
+///
+/// The test moves the paused clock itself: a running child process stops it on
+/// some systems and not on others, and a blocking task stops it on all.
 #[tokio::test(start_paused = true)]
 async fn invariant_5_a_command_the_screen_cannot_show_in_time_ends_the_session() {
     let mut rig = Rig::with_screen(1024).await;
@@ -657,27 +660,43 @@ async fn invariant_5_a_command_the_screen_cannot_show_in_time_ends_the_session()
         .unwrap()
         .unwrap();
     rig.shows("Session active.", 1).await;
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let clock_held = tokio::task::spawn_blocking(move || held.recv());
 
     let sleeper = if cfg!(windows) {
-        "Start-Sleep 60"
+        "[Console]::Out.WriteLine('up'); Start-Sleep 60"
     } else {
-        "exec sleep 60"
+        "echo up; exec sleep 60"
     };
     let text = format!("#{}\n{sleeper}", "x".repeat(64 * 1024));
     let (out, mut taken) = mpsc::channel::<Chunk>(64);
-    let began = Instant::now();
     let command = session.exec(None, &text, Duration::from_secs(3600), out);
-    let drain = async { while taken.recv().await.is_some() {} };
-    let screen = slowly_until(
-        &mut rig.screen,
-        &mut rig.shown,
-        256,
-        Duration::from_secs(1),
-        "could not show what happens fast enough",
+    let person = async {
+        let up = taken.recv().await;
+        assert!(up.is_some(), "the command runs");
+        // Progress all the time, but far too little of it for this command.
+        let began = Instant::now();
+        let mut buffer = [0; 1024];
+        let wanted = "could not show what happens fast enough";
+        while !plain(&rig.shown).contains(wanted) {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            let got = rig.screen.read(&mut buffer).await.unwrap();
+            assert!(got > 0, "the screen ended without {wanted:?}");
+            rig.shown.extend_from_slice(&buffer[..got]);
+        }
+        let waited = began.elapsed();
+        drop(release);
+        while taken.recv().await.is_some() {}
+        waited
+    };
+    let (exit, waited) = tokio::join!(command, person);
+    assert!(clock_held.await.unwrap().is_err());
+    // Not before the deadline; the rest is what the last line took to read.
+    assert!(
+        waited >= VIEW_DEADLINE - Duration::from_secs(1),
+        "{waited:?}"
     );
-    let (exit, (), ()) = tokio::join!(command, drain, screen);
-    assert!(began.elapsed() >= VIEW_DEADLINE);
-    assert!(began.elapsed() <= VIEW_DEADLINE + CLOSE_TIMEOUT);
+    assert!(waited <= VIEW_DEADLINE + CLOSE_TIMEOUT, "{waited:?}");
     // Killed, or the connection was gone before its end could be told.
     assert!(!matches!(exit, Ok(reach_audit::Exit::Code(_))), "{exit:?}");
     let log = std::fs::read_dir(rig.dir.path().join("host"))
@@ -689,7 +708,8 @@ async fn invariant_5_a_command_the_screen_cannot_show_in_time_ends_the_session()
     let kept = rig.handle.clone();
     timeout(PATIENCE, kept.closed()).await.unwrap();
     let log = std::fs::read_to_string(log).unwrap();
-    assert!(log.contains("\"killed\""), "{log:.300}");
+    let end = log.lines().rev().take(2).collect::<Vec<_>>();
+    assert!(log.contains("\"killed\""), "{end:?}");
     let (result, _) = rig.finished().await;
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }
