@@ -474,6 +474,8 @@ impl Core {
                 } => {
                     waiting = None;
                     let first_answer = !answered;
+                    // The invite is shown at the first place the host gets.
+                    let had_no_place = unshown.is_some();
                     let failed = match answer {
                         Answer::Registered(Ok(())) => {
                             connector = Some(returned);
@@ -540,6 +542,9 @@ impl Core {
                         // holding this host's own pair or registration.
                         let fatal = match error {
                             ConnectorError::Unauthorized | ConnectorError::Closed => true,
+                            // Refused a place before it ever had one, however
+                            // often the relay could not be reached until then.
+                            ConnectorError::Conflict if registering => had_no_place,
                             ConnectorError::Conflict => first_answer,
                             ConnectorError::Unavailable(_) => false,
                         };

@@ -218,3 +218,19 @@ async fn the_host_can_be_disconnected_before_it_has_an_invite() {
         }
     ));
 }
+
+/// A relay that could not be reached at first has not given this host a place,
+/// so a refusal that follows is as final as one at the first attempt.
+#[tokio::test(start_paused = true)]
+async fn a_refusal_after_a_failure_and_before_any_place_is_final() {
+    for error in [ConnectorError::Unauthorized, ConnectorError::Conflict] {
+        let mut rig = Rig::new().await;
+        rig.registers(Err(unavailable("down"))).await;
+        rig.unreachable(&unavailable("down")).await;
+        rig.registers(Err(error.clone())).await;
+        match rig.event().await {
+            HostEvent::RelayFailed { error: told } => assert_eq!(told, error),
+            other => panic!("{error:?}: {other:?}"),
+        }
+    }
+}
