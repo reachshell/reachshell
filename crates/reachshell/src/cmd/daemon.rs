@@ -1,18 +1,17 @@
 //! `session-daemon`, the session process that `connect` starts. It reads the
 //! invite from standard input, writes one line to standard output (the
 //! verification code, or why there is none) and then serves the local socket
-//! until the session is over, `disconnect` or a request to terminate.
+//! until the session is over, `disconnect`, a request to terminate or the loss
+//! of its socket.
 
-use std::cell::Cell;
 use std::io;
 use std::process::ExitCode;
 
-use futures_util::StreamExt;
 use reach_client::ipc::LocalSockets;
-use reach_client::ipc::frame::Request;
 use reach_client::{DaemonArgs, DeviceKey};
 use reach_proto::invite::Invite;
 use reach_proto::limits::EXIT_REACHSHELL_ERROR;
+use tokio::sync::oneshot;
 
 use crate::cli;
 use crate::cmd::connect::read_invite;
@@ -35,34 +34,28 @@ pub(crate) fn run(args: cli::DaemonArgs) -> ExitCode {
             Ok(signals) => signals,
             Err(error) => return give_up(&format!("signals cannot be handled: {error}")),
         };
-        let name = args.name.clone();
-        let serving = Cell::new(false);
-        let mut session = std::pin::pin!(sockets.run_daemon(args, invite, key, |ready| {
-            match ready {
-                Ok(code) => {
-                    serving.set(true);
-                    output::say(format_args!("{CODE}{code}"));
-                }
-                Err(error) => {
-                    let _ = give_up(&error.to_string());
-                }
-            }
-        }));
-        tokio::select! {
-            ended = &mut session => return ended,
-            () = signals.received() => {}
-        }
-        // Before the code there is no session to end and no log to close.
-        if !serving.get() {
-            return ExitCode::from(EXIT_REACHSHELL_ERROR);
-        }
-        // As `disconnect` does it, so that the host is told and the log closed.
-        let disconnect = async {
-            if let Ok(mut replies) = sockets.request(&name, Request::Disconnect).await {
-                while replies.next().await.is_some() {}
-            }
+        let (stop, stopped) = oneshot::channel::<()>();
+        let shutdown = async {
+            let _ = stopped.await;
         };
-        tokio::join!(session, disconnect).0
+        let session = sockets.run_daemon(args, invite, key, shutdown, |ready| match ready {
+            Ok(code) => output::say(format_args!("{CODE}{code}")),
+            Err(error) => {
+                let _ = give_up(&error.to_string());
+            }
+        });
+        // The first signal ends the session in order; one that follows does not
+        // wait for that.
+        let signalled = async {
+            signals.received().await;
+            let _ = stop.send(());
+            signals.received().await;
+        };
+        tokio::select! {
+            biased;
+            ended = session => ended,
+            () = signalled => ExitCode::from(EXIT_REACHSHELL_ERROR),
+        }
     })
 }
 

@@ -26,6 +26,9 @@ pub(crate) fn run(args: ExecArgs) -> ExitCode {
     } else {
         args.command.join(" ")
     };
+    if text.is_empty() {
+        return output::fail("the command is empty; nothing was sent");
+    }
     let request = Request::Exec {
         shell: args.shell,
         text,

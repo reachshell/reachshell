@@ -13,6 +13,7 @@ mod common;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -35,6 +36,10 @@ struct Terminal {
 
 impl Terminal {
     fn start(world: &World, args: &[&str], columns: u16) -> Self {
+        Self::start_with(world, args, columns, &[])
+    }
+
+    fn start_with(world: &World, args: &[&str], columns: u16, env: &[(&str, &str)]) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
@@ -56,6 +61,7 @@ impl Terminal {
         tcsetwinsize(&terminal, size).unwrap();
 
         let mut command = world.command(args);
+        command.envs(env.iter().copied());
         command
             .stdin(Stdio::from(terminal.try_clone().unwrap()))
             .stdout(Stdio::from(terminal.try_clone().unwrap()))
@@ -132,10 +138,14 @@ impl Drop for Terminal {
 }
 
 fn host(world: &World, columns: u16) -> Terminal {
+    host_with(world, columns, &[])
+}
+
+fn host_with(world: &World, columns: u16, env: &[(&str, &str)]) -> Terminal {
     let logs = world.host_logs();
     let args = ["host", "--no-gui", "--relay", &world.relay, "--audit-dir"];
     let args: Vec<&str> = args.into_iter().chain(logs.to_str()).collect();
-    Terminal::start(world, &args, columns)
+    Terminal::start_with(world, &args, columns, env)
 }
 
 #[test]
@@ -173,11 +183,8 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// A host on a terminal with a session and a command that is still running;
-/// `end` must end the host, the command and the audit log.
-fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
-    let world = World::new();
-    let mut terminal = host(&world, 80);
+/// Connects a helper to the host of `terminal` and approves it there.
+fn approved_session(world: &World, terminal: &mut Terminal) {
     let invite = terminal.invite();
     let output = world.run_with(&["connect", "-"], invite.as_bytes());
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -189,7 +196,14 @@ fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
     terminal.until("Session active.");
     let waited = world.run(&["wait"]);
     assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+}
 
+/// A host on a terminal with a session and a command that is still running;
+/// `end` must end the host, the command and the audit log.
+fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
+    let world = World::new();
+    let mut terminal = host(&world, 80);
+    approved_session(&world, &mut terminal);
     let marker = world.dir.path().join("pid");
     // The command's own child, which only ending its kill group reaches.
     let script = format!("sleep 600 & echo $! > '{}'; wait", marker.display());
@@ -301,4 +315,69 @@ fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
     wait_until("the name was not given up", || {
         world.run(&["exec", "--", "true"]).status.code() == Some(125)
     });
+}
+
+/// The person set the token in the environment, as the help recommends.
+#[test]
+fn the_relay_token_of_the_host_reaches_no_command() {
+    let world = World::new();
+    let env = [
+        ("REACHSHELL_RELAY_TOKEN", "sekret-relay-token"),
+        ("REACHSHELL_TEST_MARKER", "the-rest-is-inherited"),
+    ];
+    let mut terminal = host_with(&world, 80, &env);
+    approved_session(&world, &mut terminal);
+    let output = world.run(&["exec", "--", "env"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let said = text(&output.stdout);
+    assert!(said.contains("the-rest-is-inherited"), "{said}");
+    assert!(!said.contains("REACHSHELL_RELAY_TOKEN"), "{said}");
+    assert!(!said.contains("sekret-relay-token"), "{said}");
+}
+
+/// A session process with a session, and its socket file.
+fn session_process(world: &World) -> (common::Hosted, Pid, PathBuf) {
+    let mut host = world.host();
+    let name = world.session(&mut host);
+    let pid = daemon(&name);
+    let socket = world.dir.path().join("run").join(&name);
+    assert!(socket.exists());
+    (host, pid, socket)
+}
+
+fn assert_ends(host: &mut common::Hosted, pid: Pid) {
+    let reason = host.until(|event| match event {
+        reach_host::HostEvent::SessionEnded { reason } => Some(*reason),
+        _ => None,
+    });
+    assert_eq!(reason, reach_host::EndReason::HelperDisconnected);
+    wait_until("the session process is still there", || !alive(pid));
+}
+
+#[test]
+fn a_session_process_without_its_socket_ends_on_sigterm() {
+    let world = World::new();
+    let (mut host, pid, socket) = session_process(&world);
+    std::fs::remove_file(socket).unwrap();
+    kill_process(pid, Signal::TERM).unwrap();
+    assert_ends(&mut host, pid);
+}
+
+/// Nobody can reach it any more, so it must not stay.
+#[test]
+fn a_session_process_whose_socket_is_gone_ends_by_itself() {
+    let world = World::new();
+    let (mut host, pid, socket) = session_process(&world);
+    std::fs::remove_file(socket).unwrap();
+    assert_ends(&mut host, pid);
+}
+
+#[test]
+fn a_session_process_whose_socket_was_replaced_ends_and_leaves_the_other_file() {
+    let world = World::new();
+    let (mut host, pid, socket) = session_process(&world);
+    std::fs::remove_file(&socket).unwrap();
+    std::fs::write(&socket, "not ours").unwrap();
+    assert_ends(&mut host, pid);
+    assert_eq!(std::fs::read_to_string(socket).unwrap(), "not ours");
 }

@@ -199,3 +199,10 @@ pub const EXIT_TIMED_OUT: u8 = 124;
 
 /// Exit code for a failure of reachshell itself, not of the command.
 pub const EXIT_REACHSHELL_ERROR: u8 = 125;
+
+/// How often a session process looks whether its local socket is still there.
+pub const SESSION_SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a session process that is ending takes at most to tell the host,
+/// close its log and answer who waits, before it exits anyway.
+pub const SESSION_STOP_LIMIT: Duration = Duration::from_secs(30);

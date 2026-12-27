@@ -177,6 +177,17 @@ pub(crate) trait Release {
     fn release(&self);
 }
 
+/// The counterpart of the socket file on Unix. A pipe cannot be taken away
+/// from the process that holds it, so it is never lost.
+pub(crate) struct Bound;
+
+impl Bound {
+    /// Never resolves.
+    pub(crate) async fn lost(self) {
+        std::future::pending().await
+    }
+}
+
 /// The session process's end of a connection. Whom it is closed on is done
 /// with it or given up: what it has not read is thrown away, and the instance
 /// goes at once.
@@ -380,6 +391,12 @@ pub(crate) struct Listener {
 }
 
 impl Listener {
+    /// What to watch this listener by.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn bound(&self) -> Bound {
+        Bound
+    }
+
     /// The next client.
     ///
     /// A client that left before it was accepted counts as connected and reads

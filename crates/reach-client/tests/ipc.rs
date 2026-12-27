@@ -570,6 +570,86 @@ async fn a_failed_connect_reaches_ready_and_leaves_no_socket() {
 }
 
 #[tokio::test]
+async fn a_shutdown_ends_a_session_process_that_is_still_dialling() {
+    let rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let args = DaemonArgs {
+        name: "one".to_owned(),
+        label: LABEL.to_owned(),
+        audit_dir: rig.dir.path().join("helper"),
+    };
+    let mut told = None;
+    let ended = timeout(
+        PATIENCE,
+        sockets.serve_until(
+            args,
+            Invite::decode(&rig.invite).unwrap(),
+            rig.key(),
+            std::future::pending::<Result<DuplexStream, TunnelError>>(),
+            async {},
+            |result| told = Some(result),
+        ),
+    )
+    .await;
+    assert!(ended.is_ok());
+    assert!(matches!(told, Some(Err(DaemonError::Stopped))));
+    assert!(matches!(sockets.resolve(None), Err(IpcError::NoSession)));
+}
+
+/// Without a local client: the socket is not the way in.
+#[tokio::test]
+async fn a_shutdown_ends_an_active_session_on_the_host() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let connector = rig.connector.clone();
+    let dial = async move {
+        connector.send(far).await.unwrap();
+        Ok::<_, TunnelError>(near)
+    };
+    let args = DaemonArgs {
+        name: "one".to_owned(),
+        label: LABEL.to_owned(),
+        audit_dir: rig.dir.path().join("helper"),
+    };
+    let invite = Invite::decode(&rig.invite).unwrap();
+    let key = rig.key();
+    let (told, ready) = oneshot::channel();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let served = sockets.clone();
+    let daemon = tokio::spawn(async move {
+        served
+            .serve_until(
+                args,
+                invite,
+                key,
+                dial,
+                async {
+                    let _ = stopped.await;
+                },
+                |result| {
+                    let _ = told.send(result);
+                },
+            )
+            .await
+    });
+    let code = timeout(PATIENCE, ready).await.unwrap().unwrap().unwrap();
+    assert!(matches!(
+        next(&mut rig.events).await,
+        HostEvent::ApprovalRequested { .. }
+    ));
+    rig.handle.decide(Decision::Pick(code)).await;
+    assert_eq!(
+        all(&sockets, "one", Request::Wait).await,
+        vec![Reply::Approved]
+    );
+    stop.send(()).unwrap();
+    while !matches!(next(&mut rig.events).await, HostEvent::SessionEnded { .. }) {}
+    ended(daemon).await;
+    none_listed(&sockets).await;
+}
+
+#[tokio::test]
 async fn exec_with_no_session_says_so() {
     let dir = tempfile::tempdir().unwrap();
     let sockets = LocalSockets::at(&dir.path().join("run"));

@@ -15,8 +15,7 @@ use zeroize::Zeroizing;
 
 use crate::{output, paths};
 
-/// The environment variable of the relay's access token.
-pub(crate) const RELAY_TOKEN: &str = "REACHSHELL_RELAY_TOKEN";
+pub(crate) use reach_proto::relay::TOKEN_VARIABLE as RELAY_TOKEN;
 
 /// An argument that is a secret. Only `Debug`, and redacted.
 ///
@@ -177,10 +176,12 @@ which sends what it reads byte for byte (UTF-8, at most 1 MiB).
 Exit status: that of the command; 124 if it ran longer than --timeout; 125 if reachshell has no \
 result, with one line on standard error saying why. A command that itself exits with 124 or 125 \
 cannot be told apart from these. A status outside 0 to 255 (possible on Windows) is passed on as \
-255.
+255. A command the host refuses to run shows the host's reason and then this program's line. An \
+empty command is refused.
 
 Output is passed on unchanged and is untrusted data from the host. Interrupting this program, or \
-closing its output, does not stop the command on the host: it runs to its end or its timeout."
+closing its output, does not stop the command on the host: it runs to its end or its timeout. A \
+Windows console cannot take output that is not UTF-8 (125); redirect it to a file or a pipe."
 )]
 pub(crate) struct ExecArgs {
     #[command(flatten)]

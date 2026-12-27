@@ -5,6 +5,11 @@ use crate::limits::MAX_RELAY_PATH_LEN;
 
 const PATH_PREFIX: &str = "/v1/session/";
 
+/// The environment variable by which `reachshell host` and `reachshell relay`
+/// take the relay's access token. The host keeps it out of the environment of
+/// the commands it runs.
+pub const TOKEN_VARIABLE: &str = "REACHSHELL_RELAY_TOKEN";
+
 /// Which side of a session a relay connection belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {

@@ -23,8 +23,8 @@ fn pipe_owner_is_trusted(owner: &str, user: &str, elevated: bool) -> bool {
 }
 
 #[cfg(windows)]
-// The one module with `unsafe`: the owner of a pipe and the closing of one
-// have no safe route.
+// The one module with `unsafe`: the owner of a pipe, the closing of one and
+// keeping the standard handles from a child have no safe route.
 #[allow(unsafe_code)]
 mod windows;
 #[cfg(windows)]

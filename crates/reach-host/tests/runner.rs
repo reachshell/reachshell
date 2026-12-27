@@ -976,3 +976,52 @@ async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
     // A local application data directory outside the profile is refused.
     again("outside", &["USERPROFILE"]);
 }
+
+/// The token the person set for `host` must not show in what a command prints,
+/// and so neither in the live view, the audit log nor the agent's transcript.
+///
+/// The variable has to be in the environment of the host program, so the test
+/// runs itself again with it.
+#[tokio::test]
+async fn a_command_does_not_inherit_the_relay_token() {
+    const CHILD: &str = "REACHSHELL_TEST_TOKEN_CHILD";
+    const TOKEN: &str = "REACHSHELL_RELAY_TOKEN";
+    if std::env::var_os(CHILD).is_some() {
+        assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
+        for &shell in shells() {
+            let list = match shell {
+                Shell::Cmd => "set",
+                Shell::Powershell | Shell::Pwsh => {
+                    "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"
+                }
+                Shell::Sh | Shell::Bash => "env",
+            };
+            let output = run(shell, list).await;
+            assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
+            let said = output.text();
+            // The rest of the environment is there.
+            assert!(said.contains(CHILD), "{shell}: {said}");
+            assert!(!said.contains("sekret-relay-token"), "{shell}: {said}");
+        }
+        return;
+    }
+    let output = tokio::time::timeout(
+        PATIENCE,
+        tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "a_command_does_not_inherit_the_relay_token"])
+            .env(CHILD, "1")
+            .env(TOKEN, "sekret-relay-token")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .expect("the child ends")
+    .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

@@ -6,13 +6,15 @@
 //! Nothing here installs a subscriber or logger: what the libraries log goes
 //! nowhere, so that no line of it can appear inside the live view.
 
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use reach_host::{Host, HostConfig};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_term::{CLOSE_TIMEOUT, check_terminal, require_width, run as front_end};
 use tokio::io::BufReader;
+use tokio::task::unconstrained;
 use tokio::time::timeout;
 
 use crate::cli::{HostArgs, RELAY_TOKEN};
@@ -20,6 +22,8 @@ use crate::platform::Signals;
 use crate::{output, paths};
 
 const NO_WINDOW: &str = "The windowed host arrives in a later version; use --no-gui.";
+const NOT_CLOSED: &str = "the host did not close in time; check that nothing the helper started \
+is still running";
 /// The exit code of a host that will not start.
 const WILL_NOT_START: u8 = 2;
 
@@ -93,17 +97,33 @@ async fn serve(config: HostConfig) -> ExitCode {
         signals.received(),
     )
     .await;
+    // `run` returns a host that is still open only if it did not close in
+    // time. Unconstrained: a spent task budget must not read as "open".
+    let closed_at_return = timeout(Duration::ZERO, unconstrained(handle.closed()))
+        .await
+        .is_ok();
     // The front end has done both; the process must not exit with a command
     // still running.
     handle.disconnect().await;
-    let closed = timeout(CLOSE_TIMEOUT, handle.closed()).await;
-    match (ran, closed) {
-        (Ok(()), Ok(())) => ExitCode::SUCCESS,
+    let closed = timeout(CLOSE_TIMEOUT, handle.closed()).await.is_ok();
+    let (code, why) = report(ran, closed_at_return, closed);
+    if let Some(why) = why {
+        output::complain(why);
+    }
+    ExitCode::from(code)
+}
+
+/// The exit code of a host that has run, and what there is still to say.
+fn report(ran: io::Result<()>, closed_at_return: bool, closed: bool) -> (u8, Option<String>) {
+    if !closed_at_return || !closed {
+        return (1, Some(NOT_CLOSED.to_owned()));
+    }
+    match ran {
+        Ok(()) => (0, None),
         // The screen has said why, if it still takes text; nothing goes over
         // that line.
-        (Err(error), _) if error.kind() == ErrorKind::TimedOut => ExitCode::from(1),
-        (Err(error), _) => failed(format_args!("the session was ended: {error}")),
-        (_, Err(_)) => failed("the host did not close in time"),
+        Err(error) if error.kind() == ErrorKind::TimedOut => (1, None),
+        Err(error) => (1, Some(format!("the session was ended: {error}"))),
     }
 }
 
@@ -115,4 +135,33 @@ fn failed(why: impl std::fmt::Display) -> ExitCode {
 fn eprint_line(line: &str) {
     use std::io::Write;
     let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_host_that_did_not_close_in_time_is_never_silent() {
+        let ok = || Ok(());
+        let late = || Err(std::io::Error::from(ErrorKind::TimedOut));
+        assert_eq!(report(ok(), true, true), (0, None));
+        // The screen fell behind; it has said so itself, and the host closed.
+        assert_eq!(report(late(), true, true), (1, None));
+        // Not closed when the front end gave up, or not closed at all.
+        for (at_return, in_the_end) in [(false, true), (false, false), (true, false)] {
+            for ran in [ok(), late()] {
+                let (code, said) = report(ran, at_return, in_the_end);
+                assert_eq!(code, 1);
+                assert_eq!(
+                    said.as_deref(),
+                    Some(NOT_CLOSED),
+                    "{at_return} {in_the_end}"
+                );
+            }
+        }
+        let (code, said) = report(Err(std::io::Error::other("broken")), true, true);
+        assert_eq!(code, 1);
+        assert!(said.is_some_and(|said| said.contains("broken")));
+    }
 }

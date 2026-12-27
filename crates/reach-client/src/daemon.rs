@@ -7,11 +7,12 @@ use std::sync::Arc;
 
 use reach_proto::code::VerificationCode;
 use reach_proto::invite::Invite;
-use reach_proto::limits::EXIT_REACHSHELL_ERROR;
+use reach_proto::limits::{EXIT_REACHSHELL_ERROR, SESSION_STOP_LIMIT};
 use reach_proto::relay::Role;
 use reach_tunnel::TunnelError;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
+use tokio::time::timeout;
 
 use crate::ipc::server::{self, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
@@ -38,6 +39,9 @@ pub enum DaemonError {
     /// The host cannot be reached.
     #[error(transparent)]
     Connect(#[from] ConnectError),
+    /// It was told to stop, or its socket was lost, before it had a session.
+    #[error("the session process was told to stop")]
+    Stopped,
 }
 
 /// Connects to the host of `invite` and holds the session until it ends or a
@@ -59,16 +63,26 @@ pub async fn run_daemon(
             return ExitCode::from(EXIT_REACHSHELL_ERROR);
         }
     };
-    sockets.run_daemon(args, invite, key, ready).await
+    sockets
+        .run_daemon(args, invite, key, std::future::pending(), ready)
+        .await
 }
 
 impl LocalSockets {
-    /// [`run_daemon`] with these sockets instead of the user's usual ones.
+    /// [`run_daemon`] with these sockets instead of the user's usual ones,
+    /// ending also when `shutdown` resolves.
+    ///
+    /// It also ends once its local socket is gone or is no longer the one it
+    /// made, looked at every
+    /// [`SESSION_SOCKET_CHECK_INTERVAL`](reach_proto::limits::SESSION_SOCKET_CHECK_INTERVAL):
+    /// a session nobody can end locally does not stay up. Either way the host
+    /// is told and the log closed, within [`SESSION_STOP_LIMIT`].
     pub async fn run_daemon(
         &self,
         args: DaemonArgs,
         mut invite: Invite,
         key: DeviceKey,
+        shutdown: impl Future<Output = ()>,
         ready: impl FnOnce(Result<VerificationCode, DaemonError>),
     ) -> ExitCode {
         let (relay, token, session_id) = (
@@ -80,7 +94,8 @@ impl LocalSockets {
         let dial = async move {
             reach_tunnel::connect(&relay, token.as_ref(), &session_id, Role::Helper).await
         };
-        self.serve(args, invite, key, dial, ready).await
+        self.serve_until(args, invite, key, dial, shutdown, ready)
+            .await
     }
 
     /// [`run_daemon`] with these sockets and another way to reach the host.
@@ -92,6 +107,25 @@ impl LocalSockets {
         invite: Invite,
         key: DeviceKey,
         dial: impl Future<Output = Result<S, TunnelError>>,
+        ready: impl FnOnce(Result<VerificationCode, DaemonError>),
+    ) -> ExitCode
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let never = std::future::pending();
+        self.serve_until(args, invite, key, dial, never, ready)
+            .await
+    }
+
+    /// [`LocalSockets::serve`] that ends also when `shutdown` resolves.
+    #[doc(hidden)]
+    pub async fn serve_until<S>(
+        &self,
+        args: DaemonArgs,
+        invite: Invite,
+        key: DeviceKey,
+        dial: impl Future<Output = Result<S, TunnelError>>,
+        shutdown: impl Future<Output = ()>,
         ready: impl FnOnce(Result<VerificationCode, DaemonError>),
     ) -> ExitCode
     where
@@ -109,15 +143,27 @@ impl LocalSockets {
                 return fail;
             }
         };
+        let bound = listener.bound();
+        let mut told_to_stop = std::pin::pin!(async {
+            tokio::select! {
+                () = shutdown => {}
+                () = bound.lost() => {}
+            }
+        });
         let connected = async {
             let stream = dial.await.map_err(ConnectError::from)?;
             open(stream, &invite, &key, &args.label).await
         };
-        let pending = match connected.await {
+        let connected = tokio::select! {
+            biased;
+            () = &mut told_to_stop => Err(DaemonError::Stopped),
+            connected = connected => connected.map_err(DaemonError::from),
+        };
+        let pending = match connected {
             Ok(pending) => pending,
             Err(error) => {
                 drop(listener);
-                ready(Err(error.into()));
+                ready(Err(error));
                 return fail;
             }
         };
@@ -159,18 +205,23 @@ impl LocalSockets {
             ended = session => ended,
             // Ends the wait for approval, and with it the connection.
             _ = stopped.recv() => Some(Phase::disconnected()),
+            () = &mut told_to_stop => Some(Phase::disconnected()),
         };
-        let active = match &*phase.borrow() {
-            Phase::Active(active) => Some(active.clone()),
-            _ => None,
+        let closing = async {
+            let active = match &*phase.borrow() {
+                Phase::Active(active) => Some(active.clone()),
+                _ => None,
+            };
+            if let Some(active) = &active {
+                // Also after the host has ended it: this closes the log.
+                active.disconnect().await;
+            }
+            phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
+            let _ = shut.send(());
+            let _ = server.await;
         };
-        if let Some(active) = &active {
-            // Also after the host has ended it: this closes the log.
-            active.disconnect().await;
-        }
-        phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
-        let _ = shut.send(());
-        let _ = server.await;
+        // Whatever hangs, the process goes, and the connection with it.
+        let _ = timeout(SESSION_STOP_LIMIT, closing).await;
         ExitCode::SUCCESS
     }
 }

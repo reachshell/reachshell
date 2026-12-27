@@ -35,6 +35,7 @@ use bytes::Bytes;
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_proto::limits::MAX_COMMAND_LEN;
+use reach_proto::relay::TOKEN_VARIABLE;
 use tempfile::{TempDir, TempPath};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -214,6 +215,8 @@ impl Runner {
         let script = script.insert(self.write_script(shell, text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
         command
+            // The person's credential for the relay is not the command's.
+            .env_remove(TOKEN_VARIABLE)
             .current_dir(working_directory())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

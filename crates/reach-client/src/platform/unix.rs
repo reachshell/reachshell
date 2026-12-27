@@ -5,6 +5,7 @@ use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use reach_proto::limits::SESSION_SOCKET_CHECK_INTERVAL;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::sleep;
 
@@ -173,26 +174,74 @@ impl Place {
             io::ErrorKind::AddrInUse => IpcError::NameInUse,
             _ => IpcError::Io(error),
         })?;
+        let bound = Bound::of(path)?;
         let listener = Listener {
             socket,
-            path,
+            bound,
             _lock: lock,
         };
         // Nobody else gets as far as the socket: the directory keeps them out
         // from before it exists.
-        fs::set_permissions(&listener.path, fs::Permissions::from_mode(0o600))?;
+        fs::set_permissions(&listener.bound.path, fs::Permissions::from_mode(0o600))?;
         Ok(listener)
+    }
+}
+
+/// The socket file a listener made, told apart from any other by its inode,
+/// which is not used again while the socket is bound to it.
+#[derive(Clone)]
+pub(crate) struct Bound {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+}
+
+impl Bound {
+    fn of(path: PathBuf) -> io::Result<Self> {
+        let file = fs::symlink_metadata(&path)?;
+        Ok(Self {
+            device: file.dev(),
+            inode: file.ino(),
+            path,
+        })
+    }
+
+    fn is_there(&self) -> bool {
+        fs::symlink_metadata(&self.path)
+            .is_ok_and(|file| file.dev() == self.device && file.ino() == self.inode)
+    }
+
+    /// Whether a client would still get to the listener: the directory is
+    /// private, and the file in it is this one.
+    fn is_reachable(&self) -> bool {
+        self.path
+            .parent()
+            .is_some_and(|dir| check_private(dir).is_ok())
+            && self.is_there()
+    }
+
+    /// Resolves once no client can reach the listener any more, as when the
+    /// directory is cleared away at logout.
+    pub(crate) async fn lost(self) {
+        while self.is_reachable() {
+            sleep(SESSION_SOCKET_CHECK_INTERVAL).await;
+        }
     }
 }
 
 /// A claimed name. Dropping it removes the socket, then gives up the lock.
 pub(crate) struct Listener {
     socket: UnixListener,
-    path: PathBuf,
+    bound: Bound,
     _lock: File,
 }
 
 impl Listener {
+    /// The socket file of this listener, to watch it by.
+    pub(crate) fn bound(&self) -> Bound {
+        self.bound.clone()
+    }
+
     /// The next client that runs as this user.
     pub(crate) async fn accept(&mut self) -> UnixStream {
         loop {
@@ -207,6 +256,9 @@ impl Listener {
 
 impl Drop for Listener {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        // Another file under the name is not this listener's to remove.
+        if self.bound.is_there() {
+            let _ = fs::remove_file(&self.bound.path);
+        }
     }
 }

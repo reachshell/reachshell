@@ -305,12 +305,8 @@ fn disconnect_ends_session_and_host_reports_it() {
     );
 }
 
-#[test]
-fn invite_never_appears_in_daemon_arguments() {
-    let world = World::new();
-    let host = world.host();
-    let connected = world.connect(&host, &[]);
-    let mut system = System::new().unwrap();
+/// The session process of `name`, with its arguments and environment.
+fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Process {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -318,7 +314,7 @@ fn invite_never_appears_in_daemon_arguments() {
             .with_cmd(UpdateKind::Always)
             .with_environ(UpdateKind::Always),
     );
-    let name = format!("--name={}", connected.name);
+    let name = format!("--name={}", name);
     let daemons: Vec<_> = system
         .processes()
         .values()
@@ -330,11 +326,58 @@ fn invite_never_appears_in_daemon_arguments() {
         })
         .collect();
     assert_eq!(daemons.len(), 1, "the session process runs");
+    assert!(
+        daemons[0].environ().iter().any(|value| value
+            .to_string_lossy()
+            .starts_with("REACHSHELL_RUNTIME_DIR=")),
+        "the environment was read"
+    );
+    daemons[0]
+}
+
+#[test]
+fn invite_never_appears_in_daemon_arguments() {
+    let world = World::new();
+    let host = world.host();
+    let connected = world.connect(&host, &[]);
+    let mut system = System::new().unwrap();
+    let daemon = session_process(&mut system, &connected.name);
     // Without its prefix, so that no spelling of the invite gets through.
     let part = &host.invite[host.invite.len() / 3..][..24];
-    for value in daemons[0].cmd().iter().chain(daemons[0].environ()) {
+    for value in daemon.cmd().iter().chain(daemon.environ()) {
         assert!(!value.to_string_lossy().contains(part));
     }
+}
+
+#[test]
+fn the_relay_token_is_not_in_the_session_process() {
+    let world = World::new();
+    let host = world.host();
+    let mut command = world.command(&["connect", "-"]);
+    command.env("REACHSHELL_RELAY_TOKEN", "sekret-relay-token");
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = common::Connected::read(&text(&output.stdout));
+    world.remember(&connected.name);
+    let mut system = System::new().unwrap();
+    let daemon = session_process(&mut system, &connected.name);
+    for value in daemon.cmd().iter().chain(daemon.environ()) {
+        assert!(!value.to_string_lossy().contains("sekret-relay-token"));
+    }
+}
+
+#[test]
+fn an_empty_command_is_refused() {
+    let world = World::new();
+    for args in [
+        &["exec", "--stdin"][..],
+        &["exec", "--"],
+        &["exec", "--", ""],
+    ] {
+        assert_own_failure(&world.run(args), "");
+    }
+    assert_own_failure(&world.run(&["exec", "--stdin"]), "empty");
+    assert_own_failure(&world.run(&["exec", "--", ""]), "empty");
 }
 
 #[test]

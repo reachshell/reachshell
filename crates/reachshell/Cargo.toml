@@ -19,7 +19,7 @@ reach-proto = { workspace = true }
 reach-relay = { workspace = true }
 reach-term = { workspace = true }
 terminal_size = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 
