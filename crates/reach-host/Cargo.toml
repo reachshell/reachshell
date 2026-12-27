@@ -15,7 +15,7 @@ reach-audit = { workspace = true }
 reach-proto = { workspace = true }
 russh = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 tracing = { workspace = true }
 
 [dev-dependencies]

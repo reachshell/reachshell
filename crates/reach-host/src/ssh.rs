@@ -49,7 +49,9 @@ pub fn server_config(host_key: PrivateKey) -> Arc<Config> {
     config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
     config.keepalive_max = KEEPALIVE_MAX;
     // Bounds a write the peer does not take. Well above the time the keepalives
-    // need to give up, so that a silent peer is always reported by them.
+    // need to give up (about 60 s), so that they report a silent peer. While a
+    // write is blocked russh does not run the keepalives, and a dead peer is
+    // then given up by this timeout, within 90 s.
     config.inactivity_timeout = Some(INACTIVITY_TIMEOUT);
     Arc::new(config)
 }
@@ -342,33 +344,35 @@ fn now() -> std::time::Instant {
     tokio::time::Instant::now().into_std()
 }
 
-/// Makes a label safe to show: at most [`MAX_LABEL_CHARS`] characters, none of
-/// which controls a terminal or reorders the text around it.
+/// Makes a label safe to show. The helper chooses it, and the host person reads
+/// it while deciding on approval.
+///
+/// Kept are ASCII graphic characters and, beyond ASCII, what Unicode counts as
+/// a letter or number, except the four Hangul fillers, which are letters that
+/// show as blank. Each run of whitespace becomes one space, none at either end.
+/// Everything else is dropped. At most [`MAX_LABEL_CHARS`] characters remain;
+/// a label with nothing left is [`UNKNOWN_LABEL`].
+///
+/// An allowlist, because a list of the invisible characters of Unicode is never
+/// complete. The price: symbols, emoji and accents written as separate
+/// combining characters are lost. (Vowel signs that Unicode counts as
+/// alphabetic stay.)
 fn sanitise_label(user: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(
-                c,
-                // Characters of no width, directional marks, line and
-                // paragraph separators, and the bidirectional embedding,
-                // override and isolate characters.
-                '\u{061c}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{2060}'
-                    | '\u{feff}'
-                    | '\u{2028}'..='\u{202e}'
-                    | '\u{2066}'..='\u{2069}'
-            )
+    let shown = |c: &char| {
+        c.is_ascii_graphic()
+            || (!c.is_ascii()
+                && c.is_alphanumeric()
+                && !matches!(c, '\u{115f}' | '\u{1160}' | '\u{3164}' | '\u{ffa0}'))
     };
-    let label: String = user
-        .chars()
-        .filter(|&c| !hidden(c))
-        .take(MAX_LABEL_CHARS)
+    let words: Vec<String> = user
+        .split(char::is_whitespace)
+        .map(|word| word.chars().filter(shown).collect::<String>())
+        .filter(|word| !word.is_empty())
         .collect();
-    if label.chars().all(char::is_whitespace) {
-        UNKNOWN_LABEL.to_owned()
-    } else {
-        label
+    let cut: String = words.join(" ").chars().take(MAX_LABEL_CHARS).collect();
+    match cut.trim_end() {
+        "" => UNKNOWN_LABEL.to_owned(),
+        label => label.to_owned(),
     }
 }
 
@@ -384,23 +388,94 @@ mod tests {
                 assert_eq!(sanitise_label(&c.to_string()), UNKNOWN_LABEL, "{c:?}");
             }
         }
-        assert_eq!(sanitise_label("Zoë 🙂"), "Zoë 🙂");
+        assert_eq!(sanitise_label("Zoë 🙂"), "Zoë");
     }
 
     #[test]
-    fn a_label_of_nothing_visible_is_unknown() {
-        let zero_width = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'];
-        for c in zero_width {
-            assert_eq!(sanitise_label(&format!("an{c}na")), "anna", "{c:?}");
+    fn invisible_characters_are_dropped() {
+        let invisible = [
+            '\u{00ad}',
+            '\u{034f}',
+            '\u{115f}',
+            '\u{1160}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2061}',
+            '\u{2064}',
+            '\u{206a}',
+            '\u{2800}',
+            '\u{3164}',
+            '\u{fe0f}',
+            '\u{feff}',
+            '\u{ffa0}',
+            '\u{e0041}',
+        ];
+        for c in invisible {
+            assert_eq!(sanitise_label(&c.to_string()), UNKNOWN_LABEL, "{c:?}");
             assert_eq!(sanitise_label(&format!("{c} {c}")), UNKNOWN_LABEL, "{c:?}");
+            assert_eq!(sanitise_label(&format!("a{c}b")), "ab", "{c:?}");
         }
-        for blank in [" ", "   ", "\u{a0}\u{3000}", " \u{200b} \u{feff} "] {
+    }
+
+    /// Unicode's `Default_Ignorable_Code_Point`: what a renderer may show as
+    /// nothing at all.
+    #[test]
+    fn no_default_ignorable_character_survives() {
+        let ranges = [
+            0xad..=0xad,
+            0x34f..=0x34f,
+            0x61c..=0x61c,
+            0x115f..=0x1160,
+            0x17b4..=0x17b5,
+            0x180b..=0x180f,
+            0x200b..=0x200f,
+            0x202a..=0x202e,
+            0x2060..=0x206f,
+            0x3164..=0x3164,
+            0xfe00..=0xfe0f,
+            0xfeff..=0xfeff,
+            0xffa0..=0xffa0,
+            0xfff0..=0xfff8,
+            0x1bca0..=0x1bca3,
+            0x1d173..=0x1d17a,
+            0xe0000..=0xe0fff,
+        ];
+        for c in ranges.into_iter().flatten().filter_map(char::from_u32) {
+            assert_eq!(sanitise_label(&c.to_string()), UNKNOWN_LABEL, "{c:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_are_unchanged() {
+        for name in ["anna@laptop", "Jörg Müller", "王小明", "R2-D2 (test)"] {
+            assert_eq!(sanitise_label(name), name);
+        }
+    }
+
+    #[test]
+    fn whitespace_collapses_to_single_spaces() {
+        assert_eq!(
+            sanitise_label(" \t anna \n\u{a0}\u{3000} \u{200b} smith\r\n"),
+            "anna smith"
+        );
+        for blank in ["", " ", "\t\n", "\u{a0}\u{3000}"] {
             assert_eq!(sanitise_label(blank), UNKNOWN_LABEL, "{blank:?}");
         }
-        assert_eq!(
-            sanitise_label(&format!("{}anna", "\u{200b}".repeat(64))),
-            "anna"
-        );
+    }
+
+    #[test]
+    fn a_long_label_is_cut_between_characters() {
+        assert_eq!(sanitise_label(&"a".repeat(100)), "a".repeat(64));
+        let multibyte = format!("{}{}", "a".repeat(63), "王".repeat(7));
+        assert_eq!(sanitise_label(&multibyte), format!("{}王", "a".repeat(63)));
+        // No space is left at the cut.
+        let spaced = format!("{} b", "a".repeat(63));
+        assert_eq!(sanitise_label(&spaced), "a".repeat(63));
+        let hidden = format!("{}anna", "\u{200b}".repeat(64));
+        assert_eq!(sanitise_label(&hidden), "anna");
     }
 
     /// russh gives up after `KEEPALIVE_MAX + 1` intervals of silence. The

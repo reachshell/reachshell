@@ -668,6 +668,37 @@ async fn a_front_end_that_stops_listening_ends_the_session() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_decision_sent_before_the_request_is_delivered_does_not_approve() {
+    let host = Host::new();
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let (events, mut received) = mpsc::channel(1);
+    events.try_send(HostEvent::SessionActive).unwrap();
+    let (decisions, taken) = mpsc::channel(1);
+    let _server = host.serve(far, events, taken);
+    let (mut client, _goodbye) = connect(near).await;
+    prove(&mut client).await;
+    assert!(sign_in(&mut client, SECRET).await);
+    // The host is now waiting for room for its request.
+    sleep(SOON).await;
+    decisions.send(Decision::Pick(code())).await.unwrap();
+    sleep(SOON).await;
+    // Room appears: the dummy goes, the request arrives.
+    assert!(matches!(
+        received.recv().await,
+        Some(HostEvent::SessionActive)
+    ));
+    assert!(matches!(
+        received.recv().await,
+        Some(HostEvent::ApprovalRequested { .. })
+    ));
+    assert!(
+        timeout(SOON, received.recv()).await.is_err(),
+        "approved before the request was seen"
+    );
+    assert_eq!(host.spent(), None);
+}
+
 /// Dropping the decisions sender is the front end's disconnect control.
 #[tokio::test(start_paused = true)]
 async fn dropping_the_decisions_sender_ends_an_active_session() {

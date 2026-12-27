@@ -596,7 +596,8 @@ async fn label_is_sanitised() {
     let users = [
         (
             format!("a\u{1b}[31mb\n\u{9b}\u{202e}\u{2066}{}", "é".repeat(100)),
-            format!("a[31mb{}", "é".repeat(58)),
+            // The line break is whitespace, so it leaves a space.
+            format!("a[31mb {}", "é".repeat(57)),
         ),
         ("\u{7}\r\n\u{202a}\u{2069}".to_owned(), "unknown".to_owned()),
         (String::new(), "unknown".to_owned()),

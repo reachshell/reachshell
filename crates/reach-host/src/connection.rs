@@ -230,20 +230,22 @@ impl FrontEnd {
             tracing::error!("no randomness for the decoys, approval denied");
             return Outcome::refused(SpendReason::Denied);
         };
+        // Room for the request first: waiting for it must come before the drain,
+        // or what is sent meanwhile would answer a request nobody has seen.
+        let Ok(Ok(slot)) = timeout(EVENT_SEND_TIMEOUT, self.events.reserve()).await else {
+            return Outcome::host_closed();
+        };
         // What was sent before there was a request answers nothing. Counted
         // first, so that a sender that keeps sending cannot hold this up.
         for _ in 0..self.decisions.len() {
             let _ = self.decisions.try_recv();
         }
-        let request = HostEvent::ApprovalRequested {
+        slot.send(HostEvent::ApprovalRequested {
             label,
             device,
             candidates,
             elevated,
-        };
-        if self.send(request).await.is_err() {
-            return Outcome::host_closed();
-        }
+        });
 
         // In this order, so that the deadline wins over a late answer and the
         // peer's traffic cannot keep the front end from being heard.

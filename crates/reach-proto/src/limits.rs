@@ -82,7 +82,8 @@ pub const KEEPALIVE_MAX: usize = 3;
 
 /// How long the host's SSH connection may go without any traffic or take to
 /// accept a write. Longer than the keepalives need to give up
-/// (`KEEPALIVE_MAX + 1` intervals), so that they do so first.
+/// (`KEEPALIVE_MAX + 1` intervals), so that they do so first. While a write is
+/// blocked they do not run, and this is what gives up a dead peer.
 pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
 
 /// How long the host waits for a peer to take its goodbye before it drops the
