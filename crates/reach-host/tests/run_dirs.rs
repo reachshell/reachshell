@@ -9,6 +9,7 @@
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::Barrier;
 
 use reach_host::Runner;
 
@@ -241,4 +242,49 @@ fn runners_that_start_together_all_start() {
         }
     });
     assert_eq!(entries(&parent.path), Vec::<PathBuf>::new());
+}
+
+/// While hosts live, the directory and the lock of each of them are there. A
+/// host that clears away may take a lock file in the moment between its making
+/// and its locking; the runner that made it has to notice and take another
+/// name, or its live directory counts as left behind.
+#[test]
+fn every_runner_that_starts_with_others_keeps_its_directory_and_lock() {
+    const AT_ONCE: usize = 8;
+    // Without the second look at the lock file, about one round in twenty
+    // loses one, so this many rounds miss that less than once in 10^15 runs.
+    const ROUNDS: usize = 800;
+    let parent = parent();
+    let started = Barrier::new(AT_ONCE + 1);
+    let looked = Barrier::new(AT_ONCE + 1);
+    let mut incomplete = 0;
+    std::thread::scope(|scope| {
+        for _ in 0..AT_ONCE {
+            scope.spawn(|| {
+                for _ in 0..ROUNDS {
+                    started.wait();
+                    let runner = Runner::in_directory(&parent.path).unwrap();
+                    started.wait();
+                    looked.wait();
+                    drop(runner);
+                    looked.wait();
+                }
+            });
+        }
+        for _ in 0..ROUNDS {
+            started.wait();
+            started.wait();
+            let names = entries(&parent.path);
+            let dirs = names.iter().filter(|path| path.is_dir());
+            // Counted and not asserted: a panic here would leave the others
+            // waiting.
+            let complete = dirs.clone().count() == AT_ONCE
+                && dirs.into_iter().all(|dir| lock_of(dir).is_file())
+                && names.len() == 2 * AT_ONCE;
+            incomplete += usize::from(!complete);
+            looked.wait();
+            looked.wait();
+        }
+    });
+    assert_eq!(incomplete, 0, "of {ROUNDS} rounds");
 }
