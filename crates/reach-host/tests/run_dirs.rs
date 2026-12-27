@@ -11,7 +11,7 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
-use reach_host::Runner;
+use reach_host::{Chunk, Runner};
 use reach_proto::limits::MAX_LEFT_COMMAND_FILES;
 
 /// A directory the runners of one test keep their directories in.
@@ -350,4 +350,43 @@ fn every_runner_that_starts_with_others_keeps_its_directory_and_lock() {
         }
     });
     assert_eq!(incomplete, 0, "of {ROUNDS} rounds");
+}
+
+/// What living runners have stays while others clear away around them, and is
+/// still good to run commands from.
+#[tokio::test]
+async fn runners_that_live_keep_what_they_have_while_others_clear_away() {
+    let parent = parent();
+    let held: Vec<Runner> = (0..4)
+        .map(|_| Runner::in_directory(&parent.path).unwrap())
+        .collect();
+    let theirs = entries(&parent.path);
+    assert_eq!(theirs.len(), 2 * held.len());
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..50 {
+                    drop(Runner::in_directory(&parent.path).unwrap());
+                }
+            });
+        }
+    });
+    let mut left = held.len();
+    for runner in held {
+        let (out, mut chunks) = tokio::sync::mpsc::channel(8);
+        let spec = reach_host::CommandSpec {
+            seq: 1,
+            shell: None,
+            text: "echo here".to_owned(),
+            timeout: std::time::Duration::from_secs(60),
+        };
+        runner.run(spec, out).await.unwrap();
+        assert!(matches!(chunks.recv().await, Some(Chunk::Stdout(_))));
+        // Its own two and those of the runners not yet dropped.
+        let present = theirs.iter().filter(|path| path.exists()).count();
+        assert_eq!(present, 2 * left);
+        drop(runner);
+        left -= 1;
+    }
+    assert_eq!(entries(&parent.path), Vec::<PathBuf>::new());
 }
