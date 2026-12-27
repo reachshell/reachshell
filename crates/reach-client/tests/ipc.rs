@@ -263,6 +263,19 @@ async fn ended(daemon: JoinHandle<ExitCode>) {
         .expect("no panic");
 }
 
+/// Waits until no session is listed. A Unix socket is gone by the time its
+/// session process has ended. A named pipe lasts until the last reply has left
+/// it, which Windows sees to in the background and tells nobody about.
+async fn none_listed(sockets: &LocalSockets) {
+    timeout(PATIENCE, async {
+        while !sockets.list_sessions().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the name is given up");
+}
+
 proptest! {
     #[test]
     fn frame_decoder_never_panics(bytes in vec(any::<u8>(), 0..4096)) {
@@ -478,7 +491,7 @@ async fn a_denial_reaches_wait_as_refused() {
         }))
     ));
     ended(daemon).await;
-    assert!(sockets.list_sessions().unwrap().is_empty());
+    none_listed(&sockets).await;
 }
 
 #[tokio::test]
@@ -620,9 +633,9 @@ async fn socket_is_gone_after_session_ends() {
     let daemon = rig.active("one").await;
     rig.handle.disconnect().await;
     ended(daemon).await;
-    assert!(sockets.list_sessions().unwrap().is_empty());
     #[cfg(unix)]
     assert!(!rig.dir.path().join("run/one").exists());
+    none_listed(&sockets).await;
     assert!(matches!(
         sockets.request("one", Request::Status).await.map(drop),
         Err(IpcError::NoSession)
