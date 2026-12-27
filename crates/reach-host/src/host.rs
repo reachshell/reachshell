@@ -192,7 +192,10 @@ pub(crate) async fn launch<C: Connector>(
         .await
         .map_err(std::io::Error::other)
         .and_then(|created| created)
-        .map_err(HostError::AuditDir)?;
+        .map_err(|error| {
+            let named = format!("{}: {error}", audit_dir.display());
+            HostError::AuditDir(std::io::Error::other(named))
+        })?;
     // Clears away what earlier hosts left, before anything can run.
     let runner = tokio::task::spawn_blocking(move || match command_files {
         Some(parent) => Runner::in_directory(&parent),

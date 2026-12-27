@@ -40,6 +40,13 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
             return ExitCode::from(WILL_NOT_START);
         }
     };
+    // Not where this person would look for it.
+    if reach_host::system_directories().is_some() {
+        let kept = config.audit_dir.display();
+        output::say(format_args!(
+            "The audit log of this host is kept in {kept}."
+        ));
+    }
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build();
@@ -104,10 +111,8 @@ fn configure(args: HostArgs) -> Result<HostConfig, String> {
         .map(|token| AccessToken::parse(token.expose()))
         .transpose()
         .map_err(|error| format!("{error} (--relay-token, {RELAY_TOKEN})"))?;
-    let audit_dir = match args.audit_dir {
-        Some(dir) => dir,
-        None => paths::audit_dir().map_err(|error| error.to_string())?,
-    };
+    let audit_dir = paths::host_audit_dir(args.audit_dir)
+        .map_err(|error| format!("the folder for the audit log cannot be used: {error}"))?;
     Ok(HostConfig {
         relay,
         access_token,

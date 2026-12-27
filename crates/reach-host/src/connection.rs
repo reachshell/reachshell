@@ -48,7 +48,7 @@ pub enum HostError {
     Randomness,
     /// The directory of the audit logs could not be created, or no file can be
     /// written in it.
-    #[error("the folder for the audit log cannot be created or written")]
+    #[error("the folder for the audit log cannot be created or written: {0}")]
     AuditDir(#[source] io::Error),
     /// Commands could not be prepared.
     #[error("commands cannot be run on this computer: {0}")]
