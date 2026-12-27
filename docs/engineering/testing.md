@@ -29,6 +29,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 - **Real shells on real platforms.** Command execution is tested against the actual shells on each CI runner, including output that is not UTF-8, very large output, commands that ignore termination, and commands that spawn grandchildren.
 - **Secrets stay out of logs**, checked: an end-to-end test runs a full session with known secret values and searches every diagnostic log and error message for them.
 - **A fuzz finding becomes a unit test** with the offending input, committed with the fix.
+- **Every guard is seen to fail without its test.** A guard is a check whose only purpose is to refuse, bound or protect: an ownership check, a limit, a re-check after taking a lock, a refusal branch. Each has a test that is shown to fail when the guard is removed. The author shows this before review: remove or neutralise the guard, name the test that goes red, restore it; the change description or report lists guard → test → observed failure. A guard for which no such test can be written (a race too narrow to hit) says so in a comment at the guard and in the change description, with what was tried. Test-first covers what was thought of before writing; guards added while writing are exactly what it misses, and a green test proves nothing until it has been seen red against the thing it guards.
 - **Flaky means broken.** A test that fails intermittently is fixed or deleted the day it is noticed, never retried.
 
 ## End-to-end harness
