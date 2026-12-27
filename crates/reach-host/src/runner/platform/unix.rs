@@ -1,15 +1,18 @@
-//! Unix: every command leads a process group, which is killed with `SIGKILL`.
+//! Unix: every command leads a new session, and so a process group, which is
+//! killed with `SIGKILL`. A new session has no controlling terminal.
 
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
+use process_wrap::tokio::{ChildWrapper, CommandWrap, ProcessSession};
+use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use tempfile::TempDir;
-use tokio::process::{Child, ChildStderr, ChildStdout, Command};
+use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::signal::unix::SignalKind;
 
 use super::super::shell;
@@ -54,9 +57,9 @@ impl OperatingSystem for Os {
     }
 }
 
-/// The shell. Its process ID is also the ID of its group.
+/// The shell. Its process ID is also the ID of its session and its group.
 pub(in super::super) struct Process {
-    child: Child,
+    child: Box<dyn ChildWrapper>,
     pid: Pid,
     child_signal: tokio::signal::unix::Signal,
 }
@@ -73,11 +76,13 @@ impl Group for ProcessGroup {
 impl Spawned for Process {
     type Group = ProcessGroup;
 
-    fn spawn(mut command: Command) -> io::Result<(Self, ProcessGroup)> {
+    fn spawn(command: Command) -> io::Result<(Self, ProcessGroup)> {
         // Listening before the child exists, so its exit cannot be missed.
         let child_signal = tokio::signal::unix::signal(SignalKind::child())?;
-        // A group of its own, set in the child before it executes the shell.
-        command.process_group(0);
+        // `setsid` runs in the child before it executes the shell, and the
+        // spawn fails if it does.
+        let mut command = CommandWrap::from(command);
+        command.wrap(ProcessSession);
         let mut child = command.spawn()?;
         let pid = child
             .id()
@@ -96,7 +101,7 @@ impl Spawned for Process {
     }
 
     fn take_output(&mut self) -> io::Result<(ChildStdout, ChildStderr)> {
-        match (self.child.stdout.take(), self.child.stderr.take()) {
+        match (self.child.stdout().take(), self.child.stderr().take()) {
             (Some(stdout), Some(stderr)) => Ok((stdout, stderr)),
             _ => Err(missing_pipe()),
         }
@@ -118,6 +123,12 @@ impl Spawned for Process {
     }
 
     async fn status(&mut self) -> io::Result<ExitStatus> {
-        self.child.wait().await
+        // The wrapper's own `wait` would reap the whole group.
+        self.child.inner_mut().wait().await
+    }
+
+    fn exit_of(status: ExitStatus) -> Exit {
+        // A shell that a signal ended has no code.
+        status.code().map_or(Exit::Killed, Exit::Code)
     }
 }

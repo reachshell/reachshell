@@ -44,8 +44,7 @@ skip = [
     { crate = "windows-threading@0.2.1", reason = "older copy behind pageant in russh" },
     # tokio, rustix and errno are still on windows-sys 0.61; privilege is on 0.101.
     { crate = "windows-sys@0.61.2", reason = "older copy behind tokio, mio and errno" },
-    # Unix only: russh-cryptovec is on nix 0.31. process-wrap lists nix 0.32 for
-    # Unix, where this workspace does not build it.
+    # russh-cryptovec is on nix 0.31; process-wrap (command runner) is on 0.32.
     { crate = "nix@0.31.4", reason = "older copy behind russh-cryptovec" },
 ]
 wildcards = "deny"

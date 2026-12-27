@@ -44,7 +44,8 @@ pub(super) fn arguments(shell: Shell) -> &'static [&'static str] {
             "Bypass",
             "-File",
         ],
-        Shell::Cmd => &["/D", "/Q", "/C"],
+        // `/V:OFF`: the registry cannot turn on a second reading of `!`.
+        Shell::Cmd => &["/D", "/Q", "/V:OFF", "/C"],
     }
 }
 

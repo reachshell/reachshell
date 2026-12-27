@@ -107,17 +107,24 @@ fn pids(stdout: &[u8]) -> Vec<u32> {
 /// Reads output until the command has reported `count` processes, and checks
 /// that they are alive, so that "gone" later means something.
 async fn reported(chunks: &mut mpsc::Receiver<Chunk>, count: usize) -> Vec<u32> {
-    let mut stdout = Vec::new();
-    tokio::time::timeout(PATIENCE, async {
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let report = tokio::time::timeout(PATIENCE, async {
         while pids(&stdout).len() < count {
-            match chunks.recv().await.expect("the command is still running") {
-                Chunk::Stdout(bytes) => stdout.extend_from_slice(&bytes),
-                Chunk::Stderr(bytes) => eprintln!("{}", String::from_utf8_lossy(&bytes)),
+            match chunks.recv().await {
+                Some(Chunk::Stdout(bytes)) => stdout.extend_from_slice(&bytes),
+                Some(Chunk::Stderr(bytes)) => stderr.extend_from_slice(&bytes),
+                None => return false,
             }
         }
+        true
     })
-    .await
-    .expect("the command reports its processes");
+    .await;
+    assert_eq!(
+        report,
+        Ok(true),
+        "no report of processes: {}",
+        String::from_utf8_lossy(&stderr)
+    );
     let found = pids(&stdout);
     for &pid in &found {
         assert!(alive(pid), "process {pid} should be running");
@@ -180,11 +187,13 @@ async fn finished(task: JoinHandle<Result<Exit, RunError>>) -> Result<Exit, RunE
 const FAMILY_UNIX: &str =
     "sh -c 'sleep 60 & echo pid:$!; wait' &\necho pid:$!\necho pid:$$\nwait\n";
 
-const FAMILY_POWERSHELL: &str = r#"$inner = '$g = Start-Process ping.exe -ArgumentList "-n","90","127.0.0.1" -WindowStyle Hidden -PassThru
+const FAMILY_POWERSHELL: &str = r#"$ProgressPreference = 'SilentlyContinue'
+$inner = '$ProgressPreference = "SilentlyContinue"
+$g = Start-Process ping.exe -ArgumentList "-n","90","127.0.0.1" -WindowStyle Hidden -PassThru
 [Console]::Out.WriteLine("pid:$($g.Id)")
 Start-Sleep 60'
 $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
-$c = Start-Process powershell.exe -ArgumentList '-NoProfile','-EncodedCommand',$encoded -NoNewWindow -PassThru
+$c = Start-Process powershell.exe -ArgumentList '-NoProfile','-OutputFormat','Text','-EncodedCommand',$encoded -NoNewWindow -PassThru
 [Console]::Out.WriteLine("pid:$($c.Id)")
 [Console]::Out.WriteLine("pid:$PID")
 Start-Sleep 60
@@ -247,10 +256,11 @@ async fn text_is_data_not_command_line() {
             // `cmd` reads its file in the console code page, so only ASCII is
             // promised. The script prints its own file, byte for byte.
             Shell::Cmd => {
-                let text = "@type \"%~f0\"\r\n@exit 0\r\n\
+                let text = "@echo !PATH! a!b\r\n@type \"%~f0\"\r\n@exit 0\r\n\
                             quotes \" ' $HOME %PATH% `id` $(id) \\ ; & | < > ^ !x!\r\n"
                     .to_owned();
-                (text.clone(), text)
+                let expected = format!("!PATH! a!b\r\n{text}");
+                (text, expected)
             }
         };
         let output = run(shell, text).await;
@@ -633,7 +643,9 @@ async fn temp_file_is_removed_and_was_owner_only() {
     assert!(!path.exists(), "the file is removed when the command ends");
     let dir = path.parent().unwrap().to_owned();
     assert!(dir.is_dir());
-    if !cfg!(windows) {
+    if cfg!(windows) {
+        assert_in_the_profile(&dir);
+    } else {
         let listed = output.text();
         let mode_of = |wanted: &Path| {
             listed
@@ -733,4 +745,234 @@ async fn elevation_is_what_the_system_says() {
     assert_eq!(output.exit.as_ref().unwrap(), &Exit::Code(0));
     let elevated = output.text().trim() == native("0", "True");
     assert_eq!(reach_host::is_elevated(), elevated, "{}", output.text());
+}
+
+/// Windows: the directory of the command files lies under the user's local
+/// application data, whose access list the threat model relies on.
+fn assert_in_the_profile(dir: &Path) {
+    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
+    let base = local.join("reachshell").join("run").canonicalize().unwrap();
+    let dir = dir.canonicalize().unwrap();
+    assert!(dir.starts_with(&base), "{}", dir.display());
+}
+
+/// A consumer that takes nothing must not keep a run open after `kill_all`.
+#[tokio::test]
+async fn kill_all_ends_a_run_whose_consumer_takes_nothing() {
+    let text = native(
+        "while :; do echo yes; done\n",
+        "while ($true) { [Console]::Out.WriteLine('yes') }\n",
+    );
+    let runner = Arc::new(Runner::new().unwrap());
+    let (out, chunks) = mpsc::channel(1);
+    let spec = spec(NATIVE, text, PATIENCE);
+    let task = tokio::spawn({
+        let runner = Arc::clone(&runner);
+        async move { runner.run(spec, out).await }
+    });
+    tokio::time::timeout(PATIENCE, async {
+        while chunks.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command writes");
+    runner.kill_all();
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the run returns promptly")
+        .unwrap();
+    assert_eq!(exit.unwrap(), Exit::Killed);
+}
+
+/// The record of a command says how it ended, not what came after.
+#[tokio::test]
+async fn a_command_that_exited_before_kill_all_reports_its_own_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("pid");
+    let written = file.display();
+    let text = if cfg!(windows) {
+        format!(
+            "Set-Content -Path '{written}' -Value $PID\n[Console]::Out.WriteLine('out')\n\
+             [Console]::Error.WriteLine('err')\nexit 3\n"
+        )
+    } else {
+        format!("echo $$ > '{written}'\necho out\necho err >&2\nexit 3\n")
+    };
+    let runner = Arc::new(Runner::new().unwrap());
+    // Holds one of the two pieces of output, so the run cannot finish.
+    let (out, chunks) = mpsc::channel(1);
+    let spec = spec(NATIVE, text, PATIENCE);
+    let task = tokio::spawn({
+        let runner = Arc::clone(&runner);
+        async move { runner.run(spec, out).await }
+    });
+    let pid: u32 = tokio::time::timeout(PATIENCE, async {
+        loop {
+            let pid = std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|text| text.trim().parse().ok());
+            if let Some(pid) = pid.filter(|_| chunks.len() == 1) {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the command reports its process");
+    assert_gone(&[pid]).await;
+    assert!(!task.is_finished());
+    runner.kill_all();
+    let exit = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the run returns promptly")
+        .unwrap();
+    assert_eq!(exit.unwrap(), Exit::Code(3));
+}
+
+/// A command must not reach the terminal of the host person: it could write
+/// past the live view, or type answers to the host program.
+///
+/// The test runs itself again as the leader of a new session with a
+/// pseudo-terminal as its controlling terminal, the way the host program runs
+/// in terminal mode, and reads the other end of that terminal.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_has_no_controlling_terminal() {
+    use std::fs::OpenOptions;
+    use std::io::{Read, Write};
+
+    use process_wrap::tokio::{CommandWrap, ProcessSession};
+    use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+
+    const CHILD: &str = "REACHSHELL_TEST_TERMINAL";
+    if let Some(path) = std::env::var_os(CHILD) {
+        let terminal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        // Linux has given it to us by opening it; the BSDs want to be asked.
+        rustix::process::ioctl_tiocsctty(&terminal).unwrap();
+        // The host program itself does reach its terminal.
+        OpenOptions::new()
+            .write(true)
+            .open("/dev/tty")
+            .unwrap()
+            .write_all(b"the host program\n")
+            .unwrap();
+        let output = run(Shell::Sh, "sh -c 'echo leak > /dev/tty'\n").await;
+        let exit = output.exit.unwrap();
+        assert!(
+            matches!(exit, Exit::Code(code) if code != 0),
+            "opening /dev/tty must fail: {exit:?}"
+        );
+        return;
+    }
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+    grantpt(&master).unwrap();
+    unlockpt(&master).unwrap();
+    let path = ptsname(&master, Vec::new()).unwrap().into_string().unwrap();
+    // Held open so that nothing written is lost when the child has gone.
+    let _slave = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)
+        .unwrap();
+    rustix::io::ioctl_fionbio(&master, true).unwrap();
+    let mut master = std::fs::File::from(master);
+
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "a_command_has_no_controlling_terminal"])
+        .env(CHILD, &path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut command = CommandWrap::from(command);
+    command.wrap(ProcessSession);
+    let child = command.spawn().unwrap();
+
+    // Read while the child runs: a session leader that exits waits for its
+    // terminal to drain.
+    let mut seen = Vec::new();
+    let mut read = |seen: &mut Vec<u8>| {
+        let mut buffer = [0; 256];
+        while let Ok(length @ 1..) = master.read(&mut buffer) {
+            seen.extend_from_slice(&buffer[..length]);
+        }
+    };
+    let finished = Box::into_pin(child.wait_with_output());
+    tokio::pin!(finished);
+    let child = tokio::time::timeout(PATIENCE, async {
+        loop {
+            read(&mut seen);
+            tokio::select! {
+                output = &mut finished => break output.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {}
+            }
+        }
+    })
+    .await
+    .expect("the child ends");
+    read(&mut seen);
+
+    let seen = String::from_utf8_lossy(&seen);
+    let said = String::from_utf8_lossy(&child.stdout);
+    assert!(seen.contains("the host program"), "{seen:?}");
+    assert!(
+        !seen.contains("leak"),
+        "a command reached the terminal: {seen:?}"
+    );
+    assert!(
+        child.status.success() && said.contains("1 passed"),
+        "{said}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
+    const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT";
+    if let Ok(case) = std::env::var(CHILD) {
+        if case == "temp" {
+            let runner = Runner::new().unwrap();
+            let text = "[Console]::Out.WriteLine(\"path:$PSCommandPath\")\n";
+            let output = run_with(&runner, spec(NATIVE, text, PATIENCE)).await;
+            let path = script_path(&output);
+            let dir = path.parent().unwrap();
+            assert_in_the_profile(dir);
+            let temp = std::env::temp_dir().canonicalize().unwrap();
+            assert!(!dir.canonicalize().unwrap().starts_with(temp));
+        } else {
+            // No fallback to another directory.
+            assert!(matches!(Runner::new(), Err(RunError::Io(_))));
+        }
+        return;
+    }
+    let other = tempfile::tempdir().unwrap();
+    let again = |case: &str, variables: &[&str]| {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "command_files_stay_in_the_profile_when_temp_is_redirected",
+            ])
+            .env(CHILD, case);
+        for variable in variables {
+            command.env(variable, other.path());
+        }
+        let child = command.output().unwrap();
+        let said = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && said.contains("1 passed"),
+            "{said}"
+        );
+    };
+    again("temp", &["TMP", "TEMP"]);
+    // A local application data directory outside the profile is refused.
+    again("outside", &["USERPROFILE"]);
 }

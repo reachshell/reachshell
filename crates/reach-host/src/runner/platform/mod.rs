@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
+use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use tempfile::TempDir;
 use tokio::process::{ChildStderr, ChildStdout, Command};
@@ -31,7 +32,10 @@ pub(super) trait OperatingSystem {
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;
 
-    /// A new directory that only the host's user has access to.
+    /// A new directory for command files that other users have no access to.
+    ///
+    /// Unix: mode 0700 under the temporary directory. Windows: under
+    /// `%LOCALAPPDATA%\reachshell\run`, inside the user's profile.
     fn private_dir() -> io::Result<TempDir>;
 
     /// Whether this process has elevated privileges.
@@ -56,6 +60,10 @@ pub(super) trait Spawned: Sized {
 
     /// How the shell exited; reaps it. Call after [`Spawned::exited`].
     async fn status(&mut self) -> io::Result<ExitStatus>;
+
+    /// What that says about the command: [`Exit::Killed`] if the shell did not
+    /// end by itself.
+    fn exit_of(status: ExitStatus) -> Exit;
 }
 
 /// The processes of one command.

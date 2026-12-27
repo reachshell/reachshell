@@ -3,9 +3,10 @@
 //!
 //! # The kill group
 //!
-//! Every command is started in a group of its own, a process group on Unix and
-//! a Job Object on Windows, and is a member before it executes anything. The
-//! [`Runner`] keeps the groups of all running commands; together they are its
+//! Every command is started in a group of its own, a new session on Unix and a
+//! Job Object on Windows, and is a member before it executes anything. A session
+//! of its own also leaves the command without a controlling terminal: it cannot
+//! write or type into the terminal of the host program. The [`Runner`] keeps the groups of all running commands; together they are its
 //! kill group. A group is killed when its shell exits, when its run is stopped
 //! in any way (timeout, the consumer of the output gone, the future dropped),
 //! and by [`Runner::kill_all`], which also runs on drop.
@@ -16,6 +17,7 @@
 //!
 //! The text is written to a new file that only the host's user can read, and
 //! the shell is started on that file: the text is never part of a command line.
+//! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
 //! host's user, and the environment is that of the host program, unchanged: a
 //! support session is about that person's machine as they have set it up.
@@ -112,7 +114,6 @@ pub fn is_elevated() -> bool {
 /// The groups of the running commands.
 #[derive(Default)]
 struct Groups {
-    closed: bool,
     next: u64,
     live: HashMap<u64, <Process as platform::Spawned>::Group>,
 }
@@ -120,7 +121,11 @@ struct Groups {
 /// Runs commands and owns everything they start.
 pub struct Runner {
     groups: Mutex<Groups>,
-    /// Holds the files of the running commands; only the host's user has access.
+    /// True once [`Runner::kill_all`] was called. Set and checked for new
+    /// commands only under the lock of `groups`.
+    closed: watch::Sender<bool>,
+    /// Holds the files of the running commands; see
+    /// [`platform::OperatingSystem::private_dir`].
     scripts: TempDir,
 }
 
@@ -129,6 +134,7 @@ impl Runner {
     pub fn new() -> Result<Self, RunError> {
         Ok(Self {
             groups: Mutex::default(),
+            closed: watch::Sender::new(false),
             scripts: Os::private_dir().map_err(RunError::Io)?,
         })
     }
@@ -145,9 +151,14 @@ impl Runner {
     /// Returns once the shell has exited and its output is delivered; whatever
     /// the command left running is killed at that point. The command is also
     /// killed, with everything it started, when the timeout passes
-    /// ([`Exit::TimedOut`]), when the receiver of `out` is dropped or
-    /// [`Runner::kill_all`] is called ([`Exit::Killed`]), and when the returned
-    /// future is dropped.
+    /// ([`Exit::TimedOut`]), when the receiver of `out` is dropped
+    /// ([`Exit::Killed`]), when [`Runner::kill_all`] is called, and when the
+    /// returned future is dropped.
+    ///
+    /// After `kill_all` the run does not wait for the consumer any more: it
+    /// sends what `out` takes at once, discards the rest and returns. The exit
+    /// is the shell's own: [`Exit::Killed`] if `kill_all` ended it, its real
+    /// code if it had exited before, although output may then be missing.
     ///
     /// Needs a tokio runtime with I/O and time enabled.
     pub async fn run(&self, spec: CommandSpec, out: mpsc::Sender<Chunk>) -> Result<Exit, RunError> {
@@ -157,23 +168,32 @@ impl Runner {
         if spec.text.contains('\0') {
             return Err(RunError::NulByte);
         }
-        if self.groups().closed {
+        if *self.closed.borrow() {
             return Err(RunError::Closed);
         }
         let shell = spec.shell.unwrap_or_else(Self::default_shell);
         tracing::debug!(seq = spec.seq, %shell, "starting a command");
-        match tokio::time::timeout(spec.timeout, self.execute(shell, &spec.text, out)).await {
+        // Outside the execution, so that the group is killed before the file is
+        // removed. If this future is dropped, dropping the file removes it.
+        let mut script = None;
+        let execution = self.execute(shell, &spec.text, out, &mut script);
+        let result = match tokio::time::timeout(spec.timeout, execution).await {
             Ok(result) => result,
-            // Dropping the execution has killed the group and removed the file.
+            // Dropping the execution has killed the group.
             Err(_) => Ok(Exit::TimedOut),
+        };
+        if let Some(script) = script {
+            script.remove().await;
         }
+        result
     }
 
     /// Kills everything this runner started and refuses further commands.
-    /// Returns without waiting for the processes to be gone.
+    /// Every [`Runner::run`] in progress ends promptly, also one whose consumer
+    /// takes nothing. Returns without waiting for the processes to be gone.
     pub fn kill_all(&self) {
-        let mut groups = self.groups();
-        groups.closed = true;
+        let groups = self.groups();
+        self.closed.send_replace(true);
         // The entries stay: each run removes its own.
         for group in groups.live.values() {
             group.kill();
@@ -185,10 +205,10 @@ impl Runner {
         shell: Shell,
         text: &str,
         out: mpsc::Sender<Chunk>,
+        script: &mut Option<Script>,
     ) -> Result<Exit, RunError> {
         let program = Os::executable(shell).ok_or(RunError::ShellNotFound(shell))?;
-        // Declared before the process, so that it is removed after the kill.
-        let script = self.write_script(shell, text).await?;
+        let script = script.insert(self.write_script(shell, text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
         command
             .current_dir(working_directory())
@@ -200,6 +220,7 @@ impl Runner {
         let (stdout, stderr) = running.process.take_output().map_err(RunError::Spawn)?;
 
         let (ended, has_ended) = watch::channel(false);
+        let closed = self.closed.subscribe();
         let exited = async {
             running.process.exited().await?;
             self.end(id);
@@ -210,8 +231,14 @@ impl Runner {
         let streams = async {
             tokio::try_join!(
                 async { exited.await.map_err(Stop::Io) },
-                pump(stdout, Chunk::Stdout, &out, has_ended.clone()),
-                pump(stderr, Chunk::Stderr, &out, has_ended.clone()),
+                pump(
+                    stdout,
+                    Chunk::Stdout,
+                    &out,
+                    has_ended.clone(),
+                    closed.clone()
+                ),
+                pump(stderr, Chunk::Stderr, &out, has_ended.clone(), closed),
             )
         };
         tokio::select! {
@@ -225,10 +252,9 @@ impl Runner {
         }
 
         let status = running.process.status().await.map_err(RunError::Io)?;
-        if self.groups().closed {
-            return Ok(Exit::Killed);
-        }
-        Ok(status.code().map_or(Exit::Killed, Exit::Code))
+        // Asked of the status, not of `closed`: a shell that had exited before
+        // `kill_all` keeps its own exit.
+        Ok(Process::exit_of(status))
     }
 
     async fn write_script(&self, shell: Shell, text: &str) -> Result<Script, RunError> {
@@ -246,7 +272,7 @@ impl Runner {
     /// group, or the spawn sees that the runner is closed.
     fn start(&self, command: Command) -> Result<Running<'_>, RunError> {
         let mut groups = self.groups();
-        if groups.closed {
+        if *self.closed.borrow() {
             return Err(RunError::Closed);
         }
         let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
@@ -280,9 +306,9 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
+        // The directory is then removed by dropping it: one attempt, so that
+        // no thread of the caller is blocked.
         self.kill_all();
-        let dir = self.scripts.path();
-        remove_with_retry(|| std::fs::remove_dir_all(dir));
     }
 }
 
@@ -318,23 +344,23 @@ impl Script {
             path: file.into_temp_path(),
         })
     }
-}
 
-impl Drop for Script {
-    fn drop(&mut self) {
-        remove_with_retry(|| std::fs::remove_file(&self.path));
-    }
-}
-
-fn remove_with_retry(mut remove: impl FnMut() -> io::Result<()>) {
-    for _ in 0..REMOVE_ATTEMPTS {
-        match remove() {
-            Ok(()) => return,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return,
-            Err(_) => std::thread::sleep(REMOVE_RETRY),
+    /// Removes the file, waiting for a while if a dying process still holds it
+    /// open, as Windows may.
+    ///
+    /// Dropping the file instead tries once. What that leaves goes with the
+    /// directory when the runner is dropped; if that fails too, it stays in the
+    /// directory named by [`platform::OperatingSystem::private_dir`].
+    async fn remove(self) {
+        for _ in 0..REMOVE_ATTEMPTS {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => tokio::time::sleep(REMOVE_RETRY).await,
+            }
         }
+        tracing::warn!("a temporary file of a command could not be removed");
     }
-    tracing::warn!("a temporary file of a command could not be removed");
 }
 
 fn working_directory() -> PathBuf {
@@ -349,13 +375,15 @@ enum Stop {
     Io(io::Error),
 }
 
-/// Sends one output pipe to the consumer until it closes, or until the drain
-/// limits after `has_ended` turns true.
+/// Sends one output pipe to the consumer until it closes, until the drain
+/// limits after `has_ended` turns true, or until the consumer would have to be
+/// waited for after `closed` turned true.
 async fn pump(
     mut pipe: impl AsyncRead + Unpin,
     chunk: fn(Bytes) -> Chunk,
     out: &mpsc::Sender<Chunk>,
     mut has_ended: watch::Receiver<bool>,
+    mut closed: watch::Receiver<bool>,
 ) -> Result<(), Stop> {
     let mut buffer = vec![0; CHUNK_LEN];
     let mut waited = Duration::ZERO;
@@ -391,9 +419,14 @@ async fn pump(
         if ended {
             drained = drained.saturating_add(length);
         }
-        out.send(chunk(Bytes::copy_from_slice(bytes)))
-            .await
-            .map_err(|_| Stop::ConsumerGone)?;
+        tokio::select! {
+            // The send first: what can be taken at once is still delivered.
+            biased;
+            sent = out.send(chunk(Bytes::copy_from_slice(bytes))) => {
+                sent.map_err(|_| Stop::ConsumerGone)?;
+            }
+            () = async { let _ = closed.wait_for(|&closed| closed).await; } => break,
+        }
     }
     Ok(())
 }

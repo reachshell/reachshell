@@ -54,6 +54,10 @@ _Avoid_: unattended host, managed device, trusted device
 One piece of shell input the agent sends to the host, together with its output and exit code.
 _Avoid_: request, job, task, call
 
+**Kill group**:
+The set of processes the commands of one session started, which ending the session terminates.
+_Avoid_: process tree, sandbox
+
 **Transfer**:
 One file copied to or from the host.
 _Avoid_: upload, download, copy
