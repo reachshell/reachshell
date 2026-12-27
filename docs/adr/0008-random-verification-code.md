@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: accepted
 ---
 # The verification code is random, not derived from the SSH handshake
 
