@@ -213,18 +213,54 @@ impl Bound {
 
     /// Whether a client would still get to the listener: the directory is
     /// private, and the file in it is this one.
-    fn is_reachable(&self) -> bool {
-        self.path
-            .parent()
-            .is_some_and(|dir| check_private(dir).is_ok())
-            && self.is_there()
+    fn look(&self) -> Look {
+        let Some(dir) = self.path.parent() else {
+            return Look::Gone;
+        };
+        match check_private(dir) {
+            Ok(()) => {}
+            Err(IpcError::Io(error)) => return Look::failed(&error),
+            // Open to others, or not a directory: that was seen, not guessed.
+            Err(_) => return Look::Gone,
+        }
+        match fs::symlink_metadata(&self.path) {
+            Ok(file) if file.dev() == self.device && file.ino() == self.inode => Look::Reachable,
+            Ok(_) => Look::Gone,
+            Err(error) => Look::failed(&error),
+        }
     }
 
     /// Resolves once no client can reach the listener any more, as when the
-    /// directory is cleared away at logout.
+    /// directory is cleared away at logout. A look that could not be taken is
+    /// not yet an answer: the next one has to fail too.
     pub(crate) async fn lost(self) {
-        while self.is_reachable() {
+        let mut failed_before = false;
+        loop {
+            match self.look() {
+                Look::Reachable => failed_before = false,
+                Look::Gone => return,
+                Look::Unknown if failed_before => return,
+                Look::Unknown => failed_before = true,
+            }
             sleep(SESSION_SOCKET_CHECK_INTERVAL).await;
+        }
+    }
+}
+
+/// What one look at a socket file found.
+enum Look {
+    Reachable,
+    /// It is not there, or it is another.
+    Gone,
+    /// It could not be looked at.
+    Unknown,
+}
+
+impl Look {
+    fn failed(error: &io::Error) -> Self {
+        match error.kind() {
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Self::Gone,
+            _ => Self::Unknown,
         }
     }
 }
@@ -259,6 +295,93 @@ impl Drop for Listener {
         // Another file under the name is not this listener's to remove.
         if self.bound.is_there() {
             let _ = fs::remove_file(&self.bound.path);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use tokio::task::JoinHandle;
+    use tokio::time::Instant;
+
+    use super::*;
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    /// A listener whose directory is inside `parent`, and the watch on it.
+    /// The first look is at once, the next ones every five seconds.
+    async fn watched(parent: &Path) -> (Listener, JoinHandle<()>, Instant) {
+        let listener = Place::at(&parent.join("run")).bind("one").await.unwrap();
+        let began = Instant::now();
+        let watch = tokio::spawn(listener.bound().lost());
+        (listener, watch, began)
+    }
+
+    /// A directory that cannot be searched: what is in it cannot be looked at,
+    /// which says nothing about whether it is there. (Not so for root, who
+    /// does not run these tests.)
+    fn searchable(dir: &Path, yes: bool) {
+        let mode = if yes { 0o700 } else { 0o000 };
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn scratch() -> (tempfile::TempDir, PathBuf) {
+        // Short: a socket's path has little room.
+        let dir = tempfile::Builder::new()
+            .prefix("rs")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let parent = dir.path().join("p");
+        create_private_dir(&parent).unwrap();
+        (dir, parent)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_look_that_fails_does_not_lose_the_socket() {
+        let (_dir, parent) = scratch();
+        let (_listener, watch, _) = watched(&parent).await;
+        sleep(SECOND).await;
+        searchable(&parent, false);
+        // One look, at five seconds, fails.
+        sleep(6 * SECOND).await;
+        searchable(&parent, true);
+        sleep(15 * SECOND).await;
+        assert!(!watch.is_finished());
+        // And the failures of long ago do not count towards the next.
+        searchable(&parent, false);
+        sleep(5 * SECOND).await;
+        searchable(&parent, true);
+        sleep(10 * SECOND).await;
+        assert!(!watch.is_finished());
+        watch.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_stays_out_of_sight_is_lost_at_the_second_look() {
+        let (_dir, parent) = scratch();
+        let (_listener, watch, began) = watched(&parent).await;
+        sleep(SECOND).await;
+        searchable(&parent, false);
+        watch.await.unwrap();
+        assert_eq!(began.elapsed(), 2 * SESSION_SOCKET_CHECK_INTERVAL);
+        searchable(&parent, true);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_socket_that_is_gone_or_another_is_lost_at_once() {
+        for replaced in [false, true] {
+            let (_dir, parent) = scratch();
+            let (_listener, watch, began) = watched(&parent).await;
+            sleep(SECOND).await;
+            let socket = parent.join("run/one");
+            fs::remove_file(&socket).unwrap();
+            if replaced {
+                fs::write(&socket, b"").unwrap();
+            }
+            watch.await.unwrap();
+            assert_eq!(began.elapsed(), SESSION_SOCKET_CHECK_INTERVAL, "{replaced}");
         }
     }
 }
