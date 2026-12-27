@@ -56,11 +56,14 @@ struct Rig {
     connector: mpsc::Sender<DuplexStream>,
     invite: Zeroizing<String>,
     audit: tempfile::TempDir,
+    /// Not in `audit`, which holds the logs and nothing else.
+    _command_files: tempfile::TempDir,
 }
 
 impl Rig {
     async fn new(audit_records: Option<usize>) -> Self {
         let audit = tempfile::tempdir().unwrap();
+        let command_files = tempfile::tempdir().unwrap();
         let (connector, streams) = mpsc::channel(4);
         let ticks = Arc::new(AtomicU64::new(0));
         let options = Options {
@@ -70,7 +73,6 @@ impl Rig {
                     + Duration::from_millis(ticks.fetch_add(1, Ordering::SeqCst))
             }),
             audit_records,
-            command_files: None,
         };
         let identity = Identity {
             session_id: SessionId::from_bytes([0x0c; 16]),
@@ -81,6 +83,7 @@ impl Rig {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: Some(AccessToken::parse(TOKEN).unwrap()),
             audit_dir: audit.path().to_owned(),
+            command_files: Some(command_files.path().join("command_files")),
         };
         let (handle, mut events) = launch(config, Streams(streams), identity, options)
             .await
@@ -94,6 +97,7 @@ impl Rig {
             connector,
             invite,
             audit,
+            _command_files: command_files,
         }
     }
 
@@ -369,21 +373,18 @@ async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
     std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let (_connector, streams) = mpsc::channel(1);
-    let options = Options {
-        command_files: Some(parent.clone()),
-        ..Options::default()
-    };
     let config = HostConfig {
         relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
         access_token: None,
         audit_dir: temp.path().join("logs"),
+        command_files: Some(parent.clone()),
     };
     let identity = Identity {
         session_id: SessionId::from_bytes([0x0c; 16]),
         secret: Zeroizing::new(SECRET),
         host_key_seed: Zeroizing::new(HOST_KEY),
     };
-    let (_handle, mut events) = launch(config, Streams(streams), identity, options)
+    let (_handle, mut events) = launch(config, Streams(streams), identity, Options::default())
         .await
         .unwrap();
     let first = events.recv().await;

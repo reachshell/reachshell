@@ -609,6 +609,7 @@ async fn invariant_7_no_secret_in_any_log() {
         relay: url,
         access_token: Some(AccessToken::parse(TOKEN).unwrap()),
         audit_dir: key_path.clone(),
+        command_files: Some(key_path.with_file_name("command_files")),
     };
     described(&mut errors, Host::start(config).await.err().unwrap());
     errors.append(&mut rig.seen);

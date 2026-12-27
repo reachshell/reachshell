@@ -88,6 +88,7 @@ impl Rig {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: None,
             audit_dir: dir.path().join("host"),
+            command_files: Some(dir.path().join("command_files")),
         };
         let (connector, streams) = mpsc::channel(4);
         let (handle, mut events) = Host::start_with(config, Streams(streams)).await.unwrap();

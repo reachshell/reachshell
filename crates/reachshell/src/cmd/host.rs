@@ -100,6 +100,8 @@ fn configure(args: HostArgs) -> Result<HostConfig, String> {
         relay,
         access_token,
         audit_dir,
+        // The usual place of this user.
+        command_files: None,
     })
 }
 

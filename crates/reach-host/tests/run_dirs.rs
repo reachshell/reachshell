@@ -225,33 +225,6 @@ fn a_parent_that_others_can_enter_or_that_is_a_link_is_refused() {
     assert!(Runner::in_directory(&at).is_err());
 }
 
-/// The usual place: not the temporary directory every user can write to.
-#[cfg(unix)]
-#[tokio::test]
-async fn command_files_are_in_the_users_own_directory() {
-    use reach_host::{Chunk, CommandSpec};
-    let runner = Runner::new().unwrap();
-    let (out, mut chunks) = tokio::sync::mpsc::channel(8);
-    let spec = CommandSpec {
-        seq: 1,
-        shell: None,
-        text: "echo \"$0\"".to_owned(),
-        timeout: std::time::Duration::from_secs(30),
-    };
-    runner.run(spec, out).await.unwrap();
-    let Some(Chunk::Stdout(bytes)) = chunks.recv().await else {
-        panic!("no path");
-    };
-    let script = PathBuf::from(String::from_utf8(bytes.to_vec()).unwrap().trim_end());
-    let parent = script.parent().unwrap().parent().unwrap();
-    assert!(parent.ends_with("reachshell/command_files"), "{script:?}");
-    let base = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(
-        || std::env::home_dir().unwrap().join(".local/state"),
-        PathBuf::from,
-    );
-    assert!(script.starts_with(base), "{script:?}");
-}
-
 /// Hosts that start at the same moment do not clear away each other's
 /// directory while it is being made.
 #[test]

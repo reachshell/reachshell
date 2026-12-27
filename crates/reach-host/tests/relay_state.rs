@@ -69,6 +69,7 @@ impl Rig {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: None,
             audit_dir: audit.path().join("logs"),
+            command_files: Some(audit.path().join("command_files")),
         };
         let (handle, events) = Host::start_with(config, connector).await.unwrap();
         let mut rig = Self {

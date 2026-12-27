@@ -126,9 +126,6 @@ pub(crate) struct Options {
     pub(crate) clock: Clock,
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
-    /// Another parent of the run directories.
-    #[cfg(test)]
-    pub(crate) command_files: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -137,8 +134,6 @@ impl Default for Options {
             clock: Arc::new(SystemTime::now),
             #[cfg(test)]
             audit_records: None,
-            #[cfg(test)]
-            command_files: None,
         }
     }
 }
@@ -190,6 +185,7 @@ pub(crate) async fn launch<C: Connector>(
         relay,
         access_token,
         audit_dir,
+        command_files,
     } = config;
     let directory = audit_dir.clone();
     tokio::task::spawn_blocking(move || prepare_audit_dir(&directory))
@@ -197,10 +193,6 @@ pub(crate) async fn launch<C: Connector>(
         .map_err(std::io::Error::other)
         .and_then(|created| created)
         .map_err(HostError::AuditDir)?;
-    #[cfg(test)]
-    let command_files = options.command_files;
-    #[cfg(not(test))]
-    let command_files: Option<std::path::PathBuf> = None;
     // Clears away what earlier hosts left, before anything can run.
     let runner = tokio::task::spawn_blocking(move || match command_files {
         Some(parent) => Runner::in_directory(&parent),

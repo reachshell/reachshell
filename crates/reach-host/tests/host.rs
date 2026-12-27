@@ -92,6 +92,7 @@ async fn config(audit: PathBuf) -> HostConfig {
     HostConfig {
         relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
         access_token: None,
+        command_files: Some(audit.with_file_name("command_files")),
         audit_dir: audit,
     }
 }

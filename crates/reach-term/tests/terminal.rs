@@ -91,6 +91,7 @@ impl Rig {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: None,
             audit_dir: dir.path().join("host"),
+            command_files: Some(dir.path().join("command_files")),
         };
         let (connector, streams) = mpsc::channel(4);
         let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
@@ -380,6 +381,7 @@ impl Synthetic {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: None,
             audit_dir: dir.path().join("host"),
+            command_files: Some(dir.path().join("command_files")),
         };
         let (connector, streams) = mpsc::channel(1);
         let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
@@ -654,6 +656,7 @@ async fn invariant_5_more_than_the_screen_keeps_waiting_is_named_as_volume() {
         relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
         access_token: None,
         audit_dir: dir.path().join("host"),
+        command_files: Some(dir.path().join("command_files")),
     };
     let (_connector, streams) = mpsc::channel(1);
     let (handle, _events) = Host::start_with(config, Streams(streams)).await.unwrap();

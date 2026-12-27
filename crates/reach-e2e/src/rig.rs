@@ -91,6 +91,7 @@ impl Rig {
             relay: RelayUrl::parse(url).unwrap(),
             access_token: token.map(|token| AccessToken::parse(token).unwrap()),
             audit_dir: dir.path().join("host"),
+            command_files: Some(dir.path().join("command_files")),
         };
         let (handle, mut events) = Host::start(config).await.unwrap();
         let first = within("the relay's name", events.recv()).await;

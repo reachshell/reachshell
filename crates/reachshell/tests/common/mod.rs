@@ -107,6 +107,8 @@ impl World {
                 self.dir.path().join("key/device_key"),
             )
             .env("REACHSHELL_AUDIT_DIR", self.helper_logs())
+            // Where a host keeps the files of its commands on Unix.
+            .env("XDG_RUNTIME_DIR", self.dir.path())
             .env_remove("REACHSHELL_RELAY")
             .env_remove("REACHSHELL_RELAY_TOKEN");
         command
@@ -130,6 +132,7 @@ impl World {
             relay: RelayUrl::parse(relay).unwrap(),
             access_token: token.map(|token| AccessToken::parse(token).unwrap()),
             audit_dir: self.host_logs(),
+            command_files: Some(self.dir.path().join("command_files")),
         };
         let (handle, mut events) = self.runtime.block_on(Host::start(config)).unwrap();
         let (seen, events_seen) = mpsc::channel();

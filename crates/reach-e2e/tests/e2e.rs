@@ -170,6 +170,7 @@ async fn relay_with_access_token_end_to_end() {
         relay: url,
         access_token: None,
         audit_dir: rig.dir.path().join("other-host"),
+        command_files: Some(rig.dir.path().join("command_files")),
     };
     let (_handle, mut events) = Host::start(config).await.unwrap();
     assert!(matches!(
