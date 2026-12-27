@@ -29,9 +29,8 @@ impl LocalSockets {
         Ok(Self::new(platform::Place::user()?))
     }
 
-    /// Others than the user's, told apart by `dir`: on Unix the sockets are in
-    /// it, on Windows their pipe names are derived from it. For tests.
-    #[doc(hidden)]
+    /// Others than the user's usual ones, told apart by `dir`: on Unix the
+    /// sockets are in it, on Windows their pipe names are derived from it.
     pub fn at(dir: &Path) -> Self {
         Self::new(platform::Place::at(dir))
     }

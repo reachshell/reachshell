@@ -83,6 +83,9 @@ const SKIPPED: &str =
 /// Said by a host program that will not start in this terminal.
 pub(crate) const NOT_INTERACTIVE: &str = "reachshell shows you everything the helper does and lets \
 you stop it. For that it must run in a terminal window, without input or output redirected.";
+/// Said by a host program whose terminal is too narrow for the live view.
+pub(crate) const TOO_NARROW: &str = "This window is too narrow to show what the helper does. Make \
+it at least 80 columns wide and start again.";
 /// The error of a terminal or a host that did not finish in time.
 pub(crate) const STALLED: &str = "the terminal or the host did not finish in time";
 /// The last thing on a screen that fell behind.

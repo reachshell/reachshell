@@ -48,7 +48,7 @@ pub enum DaemonError {
 /// the host is dialled, so that a name in use costs no invite.
 pub async fn run_daemon(
     args: DaemonArgs,
-    mut invite: Invite,
+    invite: Invite,
     key: DeviceKey,
     ready: impl FnOnce(Result<VerificationCode, DaemonError>),
 ) -> ExitCode {
@@ -59,19 +59,30 @@ pub async fn run_daemon(
             return ExitCode::from(EXIT_REACHSHELL_ERROR);
         }
     };
-    let (relay, token, session_id) = (
-        invite.relay.clone(),
-        // Only the way to the relay needs it.
-        invite.access_token.take(),
-        invite.session_id,
-    );
-    let dial = async move {
-        reach_tunnel::connect(&relay, token.as_ref(), &session_id, Role::Helper).await
-    };
-    sockets.serve(args, invite, key, dial, ready).await
+    sockets.run_daemon(args, invite, key, ready).await
 }
 
 impl LocalSockets {
+    /// [`run_daemon`] with these sockets instead of the user's usual ones.
+    pub async fn run_daemon(
+        &self,
+        args: DaemonArgs,
+        mut invite: Invite,
+        key: DeviceKey,
+        ready: impl FnOnce(Result<VerificationCode, DaemonError>),
+    ) -> ExitCode {
+        let (relay, token, session_id) = (
+            invite.relay.clone(),
+            // Only the way to the relay needs it.
+            invite.access_token.take(),
+            invite.session_id,
+        );
+        let dial = async move {
+            reach_tunnel::connect(&relay, token.as_ref(), &session_id, Role::Helper).await
+        };
+        self.serve(args, invite, key, dial, ready).await
+    }
+
     /// [`run_daemon`] with these sockets and another way to reach the host.
     /// `dial` is not polled before the name is claimed.
     #[doc(hidden)]

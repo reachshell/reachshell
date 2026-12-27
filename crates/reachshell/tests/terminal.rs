@@ -1,0 +1,302 @@
+//! Terminal mode of the built executable on a real pseudo-terminal, and the
+//! signals that reach a host and a session process.
+#![cfg(unix)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+mod common;
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::process::{Child, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use common::{Connected, PATIENCE, World, spawn, text};
+use reach_proto::invite::Invite;
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
+use rustix::termios::{Winsize, tcsetwinsize};
+use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+
+/// A program on a terminal, and the person's end of it.
+struct Terminal {
+    program: Child,
+    keyboard: Option<File>,
+    output: mpsc::Receiver<Vec<u8>>,
+    shown: Vec<u8>,
+}
+
+impl Terminal {
+    fn start(world: &World, args: &[&str], columns: u16) -> Self {
+        let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
+        rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
+        grantpt(&master).unwrap();
+        unlockpt(&master).unwrap();
+        let path = ptsname(&master, Vec::new()).unwrap();
+        let noctty = i32::try_from(rustix::fs::OFlags::NOCTTY.bits()).unwrap();
+        let terminal = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(noctty)
+            .open(path.to_str().unwrap())
+            .unwrap();
+        let size = Winsize {
+            ws_row: 40,
+            ws_col: columns,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        tcsetwinsize(&terminal, size).unwrap();
+
+        let mut command = world.command(args);
+        command
+            .stdin(Stdio::from(terminal.try_clone().unwrap()))
+            .stdout(Stdio::from(terminal.try_clone().unwrap()))
+            .stderr(Stdio::from(terminal));
+        let program = spawn(&mut command);
+        // Holds the terminal end until it is gone.
+        drop(command);
+
+        let master = File::from(master);
+        let mut reading = master.try_clone().unwrap();
+        let (read, output) = mpsc::channel();
+        thread::spawn(move || {
+            let mut piece = [0; 1024];
+            while let Ok(length @ 1..) = reading.read(&mut piece) {
+                if read.send(piece[..length].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            program,
+            keyboard: Some(master),
+            output,
+            shown: Vec::new(),
+        }
+    }
+
+    fn until(&mut self, wanted: &str) {
+        let by = Instant::now() + PATIENCE;
+        while !text(&self.shown).contains(wanted) {
+            let left = by.saturating_duration_since(Instant::now());
+            let Ok(piece) = self.output.recv_timeout(left) else {
+                panic!("no {wanted:?} on the screen: {}", text(&self.shown));
+            };
+            self.shown.extend(piece);
+        }
+    }
+
+    fn invite(&mut self) -> String {
+        self.until("It works once");
+        text(&self.shown)
+            .split_whitespace()
+            .find(|word| Invite::decode(word).is_ok())
+            .unwrap()
+            .to_owned()
+    }
+
+    fn signal(&self, signal: Signal) {
+        let pid = Pid::from_child(&self.program);
+        kill_process(pid, signal).unwrap();
+    }
+
+    fn end(&mut self) -> ExitStatus {
+        let by = Instant::now() + PATIENCE;
+        loop {
+            // Taking the output lets a program that writes go on.
+            while let Ok(piece) = self.output.try_recv() {
+                self.shown.extend(piece);
+            }
+            if let Some(status) = self.program.try_wait().unwrap() {
+                return status;
+            }
+            assert!(Instant::now() < by, "the program did not end");
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Terminal {
+    fn drop(&mut self) {
+        let _ = self.program.kill();
+        let _ = self.program.wait();
+    }
+}
+
+fn host(world: &World, columns: u16) -> Terminal {
+    let logs = world.host_logs();
+    let args = ["host", "--no-gui", "--relay", &world.relay, "--audit-dir"];
+    let args: Vec<&str> = args.into_iter().chain(logs.to_str()).collect();
+    Terminal::start(world, &args, columns)
+}
+
+#[test]
+fn host_in_a_narrow_terminal_refuses() {
+    let world = World::new();
+    let mut terminal = host(&world, 79);
+    assert_eq!(terminal.end().code(), Some(2));
+    terminal.until("80 columns");
+    assert!(!text(&terminal.shown).contains("invite"));
+    assert!(!world.host_logs().exists(), "no host was started");
+}
+
+#[test]
+fn host_without_a_usable_relay_refuses() {
+    let world = World::new();
+    let mut terminal = Terminal::start(&world, &["host", "--no-gui"], 80);
+    assert_eq!(terminal.end().code(), Some(2));
+    terminal.until("REACHSHELL_RELAY");
+    let args = ["host", "--no-gui", "--relay", "ws://relay.example"];
+    let mut terminal = Terminal::start(&world, &args, 80);
+    assert_eq!(terminal.end().code(), Some(2));
+    terminal.until("only allowed for this computer");
+}
+
+/// A process that is running, as long as it is not yet reaped.
+fn alive(pid: Pid) -> bool {
+    test_kill_process(pid).is_ok()
+}
+
+fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let by = Instant::now() + PATIENCE;
+    while !done() {
+        assert!(Instant::now() < by, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// A host on a terminal with a session and a command that is still running;
+/// `end` must end the host, the command and the audit log.
+fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
+    let world = World::new();
+    let mut terminal = host(&world, 80);
+    let invite = terminal.invite();
+    let output = world.run_with(&["connect", "-"], invite.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = Connected::read(&text(&output.stdout));
+    world.remember(&connected.name);
+    terminal.until("Type the six-digit code");
+    let keyboard = terminal.keyboard.as_mut().unwrap();
+    writeln!(keyboard, "{}", connected.code).unwrap();
+    terminal.until("Session active.");
+    let waited = world.run(&["wait"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+
+    let marker = world.dir.path().join("pid");
+    // The command's own child, which only ending its kill group reaches.
+    let script = format!("sleep 600 & echo $! > '{}'; wait", marker.display());
+    let mut command = world.command(&["exec", "--timeout", "900", "--", &script]);
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let running = spawn(&mut command);
+    let mut pid = None;
+    wait_until("the command did not start", || {
+        let said = std::fs::read_to_string(&marker).unwrap_or_default();
+        pid = said.strip_suffix('\n').and_then(|line| line.parse().ok());
+        pid.is_some()
+    });
+    let pid = Pid::from_raw(pid.unwrap()).unwrap();
+    assert!(alive(pid));
+
+    end(&mut terminal);
+    let status = terminal.end();
+    assert_eq!(status.code(), Some(0), "it ended by itself: {status:?}");
+    wait_until("the command outlived its host", || !alive(pid));
+    let output = running.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(125), "{}", text(&output.stderr));
+    let log = std::fs::read_dir(world.host_logs())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let verified = reach_audit::verify(&log).unwrap();
+    assert!(verified.closed, "the host closed its log before it exited");
+}
+
+#[test]
+fn invariant_6_sigint_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::INT));
+}
+
+#[test]
+fn invariant_6_sigterm_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::TERM));
+}
+
+#[test]
+fn invariant_6_sighup_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::HUP));
+}
+
+#[test]
+fn invariant_6_sigquit_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::QUIT));
+}
+
+#[test]
+fn invariant_6_end_of_input_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| {
+        // Ctrl-D on the person's terminal.
+        terminal.keyboard.as_mut().unwrap().write_all(&[4]).unwrap();
+    });
+}
+
+/// A suspended host would have its commands run on with no live view.
+#[test]
+fn invariant_6_the_stop_signal_ends_the_host_and_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::TSTP));
+}
+
+fn daemon(name: &str) -> Pid {
+    let mut system = System::new().unwrap();
+    system.refresh_processes_specifics(
+        ProcessesToUpdate::All,
+        true,
+        ProcessRefreshKind::nothing().with_cmd(UpdateKind::Always),
+    );
+    let name = format!("--name={name}");
+    let found = system
+        .processes()
+        .iter()
+        .find(|(_, process)| process.cmd().iter().any(|arg| *arg == *name))
+        .map(|(pid, _)| pid.as_u32())
+        .unwrap();
+    Pid::from_raw(i32::try_from(found).unwrap()).unwrap()
+}
+
+#[test]
+fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
+    let world = World::new();
+    let mut host = world.host();
+    let name = world.session(&mut host);
+    let pid = daemon(&name);
+    kill_process(pid, Signal::HUP).unwrap();
+    let output = world.run(&["exec", "--", "true"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+
+    kill_process(pid, Signal::TERM).unwrap();
+    host.until(|event| matches!(event, reach_host::HostEvent::SessionEnded { .. }).then_some(()));
+    wait_until("the helper's log was not closed", || {
+        let log = std::fs::read_dir(world.helper_logs())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        reach_audit::verify(&log).is_ok_and(|log| log.closed)
+    });
+    wait_until("the name was not given up", || {
+        world.run(&["exec", "--", "true"]).status.code() == Some(125)
+    });
+}

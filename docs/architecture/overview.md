@@ -27,7 +27,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 
 ## Connection sequence
 
-1. **Host starts.** Reads the relay address from its configuration (asked for on first start; there is no built-in default). Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Registers the session ID at the relay. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret.
+1. **Host starts.** Takes the relay address from `--relay` or `REACHSHELL_RELAY`; there is no built-in default. Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Registers the session ID at the relay. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret.
 2. **Invite travels** from host person to helper over a channel they already use (chat, mail).
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
@@ -64,7 +64,7 @@ Closing is bounded: a peer or relay that does not take the goodbye within 5 seco
 
 ### Terminal front end
 
-`reach-term` is terminal mode: `run` takes a host's handle and events, the person's input, the output and a future that resolves on Ctrl-C or a signal. The executable first calls `check_terminal`, which refuses unless standard input and output are a terminal.
+`reach-term` is terminal mode: `run` takes a host's handle and events, the person's input, the output and a future that resolves on Ctrl-C or a signal. The executable first calls `check_terminal`, which refuses unless standard input and output are a terminal, and `require_width`, which refuses a terminal under 80 columns (a narrower one would wrap the live view's lines, and the rest would start without its marker).
 
 It shows, as plain lines and without any escape sequence: the warning and then the invite; for an approval request the helper's label (quoted, bidi-isolated, marked "(not verified)"; all its digits replaced if it has more than three, so that it cannot put a verification code on the screen), the note that output goes to an AI service, the administrator-rights note, the device fingerprint and the prompt, never the candidates; each command as `> text`, its output indented, standard error marked `!`; how it ended; and a sentence for the end of the session and the spent invite.
 
@@ -104,6 +104,20 @@ A session name is 1 to 32 characters of `a-z`, `0-9` and `-`, checked wherever a
 One connection carries one request and its replies, each a four-byte big-endian length and that much JSON, at most 8 MiB. Requests are `status`, `wait`, `exec` (shell, text, timeout) and `disconnect`; replies are `status`, `approved`, `out` (base64), `exit`, `error` (`not_active`, `refused`, `lost`, `bad_request`) and `done`. Unknown fields in a request are refused. A command text of up to 1 MiB, the limit of the protocol, fits a request frame even if every byte has to be escaped; a longer one is refused with that limit named.
 
 A local client never holds up the connection to the host. It has 10 seconds to send its request, at most 32 connections are served at once, and one that takes no message for 30 seconds is dropped. After its last reply a client has 30 seconds to close the connection; the session process closes it only then, or when it gives the client up, so that the connections which exist are never more than the limit. A command's output is taken as fast as it comes and kept for the client up to 128 messages of at most 32 KiB; with that full, the client may hold the command back for 10 seconds of waiting in which it takes less than 256 KiB, and is then dropped. **A command outlives its client:** when the client leaves or is given up, the command runs on to its end (bounded by its timeout), its output is discarded and the log records its result. It keeps one of the host's 8 places meanwhile; `disconnect` ends it.
+
+### The executable
+
+`reachshell` is argument parsing and wiring (`crates/reachshell`, one file per subcommand). Nothing of the libraries' behaviour is repeated in it.
+
+**Exit codes of `exec`** are a contract for agents: the command's own status (0 to 255); 124 after its timeout; 125 for every failure on this side, with one line on standard error, including a wrong command line (of any subcommand) and a command that was killed or not run. 0 means the host delivered status 0 and all output was written. A status outside 0 to 255 is passed on as 255, never cut to its low byte. A command that itself exits with 124 or 125 cannot be told apart. If the reader of the output goes away (`exec ... | head`), `exec` ends with 125 and says nothing; the command runs on. `--stdin` sends the text byte for byte (at most 1 MiB, UTF-8); the words after `--` are joined with single spaces. `wait` exits 0 (approved), 1 (refused) or 125; a `wait` that starts after a refusal finds no session and exits 125. `host` exits 2 if it will not start, 0 once it has closed in order, 1 if it failed. `audit verify` exits 0 for a chain that holds, with a warning if the log is not closed, else 1.
+
+**`connect` and the session process.** `connect` checks the invite and starts `reachshell session-daemon` detached (its own process group; on Windows without a console), writes the invite to its standard input and reads one line from its standard output: the code or the reason there is none. The session process is not tied to the terminal: it ignores `SIGHUP` and ends on `disconnect`, at the end of the session, or on `SIGTERM` or `SIGINT`, which it handles like a `disconnect`. On Windows `connect` marks its own standard handles as not inheritable first, so that the session process does not keep a caller's pipes open.
+
+**Signals of `host`.** `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` and `SIGTSTP` (Ctrl-Z: a suspended host would show nothing while its commands run on) on Unix, and Ctrl-C, Ctrl-Break, console close, log-off and shut-down on Windows, disconnect: every command is killed and the program exits only once the host core is closed, or after 30 seconds. They are registered before the invite exists. `SIGKILL` and a crash cannot be handled (threat 12).
+
+**Logging.** `host`, the session process and the client commands install no subscriber and no logger, so nothing the libraries log is written anywhere. Only `relay` logs: its own events of level info and above, to standard error.
+
+**Files.** Device key: `reachshell/device_key` in the per-user configuration directory (`$XDG_CONFIG_HOME` or `~/.config`; macOS `~/Library/Application Support`; Windows `%LOCALAPPDATA%`). Audit logs: `reachshell/audit` in the per-user state directory (`$XDG_STATE_HOME` or `~/.local/state`; Windows `%LOCALAPPDATA%`). The environment variables `REACHSHELL_DEVICE_KEY`, `REACHSHELL_AUDIT_DIR` and `REACHSHELL_RUNTIME_DIR` (the local sockets) replace them; `host` also takes `--audit-dir`.
 
 ### When an invite is spent
 
@@ -164,7 +178,7 @@ crates/
 
 Dependency direction, top to bottom:
 
-- `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`
+- `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → `reach-host`
 - `reach-term` → `reach-host`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-audit`, `reach-proto`

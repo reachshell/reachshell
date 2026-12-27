@@ -19,6 +19,11 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// For a program that is about to start a child which outlives it. Nothing to do
+/// here: a child gets the three standard descriptors it is given and no others
+/// of them.
+pub fn keep_standard_handles_private() {}
+
 /// Whether group or others have any access to the file.
 pub(crate) fn open_to_others(file: &Metadata) -> bool {
     file.permissions().mode() & 0o077 != 0

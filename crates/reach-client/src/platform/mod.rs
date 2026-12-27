@@ -3,6 +3,8 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
+pub use unix::keep_standard_handles_private;
+#[cfg(unix)]
 pub(crate) use unix::{
     Listener, Place, create_private_dir, machine_name, open_to_others, user_name,
 };
@@ -25,6 +27,8 @@ fn pipe_owner_is_trusted(owner: &str, user: &str, elevated: bool) -> bool {
 // have no safe route.
 #[allow(unsafe_code)]
 mod windows;
+#[cfg(windows)]
+pub use windows::keep_standard_handles_private;
 #[cfg(windows)]
 pub(crate) use windows::{
     Listener, Place, create_private_dir, machine_name, open_to_others, user_name,

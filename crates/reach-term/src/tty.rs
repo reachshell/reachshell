@@ -3,7 +3,13 @@
 
 use std::io::IsTerminal;
 
-use crate::view::NOT_INTERACTIVE;
+use crate::view::{NOT_INTERACTIVE, TOO_NARROW};
+
+/// The narrowest terminal in which terminal mode starts. The live view wraps
+/// its lines itself for this width; a narrower terminal would wrap them again,
+/// and the rest of a long line of untrusted text would start without its
+/// marker.
+pub const MIN_COLUMNS: u16 = 80;
 
 /// Standard input or standard output is not a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,6 +22,31 @@ impl std::fmt::Display for NotInteractive {
 }
 
 impl std::error::Error for NotInteractive {}
+
+/// The terminal is narrower than [`MIN_COLUMNS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TooNarrow;
+
+impl std::fmt::Display for TooNarrow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(TOO_NARROW)
+    }
+}
+
+impl std::error::Error for TooNarrow {}
+
+/// Whether a terminal of this many columns is wide enough. `None`, a terminal
+/// that does not say, passes.
+///
+/// # Errors
+///
+/// [`TooNarrow`].
+pub fn require_width(columns: Option<u16>) -> Result<(), TooNarrow> {
+    match columns {
+        Some(columns) if columns < MIN_COLUMNS => Err(TooNarrow),
+        _ => Ok(()),
+    }
+}
 
 /// Whether terminal mode may start.
 ///
@@ -41,4 +72,18 @@ pub fn check_terminal() -> Result<(), NotInteractive> {
         std::io::stdin().is_terminal(),
         std::io::stdout().is_terminal(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_terminal_under_80_columns_is_too_narrow() {
+        assert_eq!(require_width(Some(MIN_COLUMNS - 1)), Err(TooNarrow));
+        assert_eq!(require_width(Some(1)), Err(TooNarrow));
+        assert_eq!(require_width(Some(80)), Ok(()));
+        assert_eq!(require_width(Some(u16::MAX)), Ok(()));
+        assert_eq!(require_width(None), Ok(()));
+    }
 }

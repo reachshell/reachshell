@@ -36,7 +36,9 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::input::Lines;
 use crate::screen::{Taken, ToScreen, stalled, write_out};
 
-pub use tty::{NotInteractive, check_terminal, require_interactive};
+pub use tty::{
+    MIN_COLUMNS, NotInteractive, TooNarrow, check_terminal, require_interactive, require_width,
+};
 pub use view::{View, render};
 
 /// How long the terminal has to take one piece of text, at most 4 KiB.
