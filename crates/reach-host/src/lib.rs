@@ -26,6 +26,7 @@ mod host;
 mod invite_state;
 mod platform;
 mod policy;
+mod progress;
 mod runner;
 mod ssh;
 

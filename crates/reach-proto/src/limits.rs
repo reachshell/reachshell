@@ -113,9 +113,9 @@ pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 /// events that say what happens still fit while the front end lags.
 pub const OUTPUT_EVENT_RESERVE: usize = 32;
 
-/// How long the host waits for the connection to take the end of a command: the
-/// output left over, the exit status and the close. The helper holds these back
-/// by not taking the output of its channels; after this they are dropped.
+/// How long the host keeps a send to the helper waiting while the connection
+/// takes nothing at all. Any progress starts it again; once it has passed, the
+/// session ends.
 pub const HELPER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// As [`HELPER_SEND_TIMEOUT`], for the message to a helper whose session is

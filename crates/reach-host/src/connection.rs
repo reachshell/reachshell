@@ -29,6 +29,7 @@ use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::AdmissionPolicy;
+use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
 use crate::runner::{RunError, Runner};
 use crate::ssh::{Admitted, HostHandler};
 
@@ -262,6 +263,8 @@ where
     let stream = Watched {
         inner: stream,
         shutting_down: shutting_down.clone(),
+        progress: channels.progress.clone(),
+        written: 0,
     };
     // Not `run_stream`: that spawns a task which outlives a caller that gives
     // up. Dropping this future drops the stream.
@@ -389,6 +392,7 @@ fn reason_text(end: EndReason) -> &'static str {
         EndReason::HostClosed => "the front end stopped",
         EndReason::AuditFailed => "the audit log could not be written",
         EndReason::TooManyRefusals => "the helper had too many commands refused",
+        EndReason::HelperStalled => "the helper stopped taking the output",
     }
 }
 
@@ -551,6 +555,7 @@ impl FrontEnd<'_> {
                 Some(fault) = running.faults.recv() => return match fault {
                     Fault::Audit => Outcome::over(EndReason::AuditFailed),
                     Fault::FrontEnd => Outcome::host_closed(),
+                    Fault::HelperStalled => Outcome::over(EndReason::HelperStalled),
                 },
                 () = running.channels.refused_too_often() => {
                     return Outcome::over(EndReason::TooManyRefusals);
@@ -640,11 +645,16 @@ fn end_of(ended: &Result<(), russh::Error>) -> EndReason {
     }
 }
 
-/// The stream, telling when russh begins to close it. russh can stay in that
-/// state until its inactivity timeout, so the host has to know.
+/// The stream, telling when russh begins to close it (russh can stay in that
+/// state until its inactivity timeout, so the host has to know) and how much it
+/// takes.
 struct Watched<S> {
     inner: S,
     shutting_down: Arc<Notify>,
+    /// Told of the bytes the stream takes.
+    progress: Progress,
+    /// Bytes taken since it was last told.
+    written: usize,
 }
 
 impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
@@ -663,7 +673,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
+        let taken = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if let Poll::Ready(Ok(bytes)) = taken {
+            self.written = self.written.saturating_add(bytes);
+            if self.written >= STREAM_PROGRESS_BYTES {
+                self.written = 0;
+                self.progress.made();
+            }
+        }
+        taken
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -673,5 +691,34 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.shutting_down.notify_one();
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::AsyncWriteExt;
+
+    use super::*;
+
+    /// What the stream takes counts as progress, a keepalive's worth does not.
+    #[tokio::test]
+    async fn bytes_taken_by_the_stream_are_progress() {
+        let progress = Progress::default();
+        let mut stream = Watched {
+            inner: tokio::io::sink(),
+            shutting_down: Arc::new(Notify::new()),
+            progress: progress.clone(),
+            written: 0,
+        };
+        stream.write_all(&[0; 100]).await.unwrap();
+        let waited = progress.awaiting(std::future::pending::<()>());
+        tokio::pin!(waited);
+        tokio::time::pause();
+        let half = reach_proto::limits::HELPER_SEND_TIMEOUT / 2;
+        assert!(timeout(half, &mut waited).await.is_err());
+        stream.write_all(&[0; STREAM_PROGRESS_BYTES]).await.unwrap();
+        // Past the first limit: it was started again.
+        assert!(timeout(half + half / 2, &mut waited).await.is_err());
+        assert!(timeout(half, &mut waited).await.is_ok());
     }
 }

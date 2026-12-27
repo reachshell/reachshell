@@ -10,13 +10,15 @@
 mod common;
 
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use common::{
-    FLOOD, PATIENCE, Reply, STALL, USER, code, collect, handshake, header, header_for, run,
-    sign_in, start,
+    FLOOD, PATIENCE, Reply, STALL, USER, code, collect, handshake, handshake_with_window, header,
+    header_for, run, sign_in, start,
 };
 use data_encoding::{BASE64, HEXLOWER};
 use reach_audit::{Exit, Record, Side};
@@ -27,14 +29,14 @@ use reach_host::{
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    COMMAND_TEXT_TIMEOUT, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS,
+    COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
+    MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS, OUTPUT_EVENT_RESERVE,
 };
 use russh::ChannelMsg;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
@@ -1054,24 +1056,227 @@ async fn a_stalled_helper_cannot_pile_up_command_tasks() {
     tasks_come_to(&rig, 0).await;
 }
 
-/// The end of a command is not waited for longer than its limit, however long
-/// the helper stays.
-#[tokio::test]
-async fn the_end_of_a_command_is_given_up_after_its_limit() {
-    let mut rig = Rig::new().await;
-    let client = rig.session().await;
-    let (stalled, pid) = stall(&client, &header(1, 600)).await;
-    let _held = attempt_one(&client, 2).await.expect("admitted");
-    tasks_come_to(&rig, 2).await;
-    // Long enough for the command to have ended on the host.
-    sleep(STALL).await;
-    assert_eq!(rig.handle.live_command_tasks(), 2);
+/// Lets the limit for a helper that takes nothing pass.
+async fn pass_the_send_limit() {
     tokio::time::pause();
     tokio::time::advance(HELPER_SEND_TIMEOUT + Duration::from_secs(1)).await;
     tokio::time::resume();
-    tasks_come_to(&rig, 1).await;
-    stalled.close().await.unwrap();
+}
+
+/// Reads a channel until the connection has no more of it.
+async fn until_gone(channel: &mut russh::Channel<russh::client::Msg>) -> Reply {
+    let mut reply = Reply::default();
+    timeout(PATIENCE, async {
+        while let Some(message) = channel.wait().await {
+            reply.take(message);
+        }
+    })
+    .await
+    .expect("the connection closes");
+    reply
+}
+
+/// A command that has ended, with output the helper does not take, is not left
+/// behind in silence: the session ends.
+#[tokio::test]
+async fn a_finished_command_the_helper_does_not_take_ends_the_session() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    // A little more than the window of the channel (2 MiB), so that all of it
+    // leaves the host and the end of it does not arrive.
+    let text = native(
+        "head -c 2117152 /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 2117152; $o.Write($b,0,$b.Length); $o.Flush()",
+    );
+    let mut channel = start(&client, &header(1, 600), text.as_bytes()).await;
+    loop {
+        if let HostEvent::CommandFinished { exit, .. } = rig.event().await {
+            assert_eq!(exit, Exit::Code(0));
+            break;
+        }
+    }
+    sleep(STALL).await;
+    pass_the_send_limit().await;
+    rig.ends_with(EndReason::HelperStalled, SpendReason::SessionEnded)
+        .await;
+    let reply = until_gone(&mut channel).await;
+    assert_eq!(
+        reply.exit, None,
+        "the status cannot have overtaken the output"
+    );
+}
+
+#[tokio::test]
+async fn a_running_command_the_helper_does_not_take_ends_the_session() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (mut channel, pid) = stall(&client, &header(1, 600)).await;
+    pass_the_send_limit().await;
+    rig.ends_with(EndReason::HelperStalled, SpendReason::SessionEnded)
+        .await;
     assert_gone(pid).await;
+    until_gone(&mut channel).await;
+}
+
+/// The helper's end of a stream that, once told to, takes what the host writes
+/// at 8 KiB a second.
+struct Slow {
+    inner: DuplexStream,
+    slow: Arc<AtomicBool>,
+    wait: Pin<Box<tokio::time::Sleep>>,
+}
+
+impl AsyncRead for Slow {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if !self.slow.load(Ordering::SeqCst) {
+            return Pin::new(&mut self.inner).poll_read(cx, buf);
+        }
+        if self.wait.as_mut().poll(cx).is_pending() {
+            return Poll::Pending;
+        }
+        let mut piece = [0; 1024];
+        let room = buf.remaining().min(piece.len());
+        let mut piece = ReadBuf::new(&mut piece[..room]);
+        let read = Pin::new(&mut self.inner).poll_read(cx, &mut piece);
+        if let Poll::Ready(Ok(())) = read {
+            buf.put_slice(piece.filled());
+            let next = tokio::time::Instant::now() + Duration::from_millis(125);
+            self.wait.as_mut().reset(next);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Slow {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The limit is on a helper that takes nothing, not on how long it all takes.
+#[tokio::test]
+async fn a_slow_link_gets_all_of_a_command() {
+    const LENGTH: usize = 1_000_000;
+    let mut rig = Rig::new().await;
+    let slow = Arc::new(AtomicBool::new(false));
+    let stream = Slow {
+        inner: rig.dial().await,
+        slow: slow.clone(),
+        wait: Box::pin(sleep(Duration::ZERO)),
+    };
+    // A small window, so that the host never has more than that on the way.
+    // With more, russh writes its whole queue in one go and reads the answers
+    // to its keepalives only by chance, whatever the host core does.
+    let mut client = handshake_with_window(stream, rig.invite.host_key, 64 * 1024)
+        .await
+        .unwrap();
+    assert!(sign_in(&mut client, rig.secret()).await);
+    rig.approve().await;
+    let text = native(
+        "head -c 1000000 /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 1000000; $o.Write($b,0,$b.Length); $o.Flush()",
+    );
+    slow.store(true, Ordering::SeqCst);
+    let mut channel = start(&client, &header(1, 600), text.as_bytes()).await;
+    let mut reply = Reply::default();
+    while reply.stdout.is_empty() {
+        reply.take(channel.wait().await.expect("the channel stays open"));
+    }
+    // From here the clock is virtual: it moves when nothing else can.
+    tokio::time::pause();
+    let began = tokio::time::Instant::now();
+    let all = timeout(10 * HELPER_SEND_TIMEOUT, async {
+        while !reply.closed {
+            reply.take(channel.wait().await.expect("the channel stays open"));
+        }
+    })
+    .await;
+    assert!(
+        all.is_ok(),
+        "no close: {} bytes, status {:?}",
+        reply.stdout.len(),
+        reply.exit
+    );
+    let took = began.elapsed();
+    tokio::time::resume();
+    assert!(took > 2 * HELPER_SEND_TIMEOUT, "{took:?}");
+    assert_eq!(reply.stdout.len(), LENGTH);
+    assert_eq!(reply.exit, Some(0));
+    assert!(reply.eof);
+}
+
+/// Command output never takes the last places of the event channel, and a front
+/// end that reads nothing holds nothing up: what does not fit is left out, and
+/// once an event that says what happens no longer fits, the session ends.
+#[tokio::test]
+async fn output_leaves_the_last_places_to_what_happens() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    // Many pieces of two bytes each, far below the byte budget.
+    let text = native(
+        "i=0; while [ $i -lt 1500 ]; do echo x; i=$((i+1)); sleep 0.002; done",
+        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); 1..1500 | ForEach-Object { $o.Write($b,0,2); $o.Flush(); Start-Sleep -Milliseconds 2 }",
+    );
+    let reply = run(&client, &header(1, 600), text.as_bytes()).await;
+    assert_eq!(reply.exit, Some(0));
+    assert_eq!(reply.stdout.len(), 3000);
+    let mut ran = 1;
+    for seq in 2..100 {
+        let Ok(mut channel) = client.channel_open_session().await else {
+            break;
+        };
+        let _ = channel.exec(true, header(seq, 60)).await;
+        let _ = channel.data(&b"exit 0"[..]).await;
+        let _ = channel.eof().await;
+        if collect(&mut channel).await.exit != Some(0) {
+            break;
+        }
+        ran = seq;
+    }
+    let events = drain(&mut rig).await;
+    assert_eq!(ended_as(&events), Some(EndReason::HostClosed));
+    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
+    let shown: Vec<usize> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::CommandOutput { bytes, .. } => Some(bytes.len()),
+            _ => None,
+        })
+        .collect();
+    // All but the start of the command.
+    assert_eq!(shown.len(), places - 1);
+    let skipped = events.iter().find_map(|event| match event {
+        HostEvent::CommandFinished {
+            seq: 1,
+            output_skipped,
+            ..
+        } => Some(*output_skipped),
+        _ => None,
+    });
+    assert_eq!(skipped, Some((3000 - shown.iter().sum::<usize>()) as u64));
+    let announced = events
+        .iter()
+        .filter(|event| matches!(event, HostEvent::CommandStarted { .. }))
+        .count() as u64;
+    // The reserved places take the events of the commands after it.
+    assert!(ran > 10, "{ran}");
+    assert!(announced >= ran, "{announced} announced, {ran} ran");
 }
 
 #[tokio::test]

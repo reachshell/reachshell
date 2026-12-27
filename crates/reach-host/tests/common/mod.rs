@@ -61,7 +61,7 @@ impl client::Handler for Pinned {
 
 pub type Client = client::Handle<Pinned>;
 
-fn client_config() -> Arc<client::Config> {
+fn client_config(window: Option<u32>) -> Arc<client::Config> {
     const KEX: &[kex::Name] = &[
         kex::MLKEM768X25519_SHA256,
         kex::EXTENSION_SUPPORT_AS_CLIENT,
@@ -75,6 +75,9 @@ fn client_config() -> Arc<client::Config> {
     // A test may leave a channel unread; its window, not this queue, is then
     // what holds the host back, and the client goes on reading the rest.
     config.channel_buffer_size = 100_000;
+    if let Some(window) = window {
+        config.window_size = window;
+    }
     Arc::new(config)
 }
 
@@ -83,7 +86,19 @@ pub async fn handshake<S>(stream: S, host_key: HostKeyFingerprint) -> Result<Cli
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    client::connect_stream(client_config(), stream, Pinned(host_key)).await
+    client::connect_stream(client_config(None), stream, Pinned(host_key)).await
+}
+
+/// As [`handshake`], with channels that advertise a window of `window` bytes.
+pub async fn handshake_with_window<S>(
+    stream: S,
+    host_key: HostKeyFingerprint,
+    window: u32,
+) -> Result<Client, russh::Error>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    client::connect_stream(client_config(Some(window)), stream, Pinned(host_key)).await
 }
 
 /// Both authentication steps. Whether the host let the helper in.

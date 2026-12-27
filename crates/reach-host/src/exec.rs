@@ -18,8 +18,12 @@
 //! only once the SSH connection has taken the one before. It does not hold back
 //! what follows the command: once it has ended, what the helper has not taken
 //! is kept aside until the record and the event are out. After a timeout or a
-//! kill it is dropped, so the helper may not receive the tail of the output,
-//! while the digest in the audit log covers what the process produced.
+//! kill it is dropped, so the helper may not receive the tail of the output;
+//! the digest in the audit log covers what the host had taken from the process.
+//!
+//! The end of a command reaches the helper or the session ends. A helper whose
+//! connection takes nothing for `HELPER_SEND_TIMEOUT` ends it, so that a
+//! missing exit status is never silent; see [`crate::progress`].
 //!
 //! The front end holds nothing back but the events that say what happens: output
 //! it has no room for is left out of the live view and counted.
@@ -37,8 +41,7 @@ use reach_audit::{Exit, OutputDigest, Record};
 use reach_proto::exec::{ExecHeader, Shell};
 use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_SEND_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT,
-    HELPER_NOTICE_TIMEOUT, HELPER_SEND_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN,
-    OUTPUT_EVENT_RESERVE,
+    HELPER_NOTICE_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN, OUTPUT_EVENT_RESERVE,
 };
 use russh::ChannelId;
 use russh::server::{Handle, Session};
@@ -49,7 +52,9 @@ use tokio::time::timeout;
 use crate::audit::AuditLog;
 use crate::channels::{Channels, Request};
 use crate::events::{Backlog, HostEvent};
+use crate::progress::Progress;
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
+use crate::ssh::HANDLE_QUEUE;
 
 /// The extended data type of standard error (RFC 4254).
 const STDERR: u32 = 1;
@@ -145,6 +150,8 @@ pub(crate) enum Fault {
     Audit,
     /// The front end did not take an event.
     FrontEnd,
+    /// The helper took nothing of what was meant for it.
+    HelperStalled,
 }
 
 /// Counts a command's task for as long as it exists.
@@ -196,73 +203,124 @@ async fn send(handle: &Handle, channel: ChannelId, (stderr, bytes): Piece) -> bo
 ///
 /// Every send waits for the SSH connection, which takes nothing from its queue
 /// while the output of any channel waits for the helper. So each one here ends
-/// without the helper too.
+/// without the helper too: with the channel, with the session, or once the
+/// connection has stopped moving (see [`crate::progress`]). What the helper was
+/// to get is delivered or the session ends; a command is never left without its
+/// end while the connection stays.
 struct Wire {
     handle: Handle,
     channel: ChannelId,
+    progress: Progress,
     ending: watch::Receiver<bool>,
     cancelled: watch::Receiver<bool>,
     /// Set once nothing more can or should reach the helper.
     gone: bool,
 }
 
+/// What a send of output came to.
+enum Streamed {
+    /// Taken, or there is nobody to take it.
+    Done,
+    /// Not taken before the command ended.
+    Kept(Piece),
+    /// The helper takes nothing: the session has to end.
+    Stalled,
+}
+
 impl Wire {
     /// Output of a running command. It waits for the connection for as long as
-    /// the command runs and the session lasts; a piece that was not taken by
-    /// then comes back.
-    async fn stream(&mut self, piece: Piece, has_run: &mut watch::Receiver<bool>) -> Option<Piece> {
+    /// the command runs, the session lasts and the connection moves.
+    async fn stream(&mut self, piece: Piece, has_run: &mut watch::Receiver<bool>) -> Streamed {
         if self.gone {
-            return None;
+            return Streamed::Done;
         }
         let kept = piece.clone();
         tokio::select! {
             biased;
             _ = self.ending.wait_for(|&ending| ending) => self.gone = true,
-            _ = has_run.wait_for(|&has_run| has_run) => return Some(kept),
-            sent = send(&self.handle, self.channel, piece) => self.gone = !sent,
+            _ = has_run.wait_for(|&has_run| has_run) => return Streamed::Kept(kept),
+            sent = self.progress.awaiting(send(&self.handle, self.channel, piece)) => {
+                let Some(sent) = sent else {
+                    self.gone = true;
+                    return Streamed::Stalled;
+                };
+                self.gone = !sent;
+            }
         }
-        None
+        Streamed::Done
     }
 
-    /// What is left of the output, the exit status, end of output, close. Gives
-    /// up when the helper closes the channel and, after the time limit, however
-    /// little the helper takes.
+    /// What is left of the output, the exit status, end of output, close. False
+    /// if the helper takes nothing, so that the session has to end. Gives up
+    /// without that when the helper closes the channel.
     ///
-    /// Without `faulted` it gives up as soon as the session is ending. With it,
-    /// this command has made the session end and the helper is told why, within
-    /// the shorter limit.
-    async fn finish(mut self, rest: Vec<Piece>, status: u32, faulted: bool) {
+    /// Without `faulted` it also gives up as soon as the session is ending. With
+    /// it, this command has made the session end and the helper is told why,
+    /// within [`HELPER_NOTICE_TIMEOUT`].
+    async fn finish(mut self, rest: Vec<Piece>, status: u32, faulted: bool) -> bool {
         if self.gone {
-            return;
+            return true;
         }
-        let (handle, channel) = (self.handle, self.channel);
-        let limit = if faulted {
-            HELPER_NOTICE_TIMEOUT
-        } else {
-            HELPER_SEND_TIMEOUT
-        };
-        let all = async move {
+        let (handle, channel) = (&self.handle, self.channel);
+        let progress = (!faulted).then_some(&self.progress);
+        let all = async {
             for piece in rest {
-                if !send(&handle, channel, piece).await {
-                    return;
+                step(progress, send(handle, channel, piece)).await?;
+            }
+            step(progress, async {
+                handle.exit_status_request(channel, status).await.is_ok()
+            })
+            .await?;
+            step(progress, async { handle.eof(channel).await.is_ok() }).await?;
+            if progress.is_some() {
+                // The connection takes a message only once it has sent all the
+                // output before it. Empty data puts nothing on the wire, and
+                // when the queue has taken as many as it holds, the end of
+                // output has left it: everything up to it is on its way.
+                for _ in 0..HANDLE_QUEUE {
+                    step(progress, send(handle, channel, (false, Bytes::new()))).await?;
                 }
             }
-            // Nothing to do if the connection is gone.
-            if handle.exit_status_request(channel, status).await.is_ok()
-                && handle.eof(channel).await.is_ok()
-            {
-                let _ = handle.close(channel).await;
-            }
+            step(progress, async { handle.close(channel).await.is_ok() }).await
         };
         tokio::select! {
             biased;
-            _ = self.ending.wait_for(|&ending| ending), if !faulted => {}
+            _ = self.ending.wait_for(|&ending| ending), if !faulted => true,
             // The sender is dropped with the channel.
-            () = async { while self.cancelled.changed().await.is_ok() {} } => {}
-            sent = timeout(limit, all) => if sent.is_err() {
-                tracing::warn!("the helper did not take the end of a command in time");
-            },
+            () = async { while self.cancelled.changed().await.is_ok() {} } => true,
+            ended = async {
+                if faulted {
+                    // The session is ending whether or not this arrives.
+                    let _ = timeout(HELPER_NOTICE_TIMEOUT, all).await;
+                    Ok(())
+                } else {
+                    all.await
+                }
+            } => ended != Err(Undelivered::Stalled),
         }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Undelivered {
+    /// The connection is gone.
+    Closed,
+    Stalled,
+}
+
+/// One send of the end of a command, watched for progress if `progress` is given.
+async fn step(
+    progress: Option<&Progress>,
+    send: impl Future<Output = bool>,
+) -> Result<(), Undelivered> {
+    let sent = match progress {
+        Some(progress) => progress.awaiting(send).await.ok_or(Undelivered::Stalled)?,
+        None => send.await,
+    };
+    if sent {
+        Ok(())
+    } else {
+        Err(Undelivered::Closed)
     }
 }
 
@@ -364,6 +422,7 @@ impl Commands {
         let mut wire = Wire {
             handle: self.handle.clone(),
             channel,
+            progress: self.channels.progress.clone(),
             ending: self.ending.clone(),
             cancelled,
             gone: false,
@@ -478,7 +537,10 @@ impl Commands {
         permit: Arc<OwnedSemaphorePermit>,
     ) {
         let channel = wire.channel;
-        wire.finish(rest, status, faulted).await;
+        if !wire.finish(rest, status, faulted).await {
+            tracing::warn!("the helper did not take the end of a command, the session ends");
+            self.fault(Fault::HelperStalled);
+        }
         self.channels.remove(channel);
         drop(permit);
     }
@@ -522,7 +584,14 @@ impl Commands {
                     Chunk::Stderr(bytes) => (true, bytes),
                 };
                 output.pass(&piece, self);
-                rest.extend(wire.stream(piece, &mut has_run).await);
+                match wire.stream(piece, &mut has_run).await {
+                    Streamed::Done => {}
+                    Streamed::Kept(piece) => rest.push(piece),
+                    Streamed::Stalled => {
+                        tracing::warn!("the helper takes no output, the session ends");
+                        self.fault(Fault::HelperStalled);
+                    }
+                }
             }
             rest
         };

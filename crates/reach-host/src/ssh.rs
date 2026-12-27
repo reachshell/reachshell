@@ -43,6 +43,10 @@ use crate::exec::{Refusal, parse_header, refuse_now};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::{Admission, AdmissionPolicy};
 
+/// Messages of the host's own that wait for the SSH connection. It takes one
+/// only while no channel has output waiting for the helper's window.
+pub(crate) const HANDLE_QUEUE: usize = 10;
+
 /// What a helper is called when its label has nothing showable in it.
 const UNKNOWN_LABEL: &str = "unknown";
 
@@ -51,6 +55,7 @@ pub fn server_config(host_key: PrivateKey) -> Arc<Config> {
     let mut config = Config::default();
     config.preferred = preferred();
     config.keys = vec![host_key];
+    config.event_buffer_size = HANDLE_QUEUE;
     config.methods = only(MethodKind::PublicKey);
     // Nothing to hide by waiting: every refusal takes the same path, and the
     // partial success after the public key must not be delayed.
@@ -336,6 +341,16 @@ impl Handler for HostHandler {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.command(channel, data, session)
+    }
+
+    async fn window_adjusted(
+        &mut self,
+        _channel: ChannelId,
+        _new_size: u32,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.progress.made();
+        Ok(())
     }
 
     /// Command text. Data on a channel that collects none is discarded.

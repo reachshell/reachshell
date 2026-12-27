@@ -16,6 +16,7 @@ use russh::ChannelId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::approval::Active;
+use crate::progress::Progress;
 
 /// An accepted `exec` request. It takes an approval to make one.
 pub(crate) struct Request {
@@ -66,6 +67,8 @@ pub(crate) struct Channels {
     places: Arc<Semaphore>,
     /// Commands refused in this session.
     refused: Arc<watch::Sender<usize>>,
+    /// Whether the helper takes what is sent on these channels.
+    pub(crate) progress: Progress,
 }
 
 impl Default for Channels {
@@ -74,6 +77,7 @@ impl Default for Channels {
             slots: Arc::default(),
             places: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
             refused: Arc::default(),
+            progress: Progress::default(),
         }
     }
 }

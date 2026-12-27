@@ -1,0 +1,90 @@
+//! Whether the helper is still taking what the host sends. Every send to it
+//! waits in one queue that the SSH connection shares among all channels, so how
+//! long one send has waited says nothing. What counts is whether the connection
+//! has moved at all:
+//!
+//! - the queue took a message of any command,
+//! - the helper opened a channel's window further,
+//! - another [`STREAM_PROGRESS_BYTES`] were written to the stream.
+//!
+//! Only when none of these happened for [`HELPER_SEND_TIMEOUT`] is the helper
+//! taken to accept nothing. A slow link is not cut off by that. The SSH window
+//! is the one limit left: with all of a window on its way, the next sign of life
+//! is the helper's adjustment, after it has received half a window.
+
+use std::pin::pin;
+use std::sync::Arc;
+
+use reach_proto::limits::HELPER_SEND_TIMEOUT;
+use tokio::sync::watch;
+use tokio::time::timeout;
+
+/// Bytes written to the stream that count as progress: more than the keepalives
+/// and their answers amount to within the limit.
+pub(crate) const STREAM_PROGRESS_BYTES: usize = 4 * 1024;
+
+/// The signs of progress of one connection.
+#[derive(Clone, Default)]
+pub(crate) struct Progress(Arc<watch::Sender<()>>);
+
+impl Progress {
+    /// The connection has moved.
+    pub(crate) fn made(&self) {
+        self.0.send_replace(());
+    }
+
+    /// Waits for `send` for as long as the connection moves. `None` once it has
+    /// not for [`HELPER_SEND_TIMEOUT`].
+    pub(crate) async fn awaiting<T>(&self, send: impl Future<Output = T>) -> Option<T> {
+        let mut moved = self.0.subscribe();
+        // Kept across the signs of progress: it keeps its place in the queue.
+        let mut send = pin!(send);
+        loop {
+            tokio::select! {
+                biased;
+                sent = &mut send => {
+                    self.made();
+                    return Some(sent);
+                }
+                // The sender is `self`, so this is a change or the limit.
+                waited = timeout(HELPER_SEND_TIMEOUT, moved.changed()) => {
+                    if waited.is_err() {
+                        return None;
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::time::{Instant, sleep};
+
+    use super::*;
+
+    /// The limit is on standing still, not on the whole wait.
+    #[tokio::test(start_paused = true)]
+    async fn every_sign_of_progress_starts_the_limit_again() {
+        let progress = Progress::default();
+        let other = progress.clone();
+        let signs = tokio::spawn(async move {
+            for _ in 0..10 {
+                sleep(HELPER_SEND_TIMEOUT - Duration::from_secs(1)).await;
+                other.made();
+            }
+        });
+        let began = Instant::now();
+        let sent = progress.awaiting(sleep(8 * HELPER_SEND_TIMEOUT)).await;
+        assert!(sent.is_some());
+        assert!(began.elapsed() >= 8 * HELPER_SEND_TIMEOUT);
+        signs.abort();
+
+        let began = Instant::now();
+        let sent = progress.awaiting(std::future::pending::<()>()).await;
+        assert!(sent.is_none());
+        assert_eq!(began.elapsed().as_secs(), HELPER_SEND_TIMEOUT.as_secs());
+    }
+}

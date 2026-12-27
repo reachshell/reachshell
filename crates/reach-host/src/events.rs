@@ -190,6 +190,13 @@ impl HostEvents {
     }
 }
 
+impl std::fmt::Debug for HostEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // What is waiting stays out: it holds the invite, commands and output.
+        f.debug_struct("HostEvents").finish_non_exhaustive()
+    }
+}
+
 impl Drop for HostEvents {
     fn drop(&mut self) {
         self.close();
@@ -213,6 +220,10 @@ pub enum EndReason {
     /// [`MAX_REFUSED_COMMANDS`](reach_proto::limits::MAX_REFUSED_COMMANDS)
     /// commands refused.
     TooManyRefusals,
+    /// The helper took nothing of what was meant for it for
+    /// [`HELPER_SEND_TIMEOUT`](reach_proto::limits::HELPER_SEND_TIMEOUT), so a
+    /// command's output or exit status could not be delivered.
+    HelperStalled,
 }
 
 impl std::fmt::Debug for HostEvent {
