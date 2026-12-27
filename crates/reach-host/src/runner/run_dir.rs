@@ -240,6 +240,10 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
                 let name = entry.file_name();
                 match clear_entry(parent, &name, deadline) {
                     Look::Done => {}
+                    // The bound keeps a parent full of failing entries from
+                    // being collected in memory. No test: past the bound the
+                    // entry counts as not cleared, as it would after failing
+                    // again, so nothing observable differs but the memory.
                     Look::Again if again.len() < MAX_LEFT_COMMAND_FILES => again.push(name),
                     Look::Left | Look::Again => all = false,
                 }
@@ -287,7 +291,10 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant) -> Look {
     }
     match clear(&dir, &lock, deadline) {
         Ok(()) => Look::Done,
-        // Another host may have removed it meanwhile.
+        // Another host may have removed it meanwhile. No test hits this every
+        // time: it takes a removal between two of the calls above. Tried: the
+        // tests that start many runners at once; on Unix they stay green
+        // without it.
         Err(_) if gone(&dir) && gone(&lock) => Look::Done,
         Err(Stays::Left) => Look::Left,
         Err(Stays::Failed) => Look::Again,
@@ -528,12 +535,16 @@ mod lock_tests {
 
     #[test]
     fn a_lock_that_stays_held_fails_the_start_and_leaves_nothing() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
         fn busy(_: &File) -> Result<(), TryLockError> {
+            CALLS.fetch_add(1, Ordering::SeqCst);
             Err(TryLockError::WouldBlock)
         }
         let (_temp, parent) = parent();
         let before = names(&parent);
         assert!(Runner::open(&parent, busy).is_err());
         assert_eq!(names(&parent), before);
+        // Given up after a bounded number of tries.
+        assert_eq!(CALLS.load(Ordering::SeqCst), CLEAR_ATTEMPTS as usize);
     }
 }
