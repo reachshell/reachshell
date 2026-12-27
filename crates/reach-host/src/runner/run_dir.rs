@@ -117,13 +117,23 @@ enum Locked {
 /// A new lock file in `parent`, locked. What was made is removed again where
 /// there is no lock to show for it.
 fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
+    let mut refused = None;
     for _ in 0..CREATE_ATTEMPTS {
-        let (file, path) = tempfile::Builder::new()
+        let made = tempfile::Builder::new()
             .prefix(PREFIX)
             .suffix(LOCK_SUFFIX)
             .rand_bytes(RANDOM_LEN)
-            .tempfile_in(parent)?
-            .keep()?;
+            .tempfile_in(parent)?;
+        // Windows keeps the new file in a step of its own, which fails where a
+        // host that is clearing away has it already: another name then. Seen
+        // only there, by the tests that start many runners at once.
+        let (file, path) = match made.keep() {
+            Ok(kept) => kept,
+            Err(error) => {
+                refused = Some(error.error);
+                continue;
+            }
+        };
         // A host that is just looking at it holds it for a moment.
         let mut answer = try_lock(&file);
         for _ in 1..CLEAR_ATTEMPTS {
@@ -157,7 +167,7 @@ fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
             }
         }
     }
-    Err(io::Error::other("no lock for command files can be made"))
+    Err(refused.unwrap_or_else(|| io::Error::other("no lock for command files can be made")))
 }
 
 /// The run directory that an entry of the parent belongs to, if this user may
