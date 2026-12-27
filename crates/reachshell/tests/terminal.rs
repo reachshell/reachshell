@@ -44,6 +44,17 @@ impl Terminal {
     }
 
     fn start_with(world: &World, args: &[&str], columns: u16, env: &[(&str, &str)]) -> Self {
+        Self::start_lagging(world, args, columns, env, Duration::ZERO)
+    }
+
+    /// `lag` holds each piece of output back, as a busy machine may.
+    fn start_lagging(
+        world: &World,
+        args: &[&str],
+        columns: u16,
+        env: &[(&str, &str)],
+        lag: Duration,
+    ) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
@@ -80,6 +91,7 @@ impl Terminal {
         thread::spawn(move || {
             let mut piece = [0; 1024];
             while let Ok(length @ 1..) = reading.read(&mut piece) {
+                thread::sleep(lag);
                 if read.send(piece[..length].to_vec()).is_err() {
                     break;
                 }
@@ -118,18 +130,31 @@ impl Terminal {
         kill_process(pid, signal).unwrap();
     }
 
+    /// Waits for the program to end and takes all it wrote, up to the end of
+    /// the terminal's output.
     fn end(&mut self) -> ExitStatus {
         let by = Instant::now() + PATIENCE;
-        loop {
+        let status = loop {
             // Taking the output lets a program that writes go on.
             while let Ok(piece) = self.output.try_recv() {
                 self.shown.extend(piece);
             }
             if let Some(status) = self.program.try_wait().unwrap() {
-                return status;
+                break status;
             }
             assert!(Instant::now() < by, "the program did not end");
             thread::sleep(Duration::from_millis(20));
+        };
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            match self.output.recv_timeout(left) {
+                Ok(piece) => self.shown.extend(piece),
+                // The reader has seen the end and is gone.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return status,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("something still holds the terminal: {}", text(&self.shown))
+                }
+            }
         }
     }
 }
@@ -257,6 +282,23 @@ fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
     assert!(!screen.contains("It works once"), "{screen}");
     assert!(!screen.contains("rs1."), "{screen}");
     assert!(!screen.contains("a-wrong-token"), "{screen}");
+}
+
+/// Assertions that something is not on the screen need all of the screen.
+#[test]
+fn what_ends_has_all_it_wrote() {
+    let world = World::new();
+    let whole = world.run(&["--help"]).stdout;
+    let lag = Duration::from_millis(200);
+    let mut terminal = Terminal::start_lagging(&world, &["--help"], 200, &[], lag);
+    assert_eq!(terminal.end().code(), Some(0));
+    let last = text(&whole);
+    let last = last.trim_end().lines().last().unwrap();
+    assert!(
+        text(&terminal.shown).contains(last),
+        "{}",
+        text(&terminal.shown)
+    );
 }
 
 /// A process that is running, as long as it is not yet reaped.
