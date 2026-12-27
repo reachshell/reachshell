@@ -13,7 +13,6 @@ rust-version = "1.101"
 [workspace.dependencies]
 reach-audit = { path = "crates/reach-audit", version = "0.1.0" }
 reach-client = { path = "crates/reach-client", version = "0.1.0" }
-reach-e2e = { path = "crates/reach-e2e", version = "0.1.0" }
 reach-host = { path = "crates/reach-host", version = "0.1.0" }
 reach-proto = { path = "crates/reach-proto", version = "0.1.0" }
 reach-relay = { path = "crates/reach-relay", version = "0.1.0" }
@@ -64,7 +63,3 @@ panic = "deny"
 indexing_slicing = "deny"
 todo = "deny"
 unimplemented = "deny"
-
-# Internal crates are declared above before anything depends on them.
-[workspace.lints.cargo]
-unused_workspace_dependencies = "allow"

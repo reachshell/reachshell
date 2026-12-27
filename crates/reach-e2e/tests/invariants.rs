@@ -199,6 +199,52 @@ fn offered(recorded: &[Vec<u8>]) -> Vec<String> {
         .collect()
 }
 
+/// All the name lists of the first packet of one direction, in their order.
+fn name_lists(recorded: &[Vec<u8>]) -> Vec<Vec<String>> {
+    let bytes = recorded.concat();
+    let after_identification = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    // Packet length, padding length, message number, cookie.
+    let mut rest = &bytes[after_identification + 4 + 1 + 1 + 16..];
+    (0..8)
+        .map(|_| {
+            let length = u32::from_be_bytes(rest[..4].try_into().unwrap()) as usize;
+            let list = String::from_utf8(rest[4..4 + length].to_vec()).unwrap();
+            rest = &rest[4 + length..];
+            list.split(',').map(str::to_owned).collect()
+        })
+        .collect()
+}
+
+/// Each role has its own copy of the algorithm lists. What they put on the wire
+/// is the one allowed set, the same from both.
+#[tokio::test]
+async fn invariant_2_both_roles_offer_the_one_allowed_algorithm_set() {
+    let mut mitm = Mitm::start().await;
+    let mut rig = Rig::at(&mitm.url, None).await;
+    let (wire, pending) = tokio::join!(mitm.wire(), rig.helper());
+    let [mut helper, mut host] = [Direction::ToHost, Direction::ToHelper]
+        .map(|direction| name_lists(&wire.recorded(direction)));
+    rig.approval_request().await;
+    drop((pending, wire));
+
+    // In the key exchange list each side also names the extensions it has, by
+    // its role; `invariant_2_only_mlkem768x25519_from_both_roles` has the rest.
+    helper.remove(0);
+    host.remove(0);
+    assert_eq!(helper, host, "the roles differ");
+    // Host key, then cipher, MAC and compression for each direction. A MAC
+    // list is sent although the one cipher authenticates by itself.
+    for (at, allowed) in [
+        (0, "ssh-ed25519"),
+        (1, "chacha20-poly1305@openssh.com"),
+        (2, "chacha20-poly1305@openssh.com"),
+        (5, "none"),
+        (6, "none"),
+    ] {
+        assert_eq!(helper[at], [allowed], "list {}", at + 1);
+    }
+}
+
 fn classical() -> Preferred {
     Preferred {
         kex: Cow::Borrowed(&[

@@ -97,8 +97,9 @@ pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 pub const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long `disconnect` waits for the session process to say that the session
-/// is over. Longer than ending a session can take.
-pub const IPC_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// is over. Longer than ending a session can take, which is
+/// [`SESSION_STOP_LIMIT`] at most.
+pub const IPC_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Messages of one command's output that wait for a local client. Each holds
 /// at most [`IPC_OUTPUT_CHUNK`] bytes of output.
@@ -206,3 +207,7 @@ pub const SESSION_SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// How long a session process that is ending takes at most to tell the host,
 /// close its log and answer who waits, before it exits anyway.
 pub const SESSION_STOP_LIMIT: Duration = Duration::from_secs(30);
+
+// `disconnect` must not give up on a session process that is still ending in
+// order.
+const _: () = assert!(IPC_DISCONNECT_TIMEOUT.as_secs() >= SESSION_STOP_LIMIT.as_secs() + 10);
