@@ -21,8 +21,8 @@ use common::{
 use data_encoding::{BASE64, HEXLOWER};
 use reach_audit::{Exit, Record, Side};
 use reach_host::{
-    Connector, ConnectorError, Decision, EndReason, Host, HostConfig, HostError, HostEvent,
-    HostEvents, HostHandle, SpendReason,
+    Connector, ConnectorError, Decision, EndReason, Host, HostConfig, HostEvent, HostEvents,
+    HostHandle, SpendReason,
 };
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
@@ -981,7 +981,7 @@ async fn a_host_that_cannot_write_its_audit_folder_does_not_start() {
         dropped: Arc::default(),
     };
     let started = Host::start_with(config(logs).await, streams).await;
-    assert!(matches!(started, Err(HostError::AuditDir(_))));
+    assert!(matches!(started, Err(reach_host::HostError::AuditDir(_))));
 }
 
 /// One exec of a short command on a channel of its own, which is not read.
