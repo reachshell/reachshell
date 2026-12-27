@@ -30,6 +30,23 @@ skip = [
     # jni, which rustls-platform-verifier needs on Android only.
     { crate = "syn@2.0.119", reason = "older copy behind jni 0.22" },
     { crate = "windows-link@0.100.0", reason = "older copy behind jni 0.22" },
+    # process-wrap (command runner, Windows) is on windows 0.101, pageant inside
+    # russh still on 0.62.
+    { crate = "windows@0.62.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-collections@0.3.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-core@0.62.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-future@0.3.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-implement@0.60.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-interface@0.59.3", reason = "older copy behind pageant in russh" },
+    { crate = "windows-numerics@0.3.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-result@0.4.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-strings@0.5.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-threading@0.2.1", reason = "older copy behind pageant in russh" },
+    # tokio, rustix and errno are still on windows-sys 0.61; privilege is on 0.101.
+    { crate = "windows-sys@0.61.2", reason = "older copy behind tokio, mio and errno" },
+    # Unix only: russh-cryptovec is on nix 0.31. process-wrap lists nix 0.32 for
+    # Unix, where this workspace does not build it.
+    { crate = "nix@0.31.4", reason = "older copy behind russh-cryptovec" },
 ]
 wildcards = "deny"
 # Covers path dependencies of private (`publish = false`) crates only. Publishable

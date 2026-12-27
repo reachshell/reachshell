@@ -22,6 +22,9 @@ bytes = { version = "1.12", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
 getrandom = { version = "0.4", default-features = false }
+privilege = { version = "0.4", default-features = false }
+process-wrap = { version = "11.1", default-features = false, features = ["creation-flags", "job-object", "kill-on-drop", "tokio1"] }
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
 russh = { version = "=0.67.1", default-features = false, features = ["aws-lc-rs", "kex-mlkem"] }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", default-features = false }

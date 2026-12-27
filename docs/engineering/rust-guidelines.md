@@ -61,7 +61,7 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 
 ## Process execution
 
-- The command text from the helper is passed to the shell as data (stdin or an encoded argument), never spliced into a command line the host core builds.
+- The command text from the helper is passed to the shell as data (a file, stdin or an encoded argument), never spliced into a command line the host core builds.
 - Children are started inside the kill group before they run any code.
 
 ## Logging

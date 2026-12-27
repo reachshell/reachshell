@@ -49,9 +49,11 @@ An invite is spent by the first of: the end of its session; Deny, a wrong code p
 
 ## Commands
 
-A command is executed by starting the chosen shell as a child process of the host core and feeding it the command text. Output is streamed back as SSH channel data (stdout) and extended data (stderr); the exit code is the SSH exit status.
+A command is executed by the command runner of the host core: it writes the command text to a new file in a directory only the host's user can read, and starts the chosen shell on that file, so the text is never part of a command line. The shell's standard input is closed, it starts in the host user's home directory, and it inherits the host program's environment unchanged. The file is removed when the command ends. Without a named shell the host uses `sh`, or on Windows `pwsh` if it is on the `PATH` and `powershell` otherwise; `cmd` and `powershell` are taken from the system directory only. Output is streamed back as SSH channel data (stdout) and extended data (stderr), in chunks of at most 32 KiB over a bounded channel, so a slow helper holds the command back; the exit code is the SSH exit status.
 
-- The host core keeps every child in a group it can kill as a whole: a Job Object on Windows, a process group on Unix.
+- Every command starts in a kill group of its own, a Job Object on Windows and a process group on Unix, and is a member before it executes anything. The runner holds the groups of all running commands.
+- A group is killed when its shell exits, so nothing a command left in the background outlives it; when the timeout passes; when the consumer of the output goes away; and when the runner is told to kill everything or is dropped. What a group cannot hold is in the [threat model](threat-model.md), threat 12.
+- A command text with a NUL byte or longer than the limit is refused.
 - Commands may run concurrently, each on its own channel.
 - There is no pseudo-terminal. Programs that insist on one will fail; that is accepted in v1.
 - Every command has a timeout. The default is finite.
