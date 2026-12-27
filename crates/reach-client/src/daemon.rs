@@ -110,6 +110,10 @@ impl LocalSockets {
                 return fail;
             }
         };
+        // The one-time secret and the private key have done their work and are
+        // not kept for the life of the session.
+        drop(invite);
+        drop(key);
 
         let code = pending.code();
         let (phase, phases) = watch::channel(Phase::Pending);

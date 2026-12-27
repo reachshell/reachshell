@@ -339,9 +339,29 @@ fn frame_over_limit_is_refused() {
     let over = u32::try_from(MAX_IPC_MESSAGE + 1).unwrap().to_be_bytes();
     assert!(matches!(decode(&over), Err(IpcError::TooLong)));
     assert!(matches!(
-        encode(&exec(&"a".repeat(MAX_COMMAND_LEN))),
+        encode(&exec(&"a".repeat(MAX_IPC_MESSAGE))),
         Err(IpcError::TooLong)
     ));
+}
+
+/// JSON writes a control character as six bytes, the most a command byte can
+/// become.
+#[test]
+fn the_longest_command_fits_a_frame() {
+    let request = exec(&"\u{1}".repeat(MAX_COMMAND_LEN));
+    let frame = encode(&request).unwrap();
+    assert!(frame.len() > 6 * MAX_COMMAND_LEN);
+    assert_eq!(decode(&frame).unwrap(), request);
+}
+
+#[tokio::test]
+async fn a_command_over_the_limit_is_refused_and_the_limit_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = LocalSockets::at(&dir.path().join("run"));
+    let request = exec(&"a".repeat(MAX_COMMAND_LEN + 1));
+    let error = sockets.request("one", request).await.map(drop).unwrap_err();
+    assert!(matches!(error, IpcError::CommandTooLong), "{error:?}");
+    assert!(error.to_string().contains(&MAX_COMMAND_LEN.to_string()));
 }
 
 #[test]
@@ -613,7 +633,18 @@ async fn stale_socket_is_replaced() {
     #[cfg(unix)]
     {
         let path = rig.dir.path().join("run/one");
-        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        // Bound and never listened on. A listener that is dropped instead can
+        // live on in a shell another test starts at the same moment: macOS
+        // cannot create a socket that is closed on exec from the start.
+        let socket = rustix::net::socket(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::STREAM,
+            None,
+        )
+        .unwrap();
+        let address = rustix::net::SocketAddrUnix::new(&path).unwrap();
+        rustix::net::bind(&socket, &address).unwrap();
+        drop(socket);
         assert!(path.exists());
         assert!(path.with_extension("lock").exists());
         assert!(matches!(sockets.resolve(None), Err(IpcError::NoSession)));

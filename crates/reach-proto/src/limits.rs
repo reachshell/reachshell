@@ -77,8 +77,9 @@ pub const MAX_ACCESS_TOKEN_LEN: usize = 128;
 /// Largest WebSocket message, in bytes.
 pub const MAX_WS_MESSAGE: usize = 64 * 1024;
 
-/// Largest local IPC message, in bytes.
-pub const MAX_IPC_MESSAGE: usize = 1024 * 1024;
+/// Largest local IPC message, in bytes. A command of [`MAX_COMMAND_LEN`] can
+/// take six times as much in JSON.
+pub const MAX_IPC_MESSAGE: usize = 8 * 1024 * 1024;
 
 /// Longest name a helper gives a session.
 pub const MAX_SESSION_NAME_LEN: usize = 32;

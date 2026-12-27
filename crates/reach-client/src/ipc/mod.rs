@@ -17,6 +17,8 @@ pub(crate) mod server;
 
 use std::io;
 
+use reach_proto::limits::MAX_COMMAND_LEN;
+
 pub use client::{Replies, request};
 pub use path::{LocalSockets, list_sessions, resolve, runtime_dir, validate_name};
 
@@ -42,6 +44,9 @@ pub enum IpcError {
     /// The other end of the local socket runs as another user.
     #[error("the local session belongs to another user; nothing was sent")]
     Untrusted,
+    /// The command text is over [`MAX_COMMAND_LEN`].
+    #[error("a command is at most {} bytes long", MAX_COMMAND_LEN)]
+    CommandTooLong,
     /// A message is over the size limit.
     #[error("the request is too long")]
     TooLong,

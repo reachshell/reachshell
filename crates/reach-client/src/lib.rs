@@ -18,7 +18,8 @@
 //!
 //! This crate logs nothing. `russh` logs through the `log` crate: at debug
 //! level it may record the SSH user name, which is the helper's label.
-#![forbid(unsafe_code)]
+// Not `forbid`: the Windows platform module has to allow it for itself.
+#![deny(unsafe_code)]
 
 mod audit;
 mod daemon;

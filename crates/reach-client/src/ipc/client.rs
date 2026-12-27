@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::{Stream, stream};
-use reach_proto::limits::IPC_DISCONNECT_TIMEOUT;
+use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, MAX_COMMAND_LEN};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
@@ -30,6 +30,11 @@ impl LocalSockets {
     /// [`IpcError`] if it cannot be asked.
     pub async fn request(&self, name: &str, request: Request) -> Result<Replies, IpcError> {
         validate_name(name)?;
+        if let Request::Exec { text, .. } = &request
+            && text.len() > MAX_COMMAND_LEN
+        {
+            return Err(IpcError::CommandTooLong);
+        }
         let message = frame::encode(&request)?;
         let limit: Option<Duration> = match request {
             Request::Status => Some(self.request_timeout),

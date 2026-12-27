@@ -6,13 +6,18 @@
 //! message waiting, and one on how long it may hold back a command's output. A
 //! client that leaves or is given up does not end its command, which runs to
 //! its end on the host and is recorded.
+//!
+//! A connection is closed by the session process only once its client has left
+//! or has been given up, since closing it can throw away what the client has
+//! not read. So the connections that exist are those of the limit.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::BASE64;
 use reach_proto::limits::{
-    IPC_BACKLOG_MESSAGES, IPC_OUTPUT_CHUNK, IPC_STALL_BYTES, IPC_WRITE_TIMEOUT, MAX_IPC_CONNECTIONS,
+    IPC_BACKLOG_MESSAGES, IPC_OUTPUT_CHUNK, IPC_STALL_BYTES, IPC_WRITE_TIMEOUT, MAX_COMMAND_LEN,
+    MAX_IPC_CONNECTIONS,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TrySendError;
@@ -90,7 +95,10 @@ where
     let request = match timeout(shared.request_timeout, frame::read(&mut from)).await {
         Ok(Ok(request)) => request,
         Ok(Err(error @ (super::IpcError::Protocol | super::IpcError::TooLong))) => {
-            let _ = send(&mut to, &failed(ErrorKind::BadRequest, &error.to_string())).await;
+            let reply = failed(ErrorKind::BadRequest, &error.to_string());
+            if send(&mut to, &reply).await.is_ok() {
+                until_gone(&mut from).await;
+            }
             return;
         }
         _ => return,
@@ -108,7 +116,7 @@ where
                     code: shared.code.clone(),
                     host_label: String::new(),
                 };
-                let _ = send(&mut to, &reply).await;
+                send(&mut to, &reply).await
             }
             Request::Wait => {
                 let reply = match shared
@@ -119,14 +127,18 @@ where
                 {
                     Ok(Phase::Active(_)) => Reply::Approved,
                     Ok(Phase::Ended(kind, why)) => failed(*kind, why),
-                    _ => return,
+                    _ => return Err(()),
                 };
-                let _ = send(&mut to, &reply).await;
+                send(&mut to, &reply).await
             }
             Request::Disconnect => {
                 let _ = shared.stop.try_send(());
-                if shared.released.wait_for(|&released| released).await.is_ok() {
-                    let _ = send(&mut to, &Reply::Done).await;
+                // Bound first: the guard of the wait must not live across the send.
+                let released = shared.released.wait_for(|&released| released).await.is_ok();
+                if released {
+                    send(&mut to, &Reply::Done).await
+                } else {
+                    Err(())
                 }
             }
             Request::Exec {
@@ -134,14 +146,18 @@ where
                 text,
                 timeout_secs,
             } => {
+                if text.len() > MAX_COMMAND_LEN {
+                    let message = super::IpcError::CommandTooLong.to_string();
+                    return send(&mut to, &failed(ErrorKind::Refused, &message)).await;
+                }
                 let session = match &*shared.phase.borrow() {
                     Phase::Active(session) => Some(session.clone()),
                     _ => None,
                 };
                 let Some(session) = session else {
                     let error = ExecError::NotActive;
-                    let _ = send(&mut to, &failed(ErrorKind::NotActive, &error.to_string())).await;
-                    return;
+                    let reply = failed(ErrorKind::NotActive, &error.to_string());
+                    return send(&mut to, &reply).await;
                 };
                 let limit = Duration::from_secs(timeout_secs.into());
                 let (out, chunks) = mpsc::channel(1);
@@ -156,15 +172,23 @@ where
                         Err(_) => failed(ErrorKind::Lost, &ExecError::Lost.to_string()),
                     }
                 };
-                forward(chunks, ending, &mut to, shared.stall_limit).await;
+                forward(chunks, ending, &mut to, shared.stall_limit).await
             }
         }
     };
-    tokio::select! {
+    let delivered = tokio::select! {
         biased;
-        () = answer => {}
-        () = gone(&mut from) => {}
+        delivered = answer => delivered.is_ok(),
+        () = gone(&mut from) => false,
+    };
+    if delivered {
+        until_gone(&mut from).await;
     }
+}
+
+/// Waits for a client that has its last reply to leave.
+async fn until_gone(from: &mut (impl AsyncRead + Unpin)) {
+    let _ = timeout(IPC_WRITE_TIMEOUT, gone(from)).await;
 }
 
 /// Resolves once the client has left. It has nothing more to say after its
@@ -208,7 +232,7 @@ async fn forward(
     ending: impl Future<Output = Reply>,
     to: &mut (impl AsyncWrite + Unpin),
     stall_limit: Duration,
-) {
+) -> Result<(), ()> {
     let (backlog, mut waiting) = mpsc::channel(IPC_BACKLOG_MESSAGES);
     let take = async move {
         queue(chunks, &backlog, stall_limit).await?;
@@ -221,7 +245,7 @@ async fn forward(
         Ok(())
     };
     // The first failure ends both, and with them the connection.
-    let _ = tokio::try_join!(take, give);
+    tokio::try_join!(take, give).map(drop)
 }
 
 /// Takes the output of a command as fast as it comes and keeps what the client
@@ -271,7 +295,7 @@ async fn queue(
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use reach_proto::limits::{IPC_REQUEST_TIMEOUT, IPC_STALL_LIMIT};
+    use reach_proto::limits::{IPC_REQUEST_TIMEOUT, IPC_STALL_LIMIT, MAX_COMMAND_LEN};
     use tokio::time::sleep;
 
     use super::*;
@@ -311,6 +335,46 @@ mod tests {
             }
         ));
         task.await.unwrap();
+    }
+
+    /// Also from a client that does not check for itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_command_over_the_limit_is_answered_with_the_limit() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let task = tokio::spawn(handle(server, shared()));
+        let request = Request::Exec {
+            shell: None,
+            text: "a".repeat(MAX_COMMAND_LEN + 1),
+            timeout_secs: 1,
+        };
+        client
+            .write_all(&frame::encode(&request).unwrap())
+            .await
+            .unwrap();
+        let reply: Reply = frame::read(&mut client).await.unwrap();
+        let Reply::Error { kind, message } = reply else {
+            panic!("expected an error, got {reply:?}");
+        };
+        assert_eq!(kind, ErrorKind::Refused);
+        assert!(message.contains(&MAX_COMMAND_LEN.to_string()), "{message}");
+        drop(client);
+        task.await.unwrap();
+    }
+
+    /// The reply is not thrown away under a client that has yet to read it.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_stays_until_its_client_leaves_or_takes_too_long() {
+        let (mut client, server) = tokio::io::duplex(1024);
+        let since = Instant::now();
+        let task = tokio::spawn(handle(server, shared()));
+        client
+            .write_all(&frame::encode(&Request::Status).unwrap())
+            .await
+            .unwrap();
+        task.await.unwrap();
+        assert_eq!(since.elapsed().as_secs(), IPC_WRITE_TIMEOUT.as_secs());
+        let reply: Reply = frame::read(&mut client).await.unwrap();
+        assert!(matches!(reply, Reply::Status { .. }));
     }
 
     /// Feeds `count` chunks of the largest size into the queue.

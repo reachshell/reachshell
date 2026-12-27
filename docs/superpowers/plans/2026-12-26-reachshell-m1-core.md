@@ -42,7 +42,7 @@
 | `MAX_RELAY_URL_LEN` | 512 bytes |
 | `MAX_ACCESS_TOKEN_LEN` | 128 bytes |
 | `MAX_WS_MESSAGE` | 64 KiB |
-| `MAX_IPC_MESSAGE` | 1 MiB |
+| `MAX_IPC_MESSAGE` | 8 MiB |
 | `AUDIT_OUTPUT_CAP` | 1 MiB per stream per command |
 | `CONNECT_TIMEOUT` | 10 s |
 | `KEEPALIVE_INTERVAL` / `KEEPALIVE_MAX` | 15 s / 3 missed |
