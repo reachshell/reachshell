@@ -1,0 +1,51 @@
+name: CLA
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  signed:
+    name: signed
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Every author has signed the CLA
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          # The maintainer is the other party of the agreement; bots hold no copyright.
+          EXEMPT: "dKaulig dependabot[bot] github-actions[bot]"
+        run: |
+          set -euo pipefail
+          commits="$(gh api --paginate "repos/${REPO}/pulls/${PR}/commits" \
+            --jq '.[] | [.sha[0:7], (.author.login // "")] | @tsv')"
+          missing=0
+          unlinked="$(printf '%s\n' "$commits" | awk -F'\t' '$2 == "" { print $1 }')"
+          if [ -n "$unlinked" ]; then
+            echo "::error::These commits are not linked to a GitHub account, so their author cannot be matched to a signature: $(echo $unlinked)"
+            missing=1
+          fi
+          authors="$( { printf '%s\n' "$PR_AUTHOR"; printf '%s\n' "$commits" | cut -f2; } | sed '/^$/d' | sort -fu)"
+          while IFS= read -r login; do
+            exempt=0
+            for e in $EXEMPT; do
+              if [ "$(printf '%s' "$e" | tr '[:upper:]' '[:lower:]')" = "$(printf '%s' "$login" | tr '[:upper:]' '[:lower:]')" ]; then exempt=1; fi
+            done
+            if [ "$exempt" = 1 ]; then continue; fi
+            if grep -qiF -- "- @${login} " CLA-SIGNERS.md; then
+              echo "signed: ${login}"
+            else
+              echo "::error::@${login} has not signed the CLA. See CLA.md, section 'How to sign'."
+              missing=1
+            fi
+          done <<< "$authors"
+          exit "$missing"
