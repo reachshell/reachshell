@@ -193,11 +193,14 @@ impl Runner {
     /// takes nothing. Returns without waiting for the processes to be gone.
     pub fn kill_all(&self) {
         let groups = self.groups();
-        self.closed.send_replace(true);
         // The entries stay: each run removes its own.
         for group in groups.live.values() {
             group.kill();
         }
+        // Announced only now: a run that hears of it stops reading its pipes,
+        // and a shell still alive then would end on a broken pipe with an exit
+        // code of its own instead of being killed.
+        self.closed.send_replace(true);
     }
 
     async fn execute(

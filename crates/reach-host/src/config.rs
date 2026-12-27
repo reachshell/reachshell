@@ -1,9 +1,25 @@
-//! The algorithms the host offers. Nothing else is negotiable.
+//! What the host program is configured with, and the algorithms the host
+//! offers. Nothing else is negotiable.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
+use reach_proto::ids::{AccessToken, RelayUrl};
 use russh::keys::Algorithm;
 use russh::{Preferred, cipher, compression, kex};
+
+/// What a host needs to be told.
+#[derive(Debug)]
+pub struct HostConfig {
+    /// The relay both sides dial.
+    pub relay: RelayUrl,
+    /// Admission to that relay, if it asks for one. It goes into the invite.
+    pub access_token: Option<AccessToken>,
+    /// Where the audit logs are written. Created for the owner only if it is
+    /// missing. On Windows choose a directory inside the user's profile: what
+    /// keeps others out there is the access list it inherits.
+    pub audit_dir: PathBuf,
+}
 
 /// The hybrid post-quantum key exchange and nothing else (ADR 0005).
 ///

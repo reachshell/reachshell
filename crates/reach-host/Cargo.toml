@@ -10,14 +10,19 @@ workspace = true
 
 [dependencies]
 bytes = { workspace = true }
+data-encoding = { workspace = true }
 getrandom = { workspace = true }
 reach-audit = { workspace = true }
 reach-proto = { workspace = true }
+reach-tunnel = { workspace = true }
 russh = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "rt", "sync", "time"] }
 tracing = { workspace = true }
+zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { workspace = true }
@@ -29,7 +34,9 @@ privilege = { workspace = true }
 process-wrap = { workspace = true }
 
 [dev-dependencies]
-sha2 = { workspace = true }
+# `std` for the test that captures the diagnostic log.
+tracing = { workspace = true, features = ["std"] }
+reach-relay = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 # Pseudo-terminals, for the test that commands have no controlling terminal.

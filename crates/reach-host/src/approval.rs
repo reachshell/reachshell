@@ -11,6 +11,7 @@ use reach_proto::code::VerificationCode;
 use russh::ChannelOpenFailure;
 use russh::server::ChannelOpenHandle;
 
+use crate::entropy::{EntropyError, random};
 use crate::invite_state::SpendReason;
 
 /// Most draws of four random bytes for one set of candidates. Three are needed
@@ -115,75 +116,58 @@ enum Phase {
     /// Not authenticated yet, or over.
     #[default]
     Closed,
+    /// At most one channel open waits for the decision.
     Pending(Option<HeldOpen>),
     Active(Arc<Active>),
-}
-
-#[derive(Default)]
-struct State {
-    phase: Phase,
-    /// The connection's one session channel is spoken for.
-    channel_taken: bool,
 }
 
 /// Where one connection stands, shared by the SSH handler, which gets the
 /// channel opens, and the task that gets the decision. No method waits, and a
 /// poisoned lock lets nothing through.
 #[derive(Default)]
-pub(crate) struct Gate(Mutex<State>);
+pub(crate) struct Gate(Mutex<Phase>);
 
 impl Gate {
-    fn state(&self) -> Option<MutexGuard<'_, State>> {
+    fn phase(&self) -> Option<MutexGuard<'_, Phase>> {
         self.0.lock().ok()
     }
 
     /// A helper was admitted.
     pub(crate) fn begin(&self) {
-        if let Some(mut state) = self.state() {
-            state.phase = Phase::Pending(None);
+        if let Some(mut phase) = self.phase() {
+            *phase = Phase::Pending(None);
         }
     }
 
     pub(crate) fn offer(&self, open: HeldOpen) -> Offered {
-        let Some(mut state) = self.state() else {
+        let Some(mut phase) = self.phase() else {
             return Offered::Refuse(open);
         };
-        let State {
-            phase,
-            channel_taken,
-        } = &mut *state;
-        if *channel_taken {
-            return Offered::Refuse(open);
-        }
-        match phase {
-            Phase::Closed => Offered::Refuse(open),
-            Phase::Pending(held) => {
+        match &mut *phase {
+            Phase::Pending(held @ None) => {
                 *held = Some(open);
-                *channel_taken = true;
                 Offered::Held
             }
-            Phase::Active(active) => {
-                *channel_taken = true;
-                Offered::Accept(open, active.clone())
-            }
+            Phase::Active(active) => Offered::Accept(open, active.clone()),
+            Phase::Closed | Phase::Pending(Some(_)) => Offered::Refuse(open),
         }
     }
 
     /// Makes a pending connection active and hands back the channel open that
     /// was waiting for this.
     pub(crate) fn activate(&self, approval: Active) -> Option<(HeldOpen, Arc<Active>)> {
-        let mut state = self.state()?;
-        let Phase::Pending(held) = &mut state.phase else {
+        let mut phase = self.phase()?;
+        let Phase::Pending(held) = &mut *phase else {
             return None;
         };
         let held = held.take();
         let approval = Arc::new(approval);
-        state.phase = Phase::Active(approval.clone());
+        *phase = Phase::Active(approval.clone());
         held.map(|open| (open, approval))
     }
 
     pub(crate) fn active(&self) -> Option<Arc<Active>> {
-        match &self.state()?.phase {
+        match &*self.phase()? {
             Phase::Active(active) => Some(active.clone()),
             _ => None,
         }
@@ -191,26 +175,15 @@ impl Gate {
 
     /// Nothing gets through any more. A held channel open is refused.
     pub(crate) fn close(&self) {
-        if let Some(mut state) = self.state() {
-            state.phase = Phase::Closed;
+        if let Some(mut phase) = self.phase() {
+            *phase = Phase::Closed;
         }
     }
 }
 
-/// The operating system could not provide randomness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct EntropyError;
-
 /// The helper's code among two decoys, in random order.
 pub(crate) fn candidates(real: VerificationCode) -> Result<[VerificationCode; 3], EntropyError> {
-    candidates_from(real, random_bytes)
-}
-
-/// The one place this crate takes randomness from.
-fn random_bytes() -> Result<[u8; 4], EntropyError> {
-    let mut bytes = [0; 4];
-    getrandom::fill(&mut bytes).map_err(|_| EntropyError)?;
-    Ok(bytes)
+    candidates_from(real, || random::<4>().map(|bytes| *bytes))
 }
 
 fn candidates_from(

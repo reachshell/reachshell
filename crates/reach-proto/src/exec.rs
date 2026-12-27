@@ -66,7 +66,9 @@ impl FromStr for Shell {
 pub struct ExecHeader {
     /// Number of the command within its session.
     pub seq: u64,
-    /// The shell to use, or `None` for the host's default.
+    /// The shell to use, or `None` for the host's default. The field itself is
+    /// required: left to itself, serde would take a missing one for `None`.
+    #[serde(deserialize_with = "Option::deserialize")]
     pub shell: Option<Shell>,
     /// How long the command may run, in seconds. The host checks the range.
     pub timeout_secs: u32,
@@ -196,6 +198,7 @@ mod tests {
             "{}",
             r#"{"shell":null,"timeout_secs":5}"#,
             r#"{"seq":1,"shell":null}"#,
+            r#"{"seq":1,"timeout_secs":5}"#,
             r#"{"seq":-1,"shell":null,"timeout_secs":5}"#,
             r#"{"seq":1,"shell":null,"timeout_secs":4294967296}"#,
             r#"{"seq":1,"shell":"zsh","timeout_secs":5}"#,

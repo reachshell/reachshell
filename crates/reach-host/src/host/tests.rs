@@ -1,0 +1,313 @@
+//! What needs more control over the host than its public interface gives: a
+//! known host key, a fixed clock and an audit log on a failing disk.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+#[path = "../../tests/common/mod.rs"]
+mod common;
+
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, UNIX_EPOCH};
+
+use common::{PATIENCE, code, handshake, header, run, sign_in};
+use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+use reach_audit::Record;
+use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
+use reach_proto::invite::Invite;
+use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id};
+use tracing::{Metadata, Subscriber};
+use zeroize::Zeroizing;
+
+use super::{Identity, Options, launch};
+use crate::{
+    Connector, ConnectorError, Decision, EndReason, HostConfig, HostEvent, HostHandle, SpendReason,
+};
+
+const SECRET: [u8; 32] = [0xa7; 32];
+const HOST_KEY: [u8; 32] = [0x5e; 32];
+const TOKEN: &str = "relay-token-Zq81kP";
+/// 2026-12-27 12:00:00 UTC.
+const NOON: u64 = 1_798_372_800;
+
+struct Streams(mpsc::Receiver<DuplexStream>);
+
+impl Connector for Streams {
+    type Stream = DuplexStream;
+
+    async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
+        self.0.recv().await.ok_or(ConnectorError::Closed)
+    }
+}
+
+struct Rig {
+    handle: HostHandle,
+    events: mpsc::Receiver<HostEvent>,
+    connector: mpsc::Sender<DuplexStream>,
+    invite: Zeroizing<String>,
+    audit: tempfile::TempDir,
+}
+
+impl Rig {
+    async fn new(audit_records: Option<usize>) -> Self {
+        let audit = tempfile::tempdir().unwrap();
+        let (connector, streams) = mpsc::channel(4);
+        let ticks = Arc::new(AtomicU64::new(0));
+        let options = Options {
+            clock: Arc::new(move || {
+                UNIX_EPOCH
+                    + Duration::from_secs(NOON)
+                    + Duration::from_millis(ticks.fetch_add(1, Ordering::SeqCst))
+            }),
+            audit_records,
+        };
+        let identity = Identity {
+            session_id: SessionId::from_bytes([0x0c; 16]),
+            secret: Zeroizing::new(SECRET),
+            host_key_seed: Zeroizing::new(HOST_KEY),
+        };
+        let config = HostConfig {
+            relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+            access_token: Some(AccessToken::parse(TOKEN).unwrap()),
+            audit_dir: audit.path().to_owned(),
+        };
+        let (handle, mut events) = launch(config, Streams(streams), identity, options)
+            .await
+            .unwrap();
+        let Some(HostEvent::InviteReady { invite, .. }) = events.recv().await else {
+            panic!("expected the invite");
+        };
+        Self {
+            handle,
+            events,
+            connector,
+            invite,
+            audit,
+        }
+    }
+
+    async fn event(&mut self) -> HostEvent {
+        timeout(PATIENCE, self.events.recv())
+            .await
+            .expect("an event in time")
+            .expect("an event")
+    }
+
+    async fn session(&mut self) -> common::Client {
+        let invite = Invite::decode(&self.invite).unwrap();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        self.connector.send(far).await.unwrap();
+        let mut client = handshake(near, invite.host_key).await.unwrap();
+        assert!(sign_in(&mut client, SECRET).await);
+        assert!(matches!(
+            self.event().await,
+            HostEvent::ApprovalRequested { .. }
+        ));
+        self.handle.decide(Decision::Pick(code())).await;
+        assert!(matches!(self.event().await, HostEvent::SessionActive));
+        client
+    }
+
+    async fn ended(&mut self) -> (EndReason, SpendReason) {
+        let mut reason = None;
+        loop {
+            match self.event().await {
+                HostEvent::SessionEnded { reason: end } => reason = Some(end),
+                HostEvent::InviteSpent { reason: spent } => {
+                    timeout(PATIENCE, self.handle.closed()).await.unwrap();
+                    return (reason.expect("a session end first"), spent);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn log(&self) -> (String, String) {
+        let mut files = std::fs::read_dir(self.audit.path()).unwrap();
+        let path = files.next().expect("a log").unwrap().path();
+        assert!(files.next().is_none());
+        reach_audit::verify(&path).expect("the audit log verifies");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        (name, std::fs::read_to_string(path).unwrap())
+    }
+
+    fn records(&self) -> Vec<Record> {
+        self.log()
+            .1
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                serde_json::from_value(line["record"].clone()).unwrap()
+            })
+            .collect()
+    }
+}
+
+#[tokio::test]
+async fn the_log_is_named_and_stamped_by_the_clock() {
+    let mut rig = Rig::new(None).await;
+    let client = rig.session().await;
+    client
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+    rig.ended().await;
+    let (name, text) = rig.log();
+    assert_eq!(name, "20261227T120000Z-0c0c0c0c-host.jsonl");
+    let first: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(first["time"], serde_json::json!(NOON * 1000 + 1));
+}
+
+/// Audit first: a command whose start cannot be recorded does not run.
+#[tokio::test]
+async fn a_command_that_cannot_be_recorded_does_not_run() {
+    // Room for the session record only.
+    let mut rig = Rig::new(Some(1)).await;
+    let client = rig.session().await;
+    let marker = rig.audit.path().parent().unwrap().join(format!(
+        "{}-ran",
+        rig.audit.path().file_name().unwrap().to_string_lossy()
+    ));
+    let text = format!("echo x > '{}'", marker.display());
+    let reply = run(&client, &header(1, 60), text.as_bytes()).await;
+    assert_eq!(reply.accepted, Some(true));
+    assert_eq!(reply.exit, Some(125));
+    assert!(reply.stderr.starts_with(b"reachshell: "), "{reply:?}");
+    assert_eq!(
+        rig.ended().await,
+        (EndReason::AuditFailed, SpendReason::SessionEnded)
+    );
+    assert!(!marker.exists(), "the command ran without its record");
+    assert_eq!(rig.records().len(), 1);
+}
+
+#[tokio::test]
+async fn an_end_that_cannot_be_recorded_ends_the_session() {
+    // The session and the start of the command, not its end.
+    let mut rig = Rig::new(Some(2)).await;
+    let client = rig.session().await;
+    let reply = run(&client, &header(1, 60), b"exit 0").await;
+    assert_eq!(reply.exit, Some(0), "it ran: its start was recorded");
+    assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
+    assert_eq!(rig.records().len(), 2);
+}
+
+/// Everything this crate and the others of the workspace log, at every level.
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<String>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct Line<'a>(&'a mut String);
+
+impl Visit for Line<'_> {
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        let _ = write!(self.0, " {}={value:?}", field.name());
+    }
+}
+
+impl Subscriber for Captured {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        // russh and tungstenite log what passes through them; the executable
+        // filters those targets.
+        metadata.target().starts_with("reach_")
+    }
+
+    fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+        attributes.record(&mut Line(&mut self.0.lock().unwrap()));
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _: &Id, values: &tracing::span::Record<'_>) {
+        values.record(&mut Line(&mut self.0.lock().unwrap()));
+    }
+
+    fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut text = self.0.lock().unwrap();
+        let _ = write!(text, "\n{}:", event.metadata().target());
+        event.record(&mut Line(&mut text));
+    }
+
+    fn enter(&self, _: &Id) {}
+
+    fn exit(&self, _: &Id) {}
+}
+
+/// The ways bytes could show in a text.
+fn spellings(bytes: &[u8]) -> Vec<String> {
+    let list = |radix16: bool| {
+        bytes
+            .iter()
+            .map(|b| {
+                if radix16 {
+                    format!("{b:x}")
+                } else {
+                    b.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    vec![
+        String::from_utf8_lossy(bytes).into_owned(),
+        BASE64.encode(bytes),
+        BASE64_NOPAD.encode(bytes),
+        BASE64URL_NOPAD.encode(bytes),
+        HEXLOWER.encode(bytes),
+        HEXUPPER.encode(bytes),
+        list(false),
+        list(true),
+    ]
+}
+
+#[tokio::test]
+async fn invariant_7_secrets_never_reach_diagnostic_logs() {
+    let captured = Captured::default();
+    tracing::subscriber::set_global_default(captured.clone()).unwrap();
+
+    let mut rig = Rig::new(None).await;
+    let client = rig.session().await;
+    let reply = run(&client, &header(1, 60), b"echo marker-in-output").await;
+    assert_eq!(reply.exit, Some(0));
+    let reply = run(&client, "not a header", b"echo marker-in-refusal").await;
+    assert_eq!(reply.exit, Some(125));
+    client
+        .disconnect(russh::Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
+    rig.ended().await;
+
+    let log = captured.text();
+    for expected in ["helper authenticated", "session approved", "session ended"] {
+        assert!(log.contains(expected), "nothing captured: {log}");
+    }
+    let invite = rig.invite.as_str();
+    let mut forbidden = vec![
+        invite.to_owned(),
+        invite.trim_start_matches("rs1.").to_owned(),
+        common::CODE.to_owned(),
+        TOKEN.to_owned(),
+        "marker-in".to_owned(),
+        "not a header".to_owned(),
+    ];
+    forbidden.extend(spellings(&SECRET));
+    forbidden.extend(spellings(&HOST_KEY));
+    for secret in forbidden {
+        assert!(!log.contains(&secret), "{secret:?} is in the log:\n{log}");
+    }
+}

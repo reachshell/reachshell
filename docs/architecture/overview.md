@@ -33,13 +33,28 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
 5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name; the host shows only its ASCII graphic characters and non-ASCII letters and numbers (without the blank Hangul fillers), with each run of whitespace as one space, at most 64 characters, and as `unknown` if none of this is left. A connection has 30 seconds to complete authentication. The session is now pending.
 6. **Verification code.** The helper side prints the code it drew. The host side, which received it during authentication, shows it among two decoys.
-7. **Approval.** The helper tells the host person the code; the host person picks it from the three shown. The right pick is the approval and makes the session active. Until then the host opens no channel: one session-channel open is held unanswered, any further one is refused. A wrong pick, Deny, or no answer within 5 minutes closes the connection and spends the invite.
-8. **Session.** The helper opens one SSH channel per command or transfer. Until commands run (milestone 1), a connection gets one session channel and every request on it fails.
-9. **End.** Either side disconnects, or the transport drops. The host kills every process the session started, spends the invite, and both sides close their audit logs.
+7. **Approval.** The helper tells the host person the code; the host person picks it from the three shown. The right pick is the approval and makes the session active. Until then the host opens no channel: one session-channel open is held unanswered, any further one is refused. When the session becomes active, the host first writes it to the audit log; if it cannot, the session ends and never becomes active. A wrong pick, Deny, or no answer within 5 minutes closes the connection and spends the invite.
+8. **Session.** The helper opens one SSH channel per command or transfer, at most 8 at once; a further open is refused. Transfers do not exist yet (milestone 1).
+9. **End.** Either side disconnects, the transport drops, the front end stops taking events, or the audit log cannot be written. The host kills every process the session started, records the commands as finished, closes its audit log with the reason, and then announces the end and the spent invite, in this order and each exactly once.
+
+### One command on the wire
+
+1. The helper opens a session channel and sends `exec`. The payload is the command header, a JSON object of at most 1024 bytes with exactly the fields `seq`, `shell` (a name or `null`) and `timeout_secs`. `seq` is 1 or more and higher than every one before it in the session; `timeout_secs` is 1 to 86400.
+2. The host answers success. It answers failure for a header it does not accept, then sends the reason as below.
+3. The helper sends the command text as channel data, after the `exec` request (data ahead of it gets the command refused), at most 1 MiB of UTF-8, and ends it with end of file, within 30 seconds of the `exec` request. No end of file, no command: a channel closed before it runs nothing.
+4. The host sends standard output as channel data and standard error as extended data of type 1, then `exit-status`, end of file and close. The exit status is the command's own, 124 after its timeout, and 125 if it was killed or was not run; the reason for not running it is a fixed English line on standard error that starts with `reachshell:`.
+
+One channel carries one command: every further request on it fails. Closing the channel or sending any signal kills the command. A connection that closes before an exit status says nothing about how the command ended, and the helper counts it as 125. The helper has to take the output of all its channels as it arrives: output waiting on one can hold back the others.
 
 ### Host core and front end
 
-The host core knows no UI. For each connection it sends events (approval request, session active, session ended, and so on) on a bounded channel and takes decisions on another. The front end answers an approval request with exactly one decision; a decision sent at any other time is ignored. Dropping the decision sender disconnects: while pending it is a denial. If the front end closes the event channel, or does not take an event within 5 seconds while the session is starting, the connection is closed: without a live view there is no session. Every connection that reached pending ends with exactly one session-ended event.
+The host core knows no UI. `Host::start` creates the invite and returns a handle, which decides and disconnects, and the events. A task behind them takes one byte stream after the other from the connector (the relay connector registers as host again after each) and runs one SSH connection on it until one has authenticated. A connection that drops before that leaves the invite usable. While a session is pending or active, further streams are served only so that their sign-in is refused, at most 4 at once; a further one is dropped. The relay holds the session's pair, so with it such a further registration fails with a conflict and is retried. Relay failures are retried with a pause that doubles from 0.5 to 30 seconds. A refused access token, or a conflict as the very first answer, ends the host; during a session nothing the relay says does. Once the invite is spent the connector is dropped.
+
+The task ends when the invite is spent, and early when every handle or the event receiver is dropped; then everything is killed. The library handles no signals: the program that embeds it calls `disconnect` on them.
+
+For each connection the host core sends events (approval request, session active, command started, output, command finished, session ended, and so on) on a bounded channel and takes decisions on another. The front end answers an approval request with exactly one decision; a decision sent at any other time is ignored. Dropping the decision sender disconnects: while pending it is a denial. If the front end closes the event channel, or does not take within 5 seconds an event that says what happens (session active, command started or finished), the connection is closed: without a live view there is no session. Every connection that reached pending ends with exactly one session-ended event.
+
+Command output is the exception: it never waits for the front end. A piece of output that finds the channel full, or only the 32 places that are kept for the other events, is left out of the live view and counted; the command-finished event says how many bytes were skipped. The helper and the audit log have them.
 
 Closing is bounded: a peer or relay that does not take the goodbye within 5 seconds loses the stream. A dead peer is detected by the SSH keepalives within about 60 seconds, or within 90 seconds when a write to it is blocked.
 
@@ -55,14 +70,15 @@ A command is executed by the command runner of the host core: it writes the comm
 - Commands have no controlling terminal (Unix) and no console of the host program (Windows): a program that wants to ask for something there, such as `sudo` asking for a password, fails instead of prompting the host person.
 - A group is killed when its shell exits, so nothing a command left in the background outlives it; when the timeout passes; when the consumer of the output goes away; and when the runner is told to kill everything or is dropped. What a group cannot hold is in the [threat model](threat-model.md), threat 12.
 - A command text with a NUL byte or longer than the limit is refused.
-- Commands may run concurrently, each on its own channel.
+- Commands may run concurrently, each on its own channel, at most 8.
+- A command is written to the audit log before it is started. If that fails it is not started, and the session ends.
 - There is no pseudo-terminal. Programs that insist on one will fail; that is accepted in v1.
 - Every command has a timeout. The default is finite.
-- The live view and the audit log receive the same events the helper receives, from the same place in the code, so they cannot diverge.
+- The live view and the audit log receive the same output the helper receives, from the same place in the code, so they cannot diverge. They differ only where output could not be delivered: the live view skips what it has no room for, and of a command that is killed or whose helper has left, the log may have more than the helper got.
 
 ## Audit log
 
-One file per session on each side, JSON Lines. Every record contains the SHA-256 of the previous record's bytes. Records: session opened (fingerprints, verification code, helper label, relay, privilege level, versions), command started, command finished (exit code, output, output hash), transfer (path, size, content hash), session closed (reason, hash of the previous record).
+One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-host.jsonl`, created when the session becomes active, never over an existing file, readable by its owner only. Every record contains the SHA-256 of the previous record's bytes. Records: session opened (fingerprints, verification code, helper label, relay, privilege level, versions), command started, command finished (exit code, output, output hash), transfer (path, size, content hash), session closed (reason, hash of the previous record).
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so `reachshell audit compare` can line the two files up record by record. `reachshell audit verify` checks one file's chain.
 

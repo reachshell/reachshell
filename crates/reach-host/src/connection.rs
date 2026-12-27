@@ -2,24 +2,37 @@
 //! session.
 
 use std::io;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
-use reach_proto::limits::{APPROVAL_TIMEOUT, AUTH_TIMEOUT, EVENT_SEND_TIMEOUT, SHUTDOWN_TIMEOUT};
+use reach_audit::{Record, Side};
+use reach_proto::code::VerificationCode;
+use reach_proto::ids::{DeviceKeyFingerprint, HostKeyFingerprint, SessionId};
+use reach_proto::limits::{
+    APPROVAL_TIMEOUT, AUTH_TIMEOUT, EVENT_SEND_TIMEOUT, MAX_CONCURRENT_COMMANDS,
+    SESSION_END_TIMEOUT, SHUTDOWN_TIMEOUT,
+};
 use russh::Disconnect;
 use russh::server::{Config, Handle};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::approval::{Decision, Gate, candidates};
+use crate::audit::{AuditFailed, AuditLog, Clock};
+use crate::channels::{Channels, Request};
 use crate::events::{EndReason, HostEvent};
+use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::AdmissionPolicy;
+use crate::runner::{RunError, Runner};
 use crate::ssh::{Admitted, HostHandler};
 
-/// Why a connection ended before anyone had authenticated.
+/// Why the host could not start, or why a connection ended before anyone had
+/// authenticated.
 #[derive(Debug, thiserror::Error)]
 pub enum HostError {
     /// The peer did not authenticate within [`AUTH_TIMEOUT`].
@@ -28,9 +41,22 @@ pub enum HostError {
     /// The SSH connection failed or was dropped.
     #[error("the connection to the helper failed")]
     Connection(#[from] russh::Error),
+    /// The operating system gave no randomness for the invite and the host key.
+    #[error("the operating system provides no randomness")]
+    Randomness,
+    /// The directory of the audit logs could not be created.
+    #[error("the folder for the audit log could not be created")]
+    AuditDir(#[source] io::Error),
+    /// Commands could not be prepared.
+    #[error("commands cannot be run on this computer")]
+    Runner(#[source] RunError),
 }
 
 /// Runs the host's side of one connection over `stream` until it ends.
+///
+/// This is the connection without a command runner and an audit log: every
+/// request on a session channel fails. [`Host`](crate::Host) is what runs
+/// commands.
 ///
 /// Call it once the relay has paired the two sides: the peer has
 /// [`AUTH_TIMEOUT`] from this call to authenticate.
@@ -42,8 +68,8 @@ pub enum HostError {
 /// [`Decision`] on `decisions`; no answer within [`APPROVAL_TIMEOUT`] is a
 /// denial. Anything sent before the request or after the answer is ignored.
 /// Only [`Decision::Pick`] of the helper's code makes the session *active*:
-/// [`HostEvent::SessionActive`] is sent and then, not before, a session channel
-/// is accepted.
+/// [`HostEvent::SessionActive`] is sent and then, not before, session channels
+/// are accepted.
 ///
 /// Keep the sender and keep taking events for as long as the session is shown.
 /// Dropping the sender disconnects (while pending it is a denial). If `events`
@@ -75,15 +101,148 @@ pub async fn serve<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let mut decisions = decisions;
+    // Nothing stops this connection from outside but its front end.
+    let (_never, stop) = watch::channel(false);
+    let link = Link {
+        config,
+        policy,
+        invite,
+        events: events.clone(),
+        elevated,
+        stop,
+        admitted: None,
+        session: None,
+    };
+    let over = match run_connection(stream, link, &mut decisions).await? {
+        Ended::Unadmitted(end) => return Ok(end),
+        Ended::Admitted(over) => over,
+    };
+    let front_end = FrontEnd {
+        events,
+        decisions: &mut decisions,
+    };
+    if over.announce_spent {
+        let spent = HostEvent::InviteSpent { reason: over.spent };
+        // The connection is closed already; an untaken event changes nothing.
+        let _ = front_end.send(spent).await;
+    }
+    let _ = front_end
+        .send(HostEvent::SessionEnded { reason: over.end })
+        .await;
+    Ok(over.end)
+}
+
+/// What an approved session needs to run commands.
+pub(crate) struct Setup {
+    pub(crate) runner: Arc<Runner>,
+    pub(crate) audit_dir: PathBuf,
+    pub(crate) session_id: SessionId,
+    pub(crate) host_key: HostKeyFingerprint,
+    pub(crate) relay: String,
+    pub(crate) clock: Clock,
+    /// Records the log takes before it fails, for the tests of a failing disk.
+    #[cfg(test)]
+    pub(crate) audit_records: Option<usize>,
+}
+
+impl Setup {
+    /// Creates the log and writes that the session is opened.
+    async fn open_log(
+        &self,
+        device: DeviceKeyFingerprint,
+        label: &str,
+        code: VerificationCode,
+        elevated: bool,
+    ) -> Result<Arc<AuditLog>, AuditFailed> {
+        let log = AuditLog::create(&self.audit_dir, &self.session_id, self.clock.clone()).await?;
+        #[cfg(test)]
+        if let Some(records) = self.audit_records {
+            log.fail_after(records);
+        }
+        log.append(Record::SessionOpened {
+            side: Side::Host,
+            session_id: self.session_id.to_string(),
+            host_key: self.host_key.to_string(),
+            device_key: device.to_string(),
+            helper_label: label.to_owned(),
+            verification_code: code.to_string(),
+            relay: self.relay.clone(),
+            elevated,
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+        })
+        .await?;
+        Ok(log)
+    }
+}
+
+/// One connection's surroundings.
+pub(crate) struct Link {
+    pub(crate) config: Arc<Config>,
+    pub(crate) policy: Arc<dyn AdmissionPolicy>,
+    pub(crate) invite: Arc<Mutex<InviteState>>,
+    pub(crate) events: mpsc::Sender<HostEvent>,
+    pub(crate) elevated: bool,
+    /// The host side disconnects: true, or the sender gone.
+    pub(crate) stop: watch::Receiver<bool>,
+    /// Told when the connection has authenticated.
+    pub(crate) admitted: Option<oneshot::Sender<()>>,
+    /// `None` for a connection that runs no commands.
+    pub(crate) session: Option<Arc<Setup>>,
+}
+
+/// How a connection ended.
+pub(crate) enum Ended {
+    /// Nobody authenticated on it.
+    Unadmitted(EndReason),
+    /// Its session, pending or active, is over: everything it started is
+    /// killed, its log is closed, the connection too. Only the events about
+    /// the end are left to send.
+    Admitted(Outcome),
+}
+
+/// Resolves once the host side wants the connection to end.
+pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
+    // An error means that nobody is left who could keep it going.
+    let _ = stop.wait_for(|&stop| stop).await;
+}
+
+/// What the commands of a connection leave behind for its end.
+struct Running {
+    requests: mpsc::Receiver<Request>,
+    channels: Channels,
+    /// Dropping it kills every command.
+    tasks: JoinSet<()>,
+    ending: watch::Sender<bool>,
+    faults: mpsc::Receiver<Fault>,
+    fault: mpsc::Sender<Fault>,
+    /// Set from the moment the session is active.
+    commands: Option<Commands>,
+    log: Option<Arc<AuditLog>>,
+}
+
+/// Runs one connection. The caller sends the events about the end.
+pub(crate) async fn run_connection<S>(
+    stream: S,
+    mut link: Link,
+    decisions: &mut mpsc::Receiver<Decision>,
+) -> Result<Ended, HostError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let deadline = Instant::now() + AUTH_TIMEOUT;
     let gate = Arc::new(Gate::default());
+    let channels = Channels::default();
+    let (send_requests, requests) = mpsc::channel(MAX_CONCURRENT_COMMANDS);
     let (admitted_signal, mut admitted) = oneshot::channel();
     let handler = HostHandler::new(
-        policy,
-        invite.clone(),
+        link.policy,
+        link.invite.clone(),
         gate.clone(),
-        events.clone(),
+        link.events.clone(),
         admitted_signal,
+        channels.clone(),
+        link.session.is_some().then_some(send_requests),
     );
     let shutting_down = Arc::new(Notify::new());
     let stream = Watched {
@@ -92,18 +251,22 @@ where
     };
     // Not `run_stream`: that spawns a task which outlives a caller that gives
     // up. Dropping this future drops the stream.
-    let (handle, session) = timeout_at(
-        deadline,
-        russh::server::start_stream(config, stream, handler),
-    )
-    .await
-    .map_err(|_| HostError::AuthTimedOut)??;
+    let started = tokio::select! {
+        biased;
+        () = stopped(&mut link.stop) => return Ok(Ended::Unadmitted(EndReason::HostDisconnected)),
+        started = timeout_at(
+            deadline,
+            russh::server::start_stream(link.config, stream, handler),
+        ) => started,
+    };
+    let (handle, session) = started.map_err(|_| HostError::AuthTimedOut)??;
     let mut session = Box::pin(session);
 
     let mut finished = None;
     let mut admission = None;
     let mut timed_out = false;
     tokio::select! {
+        () = stopped(&mut link.stop) => {}
         ended = &mut session => finished = Some(ended),
         waited = timeout_at(deadline, &mut admitted) => match waited {
             Ok(signal) => admission = signal.ok(),
@@ -113,16 +276,28 @@ where
     // A helper can be admitted in the same moment in which the connection ends
     // or the deadline passes. It still counts: its invite is claimed.
     let Some(admission) = admission.or_else(|| admitted.try_recv().ok()) else {
+        if *link.stop.borrow() || link.stop.has_changed().is_err() {
+            return Ok(Ended::Unadmitted(EndReason::HostDisconnected));
+        }
         return match finished {
-            Some(ended) => Ok(ended.map(|()| EndReason::HelperDisconnected)?),
+            Some(ended) => {
+                ended?;
+                Ok(Ended::Unadmitted(EndReason::HelperDisconnected))
+            }
             None if timed_out => Err(HostError::AuthTimedOut),
             // The handler is gone, so the connection is ending.
-            None => Ok(timeout_at(deadline, session)
-                .await
-                .map_err(|_| HostError::AuthTimedOut)?
-                .map(|()| EndReason::HelperDisconnected)?),
+            None => {
+                timeout_at(deadline, session)
+                    .await
+                    .map_err(|_| HostError::AuthTimedOut)??;
+                Ok(Ended::Unadmitted(EndReason::HelperDisconnected))
+            }
         };
     };
+    if let Some(told) = link.admitted.take() {
+        // Nobody listening is fine.
+        let _ = told.send(());
+    }
 
     let mut connection = Connection {
         session,
@@ -130,41 +305,78 @@ where
         shutting_down,
         ended: finished.map(|ended| end_of(&ended)),
     };
-    let mut front_end = FrontEnd { events, decisions };
+    let (ending, _) = watch::channel(false);
+    let (fault, faults) = mpsc::channel(1);
+    let mut running = Running {
+        requests,
+        channels,
+        tasks: JoinSet::new(),
+        ending,
+        faults,
+        fault,
+        commands: None,
+        log: None,
+    };
+    let mut front_end = FrontEnd {
+        events: link.events,
+        decisions,
+    };
     let outcome = front_end
-        .run(&mut connection, &gate, admission, elevated)
+        .run(
+            &mut connection,
+            &gate,
+            admission,
+            link.elevated,
+            &mut link.stop,
+            link.session.as_deref(),
+            &mut running,
+        )
         .await;
 
     // Shut the gate and record why before the connection is driven any further:
     // the handler spends the invite too when it goes, and the first reason stays.
     gate.close();
-    invite
+    link.invite
         .lock()
         // Spending only narrows what is allowed, so poison does not matter.
         .unwrap_or_else(PoisonError::into_inner)
         .spend(outcome.spent);
+
+    // The one way a session ends: kill, finish the records, close the log.
+    running.ending.send_replace(true);
+    if let Some(setup) = &link.session {
+        setup.runner.kill_all();
+    }
+    let all_recorded = async { while running.tasks.join_next().await.is_some() {} };
+    if timeout(SESSION_END_TIMEOUT, all_recorded).await.is_err() {
+        tracing::warn!("commands did not finish in time and are abandoned");
+        running.tasks.shutdown().await;
+    }
     connection.close().await;
+    if let Some(log) = running.log.take() {
+        log.close(reason_text(outcome.end)).await;
+    }
 
     tracing::info!(end = ?outcome.end, "session ended");
-    if outcome.announce_spent {
-        let spent = HostEvent::InviteSpent {
-            reason: outcome.spent,
-        };
-        // The connection is closed already; an untaken event changes nothing.
-        let _ = front_end.send(spent).await;
+    Ok(Ended::Admitted(outcome))
+}
+
+/// The reason as the audit log has it.
+fn reason_text(end: EndReason) -> &'static str {
+    match end {
+        EndReason::HostDisconnected => "host disconnected",
+        EndReason::HelperDisconnected => "helper disconnected",
+        EndReason::ConnectionLost => "connection lost",
+        EndReason::HostClosed => "the front end stopped",
+        EndReason::AuditFailed => "the audit log could not be written",
     }
-    let _ = front_end
-        .send(HostEvent::SessionEnded {
-            reason: outcome.end,
-        })
-        .await;
-    Ok(outcome.end)
 }
 
 /// How an admitted connection ends and what that does to the invite.
-struct Outcome {
-    end: EndReason,
-    spent: SpendReason,
+pub(crate) struct Outcome {
+    pub(crate) end: EndReason,
+    pub(crate) spent: SpendReason,
+    /// Whether the approval gate spent the invite.
     announce_spent: bool,
 }
 
@@ -194,12 +406,12 @@ impl Outcome {
     }
 }
 
-struct FrontEnd {
+struct FrontEnd<'a> {
     events: mpsc::Sender<HostEvent>,
-    decisions: mpsc::Receiver<Decision>,
+    decisions: &'a mut mpsc::Receiver<Decision>,
 }
 
-impl FrontEnd {
+impl FrontEnd<'_> {
     async fn send(&self, event: HostEvent) -> Result<(), ()> {
         self.events
             .send_timeout(event, EVENT_SEND_TIMEOUT)
@@ -209,12 +421,16 @@ impl FrontEnd {
 
     /// Asks for approval and stays for the session. Returns when the connection
     /// has to end.
+    #[allow(clippy::too_many_arguments)]
     async fn run<F>(
         &mut self,
         connection: &mut Connection<F>,
         gate: &Gate,
         admission: Admitted,
         elevated: bool,
+        stop: &mut watch::Receiver<bool>,
+        setup: Option<&Setup>,
+        running: &mut Running,
     ) -> Outcome
     where
         F: Future<Output = Result<(), russh::Error>>,
@@ -241,7 +457,7 @@ impl FrontEnd {
             let _ = self.decisions.try_recv();
         }
         slot.send(HostEvent::ApprovalRequested {
-            label,
+            label: label.clone(),
             device,
             candidates,
             elevated,
@@ -253,6 +469,8 @@ impl FrontEnd {
             biased;
             () = sleep_until(deadline) => return Outcome::refused(SpendReason::Denied),
             () = self.events.closed() => return Outcome::host_closed(),
+            // Disconnecting instead of answering is a refusal.
+            () = stopped(stop) => return Outcome::refused(SpendReason::Denied),
             decision = self.decisions.recv() => {
                 // No sender left: nobody can approve.
                 match pending.decide(decision.unwrap_or(Decision::Deny), code) {
@@ -262,6 +480,28 @@ impl FrontEnd {
             }
             end = connection.gone() => return Outcome::over(end),
         };
+        // The log first: a session that cannot be recorded does not become
+        // active.
+        if let Some(setup) = setup {
+            match setup.open_log(device, &label, code, elevated).await {
+                Ok(log) => {
+                    running.log = Some(log.clone());
+                    running.commands = Some(Commands {
+                        runner: setup.runner.clone(),
+                        log,
+                        events: self.events.clone(),
+                        handle: connection.handle.clone(),
+                        channels: running.channels.clone(),
+                        ending: running.ending.subscribe(),
+                        fault: running.fault.clone(),
+                    });
+                }
+                Err(AuditFailed) => {
+                    tracing::error!("the audit log cannot be written, no session");
+                    return Outcome::over(EndReason::AuditFailed);
+                }
+            }
+        }
         // The front end hears of it before a channel is accepted.
         if self.send(HostEvent::SessionActive).await.is_err() {
             return Outcome::host_closed();
@@ -275,6 +515,11 @@ impl FrontEnd {
             tokio::select! {
                 biased;
                 () = self.events.closed() => return Outcome::host_closed(),
+                () = stopped(stop) => return Outcome::over(EndReason::HostDisconnected),
+                Some(fault) = running.faults.recv() => return match fault {
+                    Fault::Audit => Outcome::over(EndReason::AuditFailed),
+                    Fault::FrontEnd => Outcome::host_closed(),
+                },
                 decision = self.decisions.recv() => {
                     // Nothing is left to decide. The sender going away is the
                     // disconnect control.
@@ -282,6 +527,12 @@ impl FrontEnd {
                         return Outcome::over(EndReason::HostDisconnected);
                     }
                 }
+                Some(request) = running.requests.recv() => {
+                    if let Some(commands) = &running.commands {
+                        running.tasks.spawn(commands.clone().run(request));
+                    }
+                }
+                Some(_) = running.tasks.join_next() => {}
                 end = connection.gone() => return Outcome::over(end),
             }
         }

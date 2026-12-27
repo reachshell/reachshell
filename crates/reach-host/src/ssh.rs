@@ -5,6 +5,14 @@
 //! device key, which the host answers with a partial success, and then presents
 //! the one-time secret and the verification code as the SSH password.
 //!
+//! # Commands
+//!
+//! After approval a helper may have several session channels, one command each:
+//! an `exec` request with the header, the text as channel data, end of file.
+//! The handler collects and hands over; `exec` runs.
+//!
+//! Nothing here waits for the SSH connection: the handler runs inside it.
+//!
 //! # Logging
 //!
 //! This module logs the device fingerprint and label of an admitted helper and
@@ -24,12 +32,14 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
 };
-use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty, Sig};
 use tokio::sync::{mpsc, oneshot};
 
-use crate::approval::{Active, Gate, HeldOpen, Offered, Pending};
+use crate::approval::{Gate, HeldOpen, Offered, Pending};
+use crate::channels::{Appended, Channels, Request};
 use crate::config::preferred;
 use crate::events::HostEvent;
+use crate::exec::{Refusal, parse_header, refuse_now};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::{Admission, AdmissionPolicy};
 
@@ -84,6 +94,11 @@ pub(crate) struct HostHandler {
     /// This connection holds the invite's one session.
     admitted: bool,
     admitted_signal: Option<oneshot::Sender<Admitted>>,
+    channels: Channels,
+    /// Where accepted commands go. `None` for a connection that runs none.
+    requests: Option<mpsc::Sender<Request>>,
+    /// The number of the last command; the next one has to be higher.
+    last_seq: u64,
 }
 
 impl HostHandler {
@@ -93,6 +108,8 @@ impl HostHandler {
         gate: Arc<Gate>,
         events: mpsc::Sender<HostEvent>,
         admitted_signal: oneshot::Sender<Admitted>,
+        channels: Channels,
+        requests: Option<mpsc::Sender<Request>>,
     ) -> Self {
         Self {
             policy,
@@ -102,7 +119,54 @@ impl HostHandler {
             proven: None,
             admitted: false,
             admitted_signal: Some(admitted_signal),
+            channels,
+            requests,
+            last_seq: 0,
         }
+    }
+
+    /// The `exec` request of a channel that has not had its command.
+    fn command(
+        &mut self,
+        channel: ChannelId,
+        payload: &[u8],
+        session: &mut Session,
+    ) -> Result<(), russh::Error> {
+        // The approval is what lets anything run.
+        let (Some(approval), Some(requests)) = (self.gate.active(), &self.requests) else {
+            return session.channel_failure(channel);
+        };
+        if !self.channels.is_open(channel) {
+            return session.channel_failure(channel);
+        }
+        let header = if self.channels.had_early_data(channel) {
+            Err(Refusal::TextTooEarly)
+        } else {
+            parse_header(payload)
+        };
+        let header = header.and_then(|header| {
+            (header.seq > self.last_seq)
+                .then_some(header)
+                .ok_or(Refusal::OldNumber)
+        });
+        let refusal = match header {
+            Ok(header) => {
+                self.last_seq = header.seq;
+                // Each request holds a place, so there is room for all.
+                let handed_over = self
+                    .channels
+                    .collect(channel, approval, header)
+                    .is_some_and(|request| requests.try_send(request).is_ok());
+                if handed_over {
+                    return session.channel_success(channel);
+                }
+                Refusal::Busy
+            }
+            Err(refusal) => refusal,
+        };
+        session.channel_failure(channel)?;
+        self.channels.remove(channel);
+        refuse_now(session, channel, refusal)
     }
 
     /// The second step. Says whether the helper is let in; every refusal looks
@@ -179,16 +243,6 @@ impl Drop for HostHandler {
     }
 }
 
-/// The one request that will run something, which takes an approval to reach.
-/// Nothing runs commands yet.
-fn run_command(
-    _approval: &Active,
-    channel: ChannelId,
-    session: &mut Session,
-) -> Result<(), russh::Error> {
-    session.channel_failure(channel)
-}
-
 // Every method not named here keeps russh's default, which refuses: "none",
 // keyboard-interactive, certificates, every channel but a session channel, and
 // every global request. The requests on a channel are named below because their
@@ -254,12 +308,21 @@ impl Handler for HostHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let id = channel.id();
         // Nobody reads from it, and an unread channel stalls the SSH loop once
         // its queue is full. Requests and data arrive through this handler.
         drop(channel);
-        match self.gate.offer(HeldOpen::new(reply)) {
-            Offered::Held => {}
-            Offered::Accept(open, approval) => open.accept(&approval).await,
+        let open = HeldOpen::new(reply);
+        let Some(place) = self.channels.place() else {
+            open.refuse().await;
+            return Ok(());
+        };
+        match self.gate.offer(open) {
+            Offered::Held => self.channels.open(id, place),
+            Offered::Accept(open, approval) => {
+                self.channels.open(id, place);
+                open.accept(&approval).await;
+            }
             Offered::Refuse(open) => open.refuse().await,
         }
         Ok(())
@@ -268,13 +331,53 @@ impl Handler for HostHandler {
     async fn exec_request(
         &mut self,
         channel: ChannelId,
-        _data: &[u8],
+        data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        match self.gate.active() {
-            Some(approval) => run_command(&approval, channel, session),
-            None => session.channel_failure(channel),
+        self.command(channel, data, session)
+    }
+
+    /// Command text. Data on a channel that collects none is discarded.
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if self.channels.append(channel, data) == Appended::TooLong {
+            self.channels.remove(channel);
+            refuse_now(session, channel, Refusal::TooLong)?;
         }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.end_of_text(channel);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.remove(channel);
+        Ok(())
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        _signal: Sig,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Every signal means the same here: kill the command.
+        self.channels.cancel(channel);
+        Ok(())
     }
 
     async fn shell_request(

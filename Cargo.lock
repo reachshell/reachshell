@@ -1160,18 +1160,23 @@ name = "reach-host"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "data-encoding",
  "getrandom 0.4.4",
  "privilege",
  "process-wrap",
  "reach-audit",
  "reach-proto",
+ "reach-relay",
+ "reach-tunnel",
  "russh",
  "rustix",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

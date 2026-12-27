@@ -53,6 +53,18 @@ pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
 /// Longest command text, in bytes.
 pub const MAX_COMMAND_LEN: usize = 1024 * 1024;
 
+/// Longest payload of an `exec` request, the JSON command header, in bytes. A
+/// longer one is refused before it is parsed.
+pub const MAX_EXEC_HEADER_LEN: usize = 1024;
+
+/// How long the helper has, after its `exec` request, to send the command text
+/// and end it.
+pub const COMMAND_TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most session channels of one session that are open at once, and so the most
+/// commands that run concurrently.
+pub const MAX_CONCURRENT_COMMANDS: usize = 8;
+
 /// Longest invite, in characters, after removing what chat programs add.
 pub const MAX_INVITE_LEN: usize = 2048;
 
@@ -92,6 +104,28 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the host core waits for its front end to take an event.
 pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most events that wait for the front end. An event of command output holds at
+/// most 32 KiB, so output that waits takes at most 32 MiB.
+pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Places of the event channel that command output never takes, so that the
+/// events that say what happens still fit while the front end lags.
+pub const OUTPUT_EVENT_RESERVE: usize = 32;
+
+/// How long the end of a session waits for its commands to be recorded as
+/// finished before they are abandoned.
+pub const SESSION_END_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Most relay connections the host serves beside the one of its session, only
+/// to refuse them. A further one is dropped.
+pub const MAX_EXTRA_CONNECTIONS: usize = 4;
+
+/// Pause before the first new attempt after the relay could not be used.
+pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+
+/// Longest pause between two such attempts; the pause doubles up to this.
+pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
 
 /// Extra time allowed around pairing at the relay.
 pub const PAIRING_GRACE: Duration = Duration::from_secs(10);

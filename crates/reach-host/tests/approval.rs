@@ -22,7 +22,8 @@ use reach_proto::code::VerificationCode;
 use reach_proto::exec::AuthPassword;
 use reach_proto::ids::OneTimeSecret;
 use reach_proto::limits::{
-    APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT, KEEPALIVE_INTERVAL, SHUTDOWN_TIMEOUT,
+    APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT, KEEPALIVE_INTERVAL, MAX_CONCURRENT_COMMANDS,
+    SHUTDOWN_TIMEOUT,
 };
 use russh::client::{self, AuthResult, DisconnectReason};
 use russh::keys::key::safe_rng;
@@ -496,8 +497,8 @@ async fn only_one_channel_open_is_held_while_pending() {
     assert!(matches!(second, Err(russh::Error::ChannelOpenFailure(_))));
     conn.decisions.send(Decision::Pick(code())).await.unwrap();
     first.await.unwrap();
-    let third = conn.client.channel_open_session().await;
-    assert!(matches!(third, Err(russh::Error::ChannelOpenFailure(_))));
+    // The bound on pending opens is gone with the approval.
+    conn.client.channel_open_session().await.unwrap();
 }
 
 /// Everything but a session channel.
@@ -522,20 +523,24 @@ async fn other_channels_and_forwarding_are_refused(client: &Client) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn only_one_session_channel_and_nothing_else() {
+async fn only_session_channels_up_to_the_limit_and_nothing_else() {
     let host = Host::new();
     let mut conn = host.pending().await;
     other_channels_and_forwarding_are_refused(&conn.client).await;
     conn.decide(Decision::Pick(code())).await;
     assert!(matches!(conn.event().await, HostEvent::SessionActive));
-    let channel = conn.client.channel_open_session().await.unwrap();
-    let second = conn.client.channel_open_session().await;
-    assert!(matches!(second, Err(russh::Error::ChannelOpenFailure(_))));
+    let mut channels = Vec::new();
+    for _ in 0..MAX_CONCURRENT_COMMANDS {
+        channels.push(conn.client.channel_open_session().await.unwrap());
+    }
+    let over = conn.client.channel_open_session().await;
+    assert!(matches!(over, Err(russh::Error::ChannelOpenFailure(_))));
     other_channels_and_forwarding_are_refused(&conn.client).await;
-    // Closing the one channel does not earn another.
-    channel.close().await.unwrap();
-    let again = conn.client.channel_open_session().await;
-    assert!(matches!(again, Err(russh::Error::ChannelOpenFailure(_))));
+    // A closed channel makes room for one.
+    channels.remove(0).close().await.unwrap();
+    conn.client.channel_open_session().await.unwrap();
+    let over = conn.client.channel_open_session().await;
+    assert!(matches!(over, Err(russh::Error::ChannelOpenFailure(_))));
 }
 
 #[tokio::test(start_paused = true)]

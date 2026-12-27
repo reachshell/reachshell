@@ -7,7 +7,9 @@ use reach_audit::Exit;
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use zeroize::Zeroizing;
 
+use crate::connector::ConnectorError;
 use crate::invite_state::SpendReason;
 
 /// One thing that happened, for the front end to show.
@@ -16,8 +18,8 @@ use crate::invite_state::SpendReason;
 pub enum HostEvent {
     /// The invite exists and can be handed to the helper.
     InviteReady {
-        /// The invite text. A secret until it is spent.
-        invite: String,
+        /// The invite text. A secret until it is spent; wiped on drop.
+        invite: Zeroizing<String>,
         /// How long it stays usable.
         expires_in: Duration,
     },
@@ -61,6 +63,15 @@ pub enum HostEvent {
         seq: u64,
         /// How it ended.
         exit: Exit,
+        /// Bytes of its output that no [`HostEvent::CommandOutput`] carried,
+        /// because the front end lagged. The live view shows that output was
+        /// skipped; the helper got it and the audit log has it.
+        output_skipped: u64,
+    },
+    /// The relay will not take this host. [`HostEvent::InviteSpent`] follows.
+    RelayFailed {
+        /// Why.
+        error: ConnectorError,
     },
     /// The connection is over. Sent exactly once for a connection that asked
     /// for approval; an open request is withdrawn by it.
@@ -68,8 +79,13 @@ pub enum HostEvent {
         /// Why.
         reason: EndReason,
     },
-    /// The approval gate spent the invite: the host person refused, picked a
-    /// wrong code or did not answer. [`HostEvent::SessionEnded`] follows.
+    /// The invite can no longer be used.
+    ///
+    /// From [`Host`](crate::Host) this is the last event, sent exactly once,
+    /// after [`HostEvent::SessionEnded`] if there was one. From
+    /// [`serve`](crate::serve) it is sent only when the approval gate spent the
+    /// invite (refusal, wrong code, no answer), and
+    /// [`HostEvent::SessionEnded`] follows.
     InviteSpent {
         /// Why.
         reason: SpendReason,
@@ -87,6 +103,8 @@ pub enum EndReason {
     ConnectionLost,
     /// The front end stopped taking events, so there is no live view.
     HostClosed,
+    /// The audit log could not be written. Without it nothing runs.
+    AuditFailed,
 }
 
 impl std::fmt::Debug for HostEvent {
@@ -119,11 +137,19 @@ impl std::fmt::Debug for HostEvent {
                 .field("stderr", stderr)
                 .field("len", &bytes.len())
                 .finish_non_exhaustive(),
-            Self::CommandFinished { seq, exit } => f
+            Self::CommandFinished {
+                seq,
+                exit,
+                output_skipped,
+            } => f
                 .debug_struct("CommandFinished")
                 .field("seq", seq)
                 .field("exit", exit)
+                .field("output_skipped", output_skipped)
                 .finish(),
+            Self::RelayFailed { error } => {
+                f.debug_struct("RelayFailed").field("error", error).finish()
+            }
             Self::SessionEnded { reason } => f
                 .debug_struct("SessionEnded")
                 .field("reason", reason)
@@ -145,7 +171,7 @@ mod tests {
         let code: VerificationCode = "483921".parse().unwrap();
         let events = [
             HostEvent::InviteReady {
-                invite: "hunter2".to_owned(),
+                invite: Zeroizing::new("hunter2".to_owned()),
                 expires_in: Duration::from_secs(1),
             },
             HostEvent::ApprovalRequested {
