@@ -41,7 +41,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
-use reach_proto::limits::MAX_COMMAND_LEN;
+use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
 use reach_proto::relay::TOKEN_VARIABLE;
 use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -163,7 +163,9 @@ impl Runner {
     pub fn in_directory(parent: &Path) -> Result<Self, RunError> {
         Os::prepare_parent(parent).map_err(RunError::Io)?;
         // Before this runner can run anything.
-        let not_cleared = (!run_dir::clear_left_behind(parent)).then(|| parent.to_owned());
+        let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
+        let not_cleared =
+            (!run_dir::clear_left_behind(parent, deadline)).then(|| parent.to_owned());
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),

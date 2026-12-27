@@ -12,6 +12,7 @@ mod common;
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
@@ -171,6 +172,40 @@ fn host_without_a_usable_relay_refuses() {
     let mut terminal = Terminal::start(&world, &args, 80);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("only allowed for this computer");
+}
+
+/// What an earlier command planted can make the clean-up at the start take
+/// long. The host still ends when it is told to.
+#[test]
+fn a_signal_ends_a_host_that_is_still_clearing_away() {
+    // As root the files are elsewhere, whatever the environment says.
+    if rustix::process::geteuid().is_root() {
+        eprintln!("skipped: run as root");
+        return;
+    }
+    const PLANTED: usize = 60_000;
+    let world = World::new();
+    let parent = world.dir.path().join("reachshell/command_files");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    for n in 0..PLANTED {
+        std::fs::File::create(parent.join(format!("run-{n:016}.lock"))).unwrap();
+    }
+    let left = || std::fs::read_dir(&parent).unwrap().count();
+
+    let mut terminal = host(&world, 80);
+    let by = Instant::now() + PATIENCE;
+    while left() == PLANTED {
+        assert!(Instant::now() < by, "nothing was cleared away");
+        thread::sleep(Duration::from_millis(5));
+    }
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    assert!(left() > 0, "the signal waited for the clean-up to finish");
+    assert!(!text(&terminal.shown).contains("Connecting"));
 }
 
 /// A host at a relay that nothing listens for.

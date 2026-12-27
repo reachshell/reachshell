@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Barrier;
 
 use reach_host::Runner;
+use reach_proto::limits::MAX_LEFT_COMMAND_FILES;
 
 /// A directory the runners of one test keep their directories in.
 struct Parent {
@@ -173,14 +174,11 @@ fn a_lock_or_a_directory_alone_is_removed() {
 fn a_clean_up_that_fails_does_not_stop_the_start() {
     let parent = parent();
     let dir = left_behind(&parent.path, NAME);
-    let stuck = dir.join("stuck");
-    fs::create_dir(&stuck).unwrap();
-    let inner = stuck.join("file");
-    fs::write(&inner, "").unwrap();
+    let inner = dir.join("command-abc.sh");
     #[cfg(unix)]
     let held = {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
     };
     #[cfg(windows)]
     let held = {
@@ -197,7 +195,7 @@ fn a_clean_up_that_fails_does_not_stop_the_start() {
     {
         use std::os::unix::fs::PermissionsExt;
         let () = held;
-        fs::set_permissions(&stuck, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
     #[cfg(windows)]
     drop(held);
@@ -209,6 +207,78 @@ fn a_clean_up_that_fails_does_not_stop_the_start() {
     let next = Runner::in_directory(&parent.path).unwrap();
     assert_eq!(next.not_cleared(), None);
     assert!(!dir.exists());
+}
+
+/// A run directory holds the files of commands and nothing else, so only those
+/// are removed. A command can plant whatever it likes for the next start: a
+/// tree is not walked into.
+#[test]
+fn a_sub_directory_is_not_walked_into() {
+    let parent = parent();
+    let dir = left_behind(&parent.path, NAME);
+    let mut deepest = dir.clone();
+    for _ in 0..100 {
+        deepest.push("d");
+    }
+    fs::create_dir_all(&deepest).unwrap();
+    fs::write(deepest.join("planted"), "").unwrap();
+    let runner = Runner::in_directory(&parent.path).unwrap();
+    assert_eq!(runner.not_cleared(), Some(parent.path.as_path()));
+    assert!(
+        deepest.join("planted").is_file(),
+        "the tree was walked into"
+    );
+    assert!(
+        !dir.join("command-abc.sh").exists(),
+        "the command text stayed"
+    );
+    assert!(lock_of(&dir).is_file());
+}
+
+/// `count` files in a left-behind directory.
+fn left_behind_with(parent: &Path, count: usize) -> PathBuf {
+    let dir = left_behind(parent, NAME);
+    for n in 1..count {
+        fs::write(dir.join(format!("command-{n}.sh")), "").unwrap();
+    }
+    dir
+}
+
+#[test]
+fn as_many_files_as_the_limit_are_removed() {
+    let parent = parent();
+    let dir = left_behind_with(&parent.path, MAX_LEFT_COMMAND_FILES);
+    let runner = Runner::in_directory(&parent.path).unwrap();
+    assert_eq!(runner.not_cleared(), None);
+    assert!(!dir.exists());
+}
+
+/// However many there are, only so many are removed at a start.
+#[test]
+fn a_directory_with_too_many_files_is_left_and_said_so() {
+    let parent = parent();
+    let planted = 10 * MAX_LEFT_COMMAND_FILES;
+    let dir = left_behind_with(&parent.path, planted);
+    let runner = Runner::in_directory(&parent.path).unwrap();
+    assert_eq!(runner.not_cleared(), Some(parent.path.as_path()));
+    assert_eq!(entries(&dir).len(), planted - MAX_LEFT_COMMAND_FILES);
+    assert!(lock_of(&dir).is_file());
+}
+
+/// The own directory of a runner, into which its commands can plant as well, is
+/// not walked into either.
+#[test]
+fn a_runner_that_ends_does_not_walk_into_what_was_planted_in_its_directory() {
+    let parent = parent();
+    let runner = Runner::in_directory(&parent.path).unwrap();
+    let own = entries(&parent.path)
+        .into_iter()
+        .find(|path| path.is_dir())
+        .unwrap();
+    fs::create_dir(own.join("d")).unwrap();
+    fs::write(own.join("d/planted"), "").unwrap();
+    drop(runner);
+    assert!(own.join("d/planted").is_file());
 }
 
 #[cfg(unix)]

@@ -112,7 +112,12 @@ async fn serve(config: HostConfig) -> ExitCode {
         Ok(signals) => signals,
         Err(error) => return failed(format_args!("signals cannot be handled: {error}")),
     };
-    let (handle, events) = match Host::start(config).await {
+    // Starting clears away what earlier hosts left, which may take a moment.
+    let started = tokio::select! {
+        started = Host::start(config) => started,
+        () = signals.received() => return ExitCode::from(WILL_NOT_START),
+    };
+    let (handle, events) = match started {
         Ok(started) => started,
         Err(error) => return failed(error),
     };

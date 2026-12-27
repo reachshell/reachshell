@@ -195,6 +195,15 @@ pub const COMMAND_END_GRACE: Duration = Duration::from_secs(30);
 /// for a helper that takes nothing ([`HELPER_SEND_TIMEOUT`]).
 pub const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(60);
 
+/// Most files a starting host removes from one run directory that an earlier
+/// host left. A run directory holds one file for each command that was running,
+/// so anything beyond this was put there, and is left and reported.
+pub const MAX_LEFT_COMMAND_FILES: usize = 64;
+
+/// The longest a starting host spends on clearing away what earlier hosts left.
+/// What is left then is reported.
+pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(2);
+
 /// Exit code reported for a command that was stopped by its timeout.
 pub const EXIT_TIMED_OUT: u8 = 124;
 
