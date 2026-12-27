@@ -21,7 +21,7 @@
 //! and nothing else is removed.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -282,7 +282,7 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant) -> Look {
     let dir = parent.join(run);
     let lock = parent.join(format!("{run}{LOCK_SUFFIX}"));
     // A directory with a lock is seen to where the lock is listed: once.
-    if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| lock.is_file()) {
+    if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| usable(&lock)) {
         return Look::Done;
     }
     match clear(&dir, &lock, deadline) {
@@ -294,10 +294,22 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant) -> Look {
     }
 }
 
+/// Whether what stands where a lock belongs may be opened, locked and removed:
+/// a file, and this user's.
+fn is_usable_lock(is_file: bool, own: bool) -> bool {
+    is_file && own
+}
+
+fn usable(lock: &Metadata) -> bool {
+    is_usable_lock(lock.is_file(), Os::owned_by_user(lock))
+}
+
 /// Removes one run directory and its lock unless a living runner holds it.
 fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
     match fs::symlink_metadata(lock) {
-        Ok(found) if found.is_file() => {
+        // No test can make another user's file here without root: the decision
+        // is tested by itself.
+        Ok(found) if usable(&found) => {
             let file = OpenOptions::new().read(true).write(true).open(lock)?;
             match file.try_lock() {
                 Ok(()) => {
@@ -308,7 +320,7 @@ fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
                 Err(TryLockError::Error(error)) => Err(error.into()),
             }
         }
-        Ok(_) => Err(io::Error::other("the lock is not a file").into()),
+        Ok(_) => Err(io::Error::other("the lock is not a file of this user").into()),
         // The lock is made first and removed last: nobody has this one.
         Err(error) if error.kind() == io::ErrorKind::NotFound => remove_dir(dir, deadline),
         Err(error) => Err(error.into()),
@@ -385,6 +397,15 @@ mod tests {
         fs::write(&lock, "").expect("a lock file");
         assert!(!clear_left_behind(parent.path(), Instant::now()));
         assert!(lock.exists());
+    }
+
+    /// Another user's file cannot be made without root, so the decision is
+    /// tested by itself.
+    #[test]
+    fn only_a_file_of_this_user_is_used_as_a_lock() {
+        assert!(is_usable_lock(true, true));
+        assert!(!is_usable_lock(true, false), "someone else's");
+        assert!(!is_usable_lock(false, true), "not a file");
     }
 
     #[test]

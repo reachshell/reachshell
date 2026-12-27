@@ -360,17 +360,15 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
 
 /// What an earlier host left and cannot be removed is said once, before the
 /// invite, and the host starts all the same.
-#[cfg(unix)]
 #[tokio::test]
 async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
-    use std::os::unix::fs::PermissionsExt;
     let temp = tempfile::tempdir().unwrap();
     let parent = temp.path().join("command_files");
-    let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("stuck");
+    // A directory in a run directory is left as it is, by every account.
+    let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("planted");
+    // Private from the start, as the host insists on Unix.
+    drop(crate::Runner::in_directory(&parent).unwrap());
     std::fs::create_dir_all(&stuck).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    std::fs::write(stuck.join("file"), "").unwrap();
-    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
 
     let (_connector, streams) = mpsc::channel(1);
     let config = HostConfig {
@@ -388,7 +386,6 @@ async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
         .await
         .unwrap();
     let first = events.recv().await;
-    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
     assert!(
         matches!(&first, Some(HostEvent::LeftoversRemain { directory }) if *directory == parent),
         "{first:?}"

@@ -169,41 +169,20 @@ fn a_lock_or_a_directory_alone_is_removed() {
     assert!(!lock.exists() && !dir.exists());
 }
 
-/// Something in a left-behind directory that cannot be removed.
+/// Something is in the way of removing a left-behind directory: here something
+/// that is no file where its lock belongs, which stops every account.
 #[test]
 fn a_clean_up_that_fails_does_not_stop_the_start() {
     let parent = parent();
     let dir = left_behind(&parent.path, NAME);
-    let inner = dir.join("command-abc.sh");
-    #[cfg(unix)]
-    let held = {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
-    };
-    #[cfg(windows)]
-    let held = {
-        use std::os::windows::fs::OpenOptionsExt;
-        File::options()
-            .read(true)
-            .share_mode(0)
-            .open(&inner)
-            .unwrap()
-    };
+    fs::remove_file(lock_of(&dir)).unwrap();
+    fs::create_dir(lock_of(&dir)).unwrap();
     let runner = Runner::in_directory(&parent.path).unwrap();
-    let not_cleared = runner.not_cleared().map(Path::to_path_buf);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let () = held;
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    #[cfg(windows)]
-    drop(held);
-    assert_eq!(not_cleared.as_deref(), Some(parent.path.as_path()));
-    assert!(inner.exists());
-    // What was left stays marked, so the next start tries again.
-    assert!(lock_of(&dir).is_file());
+    assert_eq!(runner.not_cleared(), Some(parent.path.as_path()));
+    assert!(dir.join("command-abc.sh").is_file());
     drop(runner);
+    // The next start tries again.
+    fs::remove_dir(lock_of(&dir)).unwrap();
     let next = Runner::in_directory(&parent.path).unwrap();
     assert_eq!(next.not_cleared(), None);
     assert!(!dir.exists());
