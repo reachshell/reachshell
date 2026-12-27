@@ -54,7 +54,7 @@ These hold in every build and are each covered by a test that fails if they brea
 3. The helper refuses a host key that does not match the invite. (`invariant_3_wrong_host_key_is_refused_before_auth` in `reach-client`.)
 4. An invite admits at most one approved session, ever. (`invariant_4_invite_admits_one_session_only` in `reach-host`.)
 5. The host program cannot run without a visible live view and disconnect control. Terminal mode refuses to start unless standard input and standard output are an interactive terminal.
-6. Ending a session terminates every process it started. (`invariant_6_drop_kills_everything` and `invariant_6_disconnect_kills_running_command_and_spends_invite` in `reach-host`.)
+6. Ending a session terminates every process it started, except as listed under threat 12. (`invariant_6_drop_kills_everything` and `invariant_6_disconnect_kills_running_command_and_spends_invite` in `reach-host`.)
 7. One-time secrets and private keys never appear in any log. (`invariant_7_secrets_never_reach_diagnostic_logs` in `reach-host`, for the diagnostic log of the workspace crates.)
 8. The `reach-relay` crate has no dependency on SSH code and no code path that parses session payload.
 
