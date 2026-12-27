@@ -1150,6 +1150,23 @@ dependencies = [
 [[package]]
 name = "reach-client"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "data-encoding",
+ "getrandom 0.4.4",
+ "reach-audit",
+ "reach-host",
+ "reach-proto",
+ "reach-tunnel",
+ "russh",
+ "rustix",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "reach-e2e"
