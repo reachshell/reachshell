@@ -31,7 +31,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 2. **Invite travels** from host person to helper over a channel they already use (chat, mail).
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
-5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name; the host shows only its ASCII graphic characters and non-ASCII letters and numbers (without the blank Hangul fillers), with each run of whitespace as one space, at most 64 characters, and as `unknown` if none of this is left. A connection has 30 seconds to complete authentication. The session is now pending.
+5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents, as the SSH password `<secret in base64url>.<six digits>`, the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name; the host shows only its ASCII graphic characters and non-ASCII letters and numbers (without the blank Hangul fillers), with each run of whitespace as one space, at most 64 characters, and as `unknown` if none of this is left. A connection has 30 seconds to complete authentication. The session is now pending.
 6. **Verification code.** The helper side prints the code it drew. The host side, which received it during authentication, shows it among two decoys.
 7. **Approval.** The helper tells the host person the code; the host person picks it from the three shown. The right pick is the approval and makes the session active. Until then the host opens no channel: one session-channel open is held unanswered, any further one is refused. When the session becomes active, the host first writes it to the audit log; if it cannot, the session ends and never becomes active. A wrong pick, Deny, or no answer within 5 minutes closes the connection and spends the invite.
 8. **Session.** The helper opens one SSH channel per command or transfer, at most 8 at once; a further open is refused. Transfers do not exist yet (milestone 1).
@@ -153,6 +153,8 @@ Diagnostic logging (`tracing`) is separate and never contains secrets, command t
 
 Stateless beyond an in-memory table of waiting and active sessions. It authenticates nobody; knowledge of a session ID lets a connection join, and SSH authentication at the host decides the rest. It enforces resource limits and, if configured, an access token. It logs connection metadata only.
 
+The request is `GET /v1/session/<session ID>?role=host|helper`, with the access token as `Authorization: Bearer`. The relay sends one text message, `paired`, when both sides are there; everything after it is copied. It says why it ends a connection by the WebSocket close code: 4401 not admitted (access token), 4404 no host under this session ID, 4408 no helper came in time, 4409 a host is already registered, 4410 the session reached its duration or byte limit, 4429 too many connections.
+
 It bounds how long a side waits, how long a session lasts and how many bytes it carries, and it ends a pair when one peer does not accept a message within 30 seconds. Connections are limited in three ways:
 
 - **In total**, 4096 by default, counting those in the handshake, waiting and paired. Beyond that, new connections are dropped unanswered.
@@ -200,7 +202,7 @@ Cargo.toml                workspace, shared lints, shared dependency versions
 rust-toolchain.toml       pinned toolchain
 deny.toml                 cargo-deny policy
 crates/                   see above
-fuzz/                     cargo-fuzz targets
+fuzz/                     cargo-fuzz targets (a workspace of its own)
 docs/
   architecture/           overview.md (this file), threat-model.md
   adr/                    decision records

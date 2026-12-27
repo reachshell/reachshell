@@ -477,7 +477,7 @@ fn now() -> std::time::Instant {
 /// complete. The price: symbols, emoji and accents written as separate
 /// combining characters are lost. (Vowel signs that Unicode counts as
 /// alphabetic stay.)
-fn sanitise_label(user: &str) -> String {
+pub(crate) fn sanitise_label(user: &str) -> String {
     let shown = |c: &char| {
         c.is_ascii_graphic()
             || (!c.is_ascii()

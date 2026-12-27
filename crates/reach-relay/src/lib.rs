@@ -19,3 +19,14 @@ pub use limits::{ClientAddress, RelayLimits};
 #[doc(hidden)]
 pub use server::Usage;
 pub use server::{Relay, RelayCore};
+
+/// The two header parsers of the relay, for their fuzz target.
+#[doc(hidden)]
+pub fn parse_headers(
+    headers: &tokio_tungstenite::tungstenite::http::HeaderMap,
+) -> (Option<std::net::IpAddr>, Option<&str>) {
+    (
+        address::forwarded_address(headers),
+        server::bearer_token(headers),
+    )
+}

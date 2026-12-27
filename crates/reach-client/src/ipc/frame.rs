@@ -176,6 +176,18 @@ pub fn decode(frame: &[u8]) -> Result<Request, IpcError> {
     parse(body)
 }
 
+/// The reply of one whole frame, as a client reads it. For the fuzz target.
+#[doc(hidden)]
+pub fn decode_reply(frame: &[u8]) -> Result<Reply, IpcError> {
+    let (prefix, body) = frame
+        .split_first_chunk::<PREFIX>()
+        .ok_or(IpcError::Protocol)?;
+    if length(*prefix)? != body.len() {
+        return Err(IpcError::Protocol);
+    }
+    parse(body)
+}
+
 /// Reads one message. A connection that ends first reads as [`IpcError::Lost`].
 pub(crate) async fn read<T, R>(from: &mut R) -> Result<T, IpcError>
 where

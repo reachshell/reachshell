@@ -13,17 +13,17 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 | Unit | Pure logic: invite codec, frame format, verification-code derivation, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
 | Property | Round-trips and invariants over generated input (`proptest`): `decode(encode(x)) == x`, decoders reject or accept but never panic, a log with any record altered fails verification | beside the code | every push |
 | Component | One crate against in-memory fakes: host core over a duplex stream, relay with fake sockets, session process over in-memory IPC | `crates/*/tests/` | every push |
-| End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes | `crates/reach-e2e/tests/` | every push, all three OS |
-| Security invariants | One named test per invariant in the [threat model](../architecture/threat-model.md) | `crates/reach-e2e/tests/invariants/` | every push, all three OS |
-| Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step | `crates/reach-e2e/tests/adversarial/` | every push |
-| Fuzz | Every parser that reads bytes from outside: invite, relay frames, IPC messages (`cargo-fuzz`) | `fuzz/` | short run per push, long run nightly |
+| End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
+| Security invariants | One named test per invariant in the [threat model](../architecture/threat-model.md) | `crates/reach-e2e/tests/invariants.rs` | every push, all three OS |
+| Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step | `crates/reach-e2e/tests/adversarial.rs` | every push |
+| Fuzz | Every parser of this workspace that reads bytes from outside: invite, relay path and headers, helper label, authentication password, command header, IPC frames, audit log (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
 | GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` | every push |
 | CLI | The executable's arguments, output and exit codes | `crates/reachshell/tests/` | every push |
 
 ## Rules
 
-- **Invariants are tested by name.** Each numbered invariant in the threat model has a test whose name contains its number (`invariant_1_no_channel_before_approval`). Adding an invariant adds a test in the same change.
+- **Invariants are tested by name.** Each numbered invariant in the threat model has a test in `invariants.rs` whose name contains its number (`invariant_1_no_channel_before_approval`), through the full stack; component tests of the same invariant carry the number too. Adding an invariant adds a test in the same change.
 - **Failure paths are first-class.** For each step of the connection sequence there is a test where that step fails or the connection drops there, asserting the invite is in the state the overview defines for that step ("When an invite is spent") and no process survives.
 - **Deterministic.** No sleeps, no real clock, no fixed ports, no dependence on the network. Time is paused and advanced; ports are assigned by the OS; randomness in tests is seeded.
 - **Real shells on real platforms.** Command execution is tested against the actual shells on each CI runner, including output that is not UTF-8, very large output, commands that ignore termination, and commands that spawn grandchildren.
@@ -31,9 +31,23 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 - **A fuzz finding becomes a unit test** with the offending input, committed with the fix.
 - **Flaky means broken.** A test that fails intermittently is fixed or deleted the day it is noticed, never retried.
 
+## End-to-end harness
+
+`reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay or swallow bytes (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`), a capture of every diagnostic line, and checks that processes are gone. The product crates have no hooks for any of it.
+
+## Fuzzing
+
+`fuzz/` is a workspace of its own with its own lock file. It needs a nightly compiler and `cargo-fuzz`:
+
+```
+cargo +nightly fuzz run invite -- -max_total_time=60
+```
+
+Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
+
 ## CI
 
-Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run. Nightly: long fuzz run, dependency advisory check. A red main branch is the top priority.
+Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check. A red main branch is the top priority.
 
 ## Outside automated tests
 

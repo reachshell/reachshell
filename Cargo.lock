@@ -1278,6 +1278,26 @@ dependencies = [
 [[package]]
 name = "reach-e2e"
 version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "data-encoding",
+ "futures-util",
+ "log",
+ "reach-audit",
+ "reach-client",
+ "reach-host",
+ "reach-proto",
+ "reach-relay",
+ "reach-term",
+ "reach-tunnel",
+ "russh",
+ "serde_json",
+ "sysinfo",
+ "tempfile",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+]
 
 [[package]]
 name = "reach-host"

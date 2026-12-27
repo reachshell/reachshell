@@ -8,3 +8,28 @@ publish = false
 
 [lints]
 workspace = true
+
+# A test-only package: the harness is the library, the suites are under tests/.
+[dependencies]
+# The primitives of the raw SSH client, which has to send what an honest client
+# library will not.
+aws-lc-rs = { workspace = true }
+data-encoding = { workspace = true }
+futures-util = { workspace = true }
+# russh and tungstenite log through `log`; the secrets test listens to it.
+log = { workspace = true, features = ["std"] }
+reach-audit = { workspace = true }
+reach-client = { workspace = true }
+reach-host = { workspace = true }
+reach-proto = { workspace = true }
+reach-relay = { workspace = true }
+reach-term = { workspace = true }
+reach-tunnel = { workspace = true }
+russh = { workspace = true }
+serde_json = { workspace = true }
+# Which processes are still running.
+sysinfo = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "test-util", "time"] }
+tokio-tungstenite = { workspace = true }
+tracing = { workspace = true, features = ["std"] }

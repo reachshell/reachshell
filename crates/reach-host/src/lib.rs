@@ -40,3 +40,19 @@ pub use invite_state::{InviteState, SpendReason};
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
 pub use runner::{Chunk, CommandSpec, RunError, Runner, is_elevated};
 pub use ssh::server_config;
+
+/// Parsers of what a helper sends, for their fuzz targets.
+#[doc(hidden)]
+pub mod fuzzing {
+    /// The `exec` header as the host reads it: number and timeout.
+    pub fn exec_header(payload: &[u8]) -> Option<(u64, u32)> {
+        crate::exec::parse_header(payload)
+            .ok()
+            .map(|header| (header.seq, header.timeout_secs))
+    }
+
+    /// A user name as the host person gets to see it.
+    pub fn helper_label(user: &str) -> String {
+        crate::ssh::sanitise_label(user)
+    }
+}

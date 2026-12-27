@@ -46,7 +46,13 @@ pub struct Verified {
 /// Memory for reading is bounded per line; the returned records take memory
 /// in proportion to the size of the file.
 pub fn verify(path: &Path) -> Result<Verified, AuditError> {
-    let mut reader = BufReader::new(File::open(path)?);
+    verify_reader(BufReader::new(File::open(path)?))
+}
+
+/// [`verify`] for a log that is already open: the parser itself, which the fuzz
+/// target feeds from memory.
+#[doc(hidden)]
+pub fn verify_reader(mut reader: impl BufRead) -> Result<Verified, AuditError> {
     let mut records = Vec::new();
     let mut last_hash = [0; 32];
     let mut buffer = Vec::new();

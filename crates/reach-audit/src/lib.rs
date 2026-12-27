@@ -16,6 +16,8 @@ mod writer;
 
 pub use record::{Exit, OutputDigest, Record, Side};
 pub use stamp::utc_stamp;
+#[doc(hidden)]
+pub use verify::verify_reader;
 pub use verify::{Verified, verify};
 pub use writer::AuditWriter;
 

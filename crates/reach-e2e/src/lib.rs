@@ -1,3 +1,13 @@
+//! Test harness of the end-to-end, invariant and adversarial suites: the three
+//! roles of reachshell in one process over loopback, the parts of an attacker,
+//! and the means to see what survived. Nothing here ships.
+//!
+//! - [`Rig`]: a relay, a host core with a scripted host person, and helpers
+//!   that come through the real tunnel.
+//! - [`Mitm`]: a relay that is hostile.
+//! - [`RawSsh`]: an SSH client that sends what it is told to.
+//! - [`Terminal`]: the host person at the real terminal front end.
+//! - [`logs`], [`process`]: what was logged, and what still runs.
 #![forbid(unsafe_code)]
 #![allow(
     clippy::unwrap_used,
@@ -5,3 +15,15 @@
     clippy::panic,
     clippy::indexing_slicing
 )]
+
+pub mod logs;
+mod mitm;
+pub mod process;
+mod raw_ssh;
+mod rig;
+mod terminal;
+
+pub use mitm::{Direction, Leg, Mitm, Wire};
+pub use raw_ssh::{AuthReply, RawSsh, SshMessage};
+pub use rig::{Family, LABEL, Output, PATIENCE, Rig, exec, native, start_relay, within};
+pub use terminal::Terminal;

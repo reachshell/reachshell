@@ -505,7 +505,7 @@ async fn finish(mut conn: Conn, code: u16) {
 }
 
 /// The token of the one well-formed `Authorization: Bearer` header.
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(AUTHORIZATION).iter();
     let value = values.next()?;
     if values.next().is_some() || value.len() > BEARER.len() + MAX_ACCESS_TOKEN_LEN {
