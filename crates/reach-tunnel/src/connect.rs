@@ -121,9 +121,12 @@ impl Registered {
     }
 }
 
-/// The first half of [`connect`]: resolves once the relay has taken this side's
-/// place under `session`, so that the other side can be paired with it. All of
-/// it is bounded by [`CONNECT_TIMEOUT`].
+/// The first half of [`connect`] for a host: resolves once the relay has taken
+/// its place under `session`, so that a helper can be paired with it. All of it
+/// is bounded by [`CONNECT_TIMEOUT`].
+///
+/// There is none for a helper: the relay answers the ping of a surplus helper
+/// too, for as long as it lets one wait, so the answer would prove nothing.
 ///
 /// The relay says nothing when it takes a place, and refuses only after the
 /// WebSocket handshake. So a ping follows the handshake: the relay answers it
@@ -134,9 +137,8 @@ pub async fn register(
     relay: &RelayUrl,
     token: Option<&AccessToken>,
     session: &SessionId,
-    role: Role,
 ) -> Result<Registered, TunnelError> {
-    register_with(relay, token, session, role, CONNECT_TIMEOUT).await
+    register_with(relay, token, session, CONNECT_TIMEOUT).await
 }
 
 /// [`register`] with another bound, for tests.
@@ -145,11 +147,10 @@ pub async fn register_with(
     relay: &RelayUrl,
     token: Option<&AccessToken>,
     session: &SessionId,
-    role: Role,
     limit: Duration,
 ) -> Result<Registered, TunnelError> {
     timeout(limit, async {
-        let mut socket = dial(relay, token, session, role).await?;
+        let mut socket = dial(relay, token, session, Role::Host).await?;
         // A relay that has refused may have gone already; what it said is
         // still there to read.
         let _ = socket.send(Message::Ping(Bytes::new())).await;

@@ -3,7 +3,6 @@
 use std::future::Future;
 
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
-use reach_proto::relay::Role;
 use reach_tunnel::{Registered, TunnelError, TunnelStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -81,7 +80,7 @@ impl RelayConnector {
     }
 
     async fn take_place(&self) -> Result<Registered, TunnelError> {
-        reach_tunnel::register(&self.relay, self.token.as_ref(), &self.session, Role::Host).await
+        reach_tunnel::register(&self.relay, self.token.as_ref(), &self.session).await
     }
 }
 

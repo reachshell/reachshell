@@ -688,9 +688,7 @@ async fn wss_speaks_tls_and_sends_nothing_readable() {
 #[tokio::test]
 async fn a_host_learns_that_it_is_registered_before_a_helper_comes() {
     let relay = open_relay().await;
-    let registered = soon(register(&relay.url, None, &sid(30), Role::Host))
-        .await
-        .unwrap();
+    let registered = soon(register(&relay.url, None, &sid(30))).await.unwrap();
     let helper = dial(&relay.url, sid(30), Role::Helper);
     let mut host = soon(registered.paired()).await.unwrap();
     let mut helper = soon(helper).await.unwrap().unwrap();
@@ -710,9 +708,7 @@ async fn a_host_whose_helper_waits_is_registered_and_paired() {
         }
     })
     .await;
-    let registered = soon(register(&relay.url, None, &sid(31), Role::Host))
-        .await
-        .unwrap();
+    let registered = soon(register(&relay.url, None, &sid(31))).await.unwrap();
     soon(registered.paired()).await.unwrap();
     soon(helper).await.unwrap().unwrap();
 }
@@ -722,14 +718,12 @@ async fn a_host_whose_helper_waits_is_registered_and_paired() {
 async fn a_refusal_is_not_a_registration() {
     let token = AccessToken::parse("right").unwrap();
     let relay = start_relay(Arc::new(TokenAdmission(token)), RelayLimits::default()).await;
-    let refused = soon(register(&relay.url, None, &sid(32), Role::Host)).await;
+    let refused = soon(register(&relay.url, None, &sid(32))).await;
     assert_eq!(refused.err(), Some(TunnelError::Unauthorized));
 
     let open = open_relay().await;
-    let _first = soon(register(&open.url, None, &sid(33), Role::Host))
-        .await
-        .unwrap();
-    let second = soon(register(&open.url, None, &sid(33), Role::Host)).await;
+    let _first = soon(register(&open.url, None, &sid(33))).await.unwrap();
+    let second = soon(register(&open.url, None, &sid(33))).await;
     assert_eq!(second.err(), Some(TunnelError::Conflict));
 }
 
@@ -747,7 +741,7 @@ async fn a_relay_that_never_answers_is_given_up() {
         drop(socket);
     });
     let limit = Duration::from_millis(500);
-    let given_up = soon(register_with(&url, None, &sid(34), Role::Host, limit)).await;
+    let given_up = soon(register_with(&url, None, &sid(34), limit)).await;
     assert_eq!(given_up.err(), Some(TunnelError::Timeout));
     silent.abort();
 }
