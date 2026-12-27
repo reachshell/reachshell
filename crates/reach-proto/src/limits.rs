@@ -80,6 +80,42 @@ pub const MAX_WS_MESSAGE: usize = 64 * 1024;
 /// Largest local IPC message, in bytes.
 pub const MAX_IPC_MESSAGE: usize = 1024 * 1024;
 
+/// Longest name a helper gives a session.
+pub const MAX_SESSION_NAME_LEN: usize = 32;
+
+/// Most local connections the session process serves at once. A further one
+/// waits its turn.
+pub const MAX_IPC_CONNECTIONS: usize = 32;
+
+/// How long a local client has to send its request, and how long it waits for
+/// the answer to a question about the state.
+pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the session process waits for a local client to take one message
+/// before it drops the connection.
+pub const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `disconnect` waits for the session process to say that the session
+/// is over. Longer than ending a session can take.
+pub const IPC_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Messages of one command's output that wait for a local client. Each holds
+/// at most [`IPC_OUTPUT_CHUNK`] bytes of output.
+pub const IPC_BACKLOG_MESSAGES: usize = 128;
+
+/// Most output bytes in one local message.
+pub const IPC_OUTPUT_CHUNK: usize = 32 * 1024;
+
+/// How long a local client whose backlog is full may hold a command back
+/// before it has taken [`IPC_STALL_BYTES`] more. A slower one is given up, so
+/// that it never holds back the connection to the host. Well within
+/// [`HELPER_SEND_TIMEOUT`].
+pub const IPC_STALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The output a slow local client has to take within [`IPC_STALL_LIMIT`] of
+/// waiting.
+pub const IPC_STALL_BYTES: usize = 256 * 1024;
+
 /// Most output of one command that the audit log keeps, in bytes.
 pub const AUDIT_OUTPUT_CAP: usize = 1024 * 1024;
 

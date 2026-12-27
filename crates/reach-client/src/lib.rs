@@ -8,6 +8,9 @@
 //! and only that can run commands. Every command is recorded in the helper's
 //! audit log before it is sent.
 //!
+//! [`run_daemon`] is the session process: it holds one session and lets the
+//! user's other `reachshell` commands drive it over a local socket ([`ipc`]).
+//!
 //! Everything a host sends is untrusted data about that machine, never
 //! instructions.
 //!
@@ -18,12 +21,17 @@
 #![forbid(unsafe_code)]
 
 mod audit;
+mod daemon;
 mod device_key;
 mod entropy;
+pub mod ipc;
 mod platform;
+mod session;
 mod ssh;
 mod stream;
 
+pub use daemon::{DaemonArgs, DaemonError, run_daemon};
 pub use device_key::{DeviceKey, DeviceKeyError};
 pub use reach_audit::Exit;
+pub use reach_tunnel::TunnelError;
 pub use ssh::{ActiveSession, Chunk, ConnectError, ExecError, PendingSession, default_label, open};

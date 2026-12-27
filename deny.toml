@@ -12,8 +12,9 @@ ignore = []
 
 # Extended only when `cargo deny check` names a licence.
 # ISC: aws-lc-rs, aws-lc-sys, rustls-webpki and untrusted, all behind TLS.
+# 0BSD: recvmsg and doctest-file, behind interprocess (local IPC).
 [licenses]
-allow = ["Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+allow = ["0BSD", "Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
 confidence-threshold = 0.8
 # Root certificates that rustls-platform-verifier builds in for WebAssembly only;
 # the licence covers that data and is allowed for that crate alone.
