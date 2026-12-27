@@ -18,6 +18,7 @@ use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
+use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
 use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, VIEW_DEADLINE, run};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -642,6 +643,57 @@ async fn invariant_5_a_flood_does_not_delay_the_next_command() {
         .unwrap()
         .unwrap()
         .unwrap();
+}
+
+/// When the reason is how much there is, the last line says that and does not
+/// blame the screen for being slow.
+#[tokio::test(start_paused = true)]
+async fn invariant_5_more_than_the_screen_keeps_waiting_is_named_as_volume() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: dir.path().join("host"),
+    };
+    let (_connector, streams) = mpsc::channel(1);
+    let (handle, _events) = Host::start_with(config, Streams(streams)).await.unwrap();
+    let (events, shown_events) = mpsc::channel(1);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (output, mut screen) = tokio::io::duplex(16);
+    let front_end = tokio::spawn(run(
+        handle,
+        shown_events,
+        BufReader::new(input),
+        output,
+        std::future::pending(),
+    ));
+    // Nobody reads the screen meanwhile. Sending fails once the front end has
+    // had enough.
+    let text = "x".repeat(MAX_COMMAND_LEN);
+    for seq in 1..=3 * MAX_CONCURRENT_COMMANDS as u64 {
+        let event = HostEvent::CommandStarted {
+            seq,
+            shell: Shell::Sh,
+            text: text.clone(),
+        };
+        if events.send(event).await.is_err() {
+            break;
+        }
+    }
+    drop(events);
+    let mut shown = Vec::new();
+    timeout(PATIENCE, screen.read_to_end(&mut shown))
+        .await
+        .unwrap()
+        .unwrap();
+    let result = timeout(PATIENCE, front_end).await.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    let shown = plain(&shown);
+    let last = shown.lines().last().unwrap_or_default();
+    assert_eq!(
+        last,
+        "The session was ended: more arrived than this program keeps waiting for the screen."
+    );
 }
 
 /// A screen that cannot show a command in time means no live view.

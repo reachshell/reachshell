@@ -15,7 +15,8 @@ use std::pin::pin;
 use std::time::Duration;
 
 use bytes::Bytes;
-use reach_host::HostEvent;
+use reach_host::{HostEvent, MAX_EVENT_BACKLOG_BYTES};
+use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -30,13 +31,22 @@ const OUTPUT_DEADLINE: Duration = Duration::from_secs(5);
 /// Most output that waits, in bytes; the oldest is left out first.
 const OUTPUT_BACKLOG: usize = 128 * 1024;
 
-/// Most of everything else that waits, in bytes. A terminal this far behind a
-/// helper cannot show it in time.
-const OTHER_BACKLOG: usize = 4 * 1024 * 1024;
+/// Most of everything else that waits, in bytes: the longest command text on
+/// every place the host runs commands in, and half as much again. More than
+/// this cannot be shown in time.
+const OTHER_BACKLOG: usize =
+    (MAX_CONCURRENT_COMMANDS + MAX_CONCURRENT_COMMANDS / 2) * MAX_COMMAND_LEN;
 
 /// What a waiting entry counts beside its bytes, so that many small ones are
 /// bounded too.
 const ENTRY: usize = 64;
+
+// What the host accepts at once fits, and the queue stays below what the host
+// core itself lets wait.
+const _: () = assert!(
+    OTHER_BACKLOG > MAX_CONCURRENT_COMMANDS * (MAX_COMMAND_LEN + ENTRY)
+        && OTHER_BACKLOG < MAX_EVENT_BACKLOG_BYTES
+);
 
 /// Most output bytes that are turned into text in one go. What is not yet text
 /// can still be left out.
@@ -218,6 +228,23 @@ pub(crate) fn stalled() -> io::Error {
     io::Error::new(io::ErrorKind::TimedOut, STALLED)
 }
 
+/// The error of a queue that holds more than it keeps: what arrived was too
+/// much, whether or not the terminal is slow.
+#[derive(Debug)]
+pub(crate) struct Overfull;
+
+impl std::fmt::Display for Overfull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("more waited for the terminal than is kept")
+    }
+}
+
+impl std::error::Error for Overfull {}
+
+fn overfull() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, Overfull)
+}
+
 /// The queue from the front end, as far as it is still open.
 struct Incoming {
     queued: mpsc::Receiver<Taken>,
@@ -250,8 +277,9 @@ impl Incoming {
 ///
 /// # Errors
 ///
-/// [`io::ErrorKind::TimedOut`] if the terminal takes nothing, or is too far
-/// behind to be a live view; any error of `output`.
+/// [`io::ErrorKind::TimedOut`] if the terminal takes nothing, is too far
+/// behind to be a live view, or [`Overfull`] if more waits than is kept; any
+/// error of `output`.
 pub(crate) async fn write_out<W>(output: &mut W, queued: mpsc::Receiver<Taken>) -> io::Result<()>
 where
     W: AsyncWrite + Unpin,
@@ -265,7 +293,7 @@ where
     loop {
         incoming.drain();
         if incoming.backlog.overfull() {
-            return Err(stalled());
+            return Err(overfull());
         }
         if let Some((text, due)) = incoming.backlog.next(&mut view) {
             write_text(output, &text, due, &mut incoming).await?;
@@ -314,7 +342,7 @@ where
                 taken = incoming.queued.recv(), if incoming.open => {
                     incoming.take(taken);
                     if incoming.backlog.overfull() {
-                        return Err(stalled());
+                        return Err(overfull());
                     }
                 }
             }
@@ -325,4 +353,39 @@ where
         tokio::task::yield_now().await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use reach_proto::exec::Shell;
+    use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+
+    use super::*;
+
+    fn started(seq: u64) -> Taken {
+        Taken {
+            at: Instant::now(),
+            what: ToScreen::Event(HostEvent::CommandStarted {
+                seq,
+                shell: Shell::Sh,
+                text: "x".repeat(MAX_COMMAND_LEN),
+            }),
+        }
+    }
+
+    /// What the host accepts at once, the screen takes: the longest text on
+    /// every place there is. More than twice as much it does not keep.
+    #[tokio::test]
+    async fn the_queue_holds_every_command_the_host_runs_at_once() {
+        let mut backlog = Backlog::default();
+        let at_once = MAX_CONCURRENT_COMMANDS as u64;
+        for seq in 1..=at_once {
+            backlog.push(started(seq));
+        }
+        assert!(!backlog.overfull());
+        for seq in at_once..=2 * at_once {
+            backlog.push(started(seq));
+        }
+        assert!(backlog.overfull());
+    }
 }

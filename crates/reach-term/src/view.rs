@@ -95,6 +95,10 @@ pub(crate) const STALLED: &str = "the terminal or the host did not finish in tim
 pub(crate) const TOO_SLOW: &str =
     "The session was ended: this screen could not show what happens fast enough.";
 
+/// The last thing on a screen when more arrived than is kept for it.
+pub(crate) const TOO_MUCH: &str =
+    "The session was ended: more arrived than this program keeps waiting for the screen.";
+
 const RELAY_FAILED: &str = "The connection to the relay could not be made: {error}.";
 
 const END_HOST_DISCONNECTED: &str = "This computer ended the session.";

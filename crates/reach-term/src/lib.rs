@@ -34,7 +34,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
 use crate::input::Lines;
-use crate::screen::{Taken, ToScreen, stalled, write_out};
+use crate::screen::{Overfull, Taken, ToScreen, stalled, write_out};
 
 pub use tty::{
     MIN_COLUMNS, NotInteractive, TooNarrow, check_terminal, require_interactive, require_width,
@@ -116,11 +116,16 @@ where
         let written = async {
             let mut output = output;
             let written = write_out(&mut output, queued).await;
-            if written
-                .as_ref()
-                .is_err_and(|error| error.kind() == io::ErrorKind::TimedOut)
+            if let Err(error) = &written
+                && error.kind() == io::ErrorKind::TimedOut
             {
-                say_why(&host, &mut output).await;
+                let overfull = error.get_ref().is_some_and(|inner| inner.is::<Overfull>());
+                let why = if overfull {
+                    view::TOO_MUCH
+                } else {
+                    view::TOO_SLOW
+                };
+                say_why(&host, &mut output, why).await;
             }
             written
         };
@@ -140,12 +145,12 @@ where
     written.and(front_end)
 }
 
-/// For a screen that could not keep up: disconnects, and says why once the host
+/// For a screen that could not keep up: disconnects, and says `why` once the host
 /// is closed, so that nothing runs behind the sentence.
-async fn say_why<W: AsyncWrite + Unpin>(host: &HostHandle, output: &mut W) {
+async fn say_why<W: AsyncWrite + Unpin>(host: &HostHandle, output: &mut W, why: &str) {
     host.disconnect().await;
     host.closed().await;
-    let text = format!("\n{}\n", view::TOO_SLOW);
+    let text = format!("\n{why}\n");
     // A screen that takes nothing does not get it.
     let _ = timeout(TERMINAL_STALL_TIMEOUT, async {
         output.write_all(text.as_bytes()).await?;
