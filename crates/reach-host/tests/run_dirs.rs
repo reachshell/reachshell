@@ -114,15 +114,32 @@ fn link(target: &Path, at: &Path) -> bool {
     true
 }
 
-/// Windows lets only some accounts make links; CI's does.
+/// Windows lets only some accounts make symbolic links, but any account a
+/// junction, which leads to a directory the same way. Where neither can be made,
+/// the test says that it did not run.
 #[cfg(windows)]
 fn link(target: &Path, at: &Path) -> bool {
+    use std::io::Write;
+
     let made = if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, at)
+        std::os::windows::fs::symlink_dir(target, at).is_ok()
+            || std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([at, target])
+                .output()
+                .is_ok_and(|output| output.status.success())
     } else {
-        std::os::windows::fs::symlink_file(target, at)
+        std::os::windows::fs::symlink_file(target, at).is_ok()
     };
-    made.is_ok()
+    if !made {
+        // Written past the capture of the test runner, so that it shows.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED in part: this account cannot make a link to {}",
+            target.display()
+        );
+    }
+    made
 }
 
 #[test]
@@ -147,7 +164,10 @@ fn links_inside_a_left_behind_directory_are_removed_not_followed() {
     let file = outside.path().join("file");
     fs::write(&file, "keep").unwrap();
     let dir = left_behind(&parent.path, NAME);
-    if !link(&file, &dir.join("to-a-file")) || !link(outside.path(), &dir.join("to-a-directory")) {
+    // Each on its own: the second can be made where the first cannot.
+    let to_a_file = link(&file, &dir.join("to-a-file"));
+    let to_a_directory = link(outside.path(), &dir.join("to-a-directory"));
+    if !to_a_file && !to_a_directory {
         return;
     }
     let runner = Runner::in_directory(&parent.path).unwrap();
