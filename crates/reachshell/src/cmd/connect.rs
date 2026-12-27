@@ -83,6 +83,8 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
     let patience = CONNECT_TIMEOUT * 6;
     let read = timeout(patience, reading.read_line(&mut answer)).await;
     if read.is_err() {
+        // No test: a session process bounds each of its steps and answers well
+        // within this, so only one that is stuck gets here, after minutes.
         child.kill();
         return output::fail("the session process did not answer in time; try a new invite");
     }

@@ -114,6 +114,8 @@ impl OperatingSystem for Os {
             absolute(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)),
             absolute(std::env::home_dir()),
         )?;
+        // No test: it takes root, and the directory of the system. What it
+        // decides is in `refusal_above`, which is tested by itself.
         if euid == 0 {
             let above = own.parent().unwrap_or(&own);
             let found = fs::metadata(above).map_err(|error| unusable(above, error))?;

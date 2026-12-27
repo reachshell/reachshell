@@ -66,14 +66,26 @@ struct Reached {
     refused: bool,
 }
 
+impl Reached {
+    fn note(&mut self, event: &HostEvent) {
+        match event {
+            HostEvent::InviteReady { .. } => self.invited = true,
+            HostEvent::RelayFailed { .. } => self.refused = true,
+            _ => {}
+        }
+    }
+
+    /// Whether the host was what it was started to be: it showed an invite, and
+    /// the relay did not turn it away, then or later.
+    fn served(&self) -> bool {
+        self.invited && !self.refused
+    }
+}
+
 impl Events for Watched<'_> {
     async fn next_event(&mut self) -> Option<HostEvent> {
         let event = self.events.recv().await?;
-        match event {
-            HostEvent::InviteReady { .. } => self.reached.invited = true,
-            HostEvent::RelayFailed { .. } => self.reached.refused = true,
-            _ => {}
-        }
+        self.reached.note(&event);
         Some(event)
     }
 }
@@ -142,8 +154,7 @@ async fn serve(config: HostConfig) -> ExitCode {
     // still running.
     handle.disconnect().await;
     let closed = timeout(CLOSE_TIMEOUT, handle.closed()).await.is_ok();
-    let served = reached.invited && !reached.refused;
-    let (code, why) = report(ran, served, closed_at_return, closed);
+    let (code, why) = report(ran, reached.served(), closed_at_return, closed);
     if let Some(why) = why {
         output::complain(why);
     }
@@ -211,6 +222,28 @@ mod tests {
         let (code, said) = report(Err(std::io::Error::other("broken")), true, true);
         assert_eq!(code, 1);
         assert!(said.is_some_and(|said| said.contains("broken")));
+    }
+
+    #[test]
+    fn only_a_host_that_invited_and_was_not_turned_away_has_served() {
+        let invite = || HostEvent::InviteReady {
+            invite: zeroize::Zeroizing::new(String::new()),
+            expires_in: std::time::Duration::ZERO,
+        };
+        let refusal = || HostEvent::RelayFailed {
+            error: reach_host::ConnectorError::Unauthorized,
+        };
+        for (events, served) in [
+            (vec![], false),
+            (vec![invite()], true),
+            (vec![refusal()], false),
+            // Turned away when it came back for its place.
+            (vec![invite(), refusal()], false),
+        ] {
+            let mut reached = Reached::default();
+            events.iter().for_each(|event| reached.note(event));
+            assert_eq!(reached.served(), served, "{events:?}");
+        }
     }
 
     #[test]
