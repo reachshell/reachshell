@@ -1,6 +1,7 @@
 //! Dialling the relay and waiting to be paired.
 
 use std::io;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +11,7 @@ use reach_proto::limits::{CONNECT_TIMEOUT, MAX_WS_MESSAGE};
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
 use rustls::ClientConfig;
 use rustls_platform_verifier::BuilderVerifierExt;
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
@@ -230,7 +231,13 @@ async fn dial(
         Connector::Plain
     };
 
-    let tcp = TcpStream::connect((host, port))
+    // Looked up by itself, so that a mistyped name is told from a network that
+    // is down.
+    let addresses: Vec<SocketAddr> = lookup_host((host, port))
+        .await
+        .map_err(|_| unreachable("its name cannot be found"))?
+        .collect();
+    let tcp = TcpStream::connect(addresses.as_slice())
         .await
         .map_err(|error| io_failure("could not connect", &error))?;
     // Keystrokes and short replies must not wait for more to send.
@@ -307,14 +314,17 @@ fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
 
 fn handshake_failure(error: Error) -> TunnelError {
     match error {
-        // What rustls refuses, a certificate included, arrives as invalid data.
+        // What rustls refuses arrives as invalid data.
+        Error::Io(error) if refused_certificate(&error) => {
+            unreachable("its certificate is not trusted")
+        }
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
             unreachable("the TLS connection could not be verified")
         }
         Error::Io(error) => io_failure("the connection was lost", &error),
         Error::Tls(_) => unreachable("the TLS connection could not be set up"),
         Error::Http(response) => TunnelError::Unreachable(format!(
-            "the server answered with HTTP status {}",
+            "the server there does not answer as a relay (HTTP status {})",
             response.status().as_u16()
         )),
         Error::Protocol(ProtocolError::HandshakeIncomplete) => {
@@ -322,6 +332,15 @@ fn handshake_failure(error: Error) -> TunnelError {
         }
         _ => protocol("invalid answer to the WebSocket handshake"),
     }
+}
+
+/// Whether TLS failed because the other end's certificate was not accepted.
+/// Nothing of the certificate is quoted anywhere.
+fn refused_certificate(error: &io::Error) -> bool {
+    let cause = error
+        .get_ref()
+        .and_then(|cause| cause.downcast_ref::<rustls::Error>());
+    matches!(cause, Some(rustls::Error::InvalidCertificate(_)))
 }
 
 fn unreachable(why: &str) -> TunnelError {

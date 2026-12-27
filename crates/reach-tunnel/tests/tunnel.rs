@@ -581,6 +581,47 @@ async fn a_broken_connection_stays_an_error() {
     }
 }
 
+/// What the person at the host can act on is told apart, in fixed words.
+#[tokio::test]
+async fn a_name_that_cannot_be_found_is_said_to_be_that() {
+    // `.invalid` is reserved never to be found, with or without a network.
+    let url = RelayUrl::parse("wss://relay.invalid").unwrap();
+    let token = AccessToken::parse("never-shown-to-a-stranger").unwrap();
+    let error = soon(connect(&url, Some(&token), &sid(1), Role::Host))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        TunnelError::Unreachable("its name cannot be found".to_owned())
+    );
+}
+
+/// A web server, or a proxy whose relay is down, answers with a status.
+#[tokio::test]
+async fn a_server_that_is_no_relay_is_said_to_be_that() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = ws_url(listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.unwrap();
+        let mut request = [0; 4096];
+        let _ = tcp.read(&mut request).await.unwrap();
+        tcp.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+            .await
+            .unwrap();
+        tcp.shutdown().await.unwrap();
+    });
+    let error = soon(connect(&url, None, &sid(1), Role::Host))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error,
+        TunnelError::Unreachable(
+            "the server there does not answer as a relay (HTTP status 404)".to_owned()
+        )
+    );
+    soon(server).await.unwrap();
+}
+
 #[tokio::test]
 async fn wss_refuses_a_certificate_the_system_does_not_trust() {
     let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
@@ -609,7 +650,7 @@ async fn wss_refuses_a_certificate_the_system_does_not_trust() {
     // A fixed text: nothing of the certificate is quoted.
     assert_eq!(
         error,
-        TunnelError::Unreachable("the TLS connection could not be verified".to_owned())
+        TunnelError::Unreachable("its certificate is not trusted".to_owned())
     );
 
     let refused = soon(server).await.unwrap().unwrap_err();
