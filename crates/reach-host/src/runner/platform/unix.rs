@@ -1,8 +1,9 @@
 //! Unix: every command leads a new session, and so a process group, which is
 //! killed with `SIGKILL`. A new session has no controlling terminal.
 
+use std::fs::{self, DirBuilder, Metadata};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -11,7 +12,6 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
-use tempfile::TempDir;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::signal::unix::SignalKind;
 
@@ -44,12 +44,47 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
-    fn private_dir() -> io::Result<TempDir> {
+    fn default_parent() -> io::Result<PathBuf> {
         // Absolute, because the shell starts in another directory.
-        tempfile::Builder::new()
-            .prefix("reachshell-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::path::absolute(std::env::temp_dir())?)
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute());
+        let base = match runtime {
+            Some(runtime) => runtime,
+            None => std::env::home_dir()
+                .filter(|home| home.is_absolute())
+                .ok_or_else(|| io::Error::other("there is no home directory"))?
+                .join(".local/state"),
+        };
+        // Checked too: what is a link here leads wherever it likes.
+        let own = base.join("reachshell");
+        Self::prepare_parent(&own)?;
+        Ok(own.join("command_files"))
+    }
+
+    fn prepare_parent(parent: &Path) -> io::Result<()> {
+        // What is there already is judged by the check, not by this.
+        let created = DirBuilder::new().recursive(true).mode(0o700).create(parent);
+        let found = match fs::symlink_metadata(parent) {
+            Ok(found) => found,
+            Err(error) => return Err(created.err().unwrap_or(error)),
+        };
+        let private = found.permissions().mode() & 0o077 == 0;
+        if found.is_dir() && Self::owned_by_user(&found) && private {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the directory for command files is not private to this user",
+            ))
+        }
+    }
+
+    fn create_run_dir(path: &Path) -> io::Result<()> {
+        DirBuilder::new().mode(0o700).create(path)
+    }
+
+    fn owned_by_user(entry: &Metadata) -> bool {
+        entry.uid() == rustix::process::geteuid().as_raw()
     }
 
     fn is_elevated() -> bool {

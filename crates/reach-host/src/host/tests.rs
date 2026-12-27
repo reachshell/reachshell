@@ -70,6 +70,7 @@ impl Rig {
                     + Duration::from_millis(ticks.fetch_add(1, Ordering::SeqCst))
             }),
             audit_records,
+            command_files: None,
         };
         let identity = Identity {
             session_id: SessionId::from_bytes([0x0c; 16]),
@@ -351,4 +352,48 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
     for secret in forbidden {
         assert!(!log.contains(&secret), "{secret:?} is in the log:\n{log}");
     }
+}
+
+/// What an earlier host left and cannot be removed is said once, before the
+/// invite, and the host starts all the same.
+#[cfg(unix)]
+#[tokio::test]
+async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("command_files");
+    let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("stuck");
+    std::fs::create_dir_all(&stuck).unwrap();
+    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::write(stuck.join("file"), "").unwrap();
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+    let (_connector, streams) = mpsc::channel(1);
+    let options = Options {
+        command_files: Some(parent.clone()),
+        ..Options::default()
+    };
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: temp.path().join("logs"),
+    };
+    let identity = Identity {
+        session_id: SessionId::from_bytes([0x0c; 16]),
+        secret: Zeroizing::new(SECRET),
+        host_key_seed: Zeroizing::new(HOST_KEY),
+    };
+    let (_handle, mut events) = launch(config, Streams(streams), identity, options)
+        .await
+        .unwrap();
+    let first = events.recv().await;
+    std::fs::set_permissions(&stuck, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        matches!(&first, Some(HostEvent::LeftoversRemain { directory }) if *directory == parent),
+        "{first:?}"
+    );
+    assert!(matches!(
+        events.recv().await,
+        Some(HostEvent::InviteReady { .. })
+    ));
 }

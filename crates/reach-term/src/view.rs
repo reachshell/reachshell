@@ -99,6 +99,9 @@ pub(crate) const TOO_SLOW: &str =
 pub(crate) const TOO_MUCH: &str =
     "The session was ended: more arrived than this program keeps waiting for the screen.";
 
+const LEFTOVERS_REMAIN: &str =
+    "Some files of earlier commands could not be removed; they are in {directory}.";
+
 const RELAY_FAILED: &str = "The connection to the relay could not be made: {error}.";
 
 const END_HOST_DISCONNECTED: &str = "This computer ended the session.";
@@ -216,6 +219,13 @@ impl View {
                     line(&mut out, &filled(SKIPPED, *seq, output_skipped));
                 }
                 line(&mut out, &how);
+            }
+            HostEvent::LeftoversRemain { directory } => {
+                let directory = in_line(&directory.display().to_string());
+                line(
+                    &mut out,
+                    &LEFTOVERS_REMAIN.replace("{directory}", &directory),
+                );
             }
             HostEvent::RelayFailed { error } => relay_failed(&mut out, error),
             HostEvent::SessionEnded { reason } => {

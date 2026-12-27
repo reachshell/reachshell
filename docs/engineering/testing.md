@@ -44,6 +44,7 @@ They do have a few entry points that are public only for tests and fuzz targets,
 | `reach_client::ipc::LocalSockets::{serve, serve_until}` | a session process inside the test |
 | `LocalSockets::{request_timeout, stall_limit}` | shorter or longer limits on local clients |
 | `LocalSockets::{endpoint_name, connect_raw}` | a client that does not follow the protocol |
+| `reach_host::Runner::in_directory` | run directories under a parent of the test's own, which has to be as private as the usual one |
 | `reach_tunnel::connect_with` | another limit on reaching the relay |
 | `reach_host::fuzzing::{exec_header, helper_label}`, `reach_relay::parse_headers`, `reach_client::ipc::frame::decode_reply`, `reach_audit::verify_reader` | fuzz targets |
 

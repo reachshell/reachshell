@@ -7,7 +7,6 @@ use std::process::ExitStatus;
 
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
-use tempfile::TempDir;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
 #[cfg(unix)]
@@ -32,11 +31,25 @@ pub(super) trait OperatingSystem {
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;
 
-    /// A new directory for command files that other users have no access to.
+    /// The usual parent of the run directories, which hold command files.
     ///
-    /// Unix: mode 0700 under the temporary directory. Windows: under
-    /// `%LOCALAPPDATA%\reachshell\run`, inside the user's profile.
-    fn private_dir() -> io::Result<TempDir>;
+    /// Unix: `reachshell/command_files` under `$XDG_RUNTIME_DIR`, or under
+    /// `~/.local/state` without it, as the local sockets of a helper are.
+    /// Windows: `%LOCALAPPDATA%\reachshell\run`, inside the user's profile.
+    fn default_parent() -> io::Result<PathBuf>;
+
+    /// Creates the parent if need be. Fails unless other users have no access
+    /// to it: on Unix it must be a directory, not a link, of this user with no
+    /// access for group and others; on Windows the access list it inherits is
+    /// what protects it.
+    fn prepare_parent(parent: &Path) -> io::Result<()>;
+
+    /// Creates a run directory for this user only. Fails if it exists.
+    fn create_run_dir(path: &Path) -> io::Result<()>;
+
+    /// Whether an entry, described without following a link, is this user's.
+    /// Windows cannot tell; there the parent is what keeps others out.
+    fn owned_by_user(entry: &std::fs::Metadata) -> bool;
 
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;

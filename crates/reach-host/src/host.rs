@@ -46,7 +46,7 @@ use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::platform::create_private_dir;
 use crate::policy::{AdmissionPolicy, InvitePolicy};
-use crate::runner::{Runner, is_elevated};
+use crate::runner::{RunError, Runner, is_elevated};
 use crate::ssh::server_config;
 
 /// Decisions that wait for the host core; one is ever wanted.
@@ -126,6 +126,9 @@ pub(crate) struct Options {
     pub(crate) clock: Clock,
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
+    /// Another parent of the run directories.
+    #[cfg(test)]
+    pub(crate) command_files: Option<std::path::PathBuf>,
 }
 
 impl Default for Options {
@@ -134,6 +137,8 @@ impl Default for Options {
             clock: Arc::new(SystemTime::now),
             #[cfg(test)]
             audit_records: None,
+            #[cfg(test)]
+            command_files: None,
         }
     }
 }
@@ -191,7 +196,19 @@ pub(crate) async fn launch<C: Connector>(
         .map_err(std::io::Error::other)
         .and_then(|created| created)
         .map_err(HostError::AuditDir)?;
-    let runner = Arc::new(Runner::new().map_err(HostError::Runner)?);
+    #[cfg(test)]
+    let command_files = options.command_files;
+    #[cfg(not(test))]
+    let command_files: Option<std::path::PathBuf> = None;
+    // Clears away what earlier hosts left, before anything can run.
+    let runner = tokio::task::spawn_blocking(move || match command_files {
+        Some(parent) => Runner::in_directory(&parent),
+        None => Runner::new(),
+    })
+    .await
+    .map_err(|error| HostError::Runner(RunError::Io(std::io::Error::other(error))))?
+    .map_err(HostError::Runner)?;
+    let runner = Arc::new(runner);
 
     let host_key = PrivateKey::from(Ed25519Keypair::from_seed(&identity.host_key_seed));
     let digest = host_key
@@ -231,6 +248,10 @@ pub(crate) async fn launch<C: Connector>(
     let (stop, stopping) = watch::channel(false);
     let (finished, done) = watch::channel(false);
     // The channel is new and empty.
+    if let Some(directory) = runner.not_cleared() {
+        let directory = directory.to_owned();
+        let _ = events.try_send(HostEvent::LeftoversRemain { directory });
+    }
     let _ = events.try_send(HostEvent::InviteReady {
         invite: text,
         expires_in: INVITE_TTL,

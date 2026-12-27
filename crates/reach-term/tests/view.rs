@@ -617,3 +617,13 @@ fn a_mark_does_not_start_a_piece_of_the_label() {
         assert!(!shown.contains("\u{2068}\u{301}"), "{before}: {shown}");
     }
 }
+
+#[test]
+fn what_an_earlier_host_left_is_named_in_one_line() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/home/anna/.local/state/reachshell/command_files\n> forged".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(shown.contains("earlier commands"), "{shown}");
+    assert!(shown.contains("reachshell/command_files"), "{shown}");
+}

@@ -1,5 +1,6 @@
 //! What the host core tells its front end.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use std::time::Duration;
@@ -20,6 +21,12 @@ use crate::invite_state::SpendReason;
 ///
 /// `Debug` leaves out the invite, the candidates and everything a command said.
 pub enum HostEvent {
+    /// Files of earlier commands, left by a host that was stopped hard, could
+    /// not all be removed. Sent at most once, before anything else.
+    LeftoversRemain {
+        /// The directory they are in.
+        directory: PathBuf,
+    },
     /// The invite exists and can be handed to the helper.
     InviteReady {
         /// The invite text. A secret until it is spent; wiped on drop.
@@ -265,6 +272,10 @@ impl std::fmt::Debug for HostEvent {
                 .field("seq", seq)
                 .field("exit", exit)
                 .field("output_skipped", output_skipped)
+                .finish(),
+            Self::LeftoversRemain { directory } => f
+                .debug_struct("LeftoversRemain")
+                .field("directory", directory)
                 .finish(),
             Self::RelayFailed { error } => {
                 f.debug_struct("RelayFailed").field("error", error).finish()
