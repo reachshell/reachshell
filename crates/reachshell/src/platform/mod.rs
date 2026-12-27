@@ -3,6 +3,12 @@
 
 #[cfg(any(windows, test))]
 mod breakaway;
+#[cfg(any(windows, test))]
+mod command_line;
+#[cfg(windows)]
+// `unsafe`: stable Rust cannot name the handles a child inherits.
+#[allow(unsafe_code)]
+mod handle_list;
 
 #[cfg(unix)]
 mod unix;

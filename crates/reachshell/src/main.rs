@@ -1,6 +1,6 @@
 //! The `reachshell` executable: the helper's commands, the relay and the host's
 //! terminal mode. Argument parsing and wiring only.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod cli;
 mod cmd;

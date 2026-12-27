@@ -10,11 +10,11 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{PATIENCE, World, finish, first_line, spawn, text};
+use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
 use reach_host::{EndReason, HostEvent};
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::relay::Role;
@@ -81,6 +81,54 @@ fn connect_prints_code_and_returns_while_pending() {
     assert_eq!(code.len(), 7, "{}", connected.code);
     assert_eq!(code[3], b' ');
     host.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
+}
+
+/// `connect` as a shell runs it that holds more copies of its output than the
+/// three standard streams, as a login over SSH and many harnesses do.
+fn connect_through_a_shell(world: &World, name: &str) -> Command {
+    let direct = world.command(&[]);
+    let mut shell = if cfg!(windows) {
+        Command::new("cmd")
+    } else {
+        Command::new("sh")
+    };
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => shell.env(variable, value),
+            None => shell.env_remove(variable),
+        };
+    }
+    let script = format!("\"{BINARY}\" connect - --name {name} 3>&1 4>&2");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut shell, format!("/S /C \"{script}\""));
+    #[cfg(not(windows))]
+    shell.args(["-c", &script]);
+    shell
+}
+
+/// Whoever reads the output of the caller of `connect` to its end must not have
+/// to wait for the session to end.
+#[test]
+fn the_session_process_keeps_nothing_of_its_caller_open() {
+    let world = World::new();
+    let mut host = world.host();
+    world.remember("kept");
+
+    // Reads both streams to their end, within the patience of a test.
+    let output = finish(
+        connect_through_a_shell(&world, "kept"),
+        host.invite.as_bytes(),
+        PATIENCE,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = Connected::read(&text(&output.stdout));
+
+    host.approve(&world.runtime, &connected.code);
+    let waited = world.run(&["wait", "-s", "kept"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+    let ran = world.run(&["exec", "-s", "kept", "--", "echo alive"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout).trim_end(), "alive");
 }
 
 #[test]

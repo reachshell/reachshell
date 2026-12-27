@@ -1,0 +1,149 @@
+//! Windows: a process that inherits the three handles it is given and nothing
+//! else.
+//!
+//! Windows copies every inheritable handle of a parent into a child, among them
+//! pipes that were handed down to this program by whoever started it. A child
+//! that lives longer than this program would keep them open, and their reader
+//! would wait for it. The list of the handles to inherit, which the standard
+//! library cannot yet pass on, is what rules that out.
+
+use std::ffi::c_void;
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr;
+
+use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::System::Threading::{
+    CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
+    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    TerminateProcess, UpdateProcThreadAttribute,
+};
+
+fn done(answer: i32) -> io::Result<()> {
+    if answer == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+/// An attribute list with room for one attribute.
+struct Attributes {
+    /// Of `usize`, for the alignment. Holds the list itself.
+    memory: Vec<usize>,
+}
+
+impl Attributes {
+    fn new() -> io::Result<Self> {
+        let mut size = 0;
+        // SAFETY: with no list the call only writes the size it needs to
+        // `size`, which is valid. It reports that as a failure.
+        unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), 1, 0, &mut size) };
+        let mut memory = vec![0_usize; size.div_ceil(size_of::<usize>())];
+        // SAFETY: `memory` is aligned and at least `size` bytes long, as the
+        // call above asked for one attribute.
+        done(unsafe {
+            InitializeProcThreadAttributeList(memory.as_mut_ptr().cast(), 1, 0, &mut size)
+        })?;
+        Ok(Self { memory })
+    }
+
+    fn list(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        self.memory.as_mut_ptr().cast()
+    }
+}
+
+impl Drop for Attributes {
+    fn drop(&mut self) {
+        // SAFETY: the list was initialised, and is deleted once.
+        unsafe { DeleteProcThreadAttributeList(self.list()) };
+    }
+}
+
+/// Starts `program` with the command line and the environment block, both as
+/// [`command_line`](super::command_line) makes them, and `standard` as its
+/// standard input, output and error. It inherits those and no other handle.
+pub(crate) fn create_process(
+    program: &[u16],
+    command_line: &[u16],
+    environment: &[u16],
+    standard: [&OwnedHandle; 3],
+    flags: u32,
+) -> io::Result<OwnedHandle> {
+    if program.last() != Some(&0)
+        || command_line.last() != Some(&0)
+        || !environment.ends_with(&[0, 0])
+    {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let handles: [HANDLE; 3] = standard.map(|handle| handle.as_raw_handle());
+    for handle in handles {
+        // SAFETY: the handle is open, being borrowed from its owner. The call
+        // changes one flag of it and passes no memory.
+        done(unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) })?;
+    }
+    let mut attributes = Attributes::new()?;
+    // SAFETY: the list is initialised. `handles` is an array of the length
+    // given, and both live until the process has been created, after which the
+    // list is deleted before the array goes.
+    done(unsafe {
+        UpdateProcThreadAttribute(
+            attributes.list(),
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr().cast::<c_void>(),
+            size_of_val(&handles),
+            ptr::null_mut(),
+            ptr::null(),
+        )
+    })?;
+
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    [
+        startup.StartupInfo.hStdInput,
+        startup.StartupInfo.hStdOutput,
+        startup.StartupInfo.hStdError,
+    ] = handles;
+    startup.lpAttributeList = attributes.list();
+    // The call may write to the command line.
+    let mut command_line = command_line.to_vec();
+    let mut made = PROCESS_INFORMATION::default();
+    // SAFETY: `program` and `command_line` end in NUL and `environment` in two,
+    // checked above. `startup` is an extended one of the size in `cb`, as the
+    // flag says, and it, the attribute list, the handle array and `made` are
+    // valid for the whole call. No security attributes and no directory are
+    // passed.
+    done(unsafe {
+        CreateProcessW(
+            program.as_ptr(),
+            command_line.as_mut_ptr(),
+            ptr::null(),
+            ptr::null(),
+            1,
+            flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+            environment.as_ptr().cast::<c_void>(),
+            ptr::null(),
+            &startup.StartupInfo,
+            &mut made,
+        )
+    })?;
+    // SAFETY: the call succeeded, so both are open handles that nothing else
+    // owns. The one of the thread is closed at once.
+    let (process, _thread) = unsafe {
+        (
+            OwnedHandle::from_raw_handle(made.hProcess),
+            OwnedHandle::from_raw_handle(made.hThread),
+        )
+    };
+    Ok(process)
+}
+
+/// Ends a process. A failure means it has ended already.
+pub(crate) fn terminate(process: &OwnedHandle) {
+    // SAFETY: the handle is open, and was returned with the right to end the
+    // process.
+    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+}

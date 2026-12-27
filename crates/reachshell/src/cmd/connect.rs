@@ -2,13 +2,12 @@
 //! over standard input and passes on the verification code.
 
 use std::io::{self, Read};
-use std::process::{ExitCode, Stdio};
+use std::process::ExitCode;
 
-use reach_client::{default_label, keep_standard_handles_private};
+use reach_client::default_label;
 use reach_proto::invite::Invite;
 use reach_proto::limits::CONNECT_TIMEOUT;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::process::Command;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
@@ -58,37 +57,33 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
         Ok(program) => program,
         Err(error) => return output::fail(format_args!("this program cannot be found: {error}")),
     };
-    let mut command = Command::new(program);
-    command
-        .arg("session-daemon")
-        .arg(format!("--name={name}"))
-        .arg(format!("--label={label}"))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        // The invite carries the token; the session process needs no other.
-        .env_remove(RELAY_TOKEN);
-    keep_standard_handles_private();
-    let mut child = match platform::spawn_detached(&mut command) {
+    let arguments = [
+        "session-daemon".into(),
+        format!("--name={name}").into(),
+        format!("--label={label}").into(),
+    ];
+    // The invite carries the token; the session process needs no other.
+    let mut child = match platform::spawn_detached(&program, &arguments, RELAY_TOKEN) {
         Ok(child) => child,
         Err(error) => {
             return output::fail(format_args!("the session process cannot start: {error}"));
         }
     };
-    if let Some(mut stdin) = child.stdin.take() {
+    if let Some(mut input) = child.input.take() {
         // A child that is already gone says why on its own.
-        let _ = stdin.write_all(invite.as_bytes()).await;
+        let _ = input.write_all(invite.as_bytes()).await;
+        let _ = input.flush().await;
     }
-    let Some(stdout) = child.stdout.take() else {
+    let Some(heard) = child.output.take() else {
         return output::fail("the session process cannot be heard");
     };
     let mut answer = String::new();
-    let mut reading = BufReader::new(stdout.take(MAX_ANSWER));
+    let mut reading = BufReader::new(heard.take(MAX_ANSWER));
     // Reaching the relay, pairing and signing in each have their own limit.
     let patience = CONNECT_TIMEOUT * 6;
     let read = timeout(patience, reading.read_line(&mut answer)).await;
     if read.is_err() {
-        let _ = child.start_kill();
+        child.kill();
         return output::fail("the session process did not answer in time; try a new invite");
     }
     let answer = answer.trim_end();
