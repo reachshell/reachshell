@@ -4,6 +4,10 @@
 //! bytes to search for. It does know the fingerprint of the public key, from the
 //! invite. So every run of 32 bytes that a text can be read as is tried as a
 //! private key, and the one that gives that public key is the host's.
+//!
+//! Not recognised: the key as raw bytes in a text that was read lossily, the
+//! expanded form of the key, hexadecimal grouped as `hexdump` groups it, and
+//! base64 that is wrapped into pieces of fewer than 43 characters.
 
 use std::collections::HashSet;
 

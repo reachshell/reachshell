@@ -4,7 +4,7 @@ Living document. It describes the intended shape; update it in the same change t
 
 ## The three roles
 
-One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and the host app (the same host core with a window).
+One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and the host app (the same host core with a window; milestone 3, not built yet).
 
 ```
    HELPER'S COMPUTER                 RELAY                    HOST'S COMPUTER
@@ -23,7 +23,7 @@ One codebase, three roles, two executables: `reachshell` (command line: helper, 
         ◄───────────────── SSH, end to end ─────────────────►
 ```
 
-Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing listens on the host. Inside the paired WebSocket streams runs one SSH connection whose endpoints are the session process and the host core.
+Both endpoints dial out to the relay over WebSocket on TLS (port 443); they refuse an unencrypted `ws://` address unless it is loopback. The relay itself listens in plain WebSocket, so in this milestone it has to sit behind a TLS terminator; TLS of its own comes in milestone 4. Nothing listens on the host. Inside the paired WebSocket streams runs one SSH connection whose endpoints are the session process and the host core.
 
 ## Connection sequence
 
@@ -32,8 +32,8 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
 5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents, as the SSH password `<secret in base64url>.<six digits>`, the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name; the host shows only its ASCII graphic characters and non-ASCII letters and numbers (without the blank Hangul fillers), with each run of whitespace as one space, at most 64 characters, and as `unknown` if none of this is left. A connection has 30 seconds to complete authentication. The session is now pending.
-6. **Verification code.** The helper side prints the code it drew. The host side, which received it during authentication, shows it among two decoys.
-7. **Approval.** The helper tells the host person the code; the host person picks it from the three shown. The right pick is the approval and makes the session active. Until then the host opens no channel: one session-channel open is held unanswered, any further one is refused. When the session becomes active, the host first writes it to the audit log; if it cannot, the session ends and never becomes active. A wrong pick, Deny, or no answer within 5 minutes closes the connection and spends the invite.
+6. **Verification code.** The helper side prints the code it drew. The host side received it during authentication and, in terminal mode, shows neither it nor any candidate.
+7. **Approval.** The helper tells the host person the code; the host person types it. The right six digits are the approval and make the session active. (The host core also hands the front end the code among two decoys, for the window of milestone 3, which is designed to show the three to pick from.) Until then the host opens no channel: one session-channel open is held unanswered, any further one is refused. When the session becomes active, the host first writes it to the audit log; if it cannot, the session ends and never becomes active. A wrong code, `deny`, or no answer within 5 minutes closes the connection and spends the invite.
 8. **Session.** The helper opens one SSH channel per command or transfer, at most 8 at once; a further open is refused. Transfers do not exist yet (milestone 1).
 9. **End.** Either side disconnects, the transport drops, the front end stops taking events, the audit log cannot be written, the helper has had more than 64 commands refused, or it has taken nothing for 30 seconds. The host kills every process the session started, records the commands as finished, closes its audit log with the reason, and then announces the end and the spent invite, in this order and each exactly once.
 
@@ -123,7 +123,7 @@ A local client never holds up the connection to the host. It has 10 seconds to s
 
 ### When an invite is spent
 
-An invite is spent by the first of: the end of its session; Deny, a wrong code pick or no decision in time; five failed authentications; expiry (15 minutes unused, configurable); the host program closing or its front end no longer taking events. A failed authentication is a wrong or malformed password, the correct password under another user name than the public-key step used, or a refusal by the admission policy, on a connection that has proven a device key; a password offered without one is refused and not counted. While a session is pending or active, attempts on other connections are refused and not counted. A connection that drops *before* authentication completes does not spend the invite or count as a failure, so a network blip costs nothing. A stranger who knows the session ID can use up the five attempts. A drop after authentication ends the session and spends the invite; while pending, it also withdraws the approval request.
+An invite is spent by the first of: the end of its session; Deny, a wrong code pick or no decision in time; five failed authentications; expiry (15 minutes unused; this is the constant `INVITE_TTL`, and there is no setting for it); the host program closing or its front end no longer taking events. A failed authentication is a wrong or malformed password, the correct password under another user name than the public-key step used, or a refusal by the admission policy, on a connection that has proven a device key; a password offered without one is refused and not counted. While a session is pending or active, attempts on other connections are refused and not counted. A connection that drops *before* authentication completes does not spend the invite or count as a failure, so a network blip costs nothing. A stranger who knows the session ID can use up the five attempts. A drop after authentication ends the session and spends the invite; while pending, it also withdraws the approval request.
 
 ## Commands
 
@@ -143,7 +143,7 @@ A command is executed by the command runner of the host core: it writes the comm
 
 One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-host.jsonl`, created when the session becomes active, never over an existing file, readable by its owner only. The helper's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-helper.jsonl`, created once the session is approved, and closed by `disconnect`. It cannot know whether the host runs elevated and records `false`; the host's log has it. A command that itself exits with 124 or 125 is, on the helper's side, recorded as timed out or killed. Every record contains the SHA-256 of the previous record's bytes. Records: session opened (fingerprints, verification code, helper label, relay, privilege level, versions), command started, command finished (exit code, output, output hash), transfer (path, size, content hash), session closed (reason, hash of the previous record).
 
-The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so `reachshell audit compare` can line the two files up record by record. `reachshell audit verify` checks one file's chain.
+The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so the two files can be lined up record by record. A command that does that, `reachshell audit compare`, comes in milestone 2 (as do transfers and their records); until then comparing is by hand. `reachshell audit verify` checks one file's chain.
 
 Before each record the writer makes sure that the log is still where it was created: on Unix that the path names the open file (same device and inode), and if not, the append fails; on Windows the file is opened shared for reading only, so that nobody can remove, rename or write it meanwhile. A host that cannot append ends the session (also when this shows only at its last record), and a helper's `exec` reports the failure.
 
@@ -167,7 +167,7 @@ It bounds how long a side waits, how long a session lasts and how many bytes it 
 
 ```
 crates/
-  reach-proto     invite codec, relay frame format, verification-code derivation,
+  reach-proto     invite codec, relay frame format, verification code,
                shared types. Pure: no I/O, no async, no clock.
   reach-audit     audit-log writer and verifier.
   reach-tunnel    relay client: turns a relay WebSocket into an async byte stream.
@@ -176,7 +176,8 @@ crates/
                command runner, transfers. Emits events; knows no UI.
   reach-client    helper core: SSH client role, session process, local IPC.
   reach-term      terminal front end over reach-host events (`host --no-gui`).
-  reach-gui       egui front end over reach-host events; builds the host app.
+  reach-gui       egui front end over reach-host events; builds the host app
+               (milestone 3; does not exist yet).
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
                that need all three roles.

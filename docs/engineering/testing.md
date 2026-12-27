@@ -10,7 +10,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 
 | Layer | What it covers | Where | Runs |
 |---|---|---|---|
-| Unit | Pure logic: invite codec, frame format, verification-code derivation, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
+| Unit | Pure logic: invite codec, frame format, verification code, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
 | Property | Round-trips and invariants over generated input (`proptest`): `decode(encode(x)) == x`, decoders reject or accept but never panic, a log with any record altered fails verification | beside the code | every push |
 | Component | One crate against in-memory fakes: host core over a duplex stream, relay with fake sockets, session process over in-memory IPC | `crates/*/tests/` | every push |
 | End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
@@ -18,7 +18,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 | Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step | `crates/reach-e2e/tests/adversarial.rs` | every push |
 | Fuzz | Every parser of this workspace that reads bytes from outside: invite, relay path and headers, helper label, authentication password, command header, IPC frames, audit log (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
-| GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` | every push |
+| GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` (milestone 3) | every push |
 | CLI | The executable's arguments, output and exit codes | `crates/reachshell/tests/` | every push |
 
 ## Rules
@@ -33,7 +33,21 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 
 ## End-to-end harness
 
-`reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay or swallow bytes (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`), a capture of every diagnostic line, and checks that processes are gone. The product crates have no hooks for any of it.
+`reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay or swallow bytes (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`), a capture of every diagnostic line, and checks that processes are gone. The product crates have nothing built in for any of it.
+
+They do have a few entry points that are public only for tests and fuzz targets, all `#[doc(hidden)]`:
+
+| Entry point | For |
+|---|---|
+| `reach_host::HostHandle::live_command_tasks` | counting the tasks of commands |
+| `reach_relay::RelayCore::usage` (and `Usage`) | counting what the relay holds |
+| `reach_client::ipc::LocalSockets::{serve, serve_until}` | a session process inside the test |
+| `LocalSockets::{request_timeout, stall_limit}` | shorter or longer limits on local clients |
+| `LocalSockets::{endpoint_name, connect_raw}` | a client that does not follow the protocol |
+| `reach_tunnel::connect_with` | another limit on reaching the relay |
+| `reach_host::fuzzing::{exec_header, helper_label}`, `reach_relay::parse_headers`, `reach_client::ipc::frame::decode_reply`, `reach_audit::verify_reader` | fuzz targets |
+
+The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, or changes a limit that only the caller's own process lives with, and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
 
 ## Fuzzing
 

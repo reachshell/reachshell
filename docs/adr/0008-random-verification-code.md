@@ -1,5 +1,5 @@
 ---
-status: accepted
+status: proposed
 ---
 # The verification code is random, not derived from the SSH handshake
 
@@ -16,3 +16,4 @@ This gives up nothing the code is for. A handshake-derived code defends against 
 
 - The code proves nothing about the transport by itself; host-key pinning carries that. If a future mode has no invite to pin from (paired devices), this must be revisited.
 - The password field of SSH authentication carries `secret.code`; its format is part of the protocol.
+- With a leaked invite, the attacker who connects first chooses the value of the code. That gains nothing: the host serves one session per invite, so while the attacker's is pending the real helper has no session and so no code to tell, and the host person gets none from them. The attacker still has to get the host person to type the attacker's value, which is the same as before.
