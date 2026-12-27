@@ -150,6 +150,8 @@ async fn relay_that_flips_a_byte_breaks_the_session_not_the_integrity() {
             got.stdout.len() < expected.len(),
             "the byte was not flipped"
         );
+        // Or "a prefix of the output" says nothing.
+        assert!(!got.stdout.is_empty(), "no output arrived before the flip");
         assert_eq!(got.ended, Err(ExecError::Lost));
         assert!(got.stderr.is_empty());
         let (_, ended, _) = rig.spent().await;
@@ -595,6 +597,9 @@ async fn network_loss_mid_command() {
     assert!(clock_held.await.unwrap().is_err());
     tokio::time::resume();
 
+    // First, so that a command left running is named as that and not as a
+    // late notice.
+    process::assert_gone(&family.pids).await;
     let (reason, host_after) = host_ended.unwrap();
     let (ended, helper_after) = helper_ended.unwrap();
     eprintln!("noticed after: host {host_after:?}, helper {helper_after:?}");
@@ -605,7 +610,6 @@ async fn network_loss_mid_command() {
         // Nothing may give a connection up that is merely quiet for a while.
         assert!(after >= KEEPALIVE_INTERVAL * 2, "given up after {after:?}");
     }
-    process::assert_gone(&family.pids).await;
     drop(wire);
 }
 

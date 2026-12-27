@@ -28,6 +28,7 @@ jobs:
     env:
       # cargo-fuzz needs a nightly compiler; pinned, like the stable one.
       RUSTUP_TOOLCHAIN: nightly-2026-12-27
+      CARGO_FUZZ_VERSION: 0.13.2
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -38,13 +39,13 @@ jobs:
             ~/.cargo/bin/cargo-fuzz
             ~/.cargo/registry
             fuzz/target
-          key: fuzz-${{ env.RUSTUP_TOOLCHAIN }}-${{ hashFiles('fuzz/Cargo.lock') }}
+          key: fuzz-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('fuzz/Cargo.lock') }}
       - name: Install pinned nightly toolchain
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Install cargo-fuzz
-        run: command -v cargo-fuzz || cargo install --locked cargo-fuzz@0.13.2
+        run: command -v cargo-fuzz || cargo install --locked "cargo-fuzz@$CARGO_FUZZ_VERSION"
       - name: Fuzz for 30 minutes
-        run: cargo fuzz run "${{ matrix.target }}" -- -max_total_time=1800
+        run: fuzz/run.sh "${{ matrix.target }}" 1800
       - name: The lock file was up to date
         run: git diff --exit-code fuzz/Cargo.lock
 

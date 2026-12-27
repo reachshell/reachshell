@@ -6,6 +6,7 @@
 //!   that come through the real tunnel.
 //! - [`Mitm`]: a relay that is hostile.
 //! - [`RawSsh`]: an SSH client that sends what it is told to.
+//! - [`find_private_key`]: the host's key, which no test is told, in a text.
 //! - [`Terminal`]: the host person at the real terminal front end.
 //! - [`logs`], [`process`]: what was logged, and what still runs.
 #![forbid(unsafe_code)]
@@ -16,6 +17,7 @@
     clippy::indexing_slicing
 )]
 
+mod keys;
 pub mod logs;
 mod mitm;
 pub mod process;
@@ -23,6 +25,7 @@ mod raw_ssh;
 mod rig;
 mod terminal;
 
+pub use keys::find_private_key;
 pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSsh, SshMessage};
 pub use rig::{Family, LABEL, Output, PATIENCE, Rig, exec, native, start_relay, within};

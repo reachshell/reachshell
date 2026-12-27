@@ -272,6 +272,36 @@ fn invariant_6_the_stop_signal_ends_the_host_and_its_commands() {
     a_running_command_dies_with_the_host(|terminal| terminal.signal(Signal::TSTP));
 }
 
+/// The host person's screen is the live view and nothing else: no diagnostic
+/// line of this program or of a library, whatever the environment asks for.
+/// Both outputs of the program are the terminal.
+#[test]
+fn invariant_7_the_host_writes_no_diagnostic_log() {
+    let world = World::new();
+    let mut terminal = host_with(&world, 80, &[("RUST_LOG", "trace")]);
+    approved_session(&world, &mut terminal);
+    let ran = world.run(&["exec", "--", "echo", "done"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(0));
+    let screen = text(&terminal.shown);
+    for sign in [
+        "TRACE",
+        "DEBUG",
+        "tungstenite",
+        "russh",
+        "reach_",
+        // What the host core tells its diagnostic log.
+        "helper authenticated",
+        "Request: ",
+    ] {
+        assert!(
+            !screen.contains(sign),
+            "{sign:?} is on the screen: {screen}"
+        );
+    }
+}
+
 fn daemon(name: &str) -> Pid {
     let mut system = System::new().unwrap();
     system.refresh_processes_specifics(

@@ -14,6 +14,8 @@ static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
 #[derive(Clone, Debug)]
 pub struct Line {
     pub target: String,
+    /// `TRACE` to `ERROR`; `SPAN` for what a span holds.
+    pub level: String,
     pub text: String,
 }
 
@@ -39,9 +41,10 @@ pub fn lines() -> Vec<Line> {
     LINES.lock().unwrap().clone()
 }
 
-fn push(target: &str, text: String) {
+fn push(target: &str, level: &str, text: String) {
     LINES.lock().unwrap().push(Line {
         target: target.to_owned(),
+        level: level.to_owned(),
         text,
     });
 }
@@ -64,14 +67,14 @@ impl Subscriber for Everything {
     fn new_span(&self, attributes: &Attributes<'_>) -> Id {
         let mut fields = Fields("span".to_owned());
         attributes.record(&mut fields);
-        push(attributes.metadata().target(), fields.0);
+        push(attributes.metadata().target(), "SPAN", fields.0);
         Id::from_u64(1)
     }
 
     fn record(&self, _: &Id, values: &Record<'_>) {
         let mut fields = Fields("span".to_owned());
         values.record(&mut fields);
-        push("reach (span values)", fields.0);
+        push("reach (span values)", "SPAN", fields.0);
     }
 
     fn record_follows_from(&self, _: &Id, _: &Id) {}
@@ -79,7 +82,8 @@ impl Subscriber for Everything {
     fn event(&self, event: &Event<'_>) {
         let mut fields = Fields(event.metadata().level().to_string());
         event.record(&mut fields);
-        push(event.metadata().target(), fields.0);
+        let level = event.metadata().level().to_string();
+        push(event.metadata().target(), &level, fields.0);
     }
 
     fn enter(&self, _: &Id) {}
@@ -93,10 +97,9 @@ impl log::Log for Everything {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        push(
-            record.target(),
-            format!("{} {}", record.level(), record.args()),
-        );
+        let level = record.level().to_string();
+        let text = format!("{level} {}", record.args());
+        push(record.target(), &level, text);
     }
 
     fn flush(&self) {}

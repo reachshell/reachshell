@@ -8,8 +8,9 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Output, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::{PATIENCE, World, finish, first_line, spawn, text};
@@ -480,4 +481,86 @@ fn connect_without_a_host_says_so() {
     let output = world.run_with(&["connect", "-"], invite.as_bytes());
     assert_own_failure(&output, "no host is waiting");
     assert!(since.elapsed() < PATIENCE);
+}
+
+/// Reads to the end in the background and then hands over everything.
+fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (done, read) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut said = Vec::new();
+        let _ = from.read_to_end(&mut said);
+        done.send(text(&said))
+    });
+    read
+}
+
+/// Invariant 7 rests on this: `tungstenite` writes the access token at trace
+/// level, so no role may install anything that writes what libraries log. The
+/// host on a terminal has its own test beside the other terminal tests.
+#[test]
+fn invariant_7_no_role_writes_a_library_log() {
+    const TOKEN: &str = "sekret-access-token";
+    let world = World::new();
+    let verbose = |args: &[&str]| {
+        let mut command = world.command(args);
+        command.env("RUST_LOG", "trace");
+        command
+    };
+
+    let mut command = verbose(&["relay", "--listen", "127.0.0.1:0"]);
+    command
+        .env("REACHSHELL_RELAY_TOKEN", TOKEN)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut relay = spawn(&mut command);
+    // Taken as it comes: a full pipe would hold back a program that writes too
+    // much, and the test would fail on something else.
+    let relay_wrote = drain(relay.stderr.take().unwrap());
+    let line = first_line(relay.stdout.take().unwrap());
+    let address = line.trim_end().rsplit(' ').next().unwrap();
+    let mut host = world.host_at(&format!("ws://{address}"), Some(TOKEN));
+
+    // The session process, started as `connect` starts it, but with its
+    // standard error kept: `connect` throws it away.
+    let mut command = verbose(&["session-daemon", "--name=quiet", "--label=test"]);
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut daemon = spawn(&mut command);
+    drop(command);
+    let daemon_wrote = drain(daemon.stderr.take().unwrap());
+    let mut stdin = daemon.stdin.take().unwrap();
+    stdin.write_all(host.invite.as_bytes()).unwrap();
+    drop(stdin);
+    let said = first_line(daemon.stdout.take().unwrap());
+    let code = said.trim_end().strip_prefix("code ").expect(&said);
+    world.remember("quiet");
+    host.approve(&world.runtime, code);
+
+    let quiet = |args: &[&str]| {
+        let output = finish(verbose(args), b"", PATIENCE);
+        let stderr = text(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{args:?}: {stderr}");
+        assert!(stderr.is_empty(), "{args:?} wrote: {stderr}");
+    };
+    quiet(&["wait", "-s", "quiet"]);
+    quiet(&["exec", "-s", "quiet", "--", "echo", "done"]);
+    quiet(&["disconnect", "-s", "quiet"]);
+    daemon.wait().unwrap();
+    let stderr = daemon_wrote.recv_timeout(PATIENCE).unwrap();
+    assert!(stderr.is_empty(), "the session process wrote: {stderr}");
+
+    relay.kill().unwrap();
+    relay.wait().unwrap();
+    for line in relay_wrote.recv_timeout(PATIENCE).unwrap().lines() {
+        // Its own events, `info` and above, and the warnings of the program.
+        assert!(
+            ["INFO ", "WARN ", "ERROR ", "reachshell: "]
+                .iter()
+                .any(|start| line.starts_with(start)),
+            "the relay wrote: {line}"
+        );
+        assert!(!line.contains(TOKEN) && !line.contains("Bearer"), "{line}");
+    }
 }

@@ -17,7 +17,7 @@ use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, 
 use reach_client::{ConnectError, ExecError, Exit, open};
 use reach_e2e::{
     AuthReply, Direction, Family, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal, exec,
-    logs, native, process, start_relay, within,
+    find_private_key, logs, native, process, start_relay, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -101,7 +101,6 @@ async fn until_closed(raw: &mut RawSsh<reach_tunnel::TunnelStream>) -> Vec<SshMe
 #[tokio::test]
 async fn invariant_1_no_channel_before_approval() {
     let mut rig = Rig::start().await;
-    let marker = rig.dir.path().join("marker");
     let mut raw = pending_raw(&rig).await;
     raw.open_session(0).await.unwrap();
     rig.approval_request().await;
@@ -128,7 +127,6 @@ async fn invariant_1_no_channel_before_approval() {
     let (events, _, spent) = rig.spent().await;
     assert_eq!(spent, SpendReason::Denied);
     assert!(events.is_empty(), "{events:?}");
-    assert!(!marker.exists());
     let logged = std::fs::read_dir(rig.host_logs()).unwrap().count();
     assert_eq!(logged, 0, "no session, so no log");
 }
@@ -440,7 +438,12 @@ async fn invariant_6_session_end_kills_all_processes() {
         Ending::ConnectionIsLost,
     ] {
         eprintln!("ending: {ending:?}");
-        within("the case", ends_everything(ending)).await;
+        // Twice the usual patience: the timeout case waits out a command
+        // limit of 30 seconds on Windows, after PowerShell has started three
+        // processes, which a loaded CI runner can take long over.
+        tokio::time::timeout(PATIENCE * 2, ends_everything(ending))
+            .await
+            .unwrap_or_else(|_| panic!("{ending:?} did not end"));
     }
 }
 
@@ -668,9 +671,10 @@ async fn invariant_7_no_secret_in_any_log() {
         }
     }
     // The libraries' lines, which no executable role writes anywhere: the host
-    // and the helper install no logger, the relay's hears only its own events.
-    // Even so the secrets of invariant 7 are in none of them. The access token
-    // is: tungstenite writes its request headers at trace level (threat 25).
+    // and the helper install no logger, the relay's hears only its own events
+    // (tested on the executable). Even so the secrets of invariant 7 are in
+    // none of them. The access token is in exactly one kind: tungstenite writes
+    // the request it sends, headers and all, at trace level (threat 25).
     for line in lines.iter().filter(|line| !line.is_ours()) {
         for secret in &never {
             assert!(
@@ -679,10 +683,23 @@ async fn invariant_7_no_secret_in_any_log() {
                 secret.name
             );
         }
+        let the_request = line.target == "tungstenite::handshake::client"
+            && line.level == "TRACE"
+            && line.text.starts_with("TRACE Request: ");
         assert!(
-            !token.found_in(&line.text) || line.target.starts_with("tungstenite"),
+            the_request || !token.found_in(&line.text),
             "the access token is in a library's log: {line:?}"
         );
+    }
+
+    // The host's private key, in any line of anyone, any error and any log.
+    let everything = lines
+        .iter()
+        .map(|line| line.text.as_str())
+        .chain(errors.iter().map(String::as_str))
+        .chain(audit.iter().map(String::as_str));
+    if let Some(text) = find_private_key(everything, &rig.invite.host_key) {
+        panic!("the host's private key is in: {text}");
     }
 }
 

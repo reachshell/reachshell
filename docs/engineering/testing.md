@@ -25,7 +25,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 
 - **Invariants are tested by name.** Each numbered invariant in the threat model has a test in `invariants.rs` whose name contains its number (`invariant_1_no_channel_before_approval`), through the full stack; component tests of the same invariant carry the number too. Adding an invariant adds a test in the same change.
 - **Failure paths are first-class.** For each step of the connection sequence there is a test where that step fails or the connection drops there, asserting the invite is in the state the overview defines for that step ("When an invite is spent") and no process survives.
-- **Deterministic.** No sleeps, no real clock, no fixed ports, no dependence on the network. Time is paused and advanced; ports are assigned by the OS; randomness in tests is seeded.
+- **Deterministic.** No sleeps as synchronisation, no fixed ports, no dependence on the network. Time is paused and advanced; ports are assigned by the OS; randomness in tests is seeded. The exception is what involves real processes, which live by the real clock: `reach-e2e` and the tests of the executable poll until a process is gone and wait out real command timeouts (8 seconds, 30 on Windows), every wait bounded.
 - **Real shells on real platforms.** Command execution is tested against the actual shells on each CI runner, including output that is not UTF-8, very large output, commands that ignore termination, and commands that spawn grandchildren.
 - **Secrets stay out of logs**, checked: an end-to-end test runs a full session with known secret values and searches every diagnostic log and error message for them.
 - **A fuzz finding becomes a unit test** with the offending input, committed with the fix.
@@ -40,8 +40,10 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 `fuzz/` is a workspace of its own with its own lock file. It needs a nightly compiler and `cargo-fuzz`:
 
 ```
-cargo +nightly fuzz run invite -- -max_total_time=60
+RUSTUP_TOOLCHAIN=nightly fuzz/run.sh invite 60
 ```
+
+The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed.
 
 Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
 

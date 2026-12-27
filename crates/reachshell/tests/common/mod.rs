@@ -121,9 +121,14 @@ impl World {
     }
 
     pub fn host(&self) -> Hosted {
+        self.host_at(&self.relay, None)
+    }
+
+    /// A host behind another relay than the world's.
+    pub fn host_at(&self, relay: &str, token: Option<&str>) -> Hosted {
         let config = HostConfig {
-            relay: RelayUrl::parse(&self.relay).unwrap(),
-            access_token: None::<AccessToken>,
+            relay: RelayUrl::parse(relay).unwrap(),
+            access_token: token.map(|token| AccessToken::parse(token).unwrap()),
             audit_dir: self.host_logs(),
         };
         let (handle, mut events) = self.runtime.block_on(Host::start(config)).unwrap();
