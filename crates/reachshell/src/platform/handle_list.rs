@@ -147,3 +147,43 @@ pub(crate) fn terminate(process: &OwnedHandle) {
     // process.
     unsafe { TerminateProcess(process.as_raw_handle(), 1) };
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The system reads each of the three to its end, so one without an end must
+    /// not reach it.
+    #[test]
+    fn what_does_not_end_in_nul_is_not_given_to_the_system() {
+        let nothing = || {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("NUL")
+                .unwrap();
+            OwnedHandle::from(file)
+        };
+        let standard = [nothing(), nothing(), nothing()];
+        let ended: &[u16] = &[u16::from(b'x'), 0, 0];
+        let open: &[u16] = &[u16::from(b'x')];
+        for (program, command_line, environment) in [
+            (open, ended, ended),
+            (ended, open, ended),
+            (ended, ended, &ended[..2]),
+        ] {
+            let [input, output, error] = &standard;
+            let refused = create_process(
+                program,
+                command_line,
+                environment,
+                [input, output, error],
+                0,
+            )
+            .unwrap_err();
+            // Ours, and not an answer of the system.
+            assert_eq!(refused.raw_os_error(), None, "{refused}");
+            assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        }
+    }
+}
