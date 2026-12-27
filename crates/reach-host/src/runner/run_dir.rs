@@ -15,6 +15,10 @@
 //!
 //! The order keeps hosts that start at the same moment out of each other's way:
 //! the lock is taken before the directory is made, and removed after it is gone.
+//!
+//! On a file system that cannot lock files, nobody can tell what is left behind.
+//! The run directory is then named `unlocked-...`, which nobody clears away,
+//! and nothing else is removed.
 
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions, TryLockError};
@@ -31,6 +35,9 @@ use super::platform::{OperatingSystem as _, Os};
 /// follow.
 const PREFIX: &str = "run-";
 
+/// How the name of a run directory without a lock begins.
+const UNLOCKED_PREFIX: &str = "unlocked-";
+
 const RANDOM_LEN: usize = 16;
 
 const LOCK_SUFFIX: &str = ".lock";
@@ -45,27 +52,40 @@ const CLEAR_ATTEMPTS: u32 = 10;
 
 const CLEAR_PAUSE: Duration = Duration::from_millis(10);
 
+/// How a file is locked without waiting.
+pub(super) type TryLock = fn(&File) -> Result<(), TryLockError>;
+
 /// Removed on drop, as far as the system allows.
 pub(super) struct RunDir {
     path: PathBuf,
-    lock_path: PathBuf,
-    /// Held until the directory is gone.
-    _lock: File,
+    /// The lock file, held until the directory is gone. None on a file system
+    /// that cannot lock.
+    lock: Option<(File, PathBuf)>,
 }
 
 impl RunDir {
-    /// A new directory in `parent`, locked. `parent` has been
+    /// A new directory in `parent`, locked if the file system can.
+    /// `parent` has been
     /// [prepared](super::platform::OperatingSystem::prepare_parent).
-    pub(super) fn create(parent: &Path) -> io::Result<Self> {
-        let (lock, lock_path) = lock_in(parent)?;
-        // The lock's name without its ending.
-        let path = lock_path.with_extension("");
-        Os::create_run_dir(&path)?;
-        Ok(Self {
-            path,
-            lock_path,
-            _lock: lock,
-        })
+    pub(super) fn create(parent: &Path, try_lock: TryLock) -> io::Result<Self> {
+        let (path, lock) = match lock_in(parent, try_lock)? {
+            // The lock's name without its ending.
+            Locked::Held(file, path) => (path.with_extension(""), Some((file, path))),
+            Locked::Unsupported(random) => {
+                (parent.join(format!("{UNLOCKED_PREFIX}{random}")), None)
+            }
+        };
+        if let Err(error) = Os::create_run_dir(&path) {
+            if let Some((_, lock_path)) = &lock {
+                let _ = fs::remove_file(lock_path);
+            }
+            return Err(error);
+        }
+        Ok(Self { path, lock })
+    }
+
+    pub(super) fn is_locked(&self) -> bool {
+        self.lock.is_some()
     }
 
     pub(super) fn path(&self) -> &Path {
@@ -76,16 +96,27 @@ impl RunDir {
 impl Drop for RunDir {
     fn drop(&mut self) {
         // Its own commands can plant in it too.
-        let removed = remove_dir(&self.path, Instant::now() + CLEAN_UP_LIMIT)
-            .and_then(|()| fs::remove_file(&self.lock_path).map_err(Stays::from));
+        let removed = remove_dir(&self.path, Instant::now() + CLEAN_UP_LIMIT).and_then(|()| {
+            match &self.lock {
+                Some((_, lock_path)) => fs::remove_file(lock_path).map_err(Stays::from),
+                None => Ok(()),
+            }
+        });
         if removed.is_err() {
             tracing::warn!("the directory of the command files could not be removed");
         }
     }
 }
 
-/// A new lock file in `parent`, locked.
-fn lock_in(parent: &Path) -> io::Result<(File, PathBuf)> {
+enum Locked {
+    Held(File, PathBuf),
+    /// The file system cannot lock. Holds a name nobody else has drawn.
+    Unsupported(String),
+}
+
+/// A new lock file in `parent`, locked. What was made is removed again where
+/// there is no lock to show for it.
+fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
     for _ in 0..CREATE_ATTEMPTS {
         let (file, path) = tempfile::Builder::new()
             .prefix(PREFIX)
@@ -93,11 +124,37 @@ fn lock_in(parent: &Path) -> io::Result<(File, PathBuf)> {
             .rand_bytes(RANDOM_LEN)
             .tempfile_in(parent)?
             .keep()?;
-        // Waits for a host that is just looking at it.
-        file.lock()?;
-        // Which may have removed it.
-        if fs::symlink_metadata(&path).is_ok() {
-            return Ok((file, path));
+        // A host that is just looking at it holds it for a moment.
+        let mut answer = try_lock(&file);
+        for _ in 1..CLEAR_ATTEMPTS {
+            if !matches!(answer, Err(TryLockError::WouldBlock)) {
+                break;
+            }
+            thread::sleep(CLEAR_PAUSE);
+            answer = try_lock(&file);
+        }
+        match answer {
+            // Which may have removed it.
+            Ok(()) if fs::symlink_metadata(&path).is_ok() => {
+                return Ok(Locked::Held(file, path));
+            }
+            Ok(()) => {}
+            Err(error) => {
+                drop(file);
+                let _ = fs::remove_file(&path);
+                return match error {
+                    TryLockError::WouldBlock => Err(io::Error::other(
+                        "the lock for command files is held by another program",
+                    )),
+                    TryLockError::Error(_) => {
+                        let name = path.file_stem().and_then(OsStr::to_str);
+                        let random = name.and_then(|name| name.strip_prefix(PREFIX));
+                        random
+                            .map(|random| Locked::Unsupported(random.to_owned()))
+                            .ok_or_else(|| io::Error::other("a lock file without a name"))
+                    }
+                };
+            }
         }
     }
     Err(io::Error::other("no lock for command files can be made"))
@@ -352,5 +409,84 @@ mod tests {
         ] {
             assert_eq!(run_name(other, true, false, true), None, "{other}");
         }
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::super::Runner;
+    use super::*;
+
+    const STALE: &str = "run-aaaaaaaaaaaaaaaa";
+
+    fn parent() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().expect("a directory");
+        let parent = temp.path().join("command_files");
+        drop(Runner::in_directory(&parent).expect("a runner"));
+        fs::create_dir(parent.join(STALE)).expect("a stale directory");
+        fs::write(parent.join(format!("{STALE}.lock")), "").expect("its lock");
+        (temp, parent)
+    }
+
+    fn names(parent: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(parent)
+            .expect("the parent")
+            .map(|entry| entry.expect("an entry").file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn unsupported(_: &File) -> Result<(), TryLockError> {
+        Err(TryLockError::Error(io::ErrorKind::Unsupported.into()))
+    }
+
+    /// Without locks nobody can tell what is left behind, so nothing is removed.
+    #[test]
+    fn a_host_that_cannot_lock_starts_and_clears_nothing() {
+        let (_temp, parent) = parent();
+        let stale = names(&parent);
+        let runner = Runner::open(&parent, unsupported).expect("it starts");
+        assert!(runner.cannot_lock());
+        assert_eq!(runner.not_cleared(), Some(parent.as_path()));
+        let during = names(&parent);
+        assert_eq!(during.len(), stale.len() + 1, "{during:?}");
+        assert!(stale.iter().all(|name| during.contains(name)), "{during:?}");
+        // One that can lock does not take the other's directory for left behind.
+        let other = Runner::in_directory(&parent).expect("a runner");
+        assert!(!other.cannot_lock());
+        drop(other);
+        assert_eq!(names(&parent).len(), 1, "only the unlocked runner's");
+        drop(runner);
+        assert_eq!(names(&parent), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_lock_held_for_a_moment_is_waited_for() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn busy_twice(file: &File) -> Result<(), TryLockError> {
+            if CALLS.fetch_add(1, Ordering::SeqCst) < 2 {
+                return Err(TryLockError::WouldBlock);
+            }
+            file.try_lock()
+        }
+        let (_temp, parent) = parent();
+        let runner = Runner::open(&parent, busy_twice).expect("it starts");
+        assert!(!runner.cannot_lock());
+        assert_eq!(CALLS.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn a_lock_that_stays_held_fails_the_start_and_leaves_nothing() {
+        fn busy(_: &File) -> Result<(), TryLockError> {
+            Err(TryLockError::WouldBlock)
+        }
+        let (_temp, parent) = parent();
+        let before = names(&parent);
+        assert!(Runner::open(&parent, busy).is_err());
+        assert_eq!(names(&parent), before);
     }
 }

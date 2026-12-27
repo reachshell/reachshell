@@ -33,6 +33,7 @@ mod run_dir;
 mod shell;
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -138,6 +139,8 @@ pub struct Runner {
     /// The parent of the run directories, if something left behind in it could
     /// not be removed.
     not_cleared: Option<PathBuf>,
+    /// See [`Runner::cannot_lock`].
+    cannot_lock: bool,
 }
 
 impl Runner {
@@ -161,16 +164,24 @@ impl Runner {
     /// It has to be as private as the usual one.
     #[doc(hidden)]
     pub fn in_directory(parent: &Path) -> Result<Self, RunError> {
+        Self::open(parent, File::try_lock)
+    }
+
+    /// [`Runner::in_directory`] with the call that locks a file.
+    fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
         Os::prepare_parent(parent).map_err(RunError::Io)?;
-        // Before this runner can run anything.
+        let scripts = RunDir::create(parent, try_lock).map_err(RunError::Io)?;
+        // Before this runner can run anything. Without locks there is no
+        // telling what is left behind, and nothing is removed.
+        let cannot_lock = !scripts.is_locked();
         let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
-        let not_cleared =
-            (!run_dir::clear_left_behind(parent, deadline)).then(|| parent.to_owned());
+        let cleared = !cannot_lock && run_dir::clear_left_behind(parent, deadline);
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),
-            scripts: RunDir::create(parent).map_err(RunError::Io)?,
-            not_cleared,
+            scripts,
+            not_cleared: (!cleared).then(|| parent.to_owned()),
+            cannot_lock,
         })
     }
 
@@ -178,6 +189,12 @@ impl Runner {
     /// removed, if anywhere.
     pub fn not_cleared(&self) -> Option<&Path> {
         self.not_cleared.as_deref()
+    }
+
+    /// Whether the file system of the command files cannot lock files, so that
+    /// nothing is cleared away.
+    pub fn cannot_lock(&self) -> bool {
+        self.cannot_lock
     }
 
     /// The shell of commands that name none: on Windows `pwsh` if it is on the

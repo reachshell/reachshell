@@ -27,6 +27,13 @@ pub enum HostEvent {
         /// The directory they are in.
         directory: PathBuf,
     },
+    /// The file system of the command files cannot lock files, so that what
+    /// earlier hosts left is not cleared away. Sent instead of
+    /// [`HostEvent::LeftoversRemain`].
+    CleanUpUnavailable {
+        /// The directory of the command files.
+        directory: PathBuf,
+    },
     /// The host is taking its place at the relay; the invite follows once it
     /// has it.
     RelayConnecting {
@@ -290,6 +297,10 @@ impl std::fmt::Debug for HostEvent {
                 .finish(),
             Self::LeftoversRemain { directory } => f
                 .debug_struct("LeftoversRemain")
+                .field("directory", directory)
+                .finish(),
+            Self::CleanUpUnavailable { directory } => f
+                .debug_struct("CleanUpUnavailable")
                 .field("directory", directory)
                 .finish(),
             Self::RelayConnecting { relay } => f

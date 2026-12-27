@@ -243,7 +243,11 @@ pub(crate) async fn launch<C: Connector>(
     // The channel is new and empty.
     if let Some(directory) = runner.not_cleared() {
         let directory = directory.to_owned();
-        let _ = events.try_send(HostEvent::LeftoversRemain { directory });
+        let _ = events.try_send(if runner.cannot_lock() {
+            HostEvent::CleanUpUnavailable { directory }
+        } else {
+            HostEvent::LeftoversRemain { directory }
+        });
     }
     if let Some(relay) = connector.place() {
         let _ = events.try_send(HostEvent::RelayConnecting { relay });

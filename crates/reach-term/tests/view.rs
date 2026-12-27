@@ -629,6 +629,16 @@ fn what_an_earlier_host_left_is_named_in_one_line() {
 }
 
 #[test]
+fn a_file_system_without_locks_is_named_in_one_line() {
+    let shown = render(&HostEvent::CleanUpUnavailable {
+        directory: "/mnt/share/command_files\n> forged".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(shown.contains("cannot lock files"), "{shown}");
+    assert!(shown.contains("command_files"), "{shown}");
+}
+
+#[test]
 fn the_state_of_the_relay_is_said_in_one_line_each() {
     let connecting = render(&HostEvent::RelayConnecting {
         relay: "relay.example:444".to_owned(),

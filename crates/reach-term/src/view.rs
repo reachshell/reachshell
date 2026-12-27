@@ -99,6 +99,8 @@ pub(crate) const TOO_SLOW: &str =
 pub(crate) const TOO_MUCH: &str =
     "The session was ended: more arrived than this program keeps waiting for the screen.";
 
+const NO_CLEAN_UP: &str = "Files of earlier commands are not cleared away from {directory}: \
+the file system cannot lock files.";
 const LEFTOVERS_REMAIN: &str =
     "Some files of earlier commands could not be removed; they are in {directory}.";
 
@@ -241,6 +243,10 @@ impl View {
                 line(&mut out, &RELAY_UNREACHABLE.replace("{error}", &why));
             }
             HostEvent::RelayRestored => line(&mut out, RELAY_RESTORED),
+            HostEvent::CleanUpUnavailable { directory } => {
+                let directory = in_line(&directory.display().to_string());
+                line(&mut out, &NO_CLEAN_UP.replace("{directory}", &directory));
+            }
             HostEvent::LeftoversRemain { directory } => {
                 let directory = in_line(&directory.display().to_string());
                 line(
