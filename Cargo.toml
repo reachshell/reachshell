@@ -20,6 +20,7 @@ reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
 
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
+russh = { version = "=0.67.1", default-features = false, features = ["aws-lc-rs", "kex-mlkem"] }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", default-features = false }
 socket2 = { version = "0.6", features = ["all"] }

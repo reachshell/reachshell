@@ -33,6 +33,13 @@ pub const INVITE_TTL: Duration = Duration::from_secs(15 * 60);
 /// Failed authentications after which an invite is spent.
 pub const MAX_AUTH_FAILURES: u8 = 5;
 
+/// How long a connection has to complete authentication on the host, from the
+/// first byte. Until then nothing about the peer is known.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most characters of a helper's label that are kept.
+pub const MAX_LABEL_CHARS: usize = 64;
+
 /// How long the host person has to give approval.
 pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 

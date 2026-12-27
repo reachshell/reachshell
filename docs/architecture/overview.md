@@ -31,7 +31,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 2. **Invite travels** from host person to helper over a channel they already use (chat, mail).
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
-5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name. The session is now pending.
+5. **Authentication.** The helper proves possession of its device key (SSH public-key authentication) and then presents the one-time secret together with a random six-digit verification code it has just drawn for this connection ([ADR 0008](../adr/0008-random-verification-code.md)). The host compares the secret in constant time. The helper's label travels as the SSH user name; the host shows it with control and bidirectional characters removed, at most 64 characters. A connection has 30 seconds to complete authentication. The session is now pending.
 6. **Verification code.** The helper side prints the code it drew. The host side, which received it during authentication, shows it among two decoys.
 7. **Approval.** The helper tells the host person the code; the host person picks it from the three shown. The right pick is the approval and makes the session active. Until then the host opens no channel. A wrong pick, Deny, or a timeout closes the connection and spends the invite.
 8. **Session.** The helper opens one SSH channel per command or transfer.
@@ -39,7 +39,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443). Nothing l
 
 ### When an invite is spent
 
-An invite is spent by the first of: the end of its session; Deny or a wrong code pick; five failed authentications; expiry (15 minutes unused, configurable); the host program closing. A connection that drops *before* authentication completes does not spend it, so a network blip or a stranger who knows only the session ID costs one of the five attempts at most. A drop after authentication ends the session and spends the invite.
+An invite is spent by the first of: the end of its session; Deny or a wrong code pick; five failed authentications; expiry (15 minutes unused, configurable); the host program closing. A failed authentication is a wrong or malformed password, or a refusal by the admission policy, on a connection that has proven a device key; a password offered without one is refused and not counted. A connection that drops *before* authentication completes does not spend the invite or count as a failure, so a network blip costs nothing. A stranger who knows the session ID can use up the five attempts. A drop after authentication ends the session and spends the invite.
 
 ## Commands
 
