@@ -12,6 +12,7 @@ Rules for this codebase where they differ from, or go beyond, ordinary good Rust
 
 - `#![forbid(unsafe_code)]` at the top of every crate. Where an operating-system API leaves no safe route (Job Objects, process groups, named-pipe permissions), prefer a maintained crate that wraps it. If `unsafe` is truly needed, it goes in that crate's `platform` module, the crate switches to `#![deny(unsafe_code)]` with a scoped `#[allow]`, and every block carries a `// SAFETY:` comment stating the invariant.
 - Code outside tests returns errors instead of panicking. The workspace lints deny `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, and `arithmetic_side_effects` on values that come from the network. A panic in the host core is a remote crash.
+- The in-test exemptions in `clippy.toml` reach only `#[test]` functions and `#[cfg(test)]` items, not test helpers. So every integration-test file `crates/*/tests/*.rs` starts with `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, and the test-only crate `reach-e2e` carries the same allow at its crate root.
 - Every length, count or size read from the network, the invite, or local IPC is checked against a named constant limit before memory is allocated for it.
 
 ## Errors
@@ -22,7 +23,7 @@ Rules for this codebase where they differ from, or go beyond, ordinary good Rust
 
 ## Secrets
 
-- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement neither `Debug` nor `Display`. This makes logging one a compile error.
+- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
 - Secrets are compared with `subtle::ConstantTimeEq`.
 - Randomness comes from the operating system (`getrandom`). There is one function for it per crate, so tests can see every use.
 - Key files are created with owner-only permissions at creation, not fixed up afterwards.
@@ -60,7 +61,7 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 
 ## Process execution
 
-- The command text from the helper is passed to the shell as data (stdin or an encoded argument), never spliced into a command line the host core builds.
+- The command text from the helper is passed to the shell as data (a file, stdin or an encoded argument), never spliced into a command line the host core builds.
 - Children are started inside the kill group before they run any code.
 
 ## Logging

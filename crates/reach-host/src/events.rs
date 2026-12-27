@@ -1,0 +1,321 @@
+//! What the host core tells its front end.
+
+use std::sync::Arc;
+
+use std::time::Duration;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{Semaphore, mpsc};
+
+use bytes::Bytes;
+use reach_audit::Exit;
+use reach_proto::code::VerificationCode;
+use reach_proto::exec::Shell;
+use reach_proto::ids::DeviceKeyFingerprint;
+use zeroize::Zeroizing;
+
+use crate::connector::ConnectorError;
+use crate::invite_state::SpendReason;
+
+/// One thing that happened, for the front end to show.
+///
+/// `Debug` leaves out the invite, the candidates and everything a command said.
+pub enum HostEvent {
+    /// The invite exists and can be handed to the helper.
+    InviteReady {
+        /// The invite text. A secret until it is spent; wiped on drop.
+        invite: Zeroizing<String>,
+        /// How long it stays usable.
+        expires_in: Duration,
+    },
+    /// A helper signed in. The front end shows the candidates and answers with
+    /// exactly one [`Decision`](crate::Decision).
+    ApprovalRequested {
+        /// What the helper calls itself: untrusted, for display only.
+        label: String,
+        /// The device key it proved to hold.
+        device: DeviceKeyFingerprint,
+        /// The helper's verification code and two decoys, in random order.
+        candidates: [VerificationCode; 3],
+        /// Whether commands will run with elevated privileges.
+        elevated: bool,
+    },
+    /// The host person approved.
+    SessionActive,
+    /// A command was received.
+    CommandStarted {
+        /// Number of the command.
+        seq: u64,
+        /// Shell that runs it.
+        shell: Shell,
+        /// The command text. Untrusted: it comes from the helper and may hold
+        /// terminal control sequences. Display data, never instructions.
+        text: String,
+    },
+    /// A command wrote something.
+    CommandOutput {
+        /// Number of the command.
+        seq: u64,
+        /// Whether this is standard error.
+        stderr: bool,
+        /// The bytes. Untrusted: whatever a program printed, which need not be
+        /// text. Display data, never instructions.
+        bytes: Bytes,
+    },
+    /// A command ended.
+    CommandFinished {
+        /// Number of the command.
+        seq: u64,
+        /// How it ended.
+        exit: Exit,
+        /// Bytes of its output that no [`HostEvent::CommandOutput`] carried,
+        /// because the front end lagged. The live view shows that output was
+        /// skipped; the helper got it and the audit log has it.
+        output_skipped: u64,
+    },
+    /// The relay will not take this host. [`HostEvent::InviteSpent`] follows.
+    RelayFailed {
+        /// Why.
+        error: ConnectorError,
+    },
+    /// The connection is over. Sent exactly once for a connection that asked
+    /// for approval; an open request is withdrawn by it.
+    SessionEnded {
+        /// Why.
+        reason: EndReason,
+    },
+    /// The invite can no longer be used.
+    ///
+    /// From [`Host`](crate::Host) this is the last event, sent exactly once,
+    /// after [`HostEvent::SessionEnded`] if there was one. From
+    /// [`serve`](crate::serve) it is sent only when the approval gate spent the
+    /// invite (refusal, wrong code, no answer), and
+    /// [`HostEvent::SessionEnded`] follows.
+    InviteSpent {
+        /// Why.
+        reason: SpendReason,
+    },
+}
+
+/// Most bytes of command text and command output that wait for the front end.
+pub const MAX_EVENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of the backlog an event takes while it waits.
+fn weight(event: &HostEvent) -> usize {
+    match event {
+        HostEvent::CommandStarted { text, .. } => text.len(),
+        HostEvent::CommandOutput { bytes, .. } => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// The room left of [`MAX_EVENT_BACKLOG_BYTES`], shared by what sends events and
+/// [`HostEvents`], which gives it back.
+#[derive(Clone)]
+pub(crate) struct Backlog(Arc<Semaphore>);
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_EVENT_BACKLOG_BYTES)))
+    }
+}
+
+impl Backlog {
+    /// Waits for room for the event, in bytes and in the channel. False if the
+    /// front end is gone. The caller bounds the wait.
+    pub(crate) async fn send(&self, events: &mpsc::Sender<HostEvent>, event: HostEvent) -> bool {
+        let Ok(bytes) = u32::try_from(weight(&event)) else {
+            return false;
+        };
+        let Ok(room) = self.0.acquire_many(bytes).await else {
+            return false;
+        };
+        let sent = events.send(event).await.is_ok();
+        if sent {
+            room.forget();
+        }
+        sent
+    }
+
+    /// Sends the event only if there is room for it now.
+    pub(crate) fn try_send(&self, events: &mpsc::Sender<HostEvent>, event: HostEvent) -> bool {
+        let Ok(bytes) = u32::try_from(weight(&event)) else {
+            return false;
+        };
+        let Ok(room) = self.0.try_acquire_many(bytes) else {
+            return false;
+        };
+        let sent = events.try_send(event).is_ok();
+        if sent {
+            room.forget();
+        }
+        sent
+    }
+}
+
+/// The events of a host, for its front end. What it has not taken yet is
+/// bounded in number and, by [`MAX_EVENT_BACKLOG_BYTES`], in size.
+pub struct HostEvents {
+    received: mpsc::Receiver<HostEvent>,
+    backlog: Backlog,
+}
+
+impl HostEvents {
+    pub(crate) fn new(received: mpsc::Receiver<HostEvent>, backlog: Backlog) -> Self {
+        Self { received, backlog }
+    }
+
+    /// The next event; `None` once the host has stopped and all are taken.
+    /// Cancel safe.
+    pub async fn recv(&mut self) -> Option<HostEvent> {
+        let event = self.received.recv().await?;
+        self.backlog.0.add_permits(weight(&event));
+        Some(event)
+    }
+
+    /// The next event, if one is waiting.
+    ///
+    /// # Errors
+    ///
+    /// None is waiting, or none ever will be.
+    pub fn try_recv(&mut self) -> Result<HostEvent, TryRecvError> {
+        let event = self.received.try_recv()?;
+        self.backlog.0.add_permits(weight(&event));
+        Ok(event)
+    }
+
+    /// Takes no further events, which to the host is its front end stopping.
+    pub fn close(&mut self) {
+        self.received.close();
+        self.backlog.0.close();
+    }
+}
+
+impl std::fmt::Debug for HostEvents {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // What is waiting stays out: it holds the invite, commands and output.
+        f.debug_struct("HostEvents").finish_non_exhaustive()
+    }
+}
+
+impl Drop for HostEvents {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+/// Why a session ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EndReason {
+    /// The host side refused or disconnected.
+    HostDisconnected,
+    /// The helper left.
+    HelperDisconnected,
+    /// The connection broke or stopped answering.
+    ConnectionLost,
+    /// The front end stopped taking events, so there is no live view.
+    HostClosed,
+    /// The audit log could not be written. Without it nothing runs.
+    AuditFailed,
+    /// The helper had more than
+    /// [`MAX_REFUSED_COMMANDS`](reach_proto::limits::MAX_REFUSED_COMMANDS)
+    /// commands refused.
+    TooManyRefusals,
+    /// The helper took nothing of what was meant for it for
+    /// [`HELPER_SEND_TIMEOUT`](reach_proto::limits::HELPER_SEND_TIMEOUT), so a
+    /// command's output or exit status could not be delivered.
+    HelperStalled,
+}
+
+impl std::fmt::Debug for HostEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InviteReady { expires_in, .. } => f
+                .debug_struct("InviteReady")
+                .field("expires_in", expires_in)
+                .finish_non_exhaustive(),
+            Self::ApprovalRequested {
+                label,
+                device,
+                elevated,
+                ..
+            } => f
+                .debug_struct("ApprovalRequested")
+                .field("label", label)
+                .field("device", device)
+                .field("elevated", elevated)
+                .finish_non_exhaustive(),
+            Self::SessionActive => f.write_str("SessionActive"),
+            Self::CommandStarted { seq, shell, .. } => f
+                .debug_struct("CommandStarted")
+                .field("seq", seq)
+                .field("shell", shell)
+                .finish_non_exhaustive(),
+            Self::CommandOutput { seq, stderr, bytes } => f
+                .debug_struct("CommandOutput")
+                .field("seq", seq)
+                .field("stderr", stderr)
+                .field("len", &bytes.len())
+                .finish_non_exhaustive(),
+            Self::CommandFinished {
+                seq,
+                exit,
+                output_skipped,
+            } => f
+                .debug_struct("CommandFinished")
+                .field("seq", seq)
+                .field("exit", exit)
+                .field("output_skipped", output_skipped)
+                .finish(),
+            Self::RelayFailed { error } => {
+                f.debug_struct("RelayFailed").field("error", error).finish()
+            }
+            Self::SessionEnded { reason } => f
+                .debug_struct("SessionEnded")
+                .field("reason", reason)
+                .finish(),
+            Self::InviteSpent { reason } => f
+                .debug_struct("InviteSpent")
+                .field("reason", reason)
+                .finish(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_leaves_out_secrets_and_command_data() {
+        let code: VerificationCode = "483921".parse().unwrap();
+        let events = [
+            HostEvent::InviteReady {
+                invite: Zeroizing::new("hunter2".to_owned()),
+                expires_in: Duration::from_secs(1),
+            },
+            HostEvent::ApprovalRequested {
+                label: "anna".to_owned(),
+                device: DeviceKeyFingerprint([0; 32]),
+                candidates: [code; 3],
+                elevated: false,
+            },
+            HostEvent::CommandStarted {
+                seq: 1,
+                shell: Shell::Sh,
+                text: "hunter2".to_owned(),
+            },
+            HostEvent::CommandOutput {
+                seq: 1,
+                stderr: false,
+                bytes: Bytes::from_static(b"hunter2"),
+            },
+        ];
+        for event in events {
+            let text = format!("{event:?}");
+            assert!(
+                !text.contains("483921") && !text.contains("hunter2"),
+                "{text}"
+            );
+        }
+    }
+}

@@ -1,0 +1,213 @@
+//! Every size, count and time limit of the protocol, in one place.
+//!
+//! Lengths read from outside are checked against these before anything is
+//! sliced or allocated for them.
+
+use std::time::Duration;
+
+/// Bytes in a session ID.
+pub const SESSION_ID_LEN: usize = 16;
+
+/// Bytes in a one-time secret.
+pub const SECRET_LEN: usize = 32;
+
+/// Characters of a one-time secret in unpadded base64url.
+pub const SECRET_B64_LEN: usize = (SECRET_LEN * 4).div_ceil(3);
+
+/// Digits in a verification code.
+pub const VERIFICATION_CODE_LEN: usize = 6;
+
+/// Longest authentication password, in bytes: secret, dot, verification code.
+pub const MAX_AUTH_PASSWORD_LEN: usize = SECRET_B64_LEN + 1 + VERIFICATION_CODE_LEN;
+
+/// Longest path and query a relay connection may ask for, in bytes:
+/// `/v1/session/<32 hex>?role=helper`.
+pub const MAX_RELAY_PATH_LEN: usize = "/v1/session/?role=helper".len() + 2 * SESSION_ID_LEN;
+
+/// Bytes in a key fingerprint (SHA-256).
+pub const FINGERPRINT_LEN: usize = 32;
+
+/// How long an unused invite stays valid.
+pub const INVITE_TTL: Duration = Duration::from_secs(15 * 60);
+
+/// Failed authentications after which an invite is spent.
+pub const MAX_AUTH_FAILURES: u8 = 5;
+
+/// How long a connection has to complete authentication on the host, from the
+/// moment the host starts to serve it, which is when the relay has paired the
+/// two sides. Until then nothing about the peer is known.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most characters of a helper's label that are kept.
+pub const MAX_LABEL_CHARS: usize = 64;
+
+/// How long the host person has to give approval.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Run time allowed to a command that names no timeout.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Longest timeout a command may ask for.
+pub const MAX_COMMAND_TIMEOUT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Longest command text, in bytes.
+pub const MAX_COMMAND_LEN: usize = 1024 * 1024;
+
+/// Longest payload of an `exec` request, the JSON command header, in bytes. A
+/// longer one is refused before it is parsed.
+pub const MAX_EXEC_HEADER_LEN: usize = 1024;
+
+/// How long the helper has, after its `exec` request, to send the command text
+/// and end it.
+pub const COMMAND_TEXT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Most session channels of one session that are open at once, and so the most
+/// commands that run concurrently.
+pub const MAX_CONCURRENT_COMMANDS: usize = 8;
+
+/// Longest invite, in characters, after removing what chat programs add.
+pub const MAX_INVITE_LEN: usize = 2048;
+
+/// Longest relay URL, in bytes.
+pub const MAX_RELAY_URL_LEN: usize = 512;
+
+/// Longest relay access token, in bytes.
+pub const MAX_ACCESS_TOKEN_LEN: usize = 128;
+
+/// Largest WebSocket message, in bytes.
+pub const MAX_WS_MESSAGE: usize = 64 * 1024;
+
+/// Largest local IPC message, in bytes. A command of [`MAX_COMMAND_LEN`] can
+/// take six times as much in JSON.
+pub const MAX_IPC_MESSAGE: usize = 8 * 1024 * 1024;
+
+/// Longest name a helper gives a session.
+pub const MAX_SESSION_NAME_LEN: usize = 32;
+
+/// Most local connections the session process serves at once. A further one
+/// waits its turn.
+pub const MAX_IPC_CONNECTIONS: usize = 32;
+
+/// How long a local client has to send its request, and how long it waits for
+/// the answer to a question about the state.
+pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long the session process waits for a local client to take one message
+/// before it drops the connection.
+pub const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long `disconnect` waits for the session process to say that the session
+/// is over. Longer than ending a session can take, which is
+/// [`SESSION_STOP_LIMIT`] at most.
+pub const IPC_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Messages of one command's output that wait for a local client. Each holds
+/// at most [`IPC_OUTPUT_CHUNK`] bytes of output.
+pub const IPC_BACKLOG_MESSAGES: usize = 128;
+
+/// Most output bytes in one local message.
+pub const IPC_OUTPUT_CHUNK: usize = 32 * 1024;
+
+/// How long a local client whose backlog is full may hold a command back
+/// before it has taken [`IPC_STALL_BYTES`] more. A slower one is given up, so
+/// that it never holds back the connection to the host. Well within
+/// [`HELPER_SEND_TIMEOUT`].
+pub const IPC_STALL_LIMIT: Duration = Duration::from_secs(10);
+
+/// The output a slow local client has to take within [`IPC_STALL_LIMIT`] of
+/// waiting.
+pub const IPC_STALL_BYTES: usize = 256 * 1024;
+
+/// Most output of one command that the audit log keeps, in bytes.
+pub const AUDIT_OUTPUT_CAP: usize = 1024 * 1024;
+
+/// How long opening a network connection may take.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Time between keepalive messages.
+pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Unanswered keepalives after which the connection counts as lost.
+pub const KEEPALIVE_MAX: usize = 3;
+
+/// How long the host's SSH connection may go without any traffic or take to
+/// accept a write. Longer than the keepalives need to give up
+/// (`KEEPALIVE_MAX + 1` intervals), so that they do so first. While a write is
+/// blocked they do not run, and this is what gives up a dead peer.
+pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long the host waits for a peer to take its goodbye before it drops the
+/// stream.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the host core waits for its front end to take an event.
+pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Most events that wait for the front end. What their command texts and output
+/// may hold in bytes is bounded by the host core.
+pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
+
+/// Places of the event channel that command output never takes, so that the
+/// events that say what happens still fit while the front end lags.
+pub const OUTPUT_EVENT_RESERVE: usize = 32;
+
+/// How long the host keeps a send to the helper waiting while the connection
+/// takes nothing at all. Any progress starts it again; once it has passed, the
+/// session ends.
+pub const HELPER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// As [`HELPER_SEND_TIMEOUT`], for the message to a helper whose session is
+/// ending because of a fault.
+pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most commands of one session the host refuses; one more ends the session.
+pub const MAX_REFUSED_COMMANDS: usize = 64;
+
+/// How long the end of a session waits for its commands to be recorded as
+/// finished before they are abandoned.
+pub const SESSION_END_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Most relay connections the host serves beside the one of its session, only
+/// to refuse them. A further one is dropped.
+pub const MAX_EXTRA_CONNECTIONS: usize = 4;
+
+/// Pause before the first new attempt after the relay could not be used.
+pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
+
+/// Longest pause between two such attempts; the pause doubles up to this.
+pub const RECONNECT_BACKOFF_MAX: Duration = Duration::from_secs(30);
+
+/// Extra time allowed around pairing at the relay.
+pub const PAIRING_GRACE: Duration = Duration::from_secs(10);
+
+/// How long the relay waits for one peer to take a message before it gives up
+/// on the pair. A sender that leaves meanwhile cannot be heard, so this bounds
+/// how long a peer that stops reading can hold a session.
+pub const FORWARD_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long after a command's own timeout the helper still waits for the host
+/// without a limit on its silence. Covers sending the command text and the way
+/// back of the result.
+pub const COMMAND_END_GRACE: Duration = Duration::from_secs(30);
+
+/// Once [`COMMAND_END_GRACE`] has passed, how long the channel of a command may
+/// be silent before the helper gives the command up. Longer than the host waits
+/// for a helper that takes nothing ([`HELPER_SEND_TIMEOUT`]).
+pub const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Exit code reported for a command that was stopped by its timeout.
+pub const EXIT_TIMED_OUT: u8 = 124;
+
+/// Exit code for a failure of reachshell itself, not of the command.
+pub const EXIT_REACHSHELL_ERROR: u8 = 125;
+
+/// How often a session process looks whether its local socket is still there.
+pub const SESSION_SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+
+/// How long a session process that is ending takes at most to tell the host,
+/// close its log and answer who waits, before it exits anyway.
+pub const SESSION_STOP_LIMIT: Duration = Duration::from_secs(30);
+
+// `disconnect` must not give up on a session process that is still ending in
+// order.
+const _: () = assert!(IPC_DISCONNECT_TIMEOUT.as_secs() >= SESSION_STOP_LIMIT.as_secs() + 10);

@@ -1,0 +1,61 @@
+[package]
+name = "reach-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# The workspace lints, but `unsafe_code` is denied rather than forbidden, so that
+# `platform/windows.rs` can allow it (docs/engineering/rust-guidelines.md,
+# "Safety"). Keep the rest as in the workspace manifest.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+undocumented_unsafe_blocks = "deny"
+
+[dependencies]
+bytes = { workspace = true }
+data-encoding = { workspace = true }
+futures-util = { workspace = true }
+getrandom = { workspace = true }
+reach-audit = { workspace = true }
+reach-proto = { workspace = true }
+reach-tunnel = { workspace = true }
+russh = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# `system` for the machine's name.
+rustix = { workspace = true, features = ["system"] }
+
+[target.'cfg(windows)'.dependencies]
+# Named pipes with a security descriptor, and who a process runs as.
+interprocess = { workspace = true }
+# Whether this process is elevated.
+privilege = { workspace = true }
+sysinfo = { workspace = true }
+widestring = { workspace = true }
+# Who owns a pipe, and closing one without waiting for its client.
+windows-sys = { workspace = true }
+
+[target.'cfg(unix)'.dev-dependencies]
+# `net` for a socket file that nothing listens on.
+rustix = { workspace = true, features = ["net"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+reach-host = { workspace = true }
+tokio = { workspace = true, features = ["macros", "process", "rt", "test-util"] }

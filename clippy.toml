@@ -1,0 +1,5 @@
+# The panic lints guard shipped code; a panic in a test is how it fails.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true

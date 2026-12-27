@@ -1,0 +1,1 @@
+{"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":1,"record":{"type":"session_opened","side":"host","session_id":"000102030405060708090a0b0c0d0eff","host_key":"SHA256:x","device_key":"SHA256:y","helper_label":"anna@laptop","verification_code":"483 921","relay":"wss://relay.example","elevated":false,"version":"0.1.0"}}
