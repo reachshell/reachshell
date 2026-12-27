@@ -4,7 +4,7 @@ use std::future::Future;
 
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::relay::Role;
-use reach_tunnel::{TunnelError, TunnelStream};
+use reach_tunnel::{Registered, TunnelError, TunnelStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Why there is no next stream.
@@ -41,6 +41,20 @@ pub trait Connector: Send + 'static {
     /// The stream one SSH connection runs on.
     type Stream: AsyncRead + AsyncWrite + Unpin + Send + 'static;
 
+    /// What the host person is told the relay is, if the streams come through
+    /// one: its host and port, never anything secret.
+    fn place(&self) -> Option<String> {
+        None
+    }
+
+    /// Takes the host's place where helpers find it, and resolves once one can
+    /// be brought to it. The invite is shown only after that. A connector
+    /// without such a step resolves at once. [`Connector::next`] then waits for
+    /// the helper; the host core calls the two in turn.
+    fn register(&mut self) -> impl Future<Output = Result<(), ConnectorError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Waits for the next stream. The host core drops the future only when it
     /// is done with the connector.
     fn next(&mut self) -> impl Future<Output = Result<Self::Stream, ConnectorError>> + Send;
@@ -51,6 +65,8 @@ pub struct RelayConnector {
     relay: RelayUrl,
     token: Option<AccessToken>,
     session: SessionId,
+    /// The place taken and not yet paired.
+    registered: Option<Registered>,
 }
 
 impl RelayConnector {
@@ -60,17 +76,34 @@ impl RelayConnector {
             relay,
             token,
             session,
+            registered: None,
         }
+    }
+
+    async fn take_place(&self) -> Result<Registered, TunnelError> {
+        reach_tunnel::register(&self.relay, self.token.as_ref(), &self.session, Role::Host).await
     }
 }
 
 impl Connector for RelayConnector {
     type Stream = TunnelStream;
 
+    fn place(&self) -> Option<String> {
+        Some(self.relay.authority().to_owned())
+    }
+
+    async fn register(&mut self) -> Result<(), ConnectorError> {
+        if self.registered.is_none() {
+            self.registered = Some(self.take_place().await?);
+        }
+        Ok(())
+    }
+
     async fn next(&mut self) -> Result<TunnelStream, ConnectorError> {
-        Ok(
-            reach_tunnel::connect(&self.relay, self.token.as_ref(), &self.session, Role::Host)
-                .await?,
-        )
+        let registered = match self.registered.take() {
+            Some(registered) => registered,
+            None => self.take_place().await?,
+        };
+        Ok(registered.paired().await?)
     }
 }

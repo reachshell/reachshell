@@ -172,7 +172,11 @@ async fn relay_with_access_token_end_to_end() {
         audit_dir: rig.dir.path().join("other-host"),
     };
     let (_handle, mut events) = Host::start(config).await.unwrap();
-    within("the invite", events.recv()).await.unwrap();
+    assert!(matches!(
+        within("the relay's name", events.recv()).await,
+        Some(HostEvent::RelayConnecting { .. })
+    ));
+    // Refused: no invite.
     assert!(matches!(
         within("the refusal", events.recv()).await,
         Some(HostEvent::RelayFailed {

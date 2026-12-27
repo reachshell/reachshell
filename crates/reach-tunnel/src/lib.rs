@@ -2,7 +2,8 @@
 //!
 //! [`connect`] dials the relay, waits until it has paired this side with the
 //! other one and hands back a [`TunnelStream`], on which the end-to-end SSH
-//! connection runs. The relay is not trusted with that connection; TLS only
+//! connection runs. [`register`] is its first half, for a host that has to know
+//! when it can be found. The relay is not trusted with that connection; TLS only
 //! protects the way to the relay, including the access token.
 //!
 //! # Logging
@@ -19,7 +20,7 @@ mod connect;
 mod platform;
 mod stream;
 
+pub use connect::{Registered, TunnelError, connect, register};
 #[doc(hidden)]
-pub use connect::connect_with;
-pub use connect::{TunnelError, connect};
+pub use connect::{connect_with, register_with};
 pub use stream::TunnelStream;

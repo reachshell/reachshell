@@ -146,8 +146,9 @@ impl Default for Options {
 impl Host {
     /// Starts a host that meets its helper at the relay of `config`.
     ///
-    /// The first event is [`HostEvent::InviteReady`]. Needs a tokio runtime
-    /// with I/O and time enabled.
+    /// The invite comes, as [`HostEvent::InviteReady`], only once the host has
+    /// its place at the relay; [`HostEvent::RelayConnecting`] comes first.
+    /// Needs a tokio runtime with I/O and time enabled.
     ///
     /// # Errors
     ///
@@ -252,10 +253,9 @@ pub(crate) async fn launch<C: Connector>(
         let directory = directory.to_owned();
         let _ = events.try_send(HostEvent::LeftoversRemain { directory });
     }
-    let _ = events.try_send(HostEvent::InviteReady {
-        invite: text,
-        expires_in: INVITE_TTL,
-    });
+    if let Some(relay) = connector.place() {
+        let _ = events.try_send(HostEvent::RelayConnecting { relay });
+    }
     let core = Core {
         config: server_config(host_key),
         policy,
@@ -267,7 +267,7 @@ pub(crate) async fn launch<C: Connector>(
     };
     let owned = runner.clone();
     tokio::spawn(async move {
-        core.serve(connector, taken).await;
+        core.serve(connector, text, taken).await;
         owned.kill_all();
         finished.send_replace(true);
     });
@@ -308,28 +308,33 @@ struct Core {
     setup: Arc<Setup>,
 }
 
-/// Waiting for the connector: it comes back with what it yielded and how long
-/// that took.
-type Attempt<C> = Pin<
-    Box<
-        dyn Future<
-                Output = (
-                    C,
-                    Result<<C as Connector>::Stream, ConnectorError>,
-                    Duration,
-                ),
-            > + Send,
-    >,
->;
+/// What the connector answered.
+enum Answer<S> {
+    /// To [`Connector::register`].
+    Registered(Result<(), ConnectorError>),
+    /// To [`Connector::next`].
+    Stream(Result<S, ConnectorError>),
+}
 
-fn attempt<C: Connector>(mut connector: C, pause: Duration) -> Attempt<C> {
+/// Waiting for the connector: it comes back with its answer and how long that
+/// took.
+type Attempt<C> =
+    Pin<Box<dyn Future<Output = (C, Answer<<C as Connector>::Stream>, Duration)> + Send>>;
+
+/// The next step with the connector: it registers, or, once it has, yields a
+/// stream.
+fn attempt<C: Connector>(mut connector: C, registered: bool, pause: Duration) -> Attempt<C> {
     Box::pin(async move {
         if !pause.is_zero() {
             sleep(pause).await;
         }
         let began = Instant::now();
-        let next = connector.next().await;
-        (connector, next, began.elapsed())
+        let answer = if registered {
+            Answer::Stream(connector.next().await)
+        } else {
+            Answer::Registered(connector.register().await)
+        };
+        (connector, answer, began.elapsed())
     })
 }
 
@@ -372,7 +377,12 @@ impl Core {
     }
 
     /// Takes connections until the invite is spent, and says that it is.
-    async fn serve<C: Connector>(self, connector: C, decisions: mpsc::Receiver<Decision>) {
+    async fn serve<C: Connector>(
+        self,
+        connector: C,
+        invite: Zeroizing<String>,
+        decisions: mpsc::Receiver<Decision>,
+    ) {
         let mut connector = Some(connector);
         let mut waiting: Option<Attempt<C>> = None;
         let mut decisions = Some(decisions);
@@ -385,8 +395,13 @@ impl Core {
         let mut pause = Duration::ZERO;
         // Whether the connector has answered at all.
         let mut answered = false;
-        let expiry = Instant::now() + INVITE_TTL;
-        let mut expiry_due = true;
+        // Taken when it is shown, from which its time counts.
+        let mut unshown = Some(invite);
+        let mut expiry: Option<Instant> = None;
+        // Whether the connector has its place and `next` comes now.
+        let mut registered = false;
+        // What the host person was last told is wrong with the relay.
+        let mut trouble: Option<ConnectorError> = None;
         let mut stop = self.stop.clone();
         let mut goodbye: Option<Goodbye> = None;
 
@@ -396,7 +411,9 @@ impl Core {
                 && waiting.is_none()
                 && let Some(connector) = connector.take()
             {
-                waiting = Some(attempt(connector, pause));
+                // Only what comes after a place was lost waits.
+                let wait = if registered { Duration::ZERO } else { pause };
+                waiting = Some(attempt(connector, registered, wait));
             }
 
             tokio::select! {
@@ -444,14 +461,16 @@ impl Core {
                 // Without a session there is nothing to record, and nobody is
                 // left to tell.
                 () = self.events.closed(), if !admitted => break (SpendReason::HostClosed, None),
-                () = sleep_until(expiry), if expiry_due && !admitted => {
-                    expiry_due = false;
+                () = sleep_until(expiry.unwrap_or_else(Instant::now)),
+                    if expiry.is_some() && !admitted =>
+                {
+                    expiry = None;
                     // Not expired means a session began just in time.
                     if let Some(reason) = self.spent() {
                         break (reason, None);
                     }
                 }
-                (returned, next, took) = async {
+                (returned, answer, took) = async {
                     match waiting.as_mut() {
                         Some(waiting) => waiting.await,
                         None => std::future::pending().await,
@@ -459,9 +478,42 @@ impl Core {
                 } => {
                     waiting = None;
                     let first_answer = !answered;
-                    answered = true;
-                    match next {
-                        Ok(stream) => {
+                    let failed = match answer {
+                        Answer::Registered(Ok(())) => {
+                            connector = Some(returned);
+                            registered = true;
+                            if let Some(invite) = unshown.take() {
+                                *self.invite.lock().unwrap_or_else(PoisonError::into_inner) =
+                                    InviteState::new(now());
+                                expiry = Some(Instant::now() + INVITE_TTL);
+                                trouble = None;
+                                let shown = HostEvent::InviteReady {
+                                    invite,
+                                    expires_in: INVITE_TTL,
+                                };
+                                // Nobody is served whom nobody was invited
+                                // for.
+                                if self
+                                    .events
+                                    .send_timeout(shown, EVENT_SEND_TIMEOUT)
+                                    .await
+                                    .is_err()
+                                {
+                                    break (SpendReason::HostClosed, None);
+                                }
+                            } else if trouble.take().is_some() {
+                                let _ = self.events.try_send(HostEvent::RelayRestored);
+                            }
+                            None
+                        }
+                        Answer::Registered(Err(error)) => Some((returned, error, true)),
+                        Answer::Stream(Err(error)) => {
+                            registered = false;
+                            Some((returned, error, false))
+                        }
+                        Answer::Stream(Ok(stream)) => {
+                            answered = true;
+                            registered = false;
                             connector = Some(returned);
                             pause = Duration::ZERO;
                             if primary.is_none() {
@@ -483,41 +535,53 @@ impl Core {
                                     let _ = run_connection(stream, link, &mut none).await;
                                 });
                             }
+                            None
                         }
-                        Err(error) => {
-                            // A later conflict is, as a rule, the relay still
-                            // holding this host's own pair or registration.
-                            let fatal = match error {
-                                ConnectorError::Unauthorized | ConnectorError::Closed => true,
-                                ConnectorError::Conflict => first_answer,
-                                ConnectorError::Unavailable(_) => false,
+                    };
+                    if let Some((returned, error, registering)) = failed {
+                        answered = true;
+                        // A later conflict is, as a rule, the relay still
+                        // holding this host's own pair or registration.
+                        let fatal = match error {
+                            ConnectorError::Unauthorized | ConnectorError::Closed => true,
+                            ConnectorError::Conflict => first_answer,
+                            ConnectorError::Unavailable(_) => false,
+                        };
+                        // During a session the relay holds the pair, so that a
+                        // further registration cannot succeed.
+                        if admitted && error == ConnectorError::Conflict {
+                            tracing::debug!("the relay has the session's connection");
+                        } else {
+                            tracing::warn!(%error, "no connection from the relay");
+                        }
+                        if fatal && primary.is_none() {
+                            self.announce(HostEvent::RelayFailed { error }).await;
+                            break (SpendReason::HostClosed, None);
+                        }
+                        // A place that was lost and can be had again is
+                        // nothing to tell; one that cannot be had is.
+                        if registering && !admitted && trouble.as_ref() != Some(&error) {
+                            let told = HostEvent::RelayUnreachable {
+                                error: error.clone(),
                             };
-                            // During a session the relay holds the pair, so
-                            // that a further registration cannot succeed.
-                            if admitted && error == ConnectorError::Conflict {
-                                tracing::debug!("the relay has the session's connection");
+                            if self.events.try_send(told).is_ok() {
+                                trouble = Some(error.clone());
+                            }
+                        }
+                        // During a session nothing the relay says to a further
+                        // registration may end it.
+                        if !matches!(
+                            error,
+                            ConnectorError::Unauthorized | ConnectorError::Closed
+                        ) {
+                            pause = if took > RECONNECT_BACKOFF_MAX {
+                                // It was waiting all along.
+                                RECONNECT_BACKOFF_INITIAL
                             } else {
-                                tracing::warn!(%error, "no connection from the relay");
-                            }
-                            if fatal && primary.is_none() {
-                                self.announce(HostEvent::RelayFailed { error }).await;
-                                break (SpendReason::HostClosed, None);
-                            }
-                            // During a session nothing the relay says to a
-                            // further registration may end it.
-                            if !matches!(
-                                error,
-                                ConnectorError::Unauthorized | ConnectorError::Closed
-                            ) {
-                                pause = if took > RECONNECT_BACKOFF_MAX {
-                                    // It was waiting all along.
-                                    RECONNECT_BACKOFF_INITIAL
-                                } else {
-                                    (pause * 2)
-                                        .clamp(RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX)
-                                };
-                                connector = Some(returned);
-                            }
+                                (pause * 2)
+                                    .clamp(RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX)
+                            };
+                            connector = Some(returned);
                         }
                     }
                 }

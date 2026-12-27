@@ -1785,6 +1785,10 @@ async fn a_session_through_the_relay() {
     let mut config = config(audit.path().join("logs")).await;
     config.relay = url.clone();
     let (handle, mut events) = Host::start(config).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        HostEvent::RelayConnecting { .. }
+    ));
     let invite = match next(&mut events).await {
         HostEvent::InviteReady { invite, .. } => Invite::decode(&invite).unwrap(),
         other => panic!("{other:?}"),

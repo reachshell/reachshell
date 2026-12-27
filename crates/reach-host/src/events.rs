@@ -27,6 +27,21 @@ pub enum HostEvent {
         /// The directory they are in.
         directory: PathBuf,
     },
+    /// The host is taking its place at the relay; the invite follows once it
+    /// has it.
+    RelayConnecting {
+        /// The relay's host and port.
+        relay: String,
+    },
+    /// The relay cannot be used at the moment; the host goes on trying. Sent
+    /// when the reason changes, not for every attempt.
+    RelayUnreachable {
+        /// Why.
+        error: ConnectorError,
+    },
+    /// The host has its place at the relay again, after
+    /// [`HostEvent::RelayUnreachable`] and after the invite was shown.
+    RelayRestored,
     /// The invite exists and can be handed to the helper.
     InviteReady {
         /// The invite text. A secret until it is spent; wiped on drop.
@@ -277,6 +292,15 @@ impl std::fmt::Debug for HostEvent {
                 .debug_struct("LeftoversRemain")
                 .field("directory", directory)
                 .finish(),
+            Self::RelayConnecting { relay } => f
+                .debug_struct("RelayConnecting")
+                .field("relay", relay)
+                .finish(),
+            Self::RelayUnreachable { error } => f
+                .debug_struct("RelayUnreachable")
+                .field("error", error)
+                .finish(),
+            Self::RelayRestored => f.write_str("RelayRestored"),
             Self::RelayFailed { error } => {
                 f.debug_struct("RelayFailed").field("error", error).finish()
             }

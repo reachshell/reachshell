@@ -15,12 +15,15 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Connected, PATIENCE, World, spawn, text};
+use reach_proto::ids::AccessToken;
 use reach_proto::invite::Invite;
+use reach_relay::{Relay, RelayLimits, TokenAdmission};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
@@ -168,6 +171,57 @@ fn host_without_a_usable_relay_refuses() {
     let mut terminal = Terminal::start(&world, &args, 80);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("only allowed for this computer");
+}
+
+/// A host at a relay that nothing listens for.
+#[test]
+fn host_without_a_reachable_relay_says_so_and_shows_no_invite() {
+    let world = World::new();
+    // A port that was free a moment ago.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("ws://127.0.0.1:{port}");
+    let began = Instant::now();
+    let mut terminal = Terminal::start(&world, &["host", "--no-gui", "--relay", &url], 80);
+    terminal.until(&format!("Connecting to the relay 127.0.0.1:{port}"));
+    terminal.until("could not connect");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    let screen = text(&terminal.shown);
+    assert!(!screen.contains("It works once"), "{screen}");
+    assert!(!screen.contains("rs1."), "{screen}");
+    assert_eq!(screen.matches("could not connect").count(), 1, "{screen}");
+}
+
+#[test]
+fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
+    let world = World::new();
+    let url = world.runtime.block_on(async {
+        let token = AccessToken::parse("the-right-token").unwrap();
+        let relay = Relay::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(TokenAdmission(token)),
+            RelayLimits::default(),
+        )
+        .await
+        .unwrap();
+        let url = format!("ws://{}", relay.local_addr());
+        tokio::spawn(relay.run(std::future::pending()));
+        url
+    });
+    let args = ["host", "--no-gui", "--relay", &url];
+    let env = [("REACHSHELL_RELAY_TOKEN", "a-wrong-token")];
+    let mut terminal = Terminal::start_with(&world, &args, 80, &env);
+    terminal.until("the access token is missing or wrong");
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    let screen = text(&terminal.shown);
+    assert!(!screen.contains("It works once"), "{screen}");
+    assert!(!screen.contains("rs1."), "{screen}");
+    assert!(!screen.contains("a-wrong-token"), "{screen}");
 }
 
 /// A process that is running, as long as it is not yet reaped.

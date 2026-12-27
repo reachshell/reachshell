@@ -102,6 +102,12 @@ pub(crate) const TOO_MUCH: &str =
 const LEFTOVERS_REMAIN: &str =
     "Some files of earlier commands could not be removed; they are in {directory}.";
 
+const RELAY_CONNECTING: &str =
+    "Connecting to the relay {relay}. The invite is shown once it is reached.";
+const RELAY_UNREACHABLE: &str =
+    "No connection to the relay: {error}. Still trying; press Ctrl-C to stop.";
+const RELAY_RESTORED: &str = "Connected to the relay again.";
+
 const RELAY_FAILED: &str = "The connection to the relay could not be made: {error}.";
 
 const END_HOST_DISCONNECTED: &str = "This computer ended the session.";
@@ -148,6 +154,8 @@ pub struct View {
     open: Option<Open>,
     /// The command whose output was written last.
     last: Option<u64>,
+    /// The host is still looking for its relay: no invite was shown.
+    uninvited: bool,
 }
 
 /// The text of one event on its own.
@@ -181,6 +189,7 @@ impl View {
         }
         match event {
             HostEvent::InviteReady { invite, expires_in } => {
+                self.uninvited = false;
                 line(&mut out, WARNING);
                 line(&mut out, "");
                 line(&mut out, INVITE_INTRO);
@@ -220,6 +229,18 @@ impl View {
                 }
                 line(&mut out, &how);
             }
+            HostEvent::RelayConnecting { relay } => {
+                self.uninvited = true;
+                line(
+                    &mut out,
+                    &RELAY_CONNECTING.replace("{relay}", &in_line(relay)),
+                );
+            }
+            HostEvent::RelayUnreachable { error } => {
+                let why = in_line(&error.to_string());
+                line(&mut out, &RELAY_UNREACHABLE.replace("{error}", &why));
+            }
+            HostEvent::RelayRestored => line(&mut out, RELAY_RESTORED),
             HostEvent::LeftoversRemain { directory } => {
                 let directory = in_line(&directory.display().to_string());
                 line(
@@ -232,7 +253,11 @@ impl View {
                 self.end_commands(&mut out);
                 line(&mut out, end_text(*reason));
             }
-            HostEvent::InviteSpent { reason } => line(&mut out, spent_text(*reason)),
+            HostEvent::InviteSpent { reason } => {
+                if !self.uninvited {
+                    line(&mut out, spent_text(*reason));
+                }
+            }
         }
         out
     }

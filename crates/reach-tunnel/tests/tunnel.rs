@@ -23,7 +23,7 @@ use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::MAX_WS_MESSAGE;
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
 use reach_relay::{Admission, OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission};
-use reach_tunnel::{TunnelError, TunnelStream, connect, connect_with};
+use reach_tunnel::{TunnelError, TunnelStream, connect, connect_with, register, register_with};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -641,4 +641,72 @@ async fn wss_speaks_tls_and_sends_nothing_readable() {
 
     let error = connect_error(client).await;
     assert!(matches!(error, TunnelError::Unreachable(_)), "{error:?}");
+}
+
+/// A host is registered while no helper is there yet, and pairs later.
+#[tokio::test]
+async fn a_host_learns_that_it_is_registered_before_a_helper_comes() {
+    let relay = open_relay().await;
+    let registered = soon(register(&relay.url, None, &sid(30), Role::Host))
+        .await
+        .unwrap();
+    let helper = dial(&relay.url, sid(30), Role::Helper);
+    let mut host = soon(registered.paired()).await.unwrap();
+    let mut helper = soon(helper).await.unwrap().unwrap();
+    soon(host.write_all(b"x")).await.unwrap();
+    soon(host.flush()).await.unwrap();
+    let mut read = [0];
+    soon(helper.read_exact(&mut read)).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_host_whose_helper_waits_is_registered_and_paired() {
+    let relay = open_relay().await;
+    let helper = dial(&relay.url, sid(31), Role::Helper);
+    soon(async {
+        while relay.core.usage().slots == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let registered = soon(register(&relay.url, None, &sid(31), Role::Host))
+        .await
+        .unwrap();
+    soon(registered.paired()).await.unwrap();
+    soon(helper).await.unwrap().unwrap();
+}
+
+/// The relay refuses only after the WebSocket handshake: that is not registered.
+#[tokio::test]
+async fn a_refusal_is_not_a_registration() {
+    let token = AccessToken::parse("right").unwrap();
+    let relay = start_relay(Arc::new(TokenAdmission(token)), RelayLimits::default()).await;
+    let refused = soon(register(&relay.url, None, &sid(32), Role::Host)).await;
+    assert_eq!(refused.err(), Some(TunnelError::Unauthorized));
+
+    let open = open_relay().await;
+    let _first = soon(register(&open.url, None, &sid(33), Role::Host))
+        .await
+        .unwrap();
+    let second = soon(register(&open.url, None, &sid(33), Role::Host)).await;
+    assert_eq!(second.err(), Some(TunnelError::Conflict));
+}
+
+/// Something that takes the connection and never answers is given up.
+#[tokio::test]
+async fn a_relay_that_never_answers_is_given_up() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = ws_url(listener.local_addr().unwrap());
+    let silent = tokio::spawn(async move {
+        let (tcp, _) = listener.accept().await.unwrap();
+        let socket = accept_hdr_async(tcp, |_: &Request, response: Response| Ok(response))
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+        drop(socket);
+    });
+    let limit = Duration::from_millis(500);
+    let given_up = soon(register_with(&url, None, &sid(34), Role::Host, limit)).await;
+    assert_eq!(given_up.err(), Some(TunnelError::Timeout));
+    silent.abort();
 }

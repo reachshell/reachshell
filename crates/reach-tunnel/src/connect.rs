@@ -4,7 +4,7 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::{CONNECT_TIMEOUT, MAX_WS_MESSAGE};
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
@@ -16,7 +16,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
-use tokio_tungstenite::tungstenite::{Error, Message};
+use tokio_tungstenite::tungstenite::{Bytes, Error, Message};
 use tokio_tungstenite::{Connector, client_async_tls_with_config};
 use zeroize::Zeroizing;
 
@@ -96,6 +96,99 @@ pub async fn connect_with(
     paired(socket).await
 }
 
+/// A connection the relay has taken and holds until the other side comes.
+pub struct Registered {
+    socket: Socket,
+    /// The relay has paired the two sides already.
+    paired: bool,
+}
+
+impl std::fmt::Debug for Registered {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Registered").finish_non_exhaustive()
+    }
+}
+
+impl Registered {
+    /// Waits to be paired, as [`connect`] does.
+    pub async fn paired(self) -> Result<TunnelStream, TunnelError> {
+        if self.paired {
+            Ok(TunnelStream::new(self.socket))
+        } else {
+            paired(self.socket).await
+        }
+    }
+}
+
+/// The first half of [`connect`]: resolves once the relay has taken this side's
+/// place under `session`, so that the other side can be paired with it. All of
+/// it is bounded by [`CONNECT_TIMEOUT`].
+///
+/// The relay says nothing when it takes a place, and refuses only after the
+/// WebSocket handshake. So a ping follows the handshake: the relay answers it
+/// only while it holds this side, and a refusal arrives in its stead. A relay
+/// (or a proxy in front of one) can claim what it likes; this is for telling
+/// the person, and nothing relies on it for protection.
+pub async fn register(
+    relay: &RelayUrl,
+    token: Option<&AccessToken>,
+    session: &SessionId,
+    role: Role,
+) -> Result<Registered, TunnelError> {
+    register_with(relay, token, session, role, CONNECT_TIMEOUT).await
+}
+
+/// [`register`] with another bound, for tests.
+#[doc(hidden)]
+pub async fn register_with(
+    relay: &RelayUrl,
+    token: Option<&AccessToken>,
+    session: &SessionId,
+    role: Role,
+    limit: Duration,
+) -> Result<Registered, TunnelError> {
+    timeout(limit, async {
+        let mut socket = dial(relay, token, session, role).await?;
+        // A relay that has refused may have gone already; what it said is
+        // still there to read.
+        let _ = socket.send(Message::Ping(Bytes::new())).await;
+        let paired = confirmed(&mut socket).await?;
+        Ok(Registered { socket, paired })
+    })
+    .await
+    .map_err(|_| TunnelError::Timeout)?
+}
+
+/// Waits for the answer to the ping, or for [`PAIRED`], which says more. True
+/// for the latter.
+async fn confirmed(socket: &mut Socket) -> Result<bool, TunnelError> {
+    loop {
+        return match socket.next().await {
+            Some(Ok(Message::Ping(_))) => continue,
+            Some(Ok(Message::Pong(_))) => Ok(false),
+            other => unpaired(other).map(|()| true),
+        };
+    }
+}
+
+/// What a message that arrived before pairing means: `Ok` is [`PAIRED`].
+fn unpaired(message: Option<Result<Message, Error>>) -> Result<(), TunnelError> {
+    Err(match message {
+        Some(Ok(Message::Text(text))) if text.as_str() == PAIRED => return Ok(()),
+        Some(Ok(Message::Text(_))) => protocol("unexpected text before pairing"),
+        Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
+            protocol("data before pairing")
+        }
+        Some(Ok(Message::Close(frame))) => closed(frame.as_ref()),
+        Some(Err(Error::Capacity(_))) => protocol("oversized message before pairing"),
+        Some(Err(Error::Io(error))) => io_failure("the connection was lost", &error),
+        Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) | None => {
+            unreachable("the connection was lost before pairing")
+        }
+        Some(Err(_)) => protocol("invalid WebSocket data before pairing"),
+    })
+}
+
 /// TCP, TLS for `wss://`, and the WebSocket handshake.
 async fn dial(
     relay: &RelayUrl,
@@ -163,21 +256,10 @@ async fn dial(
 /// Waits for [`PAIRED`].
 async fn paired(mut socket: Socket) -> Result<TunnelStream, TunnelError> {
     loop {
-        return Err(match socket.next().await {
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-            Some(Ok(Message::Text(text))) if text.as_str() == PAIRED => {
-                return Ok(TunnelStream::new(socket));
-            }
-            Some(Ok(Message::Text(_))) => protocol("unexpected text before pairing"),
-            Some(Ok(Message::Binary(_) | Message::Frame(_))) => protocol("data before pairing"),
-            Some(Ok(Message::Close(frame))) => closed(frame.as_ref()),
-            Some(Err(Error::Capacity(_))) => protocol("oversized message before pairing"),
-            Some(Err(Error::Io(error))) => io_failure("the connection was lost", &error),
-            Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) | None => {
-                unreachable("the connection was lost before pairing")
-            }
-            Some(Err(_)) => protocol("invalid WebSocket data before pairing"),
-        });
+        match socket.next().await {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            other => return unpaired(other).map(|()| TunnelStream::new(socket)),
+        }
     }
 }
 
