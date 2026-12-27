@@ -13,7 +13,7 @@ use reach_host::{
     Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
 };
 use reach_proto::ids::RelayUrl;
-use reach_proto::limits::INVITE_TTL;
+use reach_proto::limits::{EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
@@ -266,4 +266,34 @@ async fn a_conflict_after_a_place_was_had_is_tried_again() {
     rig.unreachable(&ConnectorError::Conflict).await;
     rig.registers(Ok(())).await;
     assert!(matches!(rig.event().await, HostEvent::RelayRestored));
+}
+
+/// Nobody is served whom nobody was invited for: a front end that does not take
+/// the invite ends the host.
+#[tokio::test(start_paused = true)]
+async fn an_invite_that_cannot_be_handed_over_ends_the_host() {
+    let mut rig = Rig::new().await;
+    // Lines the front end does not take, until no more fit.
+    let errors = [unavailable("one"), unavailable("two")];
+    for n in 0..EVENT_CHANNEL_CAPACITY {
+        rig.registers(Err(errors[n % 2].clone())).await;
+    }
+    rig.registers(Ok(())).await;
+    // The host has taken it, and waits for room for the invite.
+    while rig.registrations.capacity() < rig.registrations.max_capacity() {
+        sleep(Duration::from_secs(1)).await;
+    }
+    // Past the invite's time to be taken, within that of what follows it.
+    sleep(EVENT_SEND_TIMEOUT + Duration::from_secs(1)).await;
+    let mut spent = false;
+    while let Ok(Some(event)) = timeout(Duration::from_secs(60), rig.events.recv()).await {
+        assert!(!matches!(event, HostEvent::InviteReady { .. }), "{event:?}");
+        spent |= matches!(
+            event,
+            HostEvent::InviteSpent {
+                reason: SpendReason::HostClosed
+            }
+        );
+    }
+    assert!(spent, "the host went on");
 }

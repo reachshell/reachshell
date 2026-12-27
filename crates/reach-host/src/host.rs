@@ -458,6 +458,9 @@ impl Core {
                 // left to tell.
                 () = self.events.closed(), if !admitted => break (SpendReason::HostClosed, None),
                 () = sleep_until(expiry.unwrap_or_else(Instant::now)),
+                    // Once a helper has signed in, its connection acts on the expiry,
+                    // and records it. No test sees this guard: the connection
+                    // is polled first and ends at the same instant.
                     if expiry.is_some() && !admitted =>
                 {
                     expiry = None;

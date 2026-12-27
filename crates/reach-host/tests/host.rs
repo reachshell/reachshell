@@ -705,6 +705,25 @@ async fn second_connection_during_session_is_refused() {
     for error in [ConnectorError::Conflict, ConnectorError::Unauthorized] {
         rig.connector.send(Err(error)).await.unwrap();
     }
+    // Only once the host has taken them is anything shown by what follows. It
+    // handles each before this task runs again.
+    timeout(PATIENCE, async {
+        while rig.connector.capacity() < rig.connector.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // What the first command left in the queue aside, nothing says so.
+    while let Ok(event) = rig.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                HostEvent::RelayFailed { .. } | HostEvent::InviteSpent { .. }
+            ),
+            "{event:?}"
+        );
+    }
     assert_eq!(run(&session, &header(2, 60), b"exit 0").await.exit, Some(0));
 }
 
