@@ -327,6 +327,18 @@ fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
     }
 }
 
+/// Removes what is at `path` and is no directory: a file, or a link, which
+/// Windows removes as it does a directory where it leads to one.
+fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
+    fs::remove_file(path).or_else(|error| {
+        if is_link {
+            fs::remove_dir(path)
+        } else {
+            Err(error)
+        }
+    })
+}
+
 /// Removes a run directory with the files in it, at most
 /// [`MAX_LEFT_COMMAND_FILES`] of them. Follows no link, neither at `dir` nor
 /// inside, and goes into no directory; what is not this user's directory stays.
@@ -346,10 +358,11 @@ fn remove_dir(dir: &Path, deadline: Instant) -> Result<(), Stays> {
             return Err(Stays::Left);
         }
         let entry = entry?;
-        if entry.file_type()?.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             planted = true;
         } else {
-            gone_is_fine(fs::remove_file(entry.path()))?;
+            gone_is_fine(remove_entry(&entry.path(), kind.is_symlink()))?;
         }
     }
     if planted {
