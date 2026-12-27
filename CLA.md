@@ -4,7 +4,7 @@ Version 1.0
 
 Thank you for contributing to reachshell. This agreement records the rights you give to the project's maintainer in what you contribute, so that the project can be maintained, relicensed and offered commercially as a whole. You keep the copyright in your work and may use it in any other way you like.
 
-"You" means the person who submits a Contribution. "Maintainer" means [MAINTAINER LEGAL NAME], Germany, and any successor that takes over the project. "Contribution" means any work of authorship, including source code, documentation, tests, configuration and designs, that You intentionally submit to the project, for example in a pull request, an issue or a review comment.
+"You" means the person who submits a Contribution. "Maintainer" means K-ITsolution David Kaulig, Aldenhoven, Germany, and any successor that takes over the project. "Contribution" means any work of authorship, including source code, documentation, tests, configuration and designs, that You intentionally submit to the project, for example in a pull request, an issue or a review comment.
 
 ## 1. Copyright licence
 
