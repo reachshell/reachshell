@@ -18,6 +18,7 @@
 //! is killed by a signal otherwise leaves its commands running.
 
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
@@ -38,10 +39,10 @@ use zeroize::Zeroizing;
 use crate::approval::Decision;
 use crate::audit::Clock;
 use crate::config::HostConfig;
-use crate::connection::{Ended, HostError, Link, Setup, run_connection};
+use crate::connection::{Ended, Goodbye, HostError, Link, Setup, run_connection};
 use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
-use crate::events::HostEvent;
+use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::platform::create_private_dir;
 use crate::policy::{AdmissionPolicy, InvitePolicy};
@@ -64,9 +65,17 @@ pub struct HostHandle {
     stop: Arc<watch::Sender<bool>>,
     runner: Arc<Runner>,
     done: watch::Receiver<bool>,
+    live_tasks: Arc<AtomicUsize>,
 }
 
 impl HostHandle {
+    /// The command tasks that exist, for the tests of their bound.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn live_command_tasks(&self) -> usize {
+        self.live_tasks.load(Ordering::SeqCst)
+    }
+
     /// Answers the approval request. Ignored if none is open.
     pub async fn decide(&self, d: Decision) {
         // Full only of answers nobody asked for, which are dropped anyway.
@@ -139,9 +148,7 @@ impl Host {
     ///
     /// [`HostError::Randomness`], [`HostError::AuditDir`] or
     /// [`HostError::Runner`]. Nothing is running then.
-    pub async fn start(
-        config: HostConfig,
-    ) -> Result<(HostHandle, mpsc::Receiver<HostEvent>), HostError> {
+    pub async fn start(config: HostConfig) -> Result<(HostHandle, HostEvents), HostError> {
         let identity = Identity::draw().map_err(|_| HostError::Randomness)?;
         let token = match &config.access_token {
             // A second zeroizing copy: the invite needs one too.
@@ -161,7 +168,7 @@ impl Host {
     pub async fn start_with<C: Connector>(
         config: HostConfig,
         connector: C,
-    ) -> Result<(HostHandle, mpsc::Receiver<HostEvent>), HostError> {
+    ) -> Result<(HostHandle, HostEvents), HostError> {
         let identity = Identity::draw().map_err(|_| HostError::Randomness)?;
         launch(config, connector, identity, Options::default()).await
     }
@@ -172,14 +179,14 @@ pub(crate) async fn launch<C: Connector>(
     connector: C,
     identity: Identity,
     options: Options,
-) -> Result<(HostHandle, mpsc::Receiver<HostEvent>), HostError> {
+) -> Result<(HostHandle, HostEvents), HostError> {
     let HostConfig {
         relay,
         access_token,
         audit_dir,
     } = config;
     let directory = audit_dir.clone();
-    tokio::task::spawn_blocking(move || create_private_dir(&directory))
+    tokio::task::spawn_blocking(move || prepare_audit_dir(&directory))
         .await
         .map_err(std::io::Error::other)
         .and_then(|created| created)
@@ -195,7 +202,11 @@ pub(crate) async fn launch<C: Connector>(
         .ok_or(HostError::Randomness)?;
     let fingerprint = HostKeyFingerprint(digest);
 
+    let backlog = Backlog::default();
+    let live_tasks = Arc::new(AtomicUsize::new(0));
     let setup = Arc::new(Setup {
+        backlog: backlog.clone(),
+        live_tasks: live_tasks.clone(),
         runner: runner.clone(),
         audit_dir,
         session_id: identity.session_id,
@@ -245,8 +256,20 @@ pub(crate) async fn launch<C: Connector>(
         stop: Arc::new(stop),
         runner,
         done,
+        live_tasks,
     };
-    Ok((handle, received))
+    Ok((handle, HostEvents::new(received, backlog)))
+}
+
+/// Creates the folder of the audit logs and shows that a file can be written
+/// there, so that a host whose sessions could not be recorded shows no invite.
+fn prepare_audit_dir(directory: &std::path::Path) -> std::io::Result<()> {
+    create_private_dir(directory)?;
+    // A new file under a random name, removed again: no log is touched.
+    tempfile::Builder::new()
+        .prefix(".probe-")
+        .tempfile_in(directory)?
+        .close()
 }
 
 /// The clock the invite is read by. Tokio's, so that tests can move it.
@@ -344,6 +367,7 @@ impl Core {
         let expiry = Instant::now() + INVITE_TTL;
         let mut expiry_due = true;
         let mut stop = self.stop.clone();
+        let mut goodbye: Option<Goodbye> = None;
 
         let (reason, session_end) = loop {
             // One connection at a time until one has authenticated.
@@ -366,7 +390,10 @@ impl Core {
                     let (returned, ended) = ended;
                     decisions = Some(returned);
                     match ended {
-                        Ok(Ended::Admitted(over)) => break (over.spent, Some(over.end)),
+                        Ok(Ended::Admitted(over, farewell)) => {
+                            goodbye = Some(farewell);
+                            break (over.spent, Some(over.end));
+                        }
                         Ok(Ended::Unadmitted(_)) => {}
                         Err(error) => tracing::info!(%error, "a connection ended before sign-in"),
                     }
@@ -482,10 +509,19 @@ impl Core {
         drop(connector);
         others.shutdown().await;
         self.spend(reason);
-        if let Some(end) = session_end {
-            self.announce(HostEvent::SessionEnded { reason: end }).await;
-        }
-        self.announce(HostEvent::InviteSpent { reason }).await;
+        let announce = async {
+            if let Some(end) = session_end {
+                self.announce(HostEvent::SessionEnded { reason: end }).await;
+            }
+            self.announce(HostEvent::InviteSpent { reason }).await;
+        };
+        // Beside each other: the helper can hold the goodbye back.
+        let farewell = async {
+            if let Some(goodbye) = goodbye {
+                goodbye.await;
+            }
+        };
+        tokio::join!(farewell, announce);
     }
 }
 

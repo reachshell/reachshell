@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use reach_proto::exec::ExecHeader;
-use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_REFUSED_COMMANDS};
 use russh::ChannelId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
@@ -24,8 +24,9 @@ pub(crate) struct Request {
     pub(crate) header: ExecHeader,
     /// The command text, once the helper has ended it.
     pub(crate) text: oneshot::Receiver<Vec<u8>>,
-    /// Resolves when the helper closes the channel or signals.
-    pub(crate) cancelled: watch::Receiver<()>,
+    /// True once the helper has signalled; its sender is dropped when the
+    /// helper closes the channel.
+    pub(crate) cancelled: watch::Receiver<bool>,
     /// The channel's place among the concurrent ones.
     pub(crate) permit: Arc<OwnedSemaphorePermit>,
 }
@@ -37,11 +38,11 @@ enum State {
     Collecting {
         text: Vec<u8>,
         send: oneshot::Sender<Vec<u8>>,
-        cancel: watch::Sender<()>,
+        cancel: watch::Sender<bool>,
     },
     Running {
-        /// Only held: dropping it kills the command.
-        _cancel: Option<watch::Sender<()>>,
+        /// Dropping it kills the command.
+        cancel: watch::Sender<bool>,
     },
 }
 
@@ -63,6 +64,8 @@ pub(crate) enum Appended {
 pub(crate) struct Channels {
     slots: Arc<Mutex<HashMap<ChannelId, Slot>>>,
     places: Arc<Semaphore>,
+    /// Commands refused in this session.
+    refused: Arc<watch::Sender<usize>>,
 }
 
 impl Default for Channels {
@@ -70,6 +73,7 @@ impl Default for Channels {
         Self {
             slots: Arc::default(),
             places: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
+            refused: Arc::default(),
         }
     }
 }
@@ -129,7 +133,7 @@ impl Channels {
             return None;
         }
         let (send, text) = oneshot::channel();
-        let (cancel, cancelled) = watch::channel(());
+        let (cancel, cancelled) = watch::channel(false);
         slot.state = State::Collecting {
             text: Vec::new(),
             send,
@@ -171,9 +175,7 @@ impl Channels {
             State::Collecting { text, send, cancel } => {
                 // The task is gone only if it has given up on this command.
                 let _ = send.send(text);
-                slot.state = State::Running {
-                    _cancel: Some(cancel),
-                };
+                slot.state = State::Running { cancel };
             }
             other => slot.state = other,
         }
@@ -181,11 +183,42 @@ impl Channels {
 
     /// Kills the channel's command, if it has one, and discards its text.
     pub(crate) fn cancel(&self, id: ChannelId) {
-        if let Some(slot) = self.slots().get_mut(&id)
-            && !matches!(slot.state, State::Open | State::Early)
-        {
-            slot.state = State::Running { _cancel: None };
+        let mut slots = self.slots();
+        let Some(slot) = slots.get_mut(&id) else {
+            return;
+        };
+        match std::mem::replace(&mut slot.state, State::Open) {
+            State::Collecting { cancel, .. } | State::Running { cancel } => {
+                cancel.send_replace(true);
+                slot.state = State::Running { cancel };
+            }
+            other => slot.state = other,
         }
+    }
+
+    /// Whether the channel is still there: not closed and not refused.
+    pub(crate) fn holds(&self, id: ChannelId) -> bool {
+        self.slots().contains_key(&id)
+    }
+
+    /// Counts a refused command.
+    ///
+    /// Every channel the host closes leaves an entry behind in russh 0.67.1:
+    /// `server::Session::close` does not remove the `ChannelRef` from
+    /// `Session::channels`, and the peer's answering close is ignored. A refused
+    /// command costs the helper next to nothing, so their number is bounded.
+    pub(crate) fn refused(&self) {
+        self.refused.send_modify(|n| *n = n.saturating_add(1));
+    }
+
+    /// Resolves once more commands have been refused than a session may have.
+    pub(crate) async fn refused_too_often(&self) {
+        // The sender is `self`, so the wait cannot fail.
+        let _ = self
+            .refused
+            .subscribe()
+            .wait_for(|&n| n > MAX_REFUSED_COMMANDS)
+            .await;
     }
 
     /// Forgets the channel, which kills its command.

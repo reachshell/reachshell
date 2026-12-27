@@ -3,7 +3,8 @@
 
 use std::io;
 use std::path::PathBuf;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
@@ -24,7 +25,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::approval::{Decision, Gate, candidates};
 use crate::audit::{AuditFailed, AuditLog, Clock};
 use crate::channels::{Channels, Request};
-use crate::events::{EndReason, HostEvent};
+use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::AdmissionPolicy;
@@ -44,8 +45,9 @@ pub enum HostError {
     /// The operating system gave no randomness for the invite and the host key.
     #[error("the operating system provides no randomness")]
     Randomness,
-    /// The directory of the audit logs could not be created.
-    #[error("the folder for the audit log could not be created")]
+    /// The directory of the audit logs could not be created, or no file can be
+    /// written in it.
+    #[error("the folder for the audit log cannot be created or written")]
     AuditDir(#[source] io::Error),
     /// Commands could not be prepared.
     #[error("commands cannot be run on this computer")]
@@ -114,22 +116,25 @@ where
         admitted: None,
         session: None,
     };
-    let over = match run_connection(stream, link, &mut decisions).await? {
+    let (over, goodbye) = match run_connection(stream, link, &mut decisions).await? {
         Ended::Unadmitted(end) => return Ok(end),
-        Ended::Admitted(over) => over,
+        Ended::Admitted(over, goodbye) => (over, goodbye),
     };
     let front_end = FrontEnd {
         events,
         decisions: &mut decisions,
     };
-    if over.announce_spent {
-        let spent = HostEvent::InviteSpent { reason: over.spent };
-        // The connection is closed already; an untaken event changes nothing.
-        let _ = front_end.send(spent).await;
-    }
-    let _ = front_end
-        .send(HostEvent::SessionEnded { reason: over.end })
-        .await;
+    let announce = async {
+        if over.announce_spent {
+            let spent = HostEvent::InviteSpent { reason: over.spent };
+            // The session is over already; an untaken event changes nothing.
+            let _ = front_end.send(spent).await;
+        }
+        let _ = front_end
+            .send(HostEvent::SessionEnded { reason: over.end })
+            .await;
+    };
+    tokio::join!(goodbye, announce);
     Ok(over.end)
 }
 
@@ -141,6 +146,10 @@ pub(crate) struct Setup {
     pub(crate) host_key: HostKeyFingerprint,
     pub(crate) relay: String,
     pub(crate) clock: Clock,
+    /// The room of the front end's backlog.
+    pub(crate) backlog: Backlog,
+    /// The command tasks that exist.
+    pub(crate) live_tasks: Arc<AtomicUsize>,
     /// Records the log takes before it fails, for the tests of a failing disk.
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
@@ -198,8 +207,13 @@ pub(crate) enum Ended {
     /// Its session, pending or active, is over: everything it started is
     /// killed, its log is closed, the connection too. Only the events about
     /// the end are left to send.
-    Admitted(Outcome),
+    Admitted(Outcome, Goodbye),
 }
+
+/// What is left of an admitted connection: to say goodbye to the helper. The
+/// helper can hold it back (for at most [`SHUTDOWN_TIMEOUT`]), so it is not to
+/// be awaited ahead of the events about the end, only beside them.
+pub(crate) type Goodbye = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Resolves once the host side wants the connection to end.
 pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
@@ -321,16 +335,14 @@ where
         events: link.events,
         decisions,
     };
+    let session = Session {
+        gate: &gate,
+        elevated: link.elevated,
+        stop: &mut link.stop,
+        setup: link.session.as_deref(),
+    };
     let outcome = front_end
-        .run(
-            &mut connection,
-            &gate,
-            admission,
-            link.elevated,
-            &mut link.stop,
-            link.session.as_deref(),
-            &mut running,
-        )
+        .run(&mut connection, admission, session, &mut running)
         .await;
 
     // Shut the gate and record why before the connection is driven any further:
@@ -347,18 +359,25 @@ where
     if let Some(setup) = &link.session {
         setup.runner.kill_all();
     }
-    let all_recorded = async { while running.tasks.join_next().await.is_some() {} };
+    let all_recorded = async {
+        let mut joined = pin!(async { while running.tasks.join_next().await.is_some() {} });
+        // The connection is driven meanwhile, so that the notice of a fault can
+        // leave.
+        tokio::select! {
+            () = &mut joined => {}
+            _ = connection.gone() => joined.await,
+        }
+    };
     if timeout(SESSION_END_TIMEOUT, all_recorded).await.is_err() {
         tracing::warn!("commands did not finish in time and are abandoned");
         running.tasks.shutdown().await;
     }
-    connection.close().await;
     if let Some(log) = running.log.take() {
         log.close(reason_text(outcome.end)).await;
     }
 
     tracing::info!(end = ?outcome.end, "session ended");
-    Ok(Ended::Admitted(outcome))
+    Ok(Ended::Admitted(outcome, Box::pin(connection.close())))
 }
 
 /// The reason as the audit log has it.
@@ -369,6 +388,7 @@ fn reason_text(end: EndReason) -> &'static str {
         EndReason::ConnectionLost => "connection lost",
         EndReason::HostClosed => "the front end stopped",
         EndReason::AuditFailed => "the audit log could not be written",
+        EndReason::TooManyRefusals => "the helper had too many commands refused",
     }
 }
 
@@ -406,6 +426,14 @@ impl Outcome {
     }
 }
 
+/// What the session of an admitted connection is run with.
+struct Session<'a> {
+    gate: &'a Gate,
+    elevated: bool,
+    stop: &'a mut watch::Receiver<bool>,
+    setup: Option<&'a Setup>,
+}
+
 struct FrontEnd<'a> {
     events: mpsc::Sender<HostEvent>,
     decisions: &'a mut mpsc::Receiver<Decision>,
@@ -421,20 +449,22 @@ impl FrontEnd<'_> {
 
     /// Asks for approval and stays for the session. Returns when the connection
     /// has to end.
-    #[allow(clippy::too_many_arguments)]
     async fn run<F>(
         &mut self,
         connection: &mut Connection<F>,
-        gate: &Gate,
         admission: Admitted,
-        elevated: bool,
-        stop: &mut watch::Receiver<bool>,
-        setup: Option<&Setup>,
+        session: Session<'_>,
         running: &mut Running,
     ) -> Outcome
     where
         F: Future<Output = Result<(), russh::Error>>,
     {
+        let Session {
+            gate,
+            elevated,
+            stop,
+            setup,
+        } = session;
         let Admitted {
             pending,
             device,
@@ -490,6 +520,8 @@ impl FrontEnd<'_> {
                         runner: setup.runner.clone(),
                         log,
                         events: self.events.clone(),
+                        backlog: setup.backlog.clone(),
+                        live: setup.live_tasks.clone(),
                         handle: connection.handle.clone(),
                         channels: running.channels.clone(),
                         ending: running.ending.subscribe(),
@@ -520,6 +552,9 @@ impl FrontEnd<'_> {
                     Fault::Audit => Outcome::over(EndReason::AuditFailed),
                     Fault::FrontEnd => Outcome::host_closed(),
                 },
+                () = running.channels.refused_too_often() => {
+                    return Outcome::over(EndReason::TooManyRefusals);
+                }
                 decision = self.decisions.recv() => {
                     // Nothing is left to decide. The sender going away is the
                     // disconnect control.
@@ -527,12 +562,16 @@ impl FrontEnd<'_> {
                         return Outcome::over(EndReason::HostDisconnected);
                     }
                 }
-                Some(request) = running.requests.recv() => {
+                // Reaped as they finish, and never more of them than there are
+                // places for commands.
+                Some(_) = running.tasks.join_next() => {}
+                Some(request) = running.requests.recv(),
+                    if running.tasks.len() < MAX_CONCURRENT_COMMANDS =>
+                {
                     if let Some(commands) = &running.commands {
-                        running.tasks.spawn(commands.clone().run(request));
+                        running.tasks.spawn(commands.clone().task(request));
                     }
                 }
-                Some(_) = running.tasks.join_next() => {}
                 end = connection.gone() => return Outcome::over(end),
             }
         }

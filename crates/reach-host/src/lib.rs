@@ -33,7 +33,7 @@ pub use approval::{Active, Decision, Pending};
 pub use config::HostConfig;
 pub use connection::{HostError, serve};
 pub use connector::{Connector, ConnectorError, RelayConnector};
-pub use events::{EndReason, HostEvent};
+pub use events::{EndReason, HostEvent, HostEvents, MAX_EVENT_BACKLOG_BYTES};
 pub use host::{Host, HostHandle};
 pub use invite_state::{InviteState, SpendReason};
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};

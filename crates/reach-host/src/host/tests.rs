@@ -10,12 +10,13 @@
 #[path = "../../tests/common/mod.rs"]
 mod common;
 
+use crate::HostEvents;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{PATIENCE, code, handshake, header, run, sign_in};
+use common::{FLOOD, PATIENCE, STALL, code, handshake, header, run, sign_in, start};
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 use reach_audit::Record;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
@@ -51,7 +52,7 @@ impl Connector for Streams {
 
 struct Rig {
     handle: HostHandle,
-    events: mpsc::Receiver<HostEvent>,
+    events: HostEvents,
     connector: mpsc::Sender<DuplexStream>,
     invite: Zeroizing<String>,
     audit: tempfile::TempDir,
@@ -198,6 +199,46 @@ async fn an_end_that_cannot_be_recorded_ends_the_session() {
     let reply = run(&client, &header(1, 60), b"exit 0").await;
     assert_eq!(reply.exit, Some(0), "it ran: its start was recorded");
     assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
+    assert_eq!(rig.records().len(), 2);
+}
+
+/// The audit failure ends the session however little the helper takes.
+#[tokio::test]
+async fn a_stalled_helper_does_not_delay_an_audit_failure() {
+    // The session and the start of the first command.
+    let mut rig = Rig::new(Some(2)).await;
+    let client = rig.session().await;
+    let mut stalled = start(&client, &header(1, 600), FLOOD.as_bytes()).await;
+    // Reading once shows that it runs; after that nothing is read.
+    timeout(PATIENCE, stalled.wait()).await.unwrap().unwrap();
+    tokio::time::sleep(STALL).await;
+    let began = tokio::time::Instant::now();
+    let _refused = start(&client, &header(2, 60), b"exit 0").await;
+    let mut killed = false;
+    let mut ended = None;
+    let spent = timeout(Duration::from_secs(10), async {
+        loop {
+            match rig.events.recv().await.expect("an event") {
+                HostEvent::CommandFinished { seq: 1, exit, .. } => {
+                    killed = exit == reach_audit::Exit::Killed;
+                }
+                HostEvent::SessionEnded { reason } => ended = Some(reason),
+                HostEvent::InviteSpent { reason } => break reason,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the session ends");
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(killed, "the running command was not killed");
+    assert_eq!(ended, Some(EndReason::AuditFailed));
+    assert_eq!(spent, SpendReason::SessionEnded);
+    timeout(PATIENCE, rig.handle.closed()).await.unwrap();
     assert_eq!(rig.records().len(), 2);
 }
 

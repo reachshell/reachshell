@@ -105,13 +105,25 @@ pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the host core waits for its front end to take an event.
 pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Most events that wait for the front end. An event of command output holds at
-/// most 32 KiB, so output that waits takes at most 32 MiB.
+/// Most events that wait for the front end. What their command texts and output
+/// may hold in bytes is bounded by the host core.
 pub const EVENT_CHANNEL_CAPACITY: usize = 1024;
 
 /// Places of the event channel that command output never takes, so that the
 /// events that say what happens still fit while the front end lags.
 pub const OUTPUT_EVENT_RESERVE: usize = 32;
+
+/// How long the host waits for the connection to take the end of a command: the
+/// output left over, the exit status and the close. The helper holds these back
+/// by not taking the output of its channels; after this they are dropped.
+pub const HELPER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// As [`HELPER_SEND_TIMEOUT`], for the message to a helper whose session is
+/// ending because of a fault.
+pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most commands of one session the host refuses; one more ends the session.
+pub const MAX_REFUSED_COMMANDS: usize = 64;
 
 /// How long the end of a session waits for its commands to be recorded as
 /// finished before they are abandoned.

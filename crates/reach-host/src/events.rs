@@ -1,6 +1,10 @@
 //! What the host core tells its front end.
 
+use std::sync::Arc;
+
 use std::time::Duration;
+use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::{Semaphore, mpsc};
 
 use bytes::Bytes;
 use reach_audit::Exit;
@@ -92,6 +96,106 @@ pub enum HostEvent {
     },
 }
 
+/// Most bytes of command text and command output that wait for the front end.
+pub const MAX_EVENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// The bytes of the backlog an event takes while it waits.
+fn weight(event: &HostEvent) -> usize {
+    match event {
+        HostEvent::CommandStarted { text, .. } => text.len(),
+        HostEvent::CommandOutput { bytes, .. } => bytes.len(),
+        _ => 0,
+    }
+}
+
+/// The room left of [`MAX_EVENT_BACKLOG_BYTES`], shared by what sends events and
+/// [`HostEvents`], which gives it back.
+#[derive(Clone)]
+pub(crate) struct Backlog(Arc<Semaphore>);
+
+impl Default for Backlog {
+    fn default() -> Self {
+        Self(Arc::new(Semaphore::new(MAX_EVENT_BACKLOG_BYTES)))
+    }
+}
+
+impl Backlog {
+    /// Waits for room for the event, in bytes and in the channel. False if the
+    /// front end is gone. The caller bounds the wait.
+    pub(crate) async fn send(&self, events: &mpsc::Sender<HostEvent>, event: HostEvent) -> bool {
+        let Ok(bytes) = u32::try_from(weight(&event)) else {
+            return false;
+        };
+        let Ok(room) = self.0.acquire_many(bytes).await else {
+            return false;
+        };
+        let sent = events.send(event).await.is_ok();
+        if sent {
+            room.forget();
+        }
+        sent
+    }
+
+    /// Sends the event only if there is room for it now.
+    pub(crate) fn try_send(&self, events: &mpsc::Sender<HostEvent>, event: HostEvent) -> bool {
+        let Ok(bytes) = u32::try_from(weight(&event)) else {
+            return false;
+        };
+        let Ok(room) = self.0.try_acquire_many(bytes) else {
+            return false;
+        };
+        let sent = events.try_send(event).is_ok();
+        if sent {
+            room.forget();
+        }
+        sent
+    }
+}
+
+/// The events of a host, for its front end. What it has not taken yet is
+/// bounded in number and, by [`MAX_EVENT_BACKLOG_BYTES`], in size.
+pub struct HostEvents {
+    received: mpsc::Receiver<HostEvent>,
+    backlog: Backlog,
+}
+
+impl HostEvents {
+    pub(crate) fn new(received: mpsc::Receiver<HostEvent>, backlog: Backlog) -> Self {
+        Self { received, backlog }
+    }
+
+    /// The next event; `None` once the host has stopped and all are taken.
+    /// Cancel safe.
+    pub async fn recv(&mut self) -> Option<HostEvent> {
+        let event = self.received.recv().await?;
+        self.backlog.0.add_permits(weight(&event));
+        Some(event)
+    }
+
+    /// The next event, if one is waiting.
+    ///
+    /// # Errors
+    ///
+    /// None is waiting, or none ever will be.
+    pub fn try_recv(&mut self) -> Result<HostEvent, TryRecvError> {
+        let event = self.received.try_recv()?;
+        self.backlog.0.add_permits(weight(&event));
+        Ok(event)
+    }
+
+    /// Takes no further events, which to the host is its front end stopping.
+    pub fn close(&mut self) {
+        self.received.close();
+        self.backlog.0.close();
+    }
+}
+
+impl Drop for HostEvents {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Why a session ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EndReason {
@@ -105,6 +209,10 @@ pub enum EndReason {
     HostClosed,
     /// The audit log could not be written. Without it nothing runs.
     AuditFailed,
+    /// The helper had more than
+    /// [`MAX_REFUSED_COMMANDS`](reach_proto::limits::MAX_REFUSED_COMMANDS)
+    /// commands refused.
+    TooManyRefusals,
 }
 
 impl std::fmt::Debug for HostEvent {

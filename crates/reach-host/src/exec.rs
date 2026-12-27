@@ -5,20 +5,30 @@
 //! The command is written to the audit log before anything is started, and a
 //! log that cannot be written ends the session without starting it. From then
 //! on every piece of output passes one place, which gives it to the digest of
-//! the audit log, to the live view and to the helper, so that they cannot
-//! diverge. The record of the end is on disk before the helper learns the exit
-//! status.
+//! the audit log and to the live view and then on to the helper, so that they
+//! cannot diverge. The record of the end is on disk before the helper learns the
+//! exit status.
+//!
+//! No safety action (ending the session, killing, a record, an event that says
+//! what happens) comes after a wait that the helper can stall.
 //!
 //! # Who waits for whom
 //!
-//! The helper holds the command back: the next piece of output is taken only
-//! once the SSH connection has taken the one before. The front end does not:
-//! output it has no room for is left out of the live view and counted.
+//! The helper holds a running command back: the next piece of output is taken
+//! only once the SSH connection has taken the one before. It does not hold back
+//! what follows the command: once it has ended, what the helper has not taken
+//! is kept aside until the record and the event are out. After a timeout or a
+//! kill it is dropped, so the helper may not receive the tail of the output,
+//! while the digest in the audit log covers what the process produced.
+//!
+//! The front end holds nothing back but the events that say what happens: output
+//! it has no room for is left out of the live view and counted.
 //!
 //! The command text goes to the audit log and the live view, never to the
 //! diagnostic log, and nothing the helper sent is quoted back to it.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -27,17 +37,18 @@ use reach_audit::{Exit, OutputDigest, Record};
 use reach_proto::exec::{ExecHeader, Shell};
 use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_SEND_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT,
-    MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN, OUTPUT_EVENT_RESERVE,
+    HELPER_NOTICE_TIMEOUT, HELPER_SEND_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN,
+    OUTPUT_EVENT_RESERVE,
 };
 use russh::ChannelId;
 use russh::server::{Handle, Session};
 use sha2::{Digest, Sha256};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
 use tokio::time::timeout;
 
 use crate::audit::AuditLog;
 use crate::channels::{Channels, Request};
-use crate::events::HostEvent;
+use crate::events::{Backlog, HostEvent};
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
 
 /// The extended data type of standard error (RFC 4254).
@@ -136,79 +147,122 @@ pub(crate) enum Fault {
     FrontEnd,
 }
 
+/// Counts a command's task for as long as it exists.
+struct LiveTask(Arc<AtomicUsize>);
+
+impl LiveTask {
+    fn new(count: Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::SeqCst);
+        Self(count)
+    }
+}
+
+impl Drop for LiveTask {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// What every command of one session shares.
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub(crate) runner: Arc<Runner>,
     pub(crate) log: Arc<AuditLog>,
     pub(crate) events: mpsc::Sender<HostEvent>,
+    pub(crate) backlog: Backlog,
     pub(crate) handle: Handle,
     pub(crate) channels: Channels,
-    /// True once the session is ending: nothing is sent to the helper then.
+    /// True once the session is ending: nothing more is sent to the helper then,
+    /// but for the notice of a fault.
     pub(crate) ending: watch::Receiver<bool>,
     /// Holds the first fault; later ones add nothing.
     pub(crate) fault: mpsc::Sender<Fault>,
+    /// The command tasks that exist.
+    pub(crate) live: Arc<AtomicUsize>,
+}
+
+/// A piece of output on its way to the helper.
+type Piece = (bool, Bytes);
+
+async fn send(handle: &Handle, channel: ChannelId, (stderr, bytes): Piece) -> bool {
+    if stderr {
+        handle.extended_data(channel, STDERR, bytes).await.is_ok()
+    } else {
+        handle.data(channel, bytes).await.is_ok()
+    }
 }
 
 /// The helper's end of one channel.
+///
+/// Every send waits for the SSH connection, which takes nothing from its queue
+/// while the output of any channel waits for the helper. So each one here ends
+/// without the helper too.
 struct Wire {
     handle: Handle,
     channel: ChannelId,
     ending: watch::Receiver<bool>,
+    cancelled: watch::Receiver<bool>,
     /// Set once nothing more can or should reach the helper.
     gone: bool,
 }
 
 impl Wire {
-    /// Waits for the connection to take `send`, unless the session ends.
-    /// The sender of `ending` going away ends the wait too.
-    async fn deliver<T, E>(
-        ending: &mut watch::Receiver<bool>,
-        send: impl Future<Output = Result<T, E>>,
-    ) -> bool {
-        tokio::select! {
-            biased;
-            _ = ending.wait_for(|&ending| ending) => false,
-            sent = send => sent.is_ok(),
-        }
-    }
-
-    async fn output(&mut self, stderr: bool, bytes: Bytes, cancelled: &mut watch::Receiver<()>) {
+    /// Output of a running command. It waits for the connection for as long as
+    /// the command runs and the session lasts; a piece that was not taken by
+    /// then comes back.
+    async fn stream(&mut self, piece: Piece, has_run: &mut watch::Receiver<bool>) -> Option<Piece> {
         if self.gone {
-            return;
+            return None;
         }
-        let (handle, channel) = (self.handle.clone(), self.channel);
-        let send = async move {
-            if stderr {
-                handle.extended_data(channel, STDERR, bytes).await
-            } else {
-                handle.data(channel, bytes).await
-            }
-        };
+        let kept = piece.clone();
         tokio::select! {
             biased;
-            // The command is being killed: what is left of its output is not
-            // worth waiting for.
-            _ = cancelled.changed() => {}
-            delivered = Self::deliver(&mut self.ending, send) => self.gone = !delivered,
+            _ = self.ending.wait_for(|&ending| ending) => self.gone = true,
+            _ = has_run.wait_for(|&has_run| has_run) => return Some(kept),
+            sent = send(&self.handle, self.channel, piece) => self.gone = !sent,
         }
+        None
     }
 
-    /// Exit status, end of output, close. The channel's place is given up
-    /// first, so that the helper finds it free once it sees the close.
-    async fn finish(mut self, status: u32, channels: &Channels, permit: impl Sized) {
-        channels.remove(self.channel);
-        drop(permit);
+    /// What is left of the output, the exit status, end of output, close. Gives
+    /// up when the helper closes the channel and, after the time limit, however
+    /// little the helper takes.
+    ///
+    /// Without `faulted` it gives up as soon as the session is ending. With it,
+    /// this command has made the session end and the helper is told why, within
+    /// the shorter limit.
+    async fn finish(mut self, rest: Vec<Piece>, status: u32, faulted: bool) {
         if self.gone {
             return;
         }
         let (handle, channel) = (self.handle, self.channel);
-        let send = async move {
-            handle.exit_status_request(channel, status).await?;
-            handle.eof(channel).await?;
-            handle.close(channel).await
+        let limit = if faulted {
+            HELPER_NOTICE_TIMEOUT
+        } else {
+            HELPER_SEND_TIMEOUT
         };
-        Self::deliver(&mut self.ending, send).await;
+        let all = async move {
+            for piece in rest {
+                if !send(&handle, channel, piece).await {
+                    return;
+                }
+            }
+            // Nothing to do if the connection is gone.
+            if handle.exit_status_request(channel, status).await.is_ok()
+                && handle.eof(channel).await.is_ok()
+            {
+                let _ = handle.close(channel).await;
+            }
+        };
+        tokio::select! {
+            biased;
+            _ = self.ending.wait_for(|&ending| ending), if !faulted => {}
+            // The sender is dropped with the channel.
+            () = async { while self.cancelled.changed().await.is_ok() {} } => {}
+            sent = timeout(limit, all) => if sent.is_err() {
+                tracing::warn!("the helper did not take the end of a command in time");
+            },
+        }
     }
 }
 
@@ -231,32 +285,26 @@ impl Output {
         }
     }
 
-    /// The one place output passes on its way to the three of them.
-    async fn pass(
-        &mut self,
-        stderr: bool,
-        bytes: Bytes,
-        events: &mpsc::Sender<HostEvent>,
-        wire: &mut Wire,
-        cancelled: &mut watch::Receiver<()>,
-    ) {
-        if stderr {
-            self.stderr.update(&bytes);
+    /// The one place output passes on its way to the three of them: the caller
+    /// hands the same piece on to the helper.
+    fn pass(&mut self, (stderr, bytes): &Piece, commands: &Commands) {
+        if *stderr {
+            self.stderr.update(bytes);
         } else {
-            self.stdout.update(&bytes);
+            self.stdout.update(bytes);
         }
-        let shown = events.capacity() > OUTPUT_EVENT_RESERVE
-            && events
-                .try_send(HostEvent::CommandOutput {
+        let shown = commands.events.capacity() > OUTPUT_EVENT_RESERVE
+            && commands.backlog.try_send(
+                &commands.events,
+                HostEvent::CommandOutput {
                     seq: self.seq,
-                    stderr,
+                    stderr: *stderr,
                     bytes: bytes.clone(),
-                })
-                .is_ok();
+                },
+            );
         if !shown {
             self.skipped = self.skipped.saturating_add(bytes.len() as u64);
         }
-        wire.output(stderr, bytes, cancelled).await;
     }
 
     fn record(self, exit: Exit) -> (Record, u64) {
@@ -275,6 +323,11 @@ impl Output {
     }
 }
 
+/// The reason of a refusal, as the helper reads it on standard error.
+fn reason(refusal: Refusal) -> Piece {
+    (true, Bytes::from_static(refusal.message().as_bytes()))
+}
+
 impl Commands {
     fn fault(&self, fault: Fault) {
         // Full means a fault is already on its way.
@@ -283,27 +336,36 @@ impl Commands {
 
     /// Waits for the front end to take an event that must not be lost.
     async fn tell(&self, event: HostEvent) -> bool {
-        self.events
-            .send_timeout(event, EVENT_SEND_TIMEOUT)
+        timeout(EVENT_SEND_TIMEOUT, self.backlog.send(&self.events, event))
             .await
-            .is_ok()
+            .unwrap_or(false)
+    }
+
+    /// The command's task, counted from here to its end.
+    pub(crate) fn task(self, request: Request) -> impl Future<Output = ()> + Send + 'static {
+        let live = LiveTask::new(self.live.clone());
+        async move {
+            let _live = live;
+            self.run(request).await;
+        }
     }
 
     /// Runs one command to its end. Dropping the future kills the command.
-    pub(crate) async fn run(self, request: Request) {
+    async fn run(self, request: Request) {
         // Only an approved connection can make a request.
         let Request {
             approval: _approval,
             channel,
             header,
             text,
-            mut cancelled,
+            cancelled,
             permit,
         } = request;
         let mut wire = Wire {
             handle: self.handle.clone(),
             channel,
             ending: self.ending.clone(),
+            cancelled,
             gone: false,
         };
         let mut ending = self.ending.clone();
@@ -311,7 +373,7 @@ impl Commands {
             biased;
             _ = ending.wait_for(|&ending| ending) => return,
             // Closed or signalled before the text was complete.
-            _ = cancelled.changed() => Err(None),
+            _ = wire.cancelled.wait_for(|&signalled| signalled) => Err(None),
             received = timeout(COMMAND_TEXT_TIMEOUT, text) => match received {
                 Ok(Ok(text)) => Ok(text),
                 Ok(Err(_)) => Err(None),
@@ -323,11 +385,17 @@ impl Commands {
         let text = match text {
             Ok(text) => text,
             Err(refusal) => {
-                if let Some(refusal) = refusal {
-                    self.say(&mut wire, refusal, &mut cancelled).await;
+                // A channel that is gone was closed by the helper, or refused
+                // and counted by the SSH handler.
+                if self.channels.holds(channel) {
+                    self.channels.refused();
                 }
+                if let Some(refusal) = refusal {
+                    tracing::info!(?refusal, "command refused");
+                }
+                let rest = refusal.map(reason).into_iter().collect();
                 return self
-                    .finish(wire, Exit::Code(EXIT_REACHSHELL_ERROR.into()), permit)
+                    .end(wire, rest, EXIT_REACHSHELL_ERROR.into(), false, permit)
                     .await;
             }
         };
@@ -337,11 +405,11 @@ impl Commands {
         // Audit first: without this record nothing is started.
         if self.log.append(started(seq, shell, &text)).await.is_err() {
             tracing::error!(seq, "command not run: the audit log cannot be written");
-            self.say(&mut wire, Refusal::AuditFailed, &mut cancelled)
+            self.fault(Fault::Audit);
+            let rest = vec![reason(Refusal::AuditFailed)];
+            return self
+                .end(wire, rest, EXIT_REACHSHELL_ERROR.into(), true, permit)
                 .await;
-            self.finish(wire, Exit::Code(EXIT_REACHSHELL_ERROR.into()), permit)
-                .await;
-            return self.fault(Fault::Audit);
         }
         let shown = self
             .tell(HostEvent::CommandStarted {
@@ -352,7 +420,7 @@ impl Commands {
             .await;
 
         let mut output = Output::new(seq);
-        let exit = if shown {
+        let (exit, rest) = if shown {
             tracing::info!(seq, %shell, "command");
             let spec = CommandSpec {
                 seq,
@@ -360,17 +428,19 @@ impl Commands {
                 text,
                 timeout: Duration::from_secs(header.timeout_secs.into()),
             };
-            self.execute(spec, &mut output, &mut wire, &mut cancelled)
-                .await
+            self.execute(spec, &mut output, &mut wire).await
         } else {
             // No live view, so nothing runs.
-            self.note(&mut output, Refusal::NoLiveView, &mut wire, &mut cancelled)
-                .await;
-            Exit::Code(EXIT_REACHSHELL_ERROR.into())
+            self.fault(Fault::FrontEnd);
+            let rest = vec![self.note(&mut output, Refusal::NoLiveView)];
+            (Exit::Code(EXIT_REACHSHELL_ERROR.into()), rest)
         };
 
         let (record, output_skipped) = output.record(exit.clone());
         let recorded = self.log.append(record).await.is_ok();
+        if !recorded {
+            self.fault(Fault::Audit);
+        }
         if output_skipped > 0 {
             tracing::warn!(seq, output_skipped, "the live view skipped output");
         }
@@ -382,90 +452,95 @@ impl Commands {
                     output_skipped,
                 })
                 .await;
-        self.finish(wire, exit, permit).await;
-        if !recorded {
-            self.fault(Fault::Audit);
-        } else if !told {
+        if shown && !told {
             self.fault(Fault::FrontEnd);
         }
-    }
-
-    async fn finish(&self, wire: Wire, exit: Exit, permit: impl Sized) {
         let status = match exit {
             // As the protocol has it: the bits of the code.
             Exit::Code(code) => code as u32,
             Exit::TimedOut => EXIT_TIMED_OUT.into(),
             Exit::Killed => EXIT_REACHSHELL_ERROR.into(),
         };
-        wire.finish(status, &self.channels, permit).await;
+        self.end(wire, rest, status, !recorded || !told, permit)
+            .await;
     }
 
-    /// The reason of a refusal before there is anything to record.
-    async fn say(&self, wire: &mut Wire, refusal: Refusal, cancelled: &mut watch::Receiver<()>) {
-        tracing::info!(?refusal, "command refused");
-        wire.output(
-            true,
-            Bytes::from_static(refusal.message().as_bytes()),
-            cancelled,
-        )
-        .await;
+    /// Ends the channel and then gives up its place. The place is held for as
+    /// long as this waits for the connection, which bounds the tasks. The close
+    /// is the last thing queued and the place is free in the same step, before
+    /// the helper can have seen it.
+    async fn end(
+        &self,
+        wire: Wire,
+        rest: Vec<Piece>,
+        status: u32,
+        faulted: bool,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) {
+        let channel = wire.channel;
+        wire.finish(rest, status, faulted).await;
+        self.channels.remove(channel);
+        drop(permit);
     }
 
     /// The reason of a refusal as part of the command's output, so that the
     /// audit log and the live view have what the helper gets.
-    async fn note(
-        &self,
-        output: &mut Output,
-        refusal: Refusal,
-        wire: &mut Wire,
-        cancelled: &mut watch::Receiver<()>,
-    ) {
+    fn note(&self, output: &mut Output, refusal: Refusal) -> Piece {
         tracing::info!(?refusal, "command not run");
-        let message = Bytes::from_static(refusal.message().as_bytes());
-        output
-            .pass(true, message, &self.events, wire, cancelled)
-            .await;
+        let piece = reason(refusal);
+        output.pass(&piece, self);
+        piece
     }
 
+    /// Runs the command. Returns how it ended and the output the connection has
+    /// not taken yet.
     async fn execute(
         &self,
         spec: CommandSpec,
         output: &mut Output,
         wire: &mut Wire,
-        cancelled: &mut watch::Receiver<()>,
-    ) -> Exit {
+    ) -> (Exit, Vec<Piece>) {
         let (out, mut chunks) = mpsc::channel(CHUNK_QUEUE);
-        let mut stop = cancelled.clone();
+        let mut stop = wire.cancelled.clone();
+        let (ran, mut has_run) = watch::channel(false);
         let run = async {
-            tokio::select! {
+            let ended = tokio::select! {
                 biased;
-                // Dropping the run kills the command.
-                _ = stop.changed() => Ok(Exit::Killed),
+                // Signalled or closed. Dropping the run kills the command.
+                _ = stop.wait_for(|&signalled| signalled) => Ok(Exit::Killed),
                 ended = self.runner.run(spec, out) => ended,
-            }
+            };
+            ran.send_replace(true);
+            ended
         };
         let hand_on = async {
+            // Bounded: once the command has ended, only what was queued follows.
+            let mut rest = Vec::new();
             while let Some(chunk) = chunks.recv().await {
-                let (stderr, bytes) = match chunk {
+                let piece = match chunk {
                     Chunk::Stdout(bytes) => (false, bytes),
                     Chunk::Stderr(bytes) => (true, bytes),
                 };
-                output
-                    .pass(stderr, bytes, &self.events, wire, cancelled)
-                    .await;
+                output.pass(&piece, self);
+                rest.extend(wire.stream(piece, &mut has_run).await);
             }
+            rest
         };
-        let (ended, ()) = tokio::join!(run, hand_on);
-        match ended {
+        let (ended, mut rest) = tokio::join!(run, hand_on);
+        let exit = match ended {
             Ok(exit) => exit,
             // The session is ending.
             Err(RunError::Closed) => Exit::Killed,
             Err(error) => {
-                self.note(output, Refusal::of(&error), wire, cancelled)
-                    .await;
+                self.channels.refused();
+                rest.push(self.note(output, Refusal::of(&error)));
                 Exit::Code(EXIT_REACHSHELL_ERROR.into())
             }
+        };
+        if matches!(exit, Exit::TimedOut | Exit::Killed) {
+            rest.clear();
         }
+        (exit, rest)
     }
 }
 

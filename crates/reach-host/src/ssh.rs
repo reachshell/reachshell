@@ -166,6 +166,7 @@ impl HostHandler {
         };
         session.channel_failure(channel)?;
         self.channels.remove(channel);
+        self.channels.refused();
         refuse_now(session, channel, refusal)
     }
 
@@ -346,6 +347,7 @@ impl Handler for HostHandler {
     ) -> Result<(), Self::Error> {
         if self.channels.append(channel, data) == Appended::TooLong {
             self.channels.remove(channel);
+            self.channels.refused();
             refuse_now(session, channel, Refusal::TooLong)?;
         }
         Ok(())

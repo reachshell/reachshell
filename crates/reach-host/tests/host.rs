@@ -15,19 +15,20 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use common::{
-    PATIENCE, Reply, USER, code, collect, handshake, header, header_for, run, sign_in, start,
+    FLOOD, PATIENCE, Reply, STALL, USER, code, collect, handshake, header, header_for, run,
+    sign_in, start,
 };
 use data_encoding::{BASE64, HEXLOWER};
 use reach_audit::{Exit, Record, Side};
 use reach_host::{
-    Connector, ConnectorError, Decision, EndReason, Host, HostConfig, HostEvent, HostHandle,
-    SpendReason,
+    Connector, ConnectorError, Decision, EndReason, Host, HostConfig, HostError, HostEvent,
+    HostEvents, HostHandle, SpendReason,
 };
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    COMMAND_TEXT_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS,
-    MAX_EXTRA_CONNECTIONS,
+    COMMAND_TEXT_TIMEOUT, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
+    MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS,
 };
 use russh::ChannelMsg;
 use serde_json::Value;
@@ -78,7 +79,7 @@ impl Drop for Streams {
 
 struct Rig {
     handle: HostHandle,
-    events: mpsc::Receiver<HostEvent>,
+    events: HostEvents,
     connector: mpsc::Sender<Result<DuplexStream, ConnectorError>>,
     connector_dropped: Arc<AtomicBool>,
     invite: Invite,
@@ -221,7 +222,7 @@ impl Rig {
     }
 }
 
-async fn next(events: &mut mpsc::Receiver<HostEvent>) -> HostEvent {
+async fn next(events: &mut HostEvents) -> HostEvent {
     timeout(PATIENCE, events.recv())
         .await
         .expect("an event in time")
@@ -631,7 +632,7 @@ async fn closing_the_channel_or_a_signal_kills_the_command() {
     let mut rig = Rig::new().await;
     let client = rig.session().await;
     // Events are drained elsewhere, so that the host never waits for them.
-    let mut events = std::mem::replace(&mut rig.events, mpsc::channel(1).1);
+    let mut events = rig.events;
     let (seen, mut exits) = mpsc::channel(8);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
@@ -785,10 +786,10 @@ async fn disconnect_while_pending_is_a_refusal() {
 async fn a_front_end_that_takes_nothing_ends_the_session() {
     let mut rig = Rig::new().await;
     let client = rig.session().await;
-    // Fills the places that output may take.
+    // Fills all but about a MiB of the backlog.
     let fill = native(
-        "head -c 52428800 /dev/zero",
-        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 65536; 1..800 | ForEach-Object { $o.Write($b,0,$b.Length) }; $o.Flush()",
+        "head -c 15728640 /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 65536; 1..240 | ForEach-Object { $o.Write($b,0,$b.Length) }; $o.Flush()",
     );
     assert_eq!(
         run(&client, &header(1, 600), fill.as_bytes()).await.exit,
@@ -800,7 +801,9 @@ async fn a_front_end_that_takes_nothing_ends_the_session() {
         let Ok(mut channel) = client.channel_open_session().await else {
             break;
         };
-        let text = format!("echo x > '{}'", marker.display());
+        // Long, so that only a few fit into what is left.
+        let mut text = format!("echo x > '{}'\n#", marker.display());
+        text.push_str(&"#".repeat(256 * 1024));
         let _ = channel.exec(true, header(seq, 60)).await;
         let _ = channel.data(text.as_bytes()).await;
         let _ = channel.eof().await;
@@ -820,6 +823,291 @@ async fn a_front_end_that_takes_nothing_ends_the_session() {
     assert_eq!(reason, EndReason::HostClosed);
     assert!(!ran.is_empty());
     assert_eq!(ran, announced);
+}
+
+/// A command text of exactly the longest length, which does `first`.
+fn longest_text(first: &str) -> Vec<u8> {
+    let mut text = format!("{first}\n#").into_bytes();
+    text.resize(MAX_COMMAND_LEN, b'#');
+    text
+}
+
+/// Starts a command that floods its channel, and leaves the channel unread.
+async fn stall(client: &common::Client, header: &str) -> (russh::Channel<russh::client::Msg>, u32) {
+    let mut channel = start(client, header, FLOOD.as_bytes()).await;
+    let pid = reported(&mut channel).await;
+    sleep(STALL).await;
+    (channel, pid)
+}
+
+/// Every event up to and with the spent invite.
+async fn drain(rig: &mut Rig) -> Vec<HostEvent> {
+    let mut events = Vec::new();
+    loop {
+        events.push(rig.event().await);
+        if let Some(HostEvent::InviteSpent { .. }) = events.last() {
+            return events;
+        }
+    }
+}
+
+fn exit_of(events: &[HostEvent], wanted: u64) -> Option<Exit> {
+    events.iter().find_map(|event| match event {
+        HostEvent::CommandFinished { seq, exit, .. } if *seq == wanted => Some(exit.clone()),
+        _ => None,
+    })
+}
+
+fn ended_as(events: &[HostEvent]) -> Option<EndReason> {
+    events.iter().find_map(|event| match event {
+        HostEvent::SessionEnded { reason } => Some(*reason),
+        _ => None,
+    })
+}
+
+/// The live view is bounded in bytes too: a front end that reads nothing never
+/// has more than the budget waiting, and no command runs that did not fit.
+#[tokio::test]
+async fn the_live_view_backlog_is_bounded_by_bytes() {
+    const BUDGET: usize = 16 * 1024 * 1024;
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let mut ran = Vec::new();
+    for seq in 1..40 {
+        let marker = rig.audit.path().join(format!("ran-{seq}"));
+        let text = longest_text(&format!("echo x > '{}'", marker.display()));
+        let Ok(mut channel) = client.channel_open_session().await else {
+            break;
+        };
+        let _ = channel.exec(true, header(seq, 60)).await;
+        let _ = channel.data(&text[..]).await;
+        let _ = channel.eof().await;
+        collect(&mut channel).await;
+        if marker.exists() {
+            ran.push(seq);
+        }
+    }
+    let events = drain(&mut rig).await;
+    let announced: Vec<(u64, usize)> = events
+        .iter()
+        .filter_map(|event| match event {
+            HostEvent::CommandStarted { seq, text, .. } => Some((*seq, text.len())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended_as(&events), Some(EndReason::HostClosed));
+    assert!(announced.iter().map(|(_, len)| len).sum::<usize>() <= BUDGET);
+    let announced: Vec<u64> = announced.into_iter().map(|(seq, _)| seq).collect();
+    assert_eq!(announced, (1..=16).collect::<Vec<_>>());
+    assert_eq!(ran, announced);
+}
+
+/// A helper that takes nothing cannot keep a session alive whose front end has
+/// stopped taking what happens.
+#[tokio::test]
+async fn a_stalled_helper_does_not_delay_a_front_end_failure() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    // Nearly the whole backlog; nothing is read from here on.
+    for seq in 1..=15 {
+        let reply = run(&client, &header(seq, 60), &longest_text("exit 0")).await;
+        assert_eq!(reply.exit, Some(0));
+    }
+    let (_stalled, pid) = stall(&client, &header(16, 600)).await;
+    let began = Instant::now();
+    let _refused = start(&client, &header(17, 60), &longest_text("exit 0")).await;
+    // Without anyone reading anything.
+    assert_gone(pid).await;
+    let took = began.elapsed();
+    assert!(took < Duration::from_secs(12), "{took:?}");
+    let events = drain(&mut rig).await;
+    assert_eq!(ended_as(&events), Some(EndReason::HostClosed));
+    assert_eq!(exit_of(&events, 16), Some(Exit::Killed));
+    assert_eq!(exit_of(&events, 17), None);
+    let records = rig.records();
+    assert!(matches!(
+        finished(&records, 16),
+        Record::CommandFinished {
+            exit: Exit::Killed,
+            ..
+        }
+    ));
+    assert!(matches!(records.last(), Some(Record::SessionClosed { .. })));
+}
+
+/// The record and the event of a command that was stopped do not wait for a
+/// helper that takes nothing.
+#[tokio::test]
+async fn a_stalled_helper_does_not_delay_the_end_of_a_timed_out_command() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    // PowerShell takes its time to start.
+    let limit = if WINDOWS { 20 } else { 5 };
+    let began = Instant::now();
+    let (_stalled, pid) = stall(&client, &header(1, limit)).await;
+    let soon = Duration::from_secs(u64::from(limit) + 5);
+    let exit = loop {
+        let event = timeout(soon, rig.events.recv())
+            .await
+            .expect("the command is reported as finished")
+            .expect("an event");
+        if let HostEvent::CommandFinished { exit, .. } = event {
+            break exit;
+        }
+    };
+    assert_eq!(exit, Exit::TimedOut);
+    assert!(began.elapsed() < soon);
+    assert_gone(pid).await;
+    let log = std::fs::read_to_string(rig.log_path()).unwrap();
+    assert!(log.contains("command_finished"), "no record yet");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_host_that_cannot_write_its_audit_folder_does_not_start() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("logs");
+    std::fs::create_dir(&logs).unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Root writes there all the same.
+    if std::fs::write(logs.join("probe"), b"").is_ok() {
+        return;
+    }
+    let (_connector, streams) = mpsc::channel(1);
+    let streams = Streams {
+        streams,
+        dropped: Arc::default(),
+    };
+    let started = Host::start_with(config(logs).await, streams).await;
+    assert!(matches!(started, Err(HostError::AuditDir(_))));
+}
+
+/// One exec of a short command on a channel of its own, which is not read.
+/// `None` if the channel or the command is refused.
+async fn attempt_one(
+    client: &common::Client,
+    seq: u64,
+) -> Option<russh::Channel<russh::client::Msg>> {
+    let mut channel = client.channel_open_session().await.ok()?;
+    channel.exec(true, header(seq, 60)).await.ok()?;
+    loop {
+        match timeout(PATIENCE, channel.wait()).await.unwrap()? {
+            russh::ChannelMsg::Success => break,
+            russh::ChannelMsg::Failure => return None,
+            _ => {}
+        }
+    }
+    // Either may fail for a command the host has given up on.
+    let _ = channel.data(&b"exit 0"[..]).await;
+    let _ = channel.eof().await;
+    Some(channel)
+}
+
+/// Polls until the count of command tasks is `wanted`.
+async fn tasks_come_to(rig: &Rig, wanted: usize) {
+    timeout(Duration::from_secs(10), async {
+        while rig.handle.live_command_tasks() != wanted {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{} command tasks", rig.handle.live_command_tasks()));
+}
+
+/// A command holds its place until its task is done, so a helper that takes
+/// nothing cannot pile tasks up.
+#[tokio::test]
+async fn a_stalled_helper_cannot_pile_up_command_tasks() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (stalled, pid) = stall(&client, &header(1, 600)).await;
+
+    // Commands that end, on channels left open.
+    let mut held = Vec::new();
+    for seq in 2..60 {
+        held.extend(attempt_one(&client, seq).await);
+        let live = rig.handle.live_command_tasks();
+        assert!(live <= MAX_CONCURRENT_COMMANDS, "{live} command tasks");
+    }
+    assert_eq!(held.len(), MAX_CONCURRENT_COMMANDS - 1);
+    tasks_come_to(&rig, MAX_CONCURRENT_COMMANDS).await;
+
+    // Closing a channel ends its task at once.
+    for channel in held {
+        channel.close().await.unwrap();
+    }
+    tasks_come_to(&rig, 1).await;
+
+    for seq in 60..120 {
+        if let Some(channel) = attempt_one(&client, seq).await {
+            channel.close().await.unwrap();
+        }
+        let live = rig.handle.live_command_tasks();
+        assert!(live <= MAX_CONCURRENT_COMMANDS, "{live} command tasks");
+    }
+    tasks_come_to(&rig, 1).await;
+    assert!(alive(pid), "the stalled command goes on");
+    stalled.close().await.unwrap();
+    assert_gone(pid).await;
+    tasks_come_to(&rig, 0).await;
+}
+
+/// The end of a command is not waited for longer than its limit, however long
+/// the helper stays.
+#[tokio::test]
+async fn the_end_of_a_command_is_given_up_after_its_limit() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (stalled, pid) = stall(&client, &header(1, 600)).await;
+    let _held = attempt_one(&client, 2).await.expect("admitted");
+    tasks_come_to(&rig, 2).await;
+    // Long enough for the command to have ended on the host.
+    sleep(STALL).await;
+    assert_eq!(rig.handle.live_command_tasks(), 2);
+    tokio::time::pause();
+    tokio::time::advance(HELPER_SEND_TIMEOUT + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    tasks_come_to(&rig, 1).await;
+    stalled.close().await.unwrap();
+    assert_gone(pid).await;
+}
+
+#[tokio::test]
+async fn too_many_refused_commands_end_the_session() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    // Refused at the header, at the text, and while the text arrives.
+    let too_long = vec![b'#'; MAX_COMMAND_LEN + 1];
+    for n in 0..MAX_REFUSED_COMMANDS as u64 {
+        let seq = header(n + 1, 60);
+        let (head, text): (&str, &[u8]) = match n % 3 {
+            0 => ("not a header", b""),
+            1 => (&seq, b"\xff"),
+            _ => (&seq, &too_long),
+        };
+        assert_eq!(run(&client, head, text).await.exit, Some(125), "{n}");
+    }
+    // Still there.
+    let last = header(1000, 60);
+    assert_eq!(run(&client, &last, b"exit 0").await.exit, Some(0));
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::CommandStarted { .. }
+    ));
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::CommandFinished { .. }
+    ));
+    let one_more = client.channel_open_session().await.unwrap();
+    one_more.exec(true, &b"not a header"[..]).await.unwrap();
+    rig.ends_with(EndReason::TooManyRefusals, SpendReason::SessionEnded)
+        .await;
+    assert!(matches!(
+        rig.records().last(),
+        Some(Record::SessionClosed { .. })
+    ));
 }
 
 #[tokio::test(start_paused = true)]
@@ -1061,11 +1349,12 @@ async fn one_channel_is_one_command() {
     let client = rig.session().await;
     let mut channel = client.channel_open_session().await.unwrap();
     channel.exec(true, header(1, 60)).await.unwrap();
-    for request in 0..4 {
+    for request in 0..5 {
         match request {
             0 => channel.exec(true, header(2, 60)).await,
             1 => channel.request_shell(true).await,
             2 => channel.set_env(true, "PATH", "/tmp").await,
+            3 => channel.request_subsystem(true, "sftp").await,
             _ => channel.request_pty(true, "xterm", 80, 24, 0, 0, &[]).await,
         }
         .unwrap();
@@ -1081,7 +1370,7 @@ async fn one_channel_is_one_command() {
             _ => {}
         }
     }
-    assert_eq!(answers, [true, false, false, false, false]);
+    assert_eq!(answers, [true, false, false, false, false, false]);
     assert_eq!(exit, Some(0));
 }
 

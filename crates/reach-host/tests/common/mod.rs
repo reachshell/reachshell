@@ -26,6 +26,16 @@ use tokio::time::timeout;
 pub const PATIENCE: Duration = Duration::from_secs(60);
 
 pub const CODE: &str = "483921";
+
+/// Says which process it is and then writes without end.
+pub const FLOOD: &str = if cfg!(windows) {
+    "[Console]::Out.WriteLine(\"pid:$PID\")\n[Console]::Out.Flush()\n$o = [Console]::OpenStandardOutput()\n$b = New-Object byte[] 65536\nwhile ($true) { $o.Write($b,0,$b.Length) }\n"
+} else {
+    "echo pid:$$\nexec cat /dev/zero\n"
+};
+
+/// Long enough, with a channel left unread, for its window to run out.
+pub const STALL: Duration = Duration::from_secs(2);
 pub const USER: &str = "anna@laptop";
 
 pub fn code() -> VerificationCode {
@@ -62,6 +72,9 @@ fn client_config() -> Arc<client::Config> {
         kex: Cow::Borrowed(KEX),
         ..Preferred::DEFAULT
     };
+    // A test may leave a channel unread; its window, not this queue, is then
+    // what holds the host back, and the client goes on reading the rest.
+    config.channel_buffer_size = 100_000;
     Arc::new(config)
 }
 
