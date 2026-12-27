@@ -847,9 +847,11 @@ async fn two_clients_that_do_not_read_are_both_dropped() {
     let mut rig = Rig::new().await;
     let sockets = rig.sockets().stall_limit(Duration::from_millis(500));
     let daemon = rig.active_on(&sockets, "one").await;
+    // One after the other, so that the first is given up first: its command
+    // only finishes once its output is no longer wanted.
     let mut first = sockets.request("one", exec(flood())).await.unwrap();
-    let mut second = sockets.request("one", exec(flood())).await.unwrap();
     rig.command_finished().await;
+    let mut second = sockets.request("one", exec(flood())).await.unwrap();
     rig.command_finished().await;
 
     // The second one reads again while the first still takes nothing.
