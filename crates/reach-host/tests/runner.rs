@@ -650,9 +650,9 @@ async fn temp_file_is_removed_and_was_owner_only() {
     assert!(!path.exists(), "the file is removed when the command ends");
     let dir = path.parent().unwrap().to_owned();
     assert!(dir.is_dir());
-    if cfg!(windows) {
-        assert_in_the_profile(&dir);
-    } else {
+    // Where Windows puts it is checked with the real place, in
+    // `command_files_stay_in_the_profile_when_temp_is_redirected`.
+    if !cfg!(windows) {
         let listed = output.text();
         let mode_of = |wanted: &Path| {
             listed
@@ -756,6 +756,7 @@ async fn elevation_is_what_the_system_says() {
 
 /// Windows: the directory of the command files lies under the user's local
 /// application data, whose access list the threat model relies on.
+#[cfg(windows)]
 fn assert_in_the_profile(dir: &Path) {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
     let base = local.join("reachshell").join("run").canonicalize().unwrap();
