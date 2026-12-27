@@ -2,14 +2,11 @@ use std::io;
 use std::path::PathBuf;
 use std::task::Poll;
 
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::signal::windows::{
     CtrlBreak, CtrlC, CtrlClose, CtrlLogoff, CtrlShutdown, ctrl_break, ctrl_c, ctrl_close,
     ctrl_logoff, ctrl_shutdown,
 };
-
-const DETACHED_PROCESS: u32 = 0x0000_0008;
-const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
 fn absolute(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
@@ -26,9 +23,11 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
     absolute("LOCALAPPDATA")
 }
 
-/// Gives the child no console and a process group of its own.
-pub(crate) fn detach(command: &mut Command) {
-    command.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+/// Starts a process that stays when its caller goes: no console, a process
+/// group of its own and, where the caller's job permits it, outside that job.
+/// Without the last, the end of a login over OpenSSH ends it.
+pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    super::breakaway::breaking_away(|flags| command.creation_flags(flags).spawn())
 }
 
 /// The console events that end a host. A session process has no console and

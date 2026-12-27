@@ -68,9 +68,8 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
         .stderr(Stdio::null())
         // The invite carries the token; the session process needs no other.
         .env_remove(RELAY_TOKEN);
-    platform::detach(&mut command);
     keep_standard_handles_private();
-    let mut child = match command.spawn() {
+    let mut child = match platform::spawn_detached(&mut command) {
         Ok(child) => child,
         Err(error) => {
             return output::fail(format_args!("the session process cannot start: {error}"));

@@ -1,7 +1,7 @@
 use std::io;
 use std::path::PathBuf;
 
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 fn home() -> Option<PathBuf> {
@@ -27,10 +27,11 @@ pub(crate) fn state_dir() -> Option<PathBuf> {
     absolute("XDG_STATE_HOME").or_else(|| home().map(|home| home.join(".local/state")))
 }
 
-/// Puts the child into a process group of its own, so that what the terminal
-/// sends to the group of its parent does not reach it.
-pub(crate) fn detach(command: &mut Command) {
-    command.process_group(0);
+/// Starts a process that stays when its caller goes: in a process group of its
+/// own, so that what the terminal sends to the group of its parent does not
+/// reach it.
+pub(crate) fn spawn_detached(command: &mut Command) -> io::Result<Child> {
+    command.process_group(0).spawn()
 }
 
 /// The signals that end a host or a session process. Once registered, none of
