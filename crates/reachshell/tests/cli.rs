@@ -322,6 +322,8 @@ fn invite_never_appears_in_daemon_arguments() {
     let daemons: Vec<_> = system
         .processes()
         .values()
+        // Linux lists threads too, each with the arguments of its process.
+        .filter(|process| process.thread_kind().is_none())
         .filter(|process| {
             let args = process.cmd();
             args.iter().any(|arg| arg == "session-daemon") && args.iter().any(|arg| *arg == *name)

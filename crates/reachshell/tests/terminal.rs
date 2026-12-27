@@ -269,6 +269,8 @@ fn daemon(name: &str) -> Pid {
     let found = system
         .processes()
         .iter()
+        // Linux lists threads too.
+        .filter(|(_, process)| process.thread_kind().is_none())
         .find(|(_, process)| process.cmd().iter().any(|arg| *arg == *name))
         .map(|(pid, _)| pid.as_u32())
         .unwrap();
