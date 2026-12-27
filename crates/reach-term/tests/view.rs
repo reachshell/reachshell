@@ -94,17 +94,85 @@ fn an_interactive_terminal_is_accepted() {
     assert!(require_interactive(true, true).is_ok());
 }
 
+/// The shell gets a carriage return as part of the line, so a command's text
+/// shows every one of them: also the last one and one before a newline, which
+/// leave no trace otherwise (threat 24).
+#[test]
+fn invariant_5_every_carriage_return_of_a_command_is_shown() {
+    for (text, lines) in [
+        ("rm x\r", "> rm x\u{fffd}\n"),
+        ("a\r\nb", "> a\u{fffd}\n> b\n"),
+        ("\r", "> \u{fffd}\n"),
+        ("echo a\r\necho b\r\n", "> echo a\u{fffd}\n> echo b\u{fffd}\n"),
+        ("a\r\r\n", "> a\u{fffd}\n>^\u{fffd}\n"),
+    ] {
+        assert_eq!(
+            plain(&render(&command(text))),
+            format!("Command 1 (sh):\n{lines}"),
+            "{text:?}"
+        );
+    }
+    // However long the line before it is.
+    for length in 70..80 {
+        let shown = plain(&render(&command(&format!("{}\r", "a".repeat(length)))));
+        assert!(shown.ends_with("\u{fffd}\n"), "{length}: {shown:?}");
+        assert!(shown.lines().all(|line| width(line) <= 78), "{shown:?}");
+    }
+}
+
+/// Output is what a program wrote for a terminal, not what a shell is to run.
+#[test]
+fn invariant_5_output_shows_line_ends_and_spaces_as_before() {
+    assert_eq!(
+        plain(&render(&output(b"a\r\nb\r"))),
+        "Command 1:\n    a\n    b\n"
+    );
+    let spaces = "x\u{a0}y\u{3000}z";
+    for (event, marker) in [
+        (output(spaces.as_bytes()), "    "),
+        (piece(1, true, spaces.as_bytes()), "  ! "),
+    ] {
+        assert_eq!(
+            plain(&render(&event)),
+            format!("Command 1:\n{marker}{spaces}\n")
+        );
+    }
+}
+
+/// A shell takes these as part of a word, and a terminal draws them as blanks.
+const ODD_SPACES: [char; 17] = [
+    '\u{a0}', '\u{1680}', '\u{2000}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}', '\u{2005}',
+    '\u{2006}', '\u{2007}', '\u{2008}', '\u{2009}', '\u{200a}', '\u{202f}', '\u{205f}',
+    '\u{2800}', '\u{3000}',
+];
+
+#[test]
+fn invariant_5_a_space_the_shell_does_not_split_at_is_shown() {
+    for space in ODD_SPACES {
+        let shown = plain(&render(&command(&format!("rm{space}x"))));
+        assert_eq!(shown, "Command 1 (sh):\n> rm\u{fffd}x\n", "{space:?}");
+    }
+    assert_eq!(
+        plain(&render(&command("rm x"))),
+        "Command 1 (sh):\n> rm x\n"
+    );
+}
+
 #[test]
 fn render_escapes_control_sequences() {
     let hostile = b"a\x1b[2Jb\rc\x07\x9b\x7f\xc2\x9b\xe2\x80\xae\xff\td";
-    for event in [
-        output(hostile),
-        piece(1, true, hostile),
-        command(&String::from_utf8_lossy(hostile)),
+    // In a command the carriage return after the `b` leaves a sign too.
+    for (event, first_line) in [
+        (output(hostile), "a\u{fffd}[2Jb\n"),
+        (piece(1, true, hostile), "a\u{fffd}[2Jb\n"),
+        (
+            command(&String::from_utf8_lossy(hostile)),
+            "a\u{fffd}[2Jb\u{fffd}\n",
+        ),
     ] {
         let shown = plain(&render(&event));
         assert!(harmless(&shown), "{shown:?}");
-        assert!(shown.contains("a\u{fffd}[2Jb\n"), "{shown:?}");
+        assert!(shown.contains(first_line), "{shown:?}");
         assert!(shown.contains("d"), "{shown:?}");
     }
     // A carriage return overwrites nothing and is not a new line either.
@@ -114,7 +182,7 @@ fn render_escapes_control_sequences() {
     );
     assert_eq!(
         plain(&render(&command("a\rb"))),
-        "Command 1 (sh):\n> a\n>^b\n"
+        "Command 1 (sh):\n> a\u{fffd}\n>^b\n"
     );
 }
 
@@ -459,6 +527,7 @@ fn hostile_bytes() -> impl Strategy<Value = Vec<u8>> {
         any::<char>().prop_map(|c| c.to_string().into_bytes()),
         prop::sample::select(vec![
             "\x1b[2J", "\r", "\n", "\u{9b}", "\u{202e}", "\u{2066}", "\u{2069}", " ",
+            "\u{a0}", "\u{3000}",
         ])
         .prop_map(|s| s.as_bytes().to_vec()),
     ];
@@ -509,6 +578,13 @@ proptest! {
                     continue;
                 }
             };
+            if let HostEvent::CommandStarted { text, .. } = &event {
+                // Every carriage return and odd space leaves a sign, and none
+                // is passed on.
+                let signs = text.chars().filter(|&c| c == '\r' || ODD_SPACES.contains(&c)).count();
+                prop_assert!(shown.matches('\u{fffd}').count() >= signs, "{shown:?}");
+                prop_assert!(!shown.contains(ODD_SPACES), "{shown:?}");
+            }
             // The first line is the program's own header.
             for line in shown.lines().skip(1) {
                 prop_assert!(marked(line, markers), "{line:?}");

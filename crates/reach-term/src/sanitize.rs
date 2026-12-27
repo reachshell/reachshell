@@ -54,6 +54,22 @@ pub(crate) fn printable(c: char) -> bool {
         ))
 }
 
+/// Whether a printable character is drawn as a blank while a shell takes it as
+/// part of a word: the space separators other than U+0020, and the blank
+/// braille pattern.
+fn odd_space(c: char) -> bool {
+    matches!(
+        c,
+        '\u{a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{2800}'
+            | '\u{3000}'
+    )
+}
+
 /// The most columns a character takes. Which characters beyond ASCII are wide
 /// depends on the terminal, so all of them count as two.
 pub(crate) fn columns(c: char) -> usize {
@@ -114,6 +130,9 @@ pub(crate) struct Markers {
     pub(crate) wrapped: &'static str,
     /// What follows a carriage return that no newline follows.
     pub(crate) returned: &'static str,
+    /// The block is shell input, and what it shows has to be what runs: every
+    /// carriage return and every [`odd_space`] leaves a sign.
+    pub(crate) exact: bool,
 }
 
 /// A block of untrusted lines that is being written, piece by piece.
@@ -144,8 +163,9 @@ impl Block {
         }
     }
 
-    /// Appends `text` to `out`. A carriage return starts a new line, so that
-    /// nothing is written over what is already shown.
+    /// Appends `text` to `out`. A carriage return that no newline follows
+    /// starts a new line, so that nothing is written over what is already
+    /// shown; in an [exact](Markers::exact) block it is also shown itself.
     pub(crate) fn push(&mut self, out: &mut String, text: &str) {
         for c in text.chars() {
             if std::mem::take(&mut self.returned) && c != '\n' {
@@ -158,8 +178,14 @@ impl Block {
                     self.close(out);
                     self.next = self.markers.line;
                 }
-                '\r' => self.returned = true,
+                '\r' => {
+                    if self.markers.exact {
+                        self.put(out, REPLACEMENT);
+                    }
+                    self.returned = true;
+                }
                 '\t' => TAB.chars().for_each(|space| self.put(out, space)),
+                c if self.markers.exact && odd_space(c) => self.put(out, REPLACEMENT),
                 c => self.put(out, c),
             }
         }

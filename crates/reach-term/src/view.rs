@@ -31,16 +31,19 @@ const COMMAND_MARKERS: Markers = Markers {
     line: "> ",
     wrapped: ">+",
     returned: ">^",
+    exact: true,
 };
 const STDOUT_MARKERS: Markers = Markers {
     line: "    ",
     wrapped: "   +",
     returned: "   ^",
+    exact: false,
 };
 const STDERR_MARKERS: Markers = Markers {
     line: "  ! ",
     wrapped: "  !+",
     returned: "  !^",
+    exact: false,
 };
 
 const WARNING: &str = "Only continue if you know the person helping you and asked for this help \
