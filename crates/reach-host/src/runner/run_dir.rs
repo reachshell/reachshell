@@ -11,10 +11,12 @@
 //! The order keeps hosts that start at the same moment out of each other's way:
 //! the lock is taken before the directory is made, and removed after it is gone.
 
-use std::collections::BTreeSet;
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::ffi::OsStr;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::Duration;
 
 use super::platform::{OperatingSystem as _, Os};
 
@@ -29,6 +31,12 @@ const LOCK_SUFFIX: &str = ".lock";
 /// Attempts to make a lock that another host, clearing away at the same moment,
 /// does not take for a left-behind one.
 const CREATE_ATTEMPTS: u32 = 16;
+
+/// How often what could not be cleared away is looked at before it counts as
+/// left, [`CLEAR_PAUSE`] apart.
+const CLEAR_ATTEMPTS: u32 = 10;
+
+const CLEAR_PAUSE: Duration = Duration::from_millis(10);
 
 /// Removed on drop, as far as the system allows.
 pub(super) struct RunDir {
@@ -100,42 +108,64 @@ fn run_name(name: &str, is_dir: bool, is_file: bool, own: bool) -> Option<&str> 
     (named && kind && own).then_some(run)
 }
 
+/// Calls `settled` for each of `left` until it says yes, at most
+/// [`CLEAR_ATTEMPTS`] times. False if something never did.
+fn settle<T>(mut left: Vec<T>, mut settled: impl FnMut(&T) -> bool) -> bool {
+    for attempt in 0..CLEAR_ATTEMPTS {
+        if attempt > 0 {
+            thread::sleep(CLEAR_PAUSE);
+        }
+        left.retain(|item| !settled(item));
+        if left.is_empty() {
+            break;
+        }
+    }
+    left.is_empty()
+}
+
 /// Removes every left-behind run directory in `parent`. False if something that
 /// should have gone is still there.
+///
+/// Another host may be removing its own directory at the same moment, which a
+/// system can answer with an error instead of "not found" (Windows does so for
+/// a file that is still open somewhere). Such an entry is looked at again.
 pub(super) fn clear_left_behind(parent: &Path) -> bool {
     let Ok(entries) = fs::read_dir(parent) else {
         return false;
     };
     let mut all = true;
-    let mut runs = BTreeSet::new();
+    let mut names = Vec::new();
     for entry in entries {
-        // Says what the entry is, not what a link leads to.
-        let found = entry.and_then(|entry| Ok((fs::symlink_metadata(entry.path())?, entry)));
-        match found {
-            Ok((found, entry)) => {
-                let name = entry.file_name();
-                let run = name.to_str().and_then(|name| of_entry(name, &found));
-                runs.extend(run.map(str::to_owned));
-            }
-            // Gone meanwhile is as good as removed.
+        match entry {
+            Ok(entry) => names.push(entry.file_name()),
             Err(error) => all &= error.kind() == io::ErrorKind::NotFound,
         }
     }
-    for run in runs {
-        let dir = parent.join(&run);
-        let lock = parent.join(format!("{run}{LOCK_SUFFIX}"));
-        // Another host may have removed it meanwhile.
-        all &= clear(&dir, &lock).is_ok()
-            || [&dir, &lock]
-                .iter()
-                .all(|path| fs::symlink_metadata(path).is_err());
-    }
-    all
+    settle(names, |name| clear_entry(parent, name)) && all
 }
 
-fn of_entry<'a>(name: &'a str, found: &Metadata) -> Option<&'a str> {
-    let own = Os::owned_by_user(found);
-    run_name(name, found.is_dir(), found.is_file(), own)
+/// Removes what the entry `name` of `parent` belongs to, if it is this user's to
+/// clear away and nobody holds it. False if it should have gone and has not.
+fn clear_entry(parent: &Path, name: &OsStr) -> bool {
+    // Says what the entry is, not what a link leads to.
+    let found = match fs::symlink_metadata(parent.join(name)) {
+        Ok(found) => found,
+        Err(error) => return error.kind() == io::ErrorKind::NotFound,
+    };
+    let own = Os::owned_by_user(&found);
+    let run = name
+        .to_str()
+        .and_then(|name| run_name(name, found.is_dir(), found.is_file(), own));
+    let Some(run) = run else {
+        return true;
+    };
+    let dir = parent.join(run);
+    let lock = parent.join(format!("{run}{LOCK_SUFFIX}"));
+    // Another host may have removed it meanwhile.
+    clear(&dir, &lock).is_ok()
+        || [&dir, &lock].iter().all(|path| {
+            fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        })
 }
 
 /// Removes one run directory and its lock unless a living runner holds it.
@@ -176,6 +206,24 @@ mod tests {
 
     /// Another user's directory cannot be made without root, so the decision is
     /// tested by itself.
+    #[test]
+    fn what_fails_only_while_another_host_removes_it_does_not_count() {
+        let mut calls = Vec::new();
+        assert!(settle(vec!["passing", "going"], |&item| {
+            calls.push(item);
+            item == "passing" || calls.len() > 3
+        }));
+        // What is settled is not looked at again.
+        assert_eq!(calls, ["passing", "going", "going", "going"]);
+
+        let mut looked = 0;
+        assert!(!settle(vec!["stuck"], |_| {
+            looked += 1;
+            false
+        }));
+        assert_eq!(looked, CLEAR_ATTEMPTS);
+    }
+
     #[test]
     fn only_what_is_this_users_and_named_like_a_run_is_cleared() {
         let run = "run-AbCd0123efgh4567";
