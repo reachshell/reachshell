@@ -483,7 +483,7 @@ impl PendingSession {
             }
         };
         // It was only the question. A failure shows with the first command.
-        let _ = channel.close().await;
+        close(channel).await;
 
         let log = AuditLog::create(audit_dir, &opened.session_id)
             .await
@@ -534,11 +534,19 @@ impl Drop for Unclaimed {
         if let Some(channel) = self.0.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            runtime.spawn(async move {
-                let _ = channel.close().await;
-            });
+            runtime.spawn(close(channel));
         }
     }
+}
+
+/// Closes a channel whose output nobody will read.
+///
+/// The read half goes first. The close waits for a place in the queue to the
+/// connection task, and that task can be waiting for this channel's reader.
+async fn close(channel: Channel<Msg>) {
+    let (read, write) = channel.split();
+    drop(read);
+    let _ = write.close().await;
 }
 
 /// Closes the channel of a command that nobody waits for any more, which makes
@@ -815,6 +823,11 @@ async fn receive(
             biased;
             // With the end reported, what is queued is still read, for the log.
             () = link.severed(), if link.ended().is_none() => {
+                // The guard is as old as this wait. The host's goodbye may have
+                // arrived since, and with it all that is queued.
+                if link.ended().is_some() {
+                    continue;
+                }
                 reply.undelivered = true;
                 break;
             }
@@ -884,8 +897,12 @@ mod tests {
 
     use super::*;
 
-    /// Lets the helper in and counts the `exec` requests that reach it.
-    struct Counting(Arc<AtomicUsize>);
+    /// Lets the helper in, counts the `exec` requests that reach it, and floods
+    /// every channel after the first before it says goodbye.
+    struct Counting {
+        sent: Arc<AtomicUsize>,
+        opens: usize,
+    }
 
     impl Handler for Counting {
         type Error = russh::Error;
@@ -909,9 +926,23 @@ mod tests {
             &mut self,
             _channel: Channel<russh::server::Msg>,
             reply: ChannelOpenHandle,
-            _session: &mut Session,
+            session: &mut Session,
         ) -> Result<(), Self::Error> {
+            self.opens += 1;
+            let flood = (self.opens > 1).then(|| (_channel.id(), session.handle()));
             reply.accept().await;
+            if let Some((id, handle)) = flood {
+                tokio::spawn(async move {
+                    // More separate messages than the client queues.
+                    for _ in 0..200 {
+                        let _ = handle.data(id, "x").await;
+                        let _ = handle.exit_status_request(id, 0).await;
+                    }
+                    let _ = handle
+                        .disconnect(Disconnect::ByApplication, String::new(), String::new())
+                        .await;
+                });
+            }
             Ok(())
         }
 
@@ -921,15 +952,14 @@ mod tests {
             _data: &[u8],
             _session: &mut Session,
         ) -> Result<(), Self::Error> {
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.sent.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
     }
 
-    #[tokio::test]
-    async fn a_command_that_cannot_be_recorded_is_not_sent() {
-        let dir = tempfile::tempdir().unwrap();
-        let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
+    /// An approved session with a [`Counting`] server, its task, and the count.
+    async fn counted(dir: &Path) -> (ActiveSession, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+        let key = DeviceKey::load_or_create(&dir.join("device_key")).unwrap();
         let host =
             russh::keys::PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)
                 .unwrap();
@@ -943,7 +973,10 @@ mod tests {
         };
         let (near, far) = tokio::io::duplex(64 * 1024);
         let sent = Arc::new(AtomicUsize::new(0));
-        let handler = Counting(sent.clone());
+        let handler = Counting {
+            sent: sent.clone(),
+            opens: 0,
+        };
         let config = reach_host::server_config(host);
         let server = tokio::spawn(async move {
             if let Ok(session) = russh::server::run_stream(config, far, handler).await {
@@ -951,7 +984,39 @@ mod tests {
             }
         });
         let pending = open(near, &invite, &key, "anna@laptop").await.unwrap();
-        let session = pending.approved(dir.path()).await.unwrap();
+        let session = pending.approved(&dir.join("logs")).await.unwrap();
+        (session, server, sent)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closing_an_unclaimed_channel_does_not_wait_with_its_queue_full() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _server, _) = counted(dir.path()).await;
+        let channel = session.link.handle.channel_open_session().await.unwrap();
+        // Idle again only once the flood has filled the channel's queue and the
+        // connection task waits for a reader.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        // And its own queue is full, so that the close has to wait.
+        for _ in 0..20 {
+            let handle = session.link.handle.clone();
+            tokio::spawn(async move { handle.send_keepalive(false).await });
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(
+            session.link.ended().is_none(),
+            "the connection is not stuck"
+        );
+
+        drop(Unclaimed(Some(channel)));
+        timeout(Duration::from_secs(3600), session.link.closed())
+            .await
+            .expect("the connection gets on to the goodbye");
+    }
+
+    #[tokio::test]
+    async fn a_command_that_cannot_be_recorded_is_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, server, sent) = counted(dir.path()).await;
         // From here on no record can be written.
         session
             .log

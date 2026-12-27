@@ -388,6 +388,8 @@ enum Script {
     /// Hundreds of messages that each take a place of their own in the
     /// client's queue, and then goodbye.
     Flood,
+    /// A whole result and, in the same breath, goodbye.
+    Complete,
     /// An exit status, and the connection goes before the channel is ended.
     StatusOnly,
 }
@@ -462,6 +464,14 @@ impl Handler for Scripted {
                     let _ = handle.close(channel).await;
                 });
                 return Ok(());
+            }
+            Script::Complete => {
+                session.channel_success(channel)?;
+                session.data(channel, "done")?;
+                session.exit_status_request(channel, 0)?;
+                session.eof(channel)?;
+                session.close(channel)?;
+                return session.disconnect(Disconnect::ByApplication, "", "");
             }
             Script::Flood => {
                 session.channel_success(channel)?;
@@ -1017,6 +1027,32 @@ async fn the_log_is_not_closed_before_a_running_command_is_recorded() {
             Record::SessionClosed { .. }
         ]
     ));
+}
+
+#[tokio::test]
+async fn a_result_that_arrived_before_the_disconnect_is_kept() {
+    let (session, dir) = scripted(Script::Complete).await;
+    let (out, mut chunks) = mpsc::channel(4);
+    // One task, which looks after the end of the session before the command.
+    let close = async {
+        session.closed().await;
+        session.disconnect().await;
+    };
+    let ((), ended) = timeout(PATIENCE, async {
+        tokio::join!(biased; close, session.exec(None, "anything", LIMIT, out))
+    })
+    .await
+    .unwrap();
+    assert_eq!(ended, Ok(Exit::Code(0)));
+    assert_eq!(chunks.recv().await, Some(Chunk::Stdout("done".into())));
+    let written = records(&dir.path().join("helper"), "-helper.jsonl");
+    assert!(written.iter().any(|record| matches!(
+        record,
+        Record::CommandFinished {
+            exit: Exit::Code(0),
+            ..
+        }
+    )));
 }
 
 /// A connection to the host on which what the host sends can be held back.
