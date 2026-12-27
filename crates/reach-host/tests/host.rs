@@ -1198,8 +1198,17 @@ async fn a_slow_link_gets_all_of_a_command() {
     while reply.stdout.is_empty() {
         reply.take(channel.wait().await.expect("the channel stays open"));
     }
-    // From here the clock is virtual: it moves when nothing else can.
+    // From here the clock is virtual and driven from here: in steps, so that it
+    // cannot run far ahead of the command's process. Left to move
+    // by itself it stands still on Windows, where a pipe is read on a blocking
+    // thread for as long as the command runs.
     tokio::time::pause();
+    let clock = tokio::spawn(async {
+        loop {
+            tokio::time::advance(Duration::from_millis(130)).await;
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    });
     let began = tokio::time::Instant::now();
     let all = timeout(10 * HELPER_SEND_TIMEOUT, async {
         while !reply.closed {
@@ -1214,6 +1223,8 @@ async fn a_slow_link_gets_all_of_a_command() {
         reply.exit
     );
     let took = began.elapsed();
+    clock.abort();
+    let _ = clock.await;
     tokio::time::resume();
     assert!(took > 2 * HELPER_SEND_TIMEOUT, "{took:?}");
     assert_eq!(reply.stdout.len(), LENGTH);
