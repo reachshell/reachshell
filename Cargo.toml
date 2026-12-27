@@ -18,8 +18,10 @@ reach-relay = { path = "crates/reach-relay", version = "0.1.0" }
 reach-term = { path = "crates/reach-term", version = "0.1.0" }
 reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
 
+bytes = { version = "1.12", default-features = false, features = ["std"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false }
 russh = { version = "=0.67.1", default-features = false, features = ["aws-lc-rs", "kex-mlkem"] }
 rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7", default-features = false }

@@ -44,6 +44,11 @@ impl InviteState {
 
     /// Why the invite is spent at `now`, if it is. An unused invite expires
     /// [`INVITE_TTL`] after it was created; one whose session began does not.
+    ///
+    /// While a session is running, pending or active, authentication attempts
+    /// on other connections are refused without being counted: a stranger's
+    /// wrong guesses cannot change what is recorded here during a healthy
+    /// session.
     pub fn spent(&self, now: Instant) -> Option<SpendReason> {
         self.spent.or_else(|| {
             let expired = now.saturating_duration_since(self.created_at) >= INVITE_TTL;
@@ -51,9 +56,17 @@ impl InviteState {
         })
     }
 
+    /// Whether a helper can still be let in at `now`.
+    pub(crate) fn admits(&self, now: Instant) -> bool {
+        !self.session_begun && self.spent(now).is_none()
+    }
+
     /// Counts a failed authentication; the [`MAX_AUTH_FAILURES`]th spends the
-    /// invite.
+    /// invite. Nothing is counted once the session has begun.
     pub fn record_auth_failure(&mut self) {
+        if self.session_begun {
+            return;
+        }
         self.failures = self.failures.saturating_add(1);
         if self.failures >= MAX_AUTH_FAILURES {
             self.spend(SpendReason::TooManyFailures);
@@ -155,6 +168,17 @@ mod tests {
             s.spend(reason);
             assert_eq!(s.begin_session(), Err(reason));
         }
+    }
+
+    #[test]
+    fn failures_do_not_count_once_a_session_has_begun() {
+        let t0 = Instant::now();
+        let mut s = InviteState::new(t0);
+        s.begin_session().unwrap();
+        for _ in 0..10 {
+            s.record_auth_failure();
+        }
+        assert_eq!(s.spent(t0), None);
     }
 
     #[test]

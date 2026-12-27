@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reach_host::{
-    Admission, AdmissionPolicy, Authenticated, HostError, InvitePolicy, InviteState, SpendReason,
-    serve_auth, server_config,
+    Admission, AdmissionPolicy, Decision, EndReason, HostError, HostEvent, InvitePolicy,
+    InviteState, SpendReason, serve, server_config,
 };
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::AuthPassword;
@@ -49,8 +49,10 @@ struct Host {
     config: Arc<russh::server::Config>,
     policy: Arc<Counting>,
     invite: Arc<Mutex<InviteState>>,
-    events: mpsc::Sender<Authenticated>,
-    received: mpsc::Receiver<Authenticated>,
+    events: mpsc::Sender<HostEvent>,
+    received: mpsc::Receiver<HostEvent>,
+    /// Kept so that no connection sees its front end go away.
+    decisions: Mutex<Vec<mpsc::Sender<Decision>>>,
 }
 
 /// What the client saw of the key exchange: the name and whether it is strict.
@@ -90,7 +92,7 @@ impl From<russh::SendError> for SignerFailed {
 }
 
 type Client = client::Handle<Recorder>;
-type Server = JoinHandle<Result<(), HostError>>;
+type Server = JoinHandle<Result<EndReason, HostError>>;
 
 fn new_key() -> PrivateKey {
     PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap()
@@ -140,16 +142,21 @@ impl Host {
             invite: Arc::new(Mutex::new(InviteState::new(now()))),
             events,
             received,
+            decisions: Mutex::new(Vec::new()),
         }
     }
 
     fn serve(&self, stream: tokio::io::DuplexStream) -> Server {
-        tokio::spawn(serve_auth(
+        let (decisions, taken) = mpsc::channel(1);
+        self.decisions.lock().unwrap().push(decisions);
+        tokio::spawn(serve(
             stream,
             self.config.clone(),
             self.policy.clone(),
             self.invite.clone(),
             self.events.clone(),
+            taken,
+            false,
         ))
     }
 
@@ -230,12 +237,21 @@ async fn key_then_secret_authenticates() {
             .success()
     );
 
-    let event = host.received.try_recv().unwrap();
-    assert_eq!(event.label, "anna@laptop");
-    assert_eq!(event.code, "483921".parse::<VerificationCode>().unwrap());
-    // SHA-256 of the SSH wire form of the public key.
-    assert_eq!(event.device.0, <[u8; 32]>::from(Sha256::digest(&blob)));
+    let event = host.received.recv().await.unwrap();
     assert!(!format!("{event:?}").contains("483921"));
+    let HostEvent::ApprovalRequested {
+        label,
+        device,
+        candidates,
+        ..
+    } = event
+    else {
+        panic!("{event:?}");
+    };
+    assert_eq!(label, "anna@laptop");
+    assert!(candidates.contains(&"483921".parse::<VerificationCode>().unwrap()));
+    // SHA-256 of the SSH wire form of the public key.
+    assert_eq!(device.0, <[u8; 32]>::from(Sha256::digest(&blob)));
     assert_eq!(host.spent(), None, "the session is running");
 }
 
@@ -412,8 +428,29 @@ async fn one_of_two_racing_connections_is_admitted() {
         offer_password(&mut second, USER, &secret),
     );
     assert_ne!(one.success(), two.success());
-    assert!(host.received.try_recv().is_ok());
+    assert!(host.received.recv().await.is_some());
     host.nothing_authenticated();
+}
+
+#[tokio::test]
+async fn attempts_during_a_session_are_refused_before_the_policy() {
+    let host = Host::new();
+    let (mut helper, _a) = host.proven().await;
+    assert!(
+        offer_password(&mut helper, USER, &password(SECRET))
+            .await
+            .success()
+    );
+    let (mut stranger, _b) = host.proven().await;
+    for secret in [[1; 32], SECRET] {
+        assert!(
+            !offer_password(&mut stranger, USER, &password(secret))
+                .await
+                .success()
+        );
+    }
+    assert_eq!(host.policy_calls(), 1);
+    assert_eq!(host.spent(), None);
 }
 
 #[tokio::test]
@@ -427,6 +464,7 @@ async fn nobody_is_admitted_when_no_one_listens_for_the_event() {
             .success()
     );
     drop(client);
+    assert_eq!(host.spent(), Some(SpendReason::HostClosed));
     assert!(host.invite.lock().unwrap().begin_session().is_err());
 }
 
@@ -488,12 +526,12 @@ async fn an_authenticated_connection_outlives_the_authentication_deadline() {
             .await
             .success()
     );
-    tokio::time::sleep(AUTH_TIMEOUT * 10).await;
+    tokio::time::sleep(AUTH_TIMEOUT * 9).await;
     assert!(!server.is_finished());
 }
 
 #[tokio::test]
-async fn no_channel_opens_in_this_task() {
+async fn no_channel_opens_without_approval() {
     let host = Host::new();
     let (mut client, _server) = host.proven().await;
     assert!(
@@ -508,7 +546,6 @@ async fn no_channel_opens_in_this_task() {
             result.map(|_| "channel opened")
         );
     };
-    refused(client.channel_open_session().await);
     refused(client.channel_open_x11("127.0.0.1", 1).await);
     refused(
         client
@@ -517,6 +554,13 @@ async fn no_channel_opens_in_this_task() {
     );
     refused(client.channel_open_direct_streamlocal("/tmp/socket").await);
     assert!(client.tcpip_forward("localhost", 0).await.is_err());
+    // A session channel is held while pending, and refused with the denial.
+    let decisions = host.decisions.lock().unwrap()[0].clone();
+    let (opened, ()) = tokio::join!(client.channel_open_session(), async {
+        tokio::task::yield_now().await;
+        decisions.send(Decision::Deny).await.unwrap();
+    });
+    assert!(opened.is_err());
 }
 
 #[tokio::test]
@@ -566,7 +610,10 @@ async fn label_is_sanitised() {
                 .await
                 .success()
         );
-        assert_eq!(host.received.try_recv().unwrap().label, expected);
+        match host.received.recv().await.unwrap() {
+            HostEvent::ApprovalRequested { label, .. } => assert_eq!(label, expected),
+            other => panic!("{other:?}"),
+        }
     }
 }
 

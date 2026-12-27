@@ -1,4 +1,5 @@
-//! The SSH server role up to the end of authentication.
+//! The SSH server role: authentication, and what a channel and its requests
+//! get.
 //!
 //! Authentication has two steps. The helper first proves possession of its
 //! device key, which the host answers with a partial success, and then presents
@@ -16,16 +17,19 @@ use reach_proto::code::VerificationCode;
 use reach_proto::exec::AuthPassword;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::{
-    AUTH_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_AUTH_PASSWORD_LEN,
-    MAX_LABEL_CHARS,
+    INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES,
+    MAX_AUTH_PASSWORD_LEN, MAX_LABEL_CHARS,
 };
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
-use russh::server::{Auth, Config, Handler, PublicKeyOffer, VerifiedPublicKey};
-use russh::{MethodKind, MethodSet};
-use tokio::io::{AsyncRead, AsyncWrite};
+use russh::server::{
+    Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
+};
+use russh::{Channel, ChannelId, MethodKind, MethodSet, Pty};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::approval::{Active, Gate, HeldOpen, Offered, Pending};
 use crate::config::preferred;
+use crate::events::HostEvent;
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::{Admission, AdmissionPolicy};
 
@@ -44,96 +48,20 @@ pub fn server_config(host_key: PrivateKey) -> Arc<Config> {
     config.max_auth_attempts = usize::from(MAX_AUTH_FAILURES);
     config.keepalive_interval = Some(KEEPALIVE_INTERVAL);
     config.keepalive_max = KEEPALIVE_MAX;
-    // Bounds a write the peer does not take. Not shorter than it takes the
-    // keepalives to give up, which would otherwise never get to.
-    config.inactivity_timeout = Some(
-        KEEPALIVE_INTERVAL.saturating_mul(u32::try_from(KEEPALIVE_MAX + 1).unwrap_or(u32::MAX)),
-    );
+    // Bounds a write the peer does not take. Well above the time the keepalives
+    // need to give up, so that a silent peer is always reported by them.
+    config.inactivity_timeout = Some(INACTIVITY_TIMEOUT);
     Arc::new(config)
 }
 
-/// A helper that proved its device key and presented the one-time secret. Its
-/// session is pending: it still needs approval.
-pub struct Authenticated {
-    /// The device key it proved to hold.
-    pub device: DeviceKeyFingerprint,
+/// A helper that proved its device key and presented the one-time secret.
+pub(crate) struct Admitted {
+    pub(crate) pending: Pending,
+    pub(crate) device: DeviceKeyFingerprint,
     /// What it calls itself: untrusted, for display only.
-    pub label: String,
-    /// The code the host person is asked to pick.
-    pub code: VerificationCode,
-}
-
-impl std::fmt::Debug for Authenticated {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Authenticated")
-            .field("device", &self.device)
-            .field("label", &self.label)
-            .field("code", &"<redacted>")
-            .finish()
-    }
-}
-
-/// Why a connection to the host ended.
-#[derive(Debug, thiserror::Error)]
-pub enum HostError {
-    /// The peer did not authenticate within [`AUTH_TIMEOUT`].
-    #[error("the helper did not sign in in time")]
-    AuthTimedOut,
-    /// The SSH connection failed or was dropped.
-    #[error("the connection to the helper failed")]
-    Connection(#[from] russh::Error),
-}
-
-/// Runs the host's SSH server over `stream` until the connection ends.
-///
-/// Call it once the relay has paired the two sides: the peer has
-/// [`AUTH_TIMEOUT`] from this call to authenticate. When a helper does,
-/// [`Authenticated`] is sent on `events`; if `events` cannot take it at once,
-/// the helper is refused. Once admitted, the invite is spent when this
-/// connection ends, also if the returned future is dropped.
-///
-/// No channel can be opened.
-///
-/// # Errors
-///
-/// [`HostError::AuthTimedOut`], or [`HostError::Connection`] for any failure of
-/// the connection, including the peer leaving without a goodbye.
-pub async fn serve_auth<S>(
-    stream: S,
-    config: Arc<Config>,
-    policy: Arc<dyn AdmissionPolicy>,
-    invite: Arc<Mutex<InviteState>>,
-    events: mpsc::Sender<Authenticated>,
-) -> Result<(), HostError>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (admitted_signal, admitted) = oneshot::channel();
-    let handler = HostHandler {
-        policy,
-        invite,
-        events,
-        proven: None,
-        admitted: false,
-        admitted_signal: Some(admitted_signal),
-    };
-    // Not `run_stream`: that spawns a task which outlives a caller that gives
-    // up. Dropping this future drops the stream.
-    let connection = async {
-        let (_handle, session) = russh::server::start_stream(config, stream, handler).await?;
-        session.await
-    };
-    tokio::pin!(connection);
-    tokio::select! {
-        ended = &mut connection => return Ok(ended?),
-        // An error means the handler is gone, so the connection is ending.
-        waited = tokio::time::timeout(AUTH_TIMEOUT, admitted) => {
-            if waited.is_err() {
-                return Err(HostError::AuthTimedOut);
-            }
-        }
-    }
-    Ok(connection.await?)
+    pub(crate) label: String,
+    /// The code the host person has to pick.
+    pub(crate) code: VerificationCode,
 }
 
 /// What the public-key step established.
@@ -147,14 +75,34 @@ struct ProvenKey {
 pub(crate) struct HostHandler {
     policy: Arc<dyn AdmissionPolicy>,
     invite: Arc<Mutex<InviteState>>,
-    events: mpsc::Sender<Authenticated>,
+    gate: Arc<Gate>,
+    /// Only asked whether anyone is still listening.
+    events: mpsc::Sender<HostEvent>,
     proven: Option<ProvenKey>,
     /// This connection holds the invite's one session.
     admitted: bool,
-    admitted_signal: Option<oneshot::Sender<()>>,
+    admitted_signal: Option<oneshot::Sender<Admitted>>,
 }
 
 impl HostHandler {
+    pub(crate) fn new(
+        policy: Arc<dyn AdmissionPolicy>,
+        invite: Arc<Mutex<InviteState>>,
+        gate: Arc<Gate>,
+        events: mpsc::Sender<HostEvent>,
+        admitted_signal: oneshot::Sender<Admitted>,
+    ) -> Self {
+        Self {
+            policy,
+            invite,
+            gate,
+            events,
+            proven: None,
+            admitted: false,
+            admitted_signal: Some(admitted_signal),
+        }
+    }
+
     /// The second step. Says whether the helper is let in; every refusal looks
     /// the same to the peer.
     fn admit(&mut self, user: &str, password: &str) -> bool {
@@ -166,7 +114,9 @@ impl HostHandler {
         let Ok(mut invite) = self.invite.lock() else {
             return false;
         };
-        if invite.spent(now()).is_some() {
+        // Spent, or another connection's session is running: nothing is looked
+        // at and nothing counted.
+        if !invite.admits(now()) {
             return false;
         }
         // RFC 4252: a new user name discards what was authenticated before.
@@ -191,21 +141,27 @@ impl HostHandler {
         // From here on, dropping the handler spends the invite.
         self.admitted = true;
 
-        let event = Authenticated {
+        if self.events.is_closed() {
+            // No live view, so no session.
+            if let Ok(mut invite) = self.invite.lock() {
+                invite.spend(SpendReason::HostClosed);
+            }
+            return false;
+        }
+        let Some(signal) = self.admitted_signal.take() else {
+            return false;
+        };
+        let admitted = Admitted {
+            pending: Pending::new(),
             device: proven.device,
             label: sanitise_label(&proven.user),
             code: password.code,
         };
-        let label = event.label.clone();
-        if self.events.try_send(event).is_err() {
-            return false;
-        }
-        tracing::info!(device = %proven.device, label = %label, "helper authenticated");
-        if let Some(signal) = self.admitted_signal.take() {
-            // The receiver is gone only if the connection is being dropped.
-            let _ = signal.send(());
-        }
-        true
+        tracing::info!(device = %admitted.device, label = %admitted.label, "helper authenticated");
+        // Pending from here, before the helper learns that it is in.
+        self.gate.begin();
+        // The receiver is gone only if the connection is being dropped.
+        signal.send(admitted).is_ok()
     }
 }
 
@@ -221,8 +177,20 @@ impl Drop for HostHandler {
     }
 }
 
+/// The one request that will run something, which takes an approval to reach.
+/// Nothing runs commands yet.
+fn run_command(
+    _approval: &Active,
+    channel: ChannelId,
+    session: &mut Session,
+) -> Result<(), russh::Error> {
+    session.channel_failure(channel)
+}
+
 // Every method not named here keeps russh's default, which refuses: "none",
-// keyboard-interactive, certificates, and every kind of channel and forwarding.
+// keyboard-interactive, certificates, every channel but a session channel, and
+// every global request. The requests on a channel are named below because their
+// default does not answer at all.
 impl Handler for HostHandler {
     type Error = russh::Error;
 
@@ -277,6 +245,88 @@ impl Handler for HostHandler {
             }
         })
     }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Nobody reads from it, and an unread channel stalls the SSH loop once
+        // its queue is full. Requests and data arrive through this handler.
+        drop(channel);
+        match self.gate.offer(HeldOpen::new(reply)) {
+            Offered::Held => {}
+            Offered::Accept(open, approval) => open.accept(&approval).await,
+            Offered::Refuse(open) => open.refuse().await,
+        }
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        match self.gate.active() {
+            Some(approval) => run_command(&approval, channel, session),
+            None => session.channel_failure(channel),
+        }
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        _variable_name: &str,
+        _variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+
+    async fn x11_request(
+        &mut self,
+        channel: ChannelId,
+        _single_connection: bool,
+        _x11_auth_protocol: &str,
+        _x11_auth_cookie: &str,
+        _x11_screen_number: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
 }
 
 fn only(method: MethodKind) -> MethodSet {
@@ -299,11 +349,13 @@ fn sanitise_label(user: &str) -> String {
         c.is_control()
             || matches!(
                 c,
-                // Directional marks, line and paragraph separators, and the
-                // bidirectional embedding, override and isolate characters.
+                // Characters of no width, directional marks, line and
+                // paragraph separators, and the bidirectional embedding,
+                // override and isolate characters.
                 '\u{061c}'
-                    | '\u{200e}'
-                    | '\u{200f}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2060}'
+                    | '\u{feff}'
                     | '\u{2028}'..='\u{202e}'
                     | '\u{2066}'..='\u{2069}'
             )
@@ -313,7 +365,7 @@ fn sanitise_label(user: &str) -> String {
         .filter(|&c| !hidden(c))
         .take(MAX_LABEL_CHARS)
         .collect();
-    if label.is_empty() {
+    if label.chars().all(char::is_whitespace) {
         UNKNOWN_LABEL.to_owned()
     } else {
         label
@@ -333,5 +385,33 @@ mod tests {
             }
         }
         assert_eq!(sanitise_label("Zoë 🙂"), "Zoë 🙂");
+    }
+
+    #[test]
+    fn a_label_of_nothing_visible_is_unknown() {
+        let zero_width = ['\u{200b}', '\u{200c}', '\u{200d}', '\u{2060}', '\u{feff}'];
+        for c in zero_width {
+            assert_eq!(sanitise_label(&format!("an{c}na")), "anna", "{c:?}");
+            assert_eq!(sanitise_label(&format!("{c} {c}")), UNKNOWN_LABEL, "{c:?}");
+        }
+        for blank in [" ", "   ", "\u{a0}\u{3000}", " \u{200b} \u{feff} "] {
+            assert_eq!(sanitise_label(blank), UNKNOWN_LABEL, "{blank:?}");
+        }
+        assert_eq!(
+            sanitise_label(&format!("{}anna", "\u{200b}".repeat(64))),
+            "anna"
+        );
+    }
+
+    /// russh gives up after `KEEPALIVE_MAX + 1` intervals of silence. The
+    /// inactivity timeout must not be able to get there first.
+    #[test]
+    fn keepalives_give_up_before_the_inactivity_timeout() {
+        let config = server_config(
+            PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519).unwrap(),
+        );
+        let keepalives_give_up =
+            config.keepalive_interval.unwrap() * u32::try_from(config.keepalive_max + 1).unwrap();
+        assert!(config.inactivity_timeout.unwrap() >= keepalives_give_up + KEEPALIVE_INTERVAL);
     }
 }

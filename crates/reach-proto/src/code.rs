@@ -1,7 +1,10 @@
 //! The verification code the helper tells the host person.
 
+use core::convert::Infallible;
 use core::fmt;
 use core::str::FromStr;
+
+use subtle::ConstantTimeEq;
 
 /// Number of distinct codes: six decimal digits.
 const CODE_SPACE: u32 = 1_000_000;
@@ -22,30 +25,53 @@ impl VerificationCode {
         (value < REJECT_FROM).then_some(Self(value % CODE_SPACE))
     }
 
+    /// Whether the two are the same code, compared in constant time.
+    pub fn ct_eq(&self, other: &Self) -> bool {
+        self.0.ct_eq(&other.0).into()
+    }
+
     /// The real code and two distinct decoys, the real one at a random place.
     ///
     /// `entropy` must return fresh random bytes on every call: this draws until
     /// it has two usable decoys, so a constant source would never finish.
     pub fn candidates(real: Self, mut entropy: impl FnMut() -> [u8; 4]) -> [Self; 3] {
+        match Self::try_candidates(real, || Ok::<_, Infallible>(entropy())) {
+            Ok(candidates) => candidates,
+            Err(never) => match never {},
+        }
+    }
+
+    /// [`candidates`](Self::candidates) from a source that can fail.
+    ///
+    /// The source also has to fail when it cannot make progress: as long as it
+    /// answers, this keeps drawing until it has two usable decoys.
+    ///
+    /// # Errors
+    ///
+    /// The first error of `entropy`.
+    pub fn try_candidates<E>(
+        real: Self,
+        mut entropy: impl FnMut() -> Result<[u8; 4], E>,
+    ) -> Result<[Self; 3], E> {
         let mut draw_other_than = |taken: [Self; 2]| loop {
-            if let Some(code) = Self::from_entropy(entropy()).filter(|c| !taken.contains(c)) {
-                break code;
+            if let Some(code) = Self::from_entropy(entropy()?).filter(|c| !taken.contains(c)) {
+                break Ok(code);
             }
         };
-        let first = draw_other_than([real, real]);
-        let second = draw_other_than([real, first]);
+        let first = draw_other_than([real, real])?;
+        let second = draw_other_than([real, first])?;
         // 2^32 leaves a remainder of 1 when divided by 3: drop that one value.
         let place = loop {
-            let value = u32::from_be_bytes(entropy());
+            let value = u32::from_be_bytes(entropy()?);
             if value < u32::MAX {
                 break value % 3;
             }
         };
-        match place {
+        Ok(match place {
             0 => [real, first, second],
             1 => [first, real, second],
             _ => [first, second, real],
-        }
+        })
     }
 }
 
@@ -169,6 +195,30 @@ mod tests {
                 got.map(|c| c.to_string()),
                 expected.map(|n| format!("{n:06}"))
             );
+        }
+    }
+
+    #[test]
+    fn ct_eq_agrees_with_eq() {
+        assert!(code("483921").ct_eq(&code("483921")));
+        assert!(!code("483921").ct_eq(&code("483920")));
+    }
+
+    #[test]
+    fn a_failing_source_ends_the_drawing() {
+        // Fails on the draw of a decoy and on the draw of the position.
+        for good in [0, 1, 2] {
+            let mut left = good;
+            let mut next = 2;
+            let drawn = VerificationCode::try_candidates(code("000001"), || {
+                if left == 0 {
+                    return Err("no entropy");
+                }
+                left -= 1;
+                next += 1;
+                Ok(u32::to_be_bytes(next))
+            });
+            assert_eq!(drawn, Err("no entropy"), "after {good} draws");
         }
     }
 

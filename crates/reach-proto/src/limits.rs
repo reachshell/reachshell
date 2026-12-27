@@ -34,7 +34,8 @@ pub const INVITE_TTL: Duration = Duration::from_secs(15 * 60);
 pub const MAX_AUTH_FAILURES: u8 = 5;
 
 /// How long a connection has to complete authentication on the host, from the
-/// first byte. Until then nothing about the peer is known.
+/// moment the host starts to serve it, which is when the relay has paired the
+/// two sides. Until then nothing about the peer is known.
 pub const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Most characters of a helper's label that are kept.
@@ -78,6 +79,18 @@ pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
 /// Unanswered keepalives after which the connection counts as lost.
 pub const KEEPALIVE_MAX: usize = 3;
+
+/// How long the host's SSH connection may go without any traffic or take to
+/// accept a write. Longer than the keepalives need to give up
+/// (`KEEPALIVE_MAX + 1` intervals), so that they do so first.
+pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// How long the host waits for a peer to take its goodbye before it drops the
+/// stream.
+pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the host core waits for its front end to take an event.
+pub const EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Extra time allowed around pairing at the relay.
 pub const PAIRING_GRACE: Duration = Duration::from_secs(10);
