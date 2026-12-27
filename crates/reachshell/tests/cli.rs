@@ -9,7 +9,8 @@
 mod common;
 
 use std::io::{Read, Write};
-use std::process::{Output, Stdio};
+use std::net::TcpStream;
+use std::process::{Child, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -433,6 +434,31 @@ fn audit_verify_accepts_good_and_rejects_altered_log() {
     assert_eq!(missing.status.code(), Some(1));
 }
 
+/// A child that is killed when this is dropped, so that a test that fails
+/// half way leaves no relay running.
+struct Guarded(Child);
+
+impl Drop for Guarded {
+    fn drop(&mut self) {
+        // It may have ended by itself; either way it is gone after this.
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[test]
+fn a_guarded_relay_does_not_outlive_the_test() {
+    let world = World::new();
+    let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut relay = Guarded(spawn(&mut command));
+    let line = first_line(relay.0.stdout.take().unwrap());
+    let address = line.trim_end().rsplit(' ').next().unwrap();
+    TcpStream::connect(address).expect("the relay listens");
+    drop(relay);
+    assert!(TcpStream::connect(address).is_err(), "the relay lives on");
+}
+
 #[test]
 fn relay_token_can_come_from_environment() {
     let world = World::new();
@@ -441,8 +467,8 @@ fn relay_token_can_come_from_environment() {
         .env("REACHSHELL_RELAY_TOKEN", "from-the-environment")
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut relay = spawn(&mut command);
-    let line = first_line(relay.stdout.take().unwrap());
+    let mut relay = Guarded(spawn(&mut command));
+    let line = first_line(relay.0.stdout.take().unwrap());
     let address = line.trim_end().rsplit(' ').next().unwrap();
     let url = RelayUrl::parse(&format!("ws://{address}")).unwrap();
     let session = SessionId::from_bytes([7; 16]);
@@ -456,8 +482,6 @@ fn relay_token_can_come_from_environment() {
         );
         assert!(both.0.is_ok() && both.1.is_ok());
     });
-    relay.kill().unwrap();
-    relay.wait().unwrap();
 }
 
 /// An empty variable must not quietly open the relay to everyone.
@@ -512,11 +536,11 @@ fn invariant_7_no_role_writes_a_library_log() {
         .env("REACHSHELL_RELAY_TOKEN", TOKEN)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut relay = spawn(&mut command);
+    let mut relay = Guarded(spawn(&mut command));
     // Taken as it comes: a full pipe would hold back a program that writes too
     // much, and the test would fail on something else.
-    let relay_wrote = drain(relay.stderr.take().unwrap());
-    let line = first_line(relay.stdout.take().unwrap());
+    let relay_wrote = drain(relay.0.stderr.take().unwrap());
+    let line = first_line(relay.0.stdout.take().unwrap());
     let address = line.trim_end().rsplit(' ').next().unwrap();
     let mut host = world.host_at(&format!("ws://{address}"), Some(TOKEN));
 
@@ -551,8 +575,8 @@ fn invariant_7_no_role_writes_a_library_log() {
     let stderr = daemon_wrote.recv_timeout(PATIENCE).unwrap();
     assert!(stderr.is_empty(), "the session process wrote: {stderr}");
 
-    relay.kill().unwrap();
-    relay.wait().unwrap();
+    // Ends what it writes, so that all of it can be read.
+    drop(relay);
     for line in relay_wrote.recv_timeout(PATIENCE).unwrap().lines() {
         // Its own events, `info` and above, and the warnings of the program.
         assert!(
