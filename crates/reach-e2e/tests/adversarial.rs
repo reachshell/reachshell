@@ -25,7 +25,7 @@ use reach_e2e::{
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
-    KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN, MAX_EXEC_HEADER_LEN,
+    HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN, MAX_EXEC_HEADER_LEN,
 };
 use reach_tunnel::{TunnelError, TunnelStream};
 use russh::keys::key::safe_rng;
@@ -649,6 +649,73 @@ async fn channel(raw: &mut RawSsh<TunnelStream>, number: u32) -> u32 {
         }
     })
     .await
+}
+
+/// A window adjustment that adds nothing is no sign that the helper takes
+/// anything, so it must not keep a session with a stuck helper open.
+#[tokio::test]
+async fn window_adjustments_that_add_nothing_are_no_progress() {
+    /// What [`RawSsh::open_session`] advertises.
+    const WINDOW: usize = 1 << 20;
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw().await;
+    within("the key", raw.prove_key(LABEL)).await.unwrap();
+    let password = rig.password(code());
+    within("the secret", raw.password(LABEL, &password))
+        .await
+        .unwrap();
+    rig.approve(code()).await;
+    let theirs = channel(&mut raw, 0).await;
+    raw.request_exec(theirs, br#"{"seq":1,"shell":null,"timeout_secs":600}"#)
+        .await
+        .unwrap();
+    let flood = native(
+        "exec cat /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 65536; \
+         while ($true) { $o.Write($b,0,$b.Length) }",
+    );
+    raw.command_text(theirs, flood.as_bytes()).await.unwrap();
+    // All of the window is used, and nothing is added to it.
+    let mut received = 0;
+    within("a window of output", async {
+        while received < WINDOW {
+            match raw.message().await {
+                SshMessage::Data(_, bytes) => received += bytes.len(),
+                SshMessage::Gone => panic!("the host ended the connection"),
+                _ => {}
+            }
+        }
+    })
+    .await;
+
+    let step = HELPER_SEND_TIMEOUT / 3;
+    let mut gone = false;
+    // Far more than the limit: what was still on its way when the window ran
+    // out, and the bytes of the keepalives now and then, start it once more.
+    for _ in 0..15 {
+        tokio::time::pause();
+        tokio::time::advance(step).await;
+        tokio::time::resume();
+        // Either may fail once the host has ended the connection.
+        let _ = raw.adjust_window(theirs, 0).await;
+        let _ = raw.ping().await;
+        gone = within("an answer", async {
+            loop {
+                match raw.message().await {
+                    SshMessage::Pong => return false,
+                    SshMessage::Gone => return true,
+                    _ => {}
+                }
+            }
+        })
+        .await;
+        if gone {
+            break;
+        }
+    }
+    assert!(gone, "adjustments that add nothing kept the session open");
+    let (_, ended, _) = rig.spent().await;
+    assert_eq!(ended, Some(EndReason::HelperStalled));
 }
 
 /// A valid header, padded to `length` bytes.

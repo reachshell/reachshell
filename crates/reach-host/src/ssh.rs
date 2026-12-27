@@ -346,10 +346,16 @@ impl Handler for HostHandler {
     async fn window_adjusted(
         &mut self,
         _channel: ChannelId,
-        _new_size: u32,
+        new_size: u32,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.channels.progress.made();
+        // `new_size` is what is left of the window after russh has sent what
+        // waited for it. An adjustment that leaves none open moved nothing by
+        // itself, such as one of zero bytes; what it let go counts when it is
+        // written to the stream.
+        if new_size > 0 {
+            self.channels.progress.made();
+        }
         Ok(())
     }
 

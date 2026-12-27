@@ -82,10 +82,11 @@ const KEX: &[kex::Name] = &[
 /// them.
 ///
 /// The host gives a helper up when nothing moves for 30 seconds, and while a
-/// whole window is on its way the only sign of life is the adjustment sent
-/// after half of it has arrived. 128 KiB in 30 seconds is within reach of any
-/// usable link; russh's default of 2 MiB is not. A small window also keeps the
-/// host from writing a backlog so long that it misses keepalive answers.
+/// whole window is on its way the only sign of life is the adjustment, which
+/// russh sends once more than a sixteenth of the window has been read. 16 KiB
+/// in 30 seconds is within reach of any usable link. A small window also keeps
+/// the host from writing a backlog so long that it misses keepalive answers,
+/// as russh's default of 2 MiB would.
 const CHANNEL_WINDOW: u32 = 256 * 1024;
 
 /// The extended data type of standard error (RFC 4254).

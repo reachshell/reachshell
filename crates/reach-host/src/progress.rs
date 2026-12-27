@@ -4,13 +4,18 @@
 //! has moved at all:
 //!
 //! - the queue took a message of any command,
-//! - the helper opened a channel's window further,
+//! - the helper adjusted a channel's window and some of it is still open after
+//!   what waited for it was sent,
 //! - another [`STREAM_PROGRESS_BYTES`] were written to the stream.
 //!
 //! Only when none of these happened for [`HELPER_SEND_TIMEOUT`] is the helper
 //! taken to accept nothing. A slow link is not cut off by that. The SSH window
 //! is the one limit left: with all of a window on its way, the next sign of life
-//! is the helper's adjustment, after it has received half a window.
+//! is the helper's adjustment. russh sends one once more than a sixteenth of
+//! the window has been read from a channel somebody reads (the helper core), or
+//! once less than half is left of one nobody reads as a channel. This catches a
+//! helper that is stuck, not one that means to hold the session: it can always
+//! take or grant a little.
 
 use std::pin::pin;
 use std::sync::Arc;

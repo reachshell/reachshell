@@ -373,6 +373,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawSsh<S> {
         self.send(&open).await
     }
 
+    /// Widens the window of the channel the host numbers `theirs` by `bytes`,
+    /// which may be nothing.
+    pub async fn adjust_window(&mut self, theirs: u32, bytes: u32) -> io::Result<()> {
+        let mut adjust = vec![93];
+        number(&mut adjust, theirs);
+        number(&mut adjust, bytes);
+        self.send(&adjust).await
+    }
+
     /// An `exec` request for the channel the host numbers `theirs`.
     pub async fn request_exec(&mut self, theirs: u32, header: &[u8]) -> io::Result<()> {
         let mut request = vec![98];
