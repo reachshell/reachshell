@@ -825,6 +825,31 @@ async fn exec_streams_and_returns_exit() {
     session.disconnect().await;
 }
 
+/// The helper's log can be removed like the host's. `exec` then says so at
+/// once, and nothing is sent.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_command_after_the_log_was_removed_reports_the_log_and_is_not_sent() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    for entry in std::fs::read_dir(rig.helper_dir()).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    for _ in 0..2 {
+        let (ended, stdout, _) = exec(&session, hello(), LIMIT).await;
+        assert_eq!(ended.unwrap_err(), ExecError::AuditLog);
+        assert!(stdout.is_empty());
+    }
+    session.disconnect().await;
+    let (events, _) = rig.end().await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HostEvent::CommandStarted { .. })),
+        "{events:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_command_over_its_timeout_is_timed_out() {
     let mut rig = Rig::new().await;

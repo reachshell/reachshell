@@ -2,7 +2,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
@@ -12,6 +12,8 @@ use crate::{AuditError, Line, MAX_LINE_LEN, Record, platform};
 /// Writes the audit log of one session.
 pub struct AuditWriter {
     file: File,
+    /// Where the file was created, and has to stay.
+    path: PathBuf,
     last_hash: [u8; 32],
     /// Set when a write failed: the end of the file is then unknown.
     failed: bool,
@@ -22,17 +24,19 @@ impl AuditWriter {
     ///
     /// On Unix only the owner can read or write it, from the moment it exists.
     /// On Windows it inherits the access list of its directory, so the caller
-    /// chooses a directory private to the user.
+    /// chooses a directory private to the user; and for as long as the writer
+    /// lives the file cannot be removed, renamed or opened to write.
     pub fn create(path: &Path) -> Result<Self, AuditError> {
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
-        platform::owner_only(&mut options);
+        platform::restrict(&mut options);
         let file = options.open(path).map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => AuditError::AlreadyExists,
             _ => AuditError::Io(error),
         })?;
         Ok(Self {
             file,
+            path: path.to_owned(),
             last_hash: [0; 32],
             failed: false,
         })
@@ -41,8 +45,10 @@ impl AuditWriter {
     /// Appends one record, syncs it to disk and returns the hash of its line.
     ///
     /// A record whose line would exceed [`MAX_LINE_LEN`] is refused and nothing
-    /// is written. After a failed write every later call fails, so that no
-    /// record is ever chained onto a damaged end.
+    /// is written. On Unix so is a record for a log whose path no longer names
+    /// the file this writer created, because it was removed or replaced. After
+    /// that, as after a failed write, every later call fails, so that no record
+    /// is ever chained onto a damaged end or written where nobody will look.
     pub fn append(&mut self, time_unix_ms: u64, record: &Record) -> Result<[u8; 32], AuditError> {
         if self.failed {
             return Err(io::Error::other("an earlier audit log write failed").into());
@@ -59,6 +65,10 @@ impl AuditWriter {
                 "record is too long for the audit log",
             )
             .into());
+        }
+        if let Err(error) = platform::still_named(&self.file, &self.path) {
+            self.failed = true;
+            return Err(error.into());
         }
         let hash = Sha256::digest(&line).into();
         line.push(b'\n');

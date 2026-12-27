@@ -63,16 +63,19 @@ impl AuditLog {
             .unwrap_or(Err(AuditFailed))
     }
 
-    /// Writes the last record. Every later append fails.
-    pub(crate) async fn close(self: &Arc<Self>, reason: &'static str) {
+    /// Writes the last record. Every later append fails. An error means that
+    /// the log does not say how the session ended, whichever record failed.
+    pub(crate) async fn close(self: &Arc<Self>, reason: &'static str) -> Result<(), AuditFailed> {
         let log = self.clone();
         let record = Record::SessionClosed {
             reason: reason.to_owned(),
         };
         let written = tokio::task::spawn_blocking(move || log.write(&record, true)).await;
-        if !matches!(written, Ok(Ok(()))) {
+        let written = written.unwrap_or(Err(AuditFailed));
+        if written.is_err() {
             tracing::error!("the audit log could not be closed");
         }
+        written
     }
 
     fn write(&self, record: &Record, last: bool) -> Result<(), AuditFailed> {

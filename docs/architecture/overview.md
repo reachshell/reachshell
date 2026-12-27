@@ -145,6 +145,8 @@ One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC t
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so `reachshell audit compare` can line the two files up record by record. `reachshell audit verify` checks one file's chain.
 
+Before each record the writer makes sure that the log is still where it was created: on Unix that the path names the open file (same device and inode), and if not, the append fails; on Windows the file is opened shared for reading only, so that nobody can remove, rename or write it meanwhile. A host that cannot append ends the session (also when this shows only at its last record), and a helper's `exec` reports the failure.
+
 The chain detects an edit in the middle of a log that leaves the later lines as they were. It does not cover the last record, which no later record hashes. It is unkeyed: anyone who can write the file can rewrite it from any line onward, or cut lines off the end (which then shows as a log that is not closed, that is, does not end with session closed); the other side's copy is the cross-check.
 
 Diagnostic logging (`tracing`) is separate and never contains secrets, command text, or command output.

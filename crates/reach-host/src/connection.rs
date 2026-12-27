@@ -375,8 +375,13 @@ where
         tracing::warn!("commands did not finish in time and are abandoned");
         running.tasks.shutdown().await;
     }
-    if let Some(log) = running.log.take() {
-        log.close(reason_text(outcome.end)).await;
+    let mut outcome = outcome;
+    if let Some(log) = running.log.take()
+        && log.close(reason_text(outcome.end)).await.is_err()
+    {
+        // The host person is not to believe in a record that is not there,
+        // whatever else ended the session.
+        outcome.end = EndReason::AuditFailed;
     }
 
     tracing::info!(end = ?outcome.end, "session ended");

@@ -1730,6 +1730,42 @@ async fn a_session_whose_log_cannot_be_opened_does_not_become_active() {
     assert!(client.channel_open_session().await.is_err());
 }
 
+/// A command runs as the host user and can remove the log. The next record
+/// finds that out, and the session ends rather than go on unrecorded. On
+/// Windows an open log cannot be removed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_removed_mid_session_ends_the_session_and_its_commands() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (_running, pid) = stall(&client, &header(1, 600)).await;
+    std::fs::remove_file(rig.log_path()).unwrap();
+    let _next = start(&client, &header(2, 60), b"exit 0").await;
+    let events = rig
+        .ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
+        .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HostEvent::CommandStarted { seq: 2, .. })),
+        "a command ran without its record: {events:?}"
+    );
+    assert_gone(pid).await;
+}
+
+/// With nothing more to record, the end of the session still finds it out, and
+/// says so instead of claiming an end in order.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_removed_while_idle_is_reported_when_the_session_ends() {
+    let mut rig = Rig::new().await;
+    let _client = rig.session().await;
+    std::fs::remove_file(rig.log_path()).unwrap();
+    rig.handle.disconnect().await;
+    rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
+        .await;
+}
+
 /// The host core against a real relay, with the connector it uses in earnest.
 #[tokio::test]
 async fn a_session_through_the_relay() {
