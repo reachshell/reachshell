@@ -234,3 +234,36 @@ async fn a_refusal_after_a_failure_and_before_any_place_is_final() {
         }
     }
 }
+
+/// The invite's own clock, which decides whether a helper is let in, starts
+/// when it is shown as well.
+#[tokio::test(start_paused = true)]
+async fn an_invite_shown_late_is_still_good_for_a_connection() {
+    let mut rig = Rig::new().await;
+    rig.registers(Err(unavailable("down"))).await;
+    rig.unreachable(&unavailable("down")).await;
+    sleep(INVITE_TTL * 2).await;
+    rig.registers(Ok(())).await;
+    rig.invite().await;
+    // A connection that ends before anything: the host then looks whether its
+    // invite is still good.
+    let (ours, theirs) = tokio::io::duplex(64);
+    drop(theirs);
+    rig.streams.send(Ok(ours)).await.unwrap();
+    rig.registers(Ok(())).await;
+    rig.nothing_for(Duration::from_secs(60)).await;
+}
+
+/// Once it has had a place, another holder of the session ID is taken for the
+/// relay still holding this host's own old one.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_after_a_place_was_had_is_tried_again() {
+    let mut rig = Rig::new().await;
+    rig.registers(Ok(())).await;
+    rig.invite().await;
+    rig.streams.send(Err(unavailable("lost"))).await.unwrap();
+    rig.registers(Err(ConnectorError::Conflict)).await;
+    rig.unreachable(&ConnectorError::Conflict).await;
+    rig.registers(Ok(())).await;
+    assert!(matches!(rig.event().await, HostEvent::RelayRestored));
+}
