@@ -1,0 +1,540 @@
+//! The front end at work, with a real host core, a real helper and in-memory
+//! streams for the terminal.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use reach_client::{Chunk, DeviceKey, PendingSession, open};
+use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
+use reach_proto::code::VerificationCode;
+use reach_proto::ids::RelayUrl;
+use reach_proto::invite::Invite;
+use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, run};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
+
+const PATIENCE: Duration = Duration::from_secs(600);
+const PROMPT: &str = "Type the six-digit code your helper tells you, or 'deny':";
+const REPROMPT: &str = "That was not understood.";
+
+struct Streams(mpsc::Receiver<DuplexStream>);
+
+impl Connector for Streams {
+    type Stream = DuplexStream;
+
+    async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
+        self.0.recv().await.ok_or(ConnectorError::Closed)
+    }
+}
+
+/// The host's events, noting the codes that must never be shown.
+struct Tapped {
+    events: HostEvents,
+    candidates: Arc<Mutex<Vec<String>>>,
+    invite: Option<oneshot::Sender<Invite>>,
+}
+
+impl Events for Tapped {
+    async fn next_event(&mut self) -> Option<HostEvent> {
+        let event = self.events.recv().await?;
+        match &event {
+            HostEvent::ApprovalRequested { candidates, .. } => {
+                let codes = candidates.iter().map(VerificationCode::to_string);
+                self.candidates.lock().unwrap().extend(codes);
+            }
+            HostEvent::InviteReady { invite, .. } => {
+                let told = self.invite.take().unwrap();
+                told.send(Invite::decode(invite).unwrap()).ok().unwrap();
+            }
+            _ => {}
+        }
+        Some(event)
+    }
+}
+
+/// A host with its terminal front end running, and the person at it.
+struct Rig {
+    handle: HostHandle,
+    keyboard: DuplexStream,
+    screen: DuplexStream,
+    shown: Vec<u8>,
+    interrupt: Option<oneshot::Sender<()>>,
+    front_end: JoinHandle<io::Result<()>>,
+    connector: mpsc::Sender<DuplexStream>,
+    invite: oneshot::Receiver<Invite>,
+    candidates: Arc<Mutex<Vec<String>>>,
+    dir: TempDir,
+}
+
+impl Rig {
+    async fn new() -> Self {
+        Self::with_screen(64 * 1024).await
+    }
+
+    /// `screen` is what the terminal takes before somebody reads it.
+    async fn with_screen(screen: usize) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HostConfig {
+            relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+            access_token: None,
+            audit_dir: dir.path().join("host"),
+        };
+        let (connector, streams) = mpsc::channel(4);
+        let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
+        let (told, invite) = oneshot::channel();
+        let candidates = Arc::default();
+        let events = Tapped {
+            events,
+            candidates: Arc::clone(&candidates),
+            invite: Some(told),
+        };
+        let (keyboard, input) = tokio::io::duplex(64 * 1024);
+        let (output, screen) = tokio::io::duplex(screen);
+        let (interrupt, interrupted) = oneshot::channel::<()>();
+        let front_end = tokio::spawn(run(
+            handle.clone(),
+            events,
+            BufReader::new(input),
+            output,
+            async {
+                if interrupted.await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            },
+        ));
+        Self {
+            handle,
+            keyboard,
+            screen,
+            shown: Vec::new(),
+            interrupt: Some(interrupt),
+            front_end,
+            connector,
+            invite,
+            candidates,
+            dir,
+        }
+    }
+
+    /// A helper signs in; its session waits for the approval.
+    async fn helper(&mut self) -> PendingSession {
+        let invite = timeout(PATIENCE, &mut self.invite).await.unwrap().unwrap();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        self.connector.send(far).await.unwrap();
+        let key = DeviceKey::load_or_create(&self.dir.path().join("device_key")).unwrap();
+        timeout(PATIENCE, open(near, &invite, &key, "anna@laptop"))
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.shown).into_owned()
+    }
+
+    /// Reads the screen until it shows `wanted` that many times.
+    async fn shows(&mut self, wanted: &str, times: usize) {
+        while self.text().matches(wanted).count() < times {
+            let mut buffer = [0; 4096];
+            let read = timeout(PATIENCE, self.screen.read(&mut buffer))
+                .await
+                .unwrap_or_else(|_| panic!("no {wanted:?} in {:?}", self.text()))
+                .unwrap();
+            assert!(read > 0, "no {wanted:?} in {:?}", self.text());
+            self.shown.extend_from_slice(&buffer[..read]);
+        }
+    }
+
+    async fn types(&mut self, line: &str) {
+        self.keyboard
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+    }
+
+    /// The front end has returned and the host is closed.
+    async fn finished(mut self) -> (io::Result<()>, String) {
+        let result = timeout(PATIENCE, &mut self.front_end)
+            .await
+            .expect("the front end returns")
+            .unwrap();
+        timeout(Duration::from_millis(1), self.handle.closed())
+            .await
+            .expect("the host is closed when the front end returns");
+        let mut rest = Vec::new();
+        timeout(PATIENCE, self.screen.read_to_end(&mut rest))
+            .await
+            .unwrap()
+            .unwrap();
+        self.shown.extend(rest);
+        let text = String::from_utf8_lossy(&self.shown).into_owned();
+        (result, text)
+    }
+}
+
+async fn refused(pending: PendingSession, rig: &Rig) {
+    let approved = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
+        .await
+        .unwrap();
+    assert!(approved.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn warning_precedes_invite() {
+    let mut rig = Rig::new().await;
+    rig.shows("15 minutes", 1).await;
+    let shown = rig.text();
+    let warning = shown
+        .find("Only continue if you know the person helping you and asked for this help yourself.")
+        .unwrap();
+    let invite = shown
+        .lines()
+        .find(|line| Invite::decode(line).is_ok())
+        .expect("a line that is the invite");
+    assert!(warning < shown.find(invite).unwrap());
+    rig.handle.disconnect().await;
+    rig.finished().await.0.unwrap();
+}
+
+#[tokio::test]
+async fn typed_code_becomes_pick_and_deny_becomes_deny() {
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    let code = pending.code().to_string();
+    rig.shows(PROMPT, 1).await;
+    rig.types(&format!(" {code} ")).await;
+    let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
+        .await
+        .unwrap()
+        .unwrap();
+    rig.shows("Session active.", 1).await;
+
+    let (out, mut taken) = mpsc::channel::<Chunk>(64);
+    let run = session.exec(None, "echo hello", Duration::from_secs(60), out);
+    let drain = async { while taken.recv().await.is_some() {} };
+    let (exit, ()) = tokio::join!(run, drain);
+    exit.unwrap();
+    rig.shows("(command 1 ended with exit code 0)", 1).await;
+    assert!(rig.text().contains("\n> echo hello\n"), "{}", rig.text());
+    assert!(rig.text().contains("\n    hello\n"), "{}", rig.text());
+
+    // What is typed during the session decides and disconnects nothing.
+    rig.types("deny").await;
+    session.disconnect().await;
+    let (result, shown) = rig.finished().await;
+    result.unwrap();
+    assert!(shown.contains("The helper ended the session."), "{shown}");
+
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    rig.shows(PROMPT, 1).await;
+    rig.types("deny").await;
+    refused(pending, &rig).await;
+    let (result, shown) = rig.finished().await;
+    result.unwrap();
+    assert!(shown.contains("You refused the helper."), "{shown}");
+
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    let wrong = if pending.code().to_string() == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    rig.shows(PROMPT, 1).await;
+    rig.types(wrong).await;
+    refused(pending, &rig).await;
+    let (result, shown) = rig.finished().await;
+    result.unwrap();
+    assert!(shown.contains("The code did not match."), "{shown}");
+}
+
+#[tokio::test]
+async fn garbage_input_reprompts_without_deciding() {
+    let mut rig = Rig::new().await;
+    // Typed before anybody asked: answers nothing.
+    rig.types("deny").await;
+    let pending = rig.helper().await;
+    let code = pending.code().to_string();
+    rig.shows(PROMPT, 1).await;
+    let long = "7".repeat(10_000);
+    let garbage = ["", "yes", "12345", "1234567", "\x1b[2J", &long];
+    for (count, line) in garbage.iter().enumerate() {
+        rig.types(line).await;
+        rig.shows(REPROMPT, count + 1).await;
+    }
+    rig.keyboard.write_all(b"\xff\xfe\n").await.unwrap();
+    rig.shows(REPROMPT, garbage.len() + 1).await;
+    assert!(!rig.text().contains("77777") && !rig.text().contains("12345"));
+    // Still pending: the right code approves.
+    rig.types(&code).await;
+    let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
+        .await
+        .unwrap()
+        .unwrap();
+    session.disconnect().await;
+    rig.finished().await.0.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn candidates_are_never_printed() {
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    rig.shows(PROMPT, 1).await;
+    rig.types("what are they?").await;
+    rig.shows(REPROMPT, 1).await;
+    let candidates = rig.candidates.lock().unwrap().clone();
+    assert_eq!(candidates.len(), 3);
+    for code in &candidates {
+        assert!(!rig.text().contains(code), "{}", rig.text());
+    }
+    drop(pending);
+    rig.handle.disconnect().await;
+    rig.finished().await.0.unwrap();
+}
+
+#[tokio::test]
+async fn interrupt_disconnects() {
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    let code = pending.code().to_string();
+    rig.shows(PROMPT, 1).await;
+    rig.types(&code).await;
+    let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
+        .await
+        .unwrap()
+        .unwrap();
+    rig.shows("Session active.", 1).await;
+    rig.interrupt.take().unwrap().send(()).unwrap();
+    timeout(PATIENCE, session.closed()).await.unwrap();
+    let (result, shown) = rig.finished().await;
+    result.unwrap();
+    assert!(
+        shown.contains("This computer ended the session."),
+        "{shown}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn end_of_input_disconnects() {
+    let mut rig = Rig::new().await;
+    let pending = rig.helper().await;
+    rig.shows(PROMPT, 1).await;
+    // Half a line, then nothing more ever.
+    rig.keyboard.write_all(b"483").await.unwrap();
+    rig.keyboard.shutdown().await.unwrap();
+    refused(pending, &rig).await;
+    rig.finished().await.0.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_that_takes_nothing_ends_the_session() {
+    let rig = Rig::with_screen(16).await;
+    let began = Instant::now();
+    timeout(PATIENCE, rig.handle.closed()).await.unwrap();
+    assert!(began.elapsed() >= TERMINAL_STALL_TIMEOUT);
+    assert!(began.elapsed() <= TERMINAL_STALL_TIMEOUT + CLOSE_TIMEOUT);
+    let (result, _) = rig.finished().await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_terminal_that_is_gone_ends_the_session() {
+    let mut rig = Rig::new().await;
+    let (_nobody, gone) = tokio::io::duplex(1);
+    drop(std::mem::replace(&mut rig.screen, gone));
+    timeout(PATIENCE, rig.handle.closed()).await.unwrap();
+    let result = timeout(PATIENCE, rig.front_end).await.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+}
+
+/// A host core that only has its invite: the events come from the test.
+struct Synthetic {
+    handle: HostHandle,
+    _events: HostEvents,
+    _dir: TempDir,
+}
+
+impl Synthetic {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let config = HostConfig {
+            relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+            access_token: None,
+            audit_dir: dir.path().join("host"),
+        };
+        let (connector, streams) = mpsc::channel(1);
+        let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
+        std::mem::forget(connector);
+        Self {
+            handle,
+            _events: events,
+            _dir: dir,
+        }
+    }
+}
+
+fn output(bytes: &'static [u8]) -> HostEvent {
+    HostEvent::CommandOutput {
+        seq: 1,
+        stderr: false,
+        bytes: Bytes::from_static(bytes),
+    }
+}
+
+/// With the screen paused, the person can still stop everything at once.
+#[tokio::test(start_paused = true)]
+async fn a_blocked_screen_does_not_hold_back_the_interrupt() {
+    let host = Synthetic::new().await;
+    let (send, events) = mpsc::channel(4);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (screen, _paused) = tokio::io::duplex(16);
+    let (interrupt, interrupted) = oneshot::channel::<()>();
+    // Far more than waits anywhere on the way to the screen. Finite, and the
+    // events stay open afterwards: an endless one would stop the paused clock.
+    let flood = tokio::spawn(async move {
+        for _ in 0..1000 {
+            send.send(output(b"flood\n")).await.unwrap();
+        }
+        send.closed().await;
+    });
+    let front_end = tokio::spawn(run(
+        host.handle.clone(),
+        events,
+        BufReader::new(input),
+        screen,
+        async {
+            let _ = interrupted.await;
+        },
+    ));
+    let began = Instant::now();
+    interrupt.send(()).unwrap();
+    timeout(PATIENCE, host.handle.closed()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(1));
+    let result = timeout(PATIENCE, front_end).await.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+    assert!(began.elapsed() <= CLOSE_TIMEOUT);
+    timeout(PATIENCE, flood).await.unwrap().unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn closing_is_bounded_when_the_events_never_end() {
+    let host = Synthetic::new().await;
+    let (_send, events) = mpsc::channel::<HostEvent>(4);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let began = Instant::now();
+    timeout(
+        PATIENCE,
+        run(
+            host.handle.clone(),
+            events,
+            BufReader::new(input),
+            tokio::io::sink(),
+            std::future::ready(()),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(began.elapsed(), CLOSE_TIMEOUT);
+}
+
+/// A slow terminal is waited for, and loses nothing it was given.
+#[tokio::test(start_paused = true)]
+async fn a_slow_screen_gets_every_event() {
+    let host = Synthetic::new().await;
+    let (send, events) = mpsc::channel(4);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (screen, mut read) = tokio::io::duplex(64);
+    let front_end = tokio::spawn(run(
+        host.handle.clone(),
+        events,
+        BufReader::new(input),
+        screen,
+        std::future::pending(),
+    ));
+    tokio::spawn(async move {
+        for _ in 0..50 {
+            send.send(output(b"line\n")).await.unwrap();
+        }
+    });
+    let mut shown = Vec::new();
+    let mut buffer = [0; 32];
+    loop {
+        tokio::time::sleep(TERMINAL_STALL_TIMEOUT / 100).await;
+        let got = read.read(&mut buffer).await.unwrap();
+        if got == 0 {
+            break;
+        }
+        shown.extend_from_slice(&buffer[..got]);
+    }
+    timeout(PATIENCE, front_end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(shown).unwrap().matches("line").count(),
+        50
+    );
+}
+
+/// Disconnecting in the middle of a command: the notice starts a line of its
+/// own, and what the command still says counts against the same cap.
+#[tokio::test(start_paused = true)]
+async fn disconnecting_keeps_what_is_known_of_a_command() {
+    let host = Synthetic::new().await;
+    let (send, events) = mpsc::channel(4);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (screen, mut read) = tokio::io::duplex(512 * 1024);
+    let (interrupt, interrupted) = oneshot::channel::<()>();
+    let front_end = tokio::spawn(run(
+        host.handle.clone(),
+        events,
+        BufReader::new(input),
+        screen,
+        async {
+            let _ = interrupted.await;
+        },
+    ));
+    let big = |byte: u8| HostEvent::CommandOutput {
+        seq: 1,
+        stderr: false,
+        bytes: Bytes::from(vec![byte; 60 * 1024]),
+    };
+    send.send(big(b'q')).await.unwrap();
+    send.send(output(b"half a line")).await.unwrap();
+    let mut shown = Vec::new();
+    while !String::from_utf8_lossy(&shown).ends_with("half a line") {
+        assert!(read.read_buf(&mut shown).await.unwrap() > 0);
+    }
+    interrupt.send(()).unwrap();
+    while !String::from_utf8_lossy(&shown).contains("Disconnecting.") {
+        assert!(read.read_buf(&mut shown).await.unwrap() > 0);
+    }
+    send.send(big(b'z')).await.unwrap();
+    drop(send);
+    read.read_to_end(&mut shown).await.unwrap();
+    timeout(PATIENCE, front_end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let shown = String::from_utf8(shown).unwrap();
+    assert!(
+        shown.contains("half a line\nDisconnecting.\n"),
+        "cap or line lost"
+    );
+    assert!(shown.matches('z').count() < 5 * 1024);
+}

@@ -1283,6 +1283,17 @@ dependencies = [
 [[package]]
 name = "reach-term"
 version = "0.1.0"
+dependencies = [
+ "bytes",
+ "proptest",
+ "reach-audit",
+ "reach-client",
+ "reach-host",
+ "reach-proto",
+ "tempfile",
+ "tokio",
+ "zeroize",
+]
 
 [[package]]
 name = "reach-tunnel"

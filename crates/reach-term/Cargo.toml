@@ -7,3 +7,18 @@ rust-version.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+reach-audit = { workspace = true }
+reach-host = { workspace = true }
+reach-proto = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+
+[dev-dependencies]
+bytes = { workspace = true }
+proptest = { workspace = true }
+# The real helper, to drive the front end against a real host core.
+reach-client = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+zeroize = { workspace = true }

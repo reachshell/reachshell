@@ -62,6 +62,16 @@ Command output is the exception: it never waits for the front end. What waits fo
 
 Closing is bounded: a peer or relay that does not take the goodbye within 5 seconds loses the stream. A dead peer is detected by the SSH keepalives within about 60 seconds, or within 90 seconds when a write to it is blocked.
 
+### Terminal front end
+
+`reach-term` is terminal mode: `run` takes a host's handle and events, the person's input, the output and a future that resolves on Ctrl-C or a signal. The executable first calls `check_terminal`, which refuses unless standard input and output are a terminal.
+
+It shows, as plain lines and without any escape sequence: the warning and then the invite; for an approval request the helper's label (quoted, bidi-isolated, marked "(not verified)"; all its digits replaced if it has more than five, so that it cannot put a verification code on the screen), the note that output goes to an AI service, the administrator-rights note, the device fingerprint and the prompt, never the candidates; each command as `> text`, its output indented, standard error marked `!`; how it ended and how many bytes are missing; and a sentence for the end of the session and the spent invite. At most 64 KiB of one command, text and output together, are shown, followed by the number of bytes that are not.
+
+Everything a helper or a command wrote passes one sanitiser: what is not printable (controls including ESC and C1, bidi controls, invisible characters, bytes that are not UTF-8) becomes U+FFFD, a tab becomes four spaces, a carriage return starts a new line. Every line of such text starts with the marker of its block, and the program breaks long lines itself at 78 columns, so that no untrusted text starts a line the way the program's own lines do.
+
+While a request is open, a six-digit code picks, `deny` refuses, and any other line asks again without deciding. Other input is ignored. The end of the input disconnects, like the interrupt. Taking events and writing run beside each other over a queue of 8 texts: a slow terminal delays the view, and the host core then leaves output out and counts it. A terminal that fails, or does not take a piece of at most 4 KiB within 10 seconds, means there is no live view: the host is disconnected and `run` returns an error. Once closing, `run` returns within 30 seconds.
+
 ### Helper core
 
 `reach-client` is the other end of the SSH connection. It takes a byte stream that is already paired and knows nothing about how to get one. `open` runs key exchange, public key and password without a pause, bounded by the 30 seconds the host allows, and yields a *pending session* with the verification code it drew. `approved` opens one session channel, which the host answers only once it has decided, closes it again and yields the *active session*; only that type can run commands. The host ending the connection instead reads as refused, a connection that just drops as lost.
@@ -152,7 +162,7 @@ Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`
 - `reach-gui` → `reach-host`
-- `reach-term` → `reach-host`
+- `reach-term` → `reach-host`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only
 - `reach-tunnel`, `reach-audit` → `reach-proto`
