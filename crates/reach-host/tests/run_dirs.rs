@@ -296,6 +296,20 @@ fn a_parent_that_others_can_enter_or_that_is_a_link_is_refused() {
     assert!(Runner::in_directory(&at).is_err());
 }
 
+/// The person at the host is told which directory is in the way, and why.
+#[cfg(unix)]
+#[test]
+fn a_refusal_names_the_directory_and_the_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = tempfile::tempdir().unwrap();
+    let open = temp.path().join("open");
+    fs::create_dir(&open).unwrap();
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).unwrap();
+    let said = Runner::in_directory(&open).err().unwrap().to_string();
+    assert!(said.contains(open.to_str().unwrap()), "{said}");
+    assert!(said.contains("others have access"), "{said}");
+}
+
 /// Hosts that start at the same moment do not clear away each other's
 /// directory while it is being made.
 #[test]

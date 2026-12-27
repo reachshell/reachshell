@@ -105,7 +105,9 @@ impl Refusal {
             RunError::ShellNotFound(_) => Self::ShellNotFound,
             RunError::NulByte => Self::NulByte,
             RunError::TooLong => Self::TooLong,
-            RunError::Spawn(_) | RunError::Closed | RunError::Io(_) => Self::NotStarted,
+            RunError::Spawn(_) | RunError::Closed | RunError::Io(_) | RunError::CommandFiles(_) => {
+                Self::NotStarted
+            }
         }
     }
 }

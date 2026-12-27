@@ -957,7 +957,7 @@ async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
             assert!(!dir.canonicalize().unwrap().starts_with(temp));
         } else {
             // No fallback to another directory.
-            assert!(matches!(Runner::new(), Err(RunError::Io(_))));
+            assert!(matches!(Runner::new(), Err(RunError::CommandFiles(_))));
         }
         return;
     }

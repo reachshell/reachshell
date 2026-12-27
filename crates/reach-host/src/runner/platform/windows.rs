@@ -82,6 +82,7 @@ impl OperatingSystem for Os {
 
     fn prepare_parent(parent: &Path) -> io::Result<()> {
         std::fs::create_dir_all(parent)
+            .map_err(|error| io::Error::other(format!("{}: {error}", parent.display())))
     }
 
     fn create_run_dir(path: &Path) -> io::Result<()> {
@@ -144,9 +145,10 @@ fn command_files_base(variable: impl Fn(&str) -> Option<OsString>) -> io::Result
         if resolved != profile && resolved.starts_with(&profile) {
             Ok(())
         } else {
-            Err(io::Error::other(
-                "the local application data directory is not inside the user's profile",
-            ))
+            Err(io::Error::other(format!(
+                "{}: it is not inside the user's profile",
+                path.display()
+            )))
         }
     };
     // Before anything is created there.

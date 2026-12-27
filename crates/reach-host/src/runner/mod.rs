@@ -112,6 +112,10 @@ pub enum RunError {
     /// A temporary file, or following the running command, failed.
     #[error("running the command failed")]
     Io(#[source] io::Error),
+    /// There is no directory for the command files that can be used. Says
+    /// which, and why.
+    #[error("the directory for command files cannot be used: {0}")]
+    CommandFiles(#[source] io::Error),
 }
 
 /// Whether the host program runs with elevated privileges: as root, or with an
@@ -153,11 +157,12 @@ impl Runner {
     ///
     /// # Errors
     ///
-    /// [`RunError::Io`] if there is no directory that only this user can use.
+    /// [`RunError::CommandFiles`] if there is no directory that only this user
+    /// can use.
     /// Failing to remove what was left behind is no error; see
     /// [`Runner::not_cleared`].
     pub fn new() -> Result<Self, RunError> {
-        Self::in_directory(&Os::default_parent().map_err(RunError::Io)?)
+        Self::in_directory(&Os::default_parent().map_err(RunError::CommandFiles)?)
     }
 
     /// [`Runner::new`] with another parent of the run directories, for tests.
@@ -169,8 +174,11 @@ impl Runner {
 
     /// [`Runner::in_directory`] with the call that locks a file.
     fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
-        Os::prepare_parent(parent).map_err(RunError::Io)?;
-        let scripts = RunDir::create(parent, try_lock).map_err(RunError::Io)?;
+        Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
+        let scripts = RunDir::create(parent, try_lock).map_err(|error| {
+            let named = format!("{}: {error}", parent.display());
+            RunError::CommandFiles(io::Error::other(named))
+        })?;
         // Before this runner can run anything. Without locks there is no
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();

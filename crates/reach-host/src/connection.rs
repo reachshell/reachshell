@@ -51,7 +51,7 @@ pub enum HostError {
     #[error("the folder for the audit log cannot be created or written")]
     AuditDir(#[source] io::Error),
     /// Commands could not be prepared.
-    #[error("commands cannot be run on this computer")]
+    #[error("commands cannot be run on this computer: {0}")]
     Runner(#[source] RunError),
 }
 
