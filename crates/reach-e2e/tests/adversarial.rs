@@ -576,7 +576,7 @@ async fn network_loss_mid_command() {
     // The helper notices when its session is over; the result of the command
     // follows once it is on disk.
     let over = Arc::clone(&session);
-    let over = tokio::spawn(async move { over.closed().await });
+    let mut over = tokio::spawn(async move { over.closed().await });
     let (mut host_ended, mut helper_noticed, mut helper_ended) = (None, None, None);
     // Since when the clock stands still at the bound, in real time.
     let mut stopped = None;
@@ -591,6 +591,8 @@ async fn network_loss_mid_command() {
             }
         }
         if helper_noticed.is_none() && over.is_finished() {
+            // A task that panicked has noticed nothing.
+            (&mut over).await.unwrap();
             helper_noticed = Some(lost.elapsed());
         }
         if helper_ended.is_none() && family.command.is_finished() {
@@ -627,8 +629,10 @@ async fn network_loss_mid_command() {
     eprintln!("noticed after: host {host_after:?}, helper {helper_after:?}");
     assert_eq!(reason, EndReason::ConnectionLost);
     assert_eq!(helper_ended.unwrap(), Err(ExecError::Lost));
+    // That both noticed within the bound is checked above: the clock does not
+    // go past it, so a side that needs longer is never heard from, and the loop
+    // fails.
     for after in [host_after, helper_after] {
-        assert!(after <= LOSS_NOTICED_WITHIN, "noticed only after {after:?}");
         // Nothing may give a connection up that is merely quiet for a while.
         assert!(after >= KEEPALIVE_INTERVAL * 2, "given up after {after:?}");
     }

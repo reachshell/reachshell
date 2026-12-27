@@ -276,4 +276,9 @@ async fn copy(
             break;
         }
     }
+    // Black holed, the other end learns nothing, not even that one side has
+    // given up: dropping `to` would close its connection.
+    if tamper.borrow().black_hole {
+        std::future::pending::<()>().await;
+    }
 }
