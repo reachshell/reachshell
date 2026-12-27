@@ -9,13 +9,13 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+bytes = { workspace = true }
 reach-audit = { workspace = true }
 reach-host = { workspace = true }
 reach-proto = { workspace = true }
-tokio = { workspace = true, features = ["io-util", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]
-bytes = { workspace = true }
 proptest = { workspace = true }
 # The real helper, to drive the front end against a real host core.
 reach-client = { workspace = true }

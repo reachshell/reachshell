@@ -2,9 +2,11 @@
 //!
 //! What a helper or a command wrote is shown to the person who decides about
 //! it, so it must not be able to steer the terminal or to look like something
-//! the program says. Two things do that: a character is shown only if it is
-//! [`printable`], and every line of a block, also each piece of a line that is
-//! too long, starts with the marker of the block.
+//! the program says. So a character is shown only if it is [`printable`], every
+//! line of a block starts with a marker of the block, which also tells a new line
+//! from the rest of a long one, the text behind the marker is isolated so that
+//! right-to-left letters stay inside it, and a character carries at most
+//! [`MAX_MARKS`] combining marks.
 
 /// Widest line of a block in columns, marker included. A terminal of at least
 /// 80 columns then never wraps one by itself.
@@ -12,6 +14,13 @@ pub(crate) const BLOCK_WIDTH: usize = 78;
 
 /// Stands for what is not shown.
 pub(crate) const REPLACEMENT: char = '\u{fffd}';
+
+/// Most combining marks on one character. More would grow over other lines.
+pub(crate) const MAX_MARKS: u8 = 2;
+
+/// Put around untrusted text, so that it cannot reorder what is beside it.
+pub(crate) const ISOLATE: char = '\u{2068}';
+pub(crate) const END_ISOLATE: char = '\u{2069}';
 
 const TAB: &str = "    ";
 
@@ -51,30 +60,87 @@ pub(crate) fn columns(c: char) -> usize {
     if c.is_ascii() { 1 } else { 2 }
 }
 
+/// Whether a printable character sits on the one before it. The standard library
+/// has no name for that, but its `Debug` escaping knows the characters that
+/// extend a grapheme.
+fn combining(c: char) -> bool {
+    // Spaces and quotes are escaped for other reasons.
+    !c.is_whitespace() && !matches!(c, '\'' | '"' | '\\') && c.escape_debug().next() == Some('\\')
+}
+
+/// What has been put on the character that marks would sit on.
+#[derive(Default)]
+pub(crate) struct Marks {
+    /// There is a character of the text for a mark to sit on.
+    base: bool,
+    carried: u8,
+}
+
+impl Marks {
+    /// What is shown for `c`, which follows what was passed before.
+    pub(crate) fn show(&mut self, c: char) -> char {
+        if !printable(c) {
+            *self = Self {
+                base: true,
+                carried: 0,
+            };
+            REPLACEMENT
+        } else if !combining(c) {
+            *self = Self {
+                base: true,
+                carried: 0,
+            };
+            c
+        } else if self.base && self.carried < MAX_MARKS {
+            self.carried += 1;
+            c
+        } else {
+            REPLACEMENT
+        }
+    }
+}
+
 /// One line of the program's own that quotes a foreign text.
 pub(crate) fn in_line(text: &str) -> String {
-    text.chars()
-        .map(|c| if printable(c) { c } else { REPLACEMENT })
-        .collect()
+    let mut marks = Marks::default();
+    text.chars().map(|c| marks.show(c)).collect()
+}
+
+/// How the lines of a block start: all three are of the same width.
+pub(crate) struct Markers {
+    /// A line of the text.
+    pub(crate) line: &'static str,
+    /// The rest of a line that is too long for one.
+    pub(crate) wrapped: &'static str,
+    /// What follows a carriage return that no newline follows.
+    pub(crate) returned: &'static str,
 }
 
 /// A block of untrusted lines that is being written, piece by piece.
 pub(crate) struct Block {
-    marker: &'static str,
+    markers: &'static Markers,
+    /// The marker of the next line.
+    next: &'static str,
     /// Columns taken of the open line.
     column: usize,
     open: bool,
+    /// The open line has text, and so an isolate to end.
+    isolated: bool,
     /// The last character was a carriage return.
     returned: bool,
+    marks: Marks,
 }
 
 impl Block {
-    pub(crate) fn new(marker: &'static str) -> Self {
+    pub(crate) fn new(markers: &'static Markers) -> Self {
         Self {
-            marker,
+            markers,
+            next: markers.line,
             column: 0,
             open: false,
+            isolated: false,
             returned: false,
+            marks: Marks::default(),
         }
     }
 
@@ -84,47 +150,57 @@ impl Block {
         for c in text.chars() {
             if std::mem::take(&mut self.returned) && c != '\n' {
                 self.close(out);
+                self.next = self.markers.returned;
             }
             match c {
                 '\n' => {
                     self.open(out);
-                    self.end_line(out);
+                    self.close(out);
+                    self.next = self.markers.line;
                 }
                 '\r' => self.returned = true,
                 '\t' => TAB.chars().for_each(|space| self.put(out, space)),
-                c if printable(c) => self.put(out, c),
-                _ => self.put(out, REPLACEMENT),
+                c => self.put(out, c),
             }
         }
     }
 
     /// Ends the open line, if there is one.
     pub(crate) fn close(&mut self, out: &mut String) {
-        if self.open {
-            self.end_line(out);
+        if !self.open {
+            return;
         }
+        if self.isolated {
+            out.push(END_ISOLATE);
+        }
+        out.push('\n');
+        self.open = false;
+        self.isolated = false;
+        self.marks = Marks::default();
     }
 
     fn open(&mut self, out: &mut String) {
         if !self.open {
-            out.push_str(self.marker);
-            self.column = self.marker.len();
+            out.push_str(self.next);
+            self.column = self.next.len();
             self.open = true;
         }
     }
 
-    fn end_line(&mut self, out: &mut String) {
-        out.push('\n');
-        self.open = false;
-    }
-
     fn put(&mut self, out: &mut String, c: char) {
-        if self.column + columns(c) > BLOCK_WIDTH {
+        let wide = if printable(c) { columns(c) } else { 2 };
+        if self.open && self.column + wide > BLOCK_WIDTH {
             self.close(out);
+            self.next = self.markers.wrapped;
         }
         self.open(out);
-        out.push(c);
-        self.column += columns(c);
+        if !self.isolated {
+            out.push(ISOLATE);
+            self.isolated = true;
+        }
+        let shown = self.marks.show(c);
+        out.push(shown);
+        self.column += columns(shown);
     }
 }
 

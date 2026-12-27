@@ -1,8 +1,8 @@
 //! The live view and the approval request as text.
 //!
 //! Every line is either one of the program's own, made of the constants below,
-//! or a line of a block of untrusted text, which starts with the block's marker
-//! (see `sanitize`). The program's own lines never start with a marker.
+//! or a line of a block of untrusted text, which starts with a marker of the
+//! block (see `sanitize`). The program's own lines never start with a marker.
 
 use std::collections::BTreeMap;
 
@@ -12,20 +12,36 @@ use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
 
-use crate::sanitize::{Block, REPLACEMENT, Utf8, columns, in_line, printable};
+use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, Marks, Utf8, columns, in_line};
 
-/// Most bytes of one command, its text and its output, that are shown.
-const DISPLAY_CAP: usize = 64 * 1024;
+/// Most bytes of one command's output, both streams together, that are shown.
+/// Its text is always shown whole.
+const OUTPUT_CAP: usize = 64 * 1024;
+
+/// A command text longer than this is announced as unusually long.
+const LONG_COMMAND: usize = 4096;
 
 /// Most columns of one piece of the label.
 const LABEL_WIDTH: usize = 56;
 
 /// A label with more digits than this could spell out a verification code.
-const MAX_LABEL_DIGITS: usize = 5;
+const MAX_LABEL_DIGITS: usize = 3;
 
-const COMMAND_MARKER: &str = "> ";
-const STDOUT_MARKER: &str = "    ";
-const STDERR_MARKER: &str = "  ! ";
+const COMMAND_MARKERS: Markers = Markers {
+    line: "> ",
+    wrapped: ">+",
+    returned: ">^",
+};
+const STDOUT_MARKERS: Markers = Markers {
+    line: "    ",
+    wrapped: "   +",
+    returned: "   ^",
+};
+const STDERR_MARKERS: Markers = Markers {
+    line: "  ! ",
+    wrapped: "  !+",
+    returned: "  !^",
+};
 
 const WARNING: &str = "Only continue if you know the person helping you and asked for this help \
 yourself. They will be able to run any command on this computer.";
@@ -51,13 +67,27 @@ pub(crate) const STOPPING: &str = "Disconnecting.";
 
 const COMMAND: &str = "Command {command} ({shell}):";
 const OUTPUT_OF: &str = "Command {command}:";
-const MORE_BYTES: &str = "… ({n} more bytes)";
-const NO_MORE_SHOWN: &str = "(the rest of this command's output is not shown)";
+const LONG_AHEAD: &str =
+    "The next command is unusually long ({n} bytes, {lines} lines). Read it to the end.";
+const LONG_BEHIND: &str = "That was the end of command {command} ({n} bytes, {lines} lines).";
+const MORE_BYTES: &str = "(command {command}: {n} more bytes of output are not shown)";
+const NO_MORE_SHOWN: &str = "(command {command}: the rest of its output is not shown)";
+const DROPPED: &str =
+    "(command {command}: {n} bytes of output were not shown because the screen was too slow)";
 const EXIT_CODE: &str = "(command {command} ended with exit code {n})";
 const TIMED_OUT: &str = "(command {command} was stopped because it took too long)";
 const KILLED: &str = "(command {command} was stopped)";
 const SKIPPED: &str =
     "(command {command}: {n} bytes of output are missing above, the screen could not keep up)";
+
+/// Said by a host program that will not start in this terminal.
+pub(crate) const NOT_INTERACTIVE: &str = "reachshell shows you everything the helper does and lets \
+you stop it. For that it must run in a terminal window, without input or output redirected.";
+/// The error of a terminal or a host that did not finish in time.
+pub(crate) const STALLED: &str = "the terminal or the host did not finish in time";
+/// The last thing on a screen that fell behind.
+pub(crate) const TOO_SLOW: &str =
+    "The session was ended: this screen could not show what happens fast enough.";
 
 const RELAY_FAILED: &str = "The connection to the relay could not be made: {error}.";
 
@@ -83,7 +113,7 @@ const SPENT_HOST_CLOSED: &str = "The invite is no longer valid because this prog
 /// What is remembered of a command that is running.
 #[derive(Default)]
 struct Command {
-    /// Bytes of it that are shown.
+    /// Bytes of its output that are shown.
     shown: usize,
     /// Bytes of its output that are over the cap.
     hidden: u64,
@@ -205,31 +235,38 @@ impl View {
         out
     }
 
+    /// Says that output of a command is left out because the screen is behind.
+    pub(crate) fn skipped(&mut self, seq: u64, bytes: u64) -> String {
+        // The header is written again with what follows.
+        self.last = None;
+        self.notice(&filled(DROPPED, seq, bytes))
+    }
+
+    /// The whole text, however long: what runs is never hidden.
     fn started(&mut self, out: &mut String, seq: u64, shell: Shell, text: &str) {
+        let long = |notice: &str| {
+            filled(notice, seq, text.len()).replace("{lines}", &text.lines().count().to_string())
+        };
+        if text.len() > LONG_COMMAND {
+            line(out, &long(LONG_AHEAD));
+        }
         line(
             out,
             &filled(COMMAND, seq, 0).replace("{shell}", &shell.to_string()),
         );
-        let shown = text.floor_char_boundary(DISPLAY_CAP);
-        let (head, tail) = text.split_at_checked(shown).unwrap_or(("", text));
-        let mut block = Block::new(COMMAND_MARKER);
-        block.push(out, head);
+        let mut block = Block::new(&COMMAND_MARKERS);
+        block.push(out, text);
         block.close(out);
-        if !tail.is_empty() {
-            line(out, &filled(MORE_BYTES, seq, tail.len()));
+        if text.len() > LONG_COMMAND {
+            line(out, &long(LONG_BEHIND));
         }
-        let command = Command {
-            // All of the budget if the text did not fit.
-            shown: if tail.is_empty() { shown } else { DISPLAY_CAP },
-            ..Command::default()
-        };
-        self.commands.insert(seq, command);
+        self.commands.insert(seq, Command::default());
         self.last = Some(seq);
     }
 
     fn output(&mut self, out: &mut String, seq: u64, stderr: bool, bytes: &[u8]) {
         let command = self.commands.entry(seq).or_default();
-        let room = DISPLAY_CAP.saturating_sub(command.shown).min(bytes.len());
+        let room = OUTPUT_CAP.saturating_sub(command.shown).min(bytes.len());
         let head = bytes.get(..room).unwrap_or_default();
         let over = bytes.len() - room;
         command.shown += room;
@@ -246,7 +283,8 @@ impl View {
         }
         if first_hidden {
             self.close_line(out);
-            line(out, NO_MORE_SHOWN);
+            line(out, &filled(NO_MORE_SHOWN, seq, 0));
+            self.last = None;
         }
     }
 
@@ -265,7 +303,11 @@ impl View {
         let open = self.open.get_or_insert_with(|| Open {
             seq,
             stderr,
-            block: Block::new(if stderr { STDERR_MARKER } else { STDOUT_MARKER }),
+            block: Block::new(if stderr {
+                &STDERR_MARKERS
+            } else {
+                &STDOUT_MARKERS
+            }),
         });
         open.block.push(out, text);
     }
@@ -281,19 +323,17 @@ impl View {
         let Some(mut command) = self.commands.remove(&seq) else {
             return;
         };
-        // A character that was cut off; one cut off by the cap is counted with
-        // what is hidden.
-        if command.hidden == 0 {
-            for (stderr, decoder) in [(false, &mut command.stdout), (true, &mut command.stderr)] {
-                let rest = decoder.finish();
-                if !rest.is_empty() {
-                    self.write_output(out, seq, stderr, rest);
-                }
+        // A character that was cut off.
+        for (stderr, decoder) in [(false, &mut command.stdout), (true, &mut command.stderr)] {
+            let rest = decoder.finish();
+            if !rest.is_empty() {
+                self.write_output(out, seq, stderr, rest);
             }
         }
         self.close_line(out);
         if command.hidden > 0 {
             line(out, &filled(MORE_BYTES, seq, command.hidden));
+            self.last = None;
         }
     }
 
@@ -312,7 +352,10 @@ fn approval(out: &mut String, label: &str, device: &DeviceKeyFingerprint, elevat
     line(out, LABEL_INTRO);
     for piece in label_pieces(label) {
         // Isolated, so that right-to-left letters reorder nothing around it.
-        line(out, &format!("  \"\u{2068}{piece}\u{2069}\" {LABEL_NOTE}"));
+        line(
+            out,
+            &format!("  \"{ISOLATE}{piece}{END_ISOLATE}\" {LABEL_NOTE}"),
+        );
     }
     line(out, AI_NOTICE);
     if elevated {
@@ -333,17 +376,20 @@ fn label_pieces(label: &str) -> Vec<String> {
     let code_like = label.chars().filter(|c| c.is_numeric()).count() > MAX_LABEL_DIGITS;
     let mut pieces = vec![String::new()];
     let mut column = 0;
+    let mut marks = Marks::default();
     for c in label.chars() {
-        let c = match c {
-            '"' => '\'',
-            c if code_like && c.is_numeric() => '#',
-            c if printable(c) => c,
-            _ => REPLACEMENT,
-        };
-        if column + columns(c) > LABEL_WIDTH {
+        // Room for the widest before it is known what is shown: a mark that
+        // starts a piece has nothing to sit on.
+        if column + 2 > LABEL_WIDTH {
             pieces.push(String::new());
             column = 0;
+            marks = Marks::default();
         }
+        let c = marks.show(match c {
+            '"' => '\'',
+            c if code_like && c.is_numeric() => '#',
+            c => c,
+        });
         column += columns(c);
         if let Some(piece) = pieces.last_mut() {
             piece.push(c);

@@ -15,9 +15,10 @@ use bytes::Bytes;
 use reach_client::{Chunk, DeviceKey, PendingSession, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
 use reach_proto::code::VerificationCode;
+use reach_proto::exec::Shell;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
-use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, run};
+use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, VIEW_DEADLINE, run};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
@@ -140,7 +141,7 @@ impl Rig {
     }
 
     fn text(&self) -> String {
-        String::from_utf8_lossy(&self.shown).into_owned()
+        plain(&self.shown)
     }
 
     /// Reads the screen until it shows `wanted` that many times.
@@ -178,9 +179,14 @@ impl Rig {
             .unwrap()
             .unwrap();
         self.shown.extend(rest);
-        let text = String::from_utf8_lossy(&self.shown).into_owned();
+        let text = plain(&self.shown);
         (result, text)
     }
+}
+
+/// What the screen says, without the isolates around untrusted text.
+fn plain(shown: &[u8]) -> String {
+    String::from_utf8_lossy(shown).replace(['\u{2068}', '\u{2069}'], "")
 }
 
 async fn refused(pending: PendingSession, rig: &Rig) {
@@ -327,7 +333,7 @@ async fn interrupt_disconnects() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn end_of_input_disconnects() {
+async fn invariant_5_end_of_input_disconnects() {
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
     rig.shows(PROMPT, 1).await;
@@ -339,7 +345,7 @@ async fn end_of_input_disconnects() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_terminal_that_takes_nothing_ends_the_session() {
+async fn invariant_5_a_terminal_that_takes_nothing_ends_the_session() {
     let rig = Rig::with_screen(16).await;
     let began = Instant::now();
     timeout(PATIENCE, rig.handle.closed()).await.unwrap();
@@ -450,9 +456,9 @@ async fn closing_is_bounded_when_the_events_never_end() {
     assert_eq!(began.elapsed(), CLOSE_TIMEOUT);
 }
 
-/// A slow terminal is waited for, and loses nothing it was given.
+/// A terminal a little behind is waited for, and loses nothing.
 #[tokio::test(start_paused = true)]
-async fn a_slow_screen_gets_every_event() {
+async fn a_screen_a_little_behind_loses_nothing() {
     let host = Synthetic::new().await;
     let (send, events) = mpsc::channel(4);
     let (_keyboard, input) = tokio::io::duplex(64);
@@ -531,10 +537,159 @@ async fn disconnecting_keeps_what_is_known_of_a_command() {
         .unwrap()
         .unwrap()
         .unwrap();
-    let shown = String::from_utf8(shown).unwrap();
+    let shown = plain(&shown);
     assert!(
         shown.contains("half a line\nDisconnecting.\n"),
         "cap or line lost"
     );
     assert!(shown.matches('z').count() < 5 * 1024);
+}
+
+fn started(seq: u64, text: &str) -> HostEvent {
+    HostEvent::CommandStarted {
+        seq,
+        shell: Shell::Sh,
+        text: text.to_owned(),
+    }
+}
+
+/// Reads at most `piece` bytes every `pause` until `wanted` is on the screen.
+async fn slowly_until(
+    screen: &mut DuplexStream,
+    shown: &mut Vec<u8>,
+    piece: usize,
+    pause: Duration,
+    wanted: &str,
+) {
+    let mut buffer = vec![0; piece];
+    // Only what is new is searched, or a long screen takes for ever.
+    let mut searched = 0;
+    loop {
+        if plain(&shown[searched..]).contains(wanted) {
+            break;
+        }
+        searched = shown.len().saturating_sub(2 * wanted.len());
+        tokio::time::sleep(pause).await;
+        let got = timeout(PATIENCE, screen.read(&mut buffer))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got > 0, "the screen ended without {wanted:?}");
+        shown.extend_from_slice(&buffer[..got]);
+    }
+}
+
+/// A flood must not put the screen so far behind that what the helper does next
+/// is done unseen.
+#[tokio::test(start_paused = true)]
+async fn invariant_5_a_flood_does_not_delay_the_next_command() {
+    let host = Synthetic::new().await;
+    let (send, events) = mpsc::channel(1024);
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (screen, mut read) = tokio::io::duplex(4096);
+    let front_end = tokio::spawn(run(
+        host.handle.clone(),
+        events,
+        BufReader::new(input),
+        screen,
+        std::future::pending(),
+    ));
+    let began = Instant::now();
+    let flood = tokio::spawn(async move {
+        for seq in 1..=100 {
+            send.send(started(seq, "yes ''")).await.unwrap();
+            for _ in 0..2 {
+                let output = HostEvent::CommandOutput {
+                    seq,
+                    stderr: false,
+                    bytes: Bytes::from(vec![b'\n'; 32 * 1024]),
+                };
+                send.send(output).await.unwrap();
+            }
+            let finished = HostEvent::CommandFinished {
+                seq,
+                exit: reach_audit::Exit::Code(0),
+                output_skipped: 0,
+            };
+            send.send(finished).await.unwrap();
+        }
+        send.send(started(101, "the-next-command")).await.unwrap();
+        send
+    });
+    let mut shown = Vec::new();
+    slowly_until(
+        &mut read,
+        &mut shown,
+        4096,
+        Duration::from_millis(100),
+        "the-next-command",
+    )
+    .await;
+    assert!(began.elapsed() <= VIEW_DEADLINE, "{:?}", began.elapsed());
+    let text = plain(&shown);
+    assert!(text.contains("bytes of output were not shown because the screen was too slow"));
+    // Every command and its end is there.
+    for seq in 1..=100 {
+        assert!(text.contains(&format!("Command {seq} (sh):")));
+        assert!(text.contains(&format!("(command {seq} ended with exit code 0)")));
+    }
+    // The session goes on.
+    assert!(timeout(Duration::ZERO, host.handle.closed()).await.is_err());
+    drop(flood.await.unwrap());
+    read.read_to_end(&mut shown).await.unwrap();
+    timeout(PATIENCE, front_end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
+/// A screen that cannot show a command in time means no live view.
+#[tokio::test(start_paused = true)]
+async fn invariant_5_a_command_the_screen_cannot_show_in_time_ends_the_session() {
+    let mut rig = Rig::with_screen(1024).await;
+    let pending = rig.helper().await;
+    let code = pending.code().to_string();
+    rig.shows(PROMPT, 1).await;
+    rig.types(&code).await;
+    let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
+        .await
+        .unwrap()
+        .unwrap();
+    rig.shows("Session active.", 1).await;
+
+    let sleeper = if cfg!(windows) {
+        "Start-Sleep 60"
+    } else {
+        "exec sleep 60"
+    };
+    let text = format!("#{}\n{sleeper}", "x".repeat(64 * 1024));
+    let (out, mut taken) = mpsc::channel::<Chunk>(64);
+    let began = Instant::now();
+    let command = session.exec(None, &text, Duration::from_secs(3600), out);
+    let drain = async { while taken.recv().await.is_some() {} };
+    let screen = slowly_until(
+        &mut rig.screen,
+        &mut rig.shown,
+        256,
+        Duration::from_secs(1),
+        "could not show what happens fast enough",
+    );
+    let (exit, (), ()) = tokio::join!(command, drain, screen);
+    assert!(began.elapsed() >= VIEW_DEADLINE);
+    assert!(began.elapsed() <= VIEW_DEADLINE + CLOSE_TIMEOUT);
+    // Killed, or the connection was gone before its end could be told.
+    assert!(!matches!(exit, Ok(reach_audit::Exit::Code(_))), "{exit:?}");
+    let log = std::fs::read_dir(rig.dir.path().join("host"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .unwrap();
+    // The log is in the folder that goes with the rig.
+    let kept = rig.handle.clone();
+    timeout(PATIENCE, kept.closed()).await.unwrap();
+    let log = std::fs::read_to_string(log).unwrap();
+    assert!(log.contains("\"killed\""), "{log:.300}");
+    let (result, _) = rig.finished().await;
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
 }

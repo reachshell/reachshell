@@ -3,13 +3,11 @@
 
 use std::io::IsTerminal;
 
+use crate::view::NOT_INTERACTIVE;
+
 /// Standard input or standard output is not a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NotInteractive;
-
-/// Said by a host program that will not start.
-const NOT_INTERACTIVE: &str = "reachshell shows you everything the helper does and lets you stop \
-it. For that it must run in a terminal window, without input or output redirected.";
 
 impl std::fmt::Display for NotInteractive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
