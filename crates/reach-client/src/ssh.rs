@@ -14,6 +14,15 @@
 //! [`CONNECT_TIMEOUT`]. Its result has no fixed limit, since a slow link may
 //! need long: once the command's own timeout and [`COMMAND_END_GRACE`] have
 //! passed, it is given up after [`COMMAND_SILENCE_LIMIT`] of silence.
+//! [`ActiveSession::disconnect`] ends every command whatever state the
+//! connection is in.
+//!
+//! # The host's places
+//!
+//! The host runs eight commands at once, and a channel holds one of those places
+//! from its open to its close. So a channel open is never abandoned: it is
+//! waited for in a task of its own, and a channel nobody waits for any more is
+//! closed when it arrives.
 //!
 //! # Audit first
 //!
@@ -42,11 +51,12 @@ use reach_tunnel::TunnelError;
 use russh::client::{self, AuthResult, Config, DisconnectReason, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{
-    ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, cipher, compression, kex,
+    Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf, Disconnect, Preferred, cipher,
+    compression, kex,
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, RwLock, mpsc, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::audit::AuditLog;
@@ -153,11 +163,13 @@ pub enum ExecError {
     NotActive,
     /// The connection or the channel ended, or the host fell silent, before
     /// the result and all of the output were here. The command may have run,
-    /// completely or in part.
+    /// completely or in part. (A command whose channel the host does not open
+    /// in time was not sent and is [`Refused`](Self::Refused), not this.)
     #[error("the connection to the host was lost; how the command ended is unknown")]
     Lost,
-    /// The command was not taken: too long, a timeout out of range, too many
-    /// at once, or a request the host refused.
+    /// The command was not taken and did not run: too long, a timeout out of
+    /// range, too many at once, a channel the host did not open in time, or a
+    /// request the host refused.
     #[error("the command was not accepted")]
     Refused,
     /// The helper's audit log cannot be written. A command that had not been
@@ -231,10 +243,15 @@ impl Drop for Pinned {
 
 /// An authenticated connection. Dropping it cuts it off.
 struct Link {
-    handle: client::Handle<Pinned>,
+    /// Shared with the tasks that wait for a channel to open.
+    handle: Arc<client::Handle<Pinned>>,
     end: watch::Receiver<Option<End>>,
     /// Taken to cut the connection off.
     cord: StdMutex<Option<Cord>>,
+    /// True once this side has cut the connection off. Its end may never be
+    /// reported: russh does not look at the stream while it waits for the
+    /// reader of a channel.
+    severed: watch::Sender<bool>,
 }
 
 impl Link {
@@ -242,8 +259,14 @@ impl Link {
         *self.end.borrow()
     }
 
-    /// Cuts the stream off, which ends the connection whatever the host does.
+    /// Whether there is nothing more to send on.
+    fn is_over(&self) -> bool {
+        self.ended().is_some() || *self.severed.borrow()
+    }
+
+    /// Cuts the stream off, and lets go of everything that waits for the host.
     fn cut(&self) {
+        self.severed.send_replace(true);
         drop(
             self.cord
                 .lock()
@@ -252,9 +275,19 @@ impl Link {
         );
     }
 
+    /// Resolves once this side has cut the connection off.
+    async fn severed(&self) {
+        // The sender lives as long as `self`.
+        let _ = self.severed.subscribe().wait_for(|&severed| severed).await;
+    }
+
     async fn closed(&self) {
-        // An error means the handler is gone, which is just as closed.
-        let _ = self.end.clone().wait_for(Option::is_some).await;
+        let mut end = self.end.clone();
+        tokio::select! {
+            // An error means the handler is gone, which is just as closed.
+            _ = end.wait_for(Option::is_some) => {}
+            () = self.severed() => {}
+        }
     }
 }
 
@@ -366,9 +399,10 @@ where
     }
     Ok(PendingSession {
         link: Link {
-            handle,
+            handle: Arc::new(handle),
             end: ended,
             cord: StdMutex::new(Some(cord)),
+            severed: watch::Sender::new(false),
         },
         code,
         opened: Opened {
@@ -491,6 +525,22 @@ struct Reply {
     undelivered: bool,
 }
 
+/// A channel that has opened and that no command has taken yet. Dropped, it is
+/// closed, so that the host's place returns.
+struct Unclaimed(Option<Channel<Msg>>);
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if let Some(channel) = self.0.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move {
+                let _ = channel.close().await;
+            });
+        }
+    }
+}
+
 /// Closes the channel of a command that nobody waits for any more, which makes
 /// the host kill it.
 struct Abandon(Option<Arc<ChannelWriteHalf<Msg>>>);
@@ -552,18 +602,10 @@ impl ActiveSession {
         }
         let timeout_secs = u32::try_from(timeout_secs).map_err(|_| ExecError::Refused)?;
         let _running = self.commands.read().await;
-        if self.link.ended().is_some() {
+        if self.link.is_over() {
             return Err(ExecError::Lost);
         }
-        let opened = tokio::time::timeout(CONNECT_TIMEOUT, self.link.handle.channel_open_session())
-            .await
-            .map_err(|_| ExecError::Lost)?;
-        let channel = match opened {
-            Ok(channel) => channel,
-            Err(russh::Error::ChannelOpenFailure(_)) => return Err(ExecError::Refused),
-            Err(_) => return Err(ExecError::Lost),
-        };
-        let (mut read, write) = channel.split();
+        let (mut read, write) = self.open_channel().await?.split();
         let write = Arc::new(write);
         let mut abandon = Abandon(Some(write.clone()));
 
@@ -631,6 +673,30 @@ impl ActiveSession {
         result
     }
 
+    /// Opens the channel of one command.
+    async fn open_channel(&self) -> Result<Channel<Msg>, ExecError> {
+        let handle = self.link.handle.clone();
+        let (answer, answered) = oneshot::channel();
+        // Not given up with its caller: the host takes a place when it gets the
+        // request. The task ends with the connection at the latest.
+        tokio::spawn(async move {
+            let opened = handle.channel_open_session().await;
+            // With nobody waiting, the channel is dropped here and so closed.
+            let _ = answer.send(opened.map(|channel| Unclaimed(Some(channel))));
+        });
+        let answered = tokio::select! {
+            () = self.link.severed() => return Err(ExecError::Lost),
+            answered = tokio::time::timeout(CONNECT_TIMEOUT, answered) => answered,
+        };
+        match answered {
+            // Nothing of the command has been sent.
+            Err(_) => Err(ExecError::Refused),
+            Ok(Ok(Ok(mut unclaimed))) => unclaimed.0.take().ok_or(ExecError::Lost),
+            Ok(Ok(Err(russh::Error::ChannelOpenFailure(_)))) => Err(ExecError::Refused),
+            Ok(_) => Err(ExecError::Lost),
+        }
+    }
+
     /// Numbers the command, records it and sends its `exec` request. Returns
     /// the number and whether the request left.
     async fn announce(
@@ -661,11 +727,22 @@ impl ActiveSession {
             })
             .await
             .map_err(|_| ExecError::AuditLog)?;
-        let sent = tokio::time::timeout(CONNECT_TIMEOUT, write.exec(true, header)).await;
-        Ok((seq, matches!(sent, Ok(Ok(())))))
+        let sent = tokio::select! {
+            () = self.link.severed() => false,
+            sent = tokio::time::timeout(CONNECT_TIMEOUT, write.exec(true, header)) => {
+                matches!(sent, Ok(Ok(())))
+            }
+        };
+        Ok((seq, sent))
     }
 
-    /// Resolves once the connection has ended, for whatever reason.
+    /// Resolves once the connection has ended, for whatever reason, or
+    /// [`disconnect`](Self::disconnect) has cut it off.
+    ///
+    /// One case keeps the end from being noticed: a host that sends a command
+    /// more separate messages than are queued for it (an honest one does not),
+    /// while the caller of that command takes no output. It lasts until that
+    /// caller takes output, drops the command, or calls `disconnect`.
     pub async fn closed(&self) {
         self.link.closed().await;
     }
@@ -695,8 +772,8 @@ impl ActiveSession {
             }
         };
         let _ = timeout(SHUTDOWN_TIMEOUT, goodbye).await;
+        // Ends the commands even if the connection cannot report its end.
         self.link.cut();
-        let _ = timeout(SHUTDOWN_TIMEOUT, self.link.closed()).await;
         let _last = timeout(SHUTDOWN_TIMEOUT, self.commands.write()).await;
         self.log
             .close(Record::SessionClosed {
@@ -721,7 +798,9 @@ impl Reply {
 }
 
 /// Reads a command's channel to its close, handing the output on. Gives up on a
-/// channel that is silent for [`COMMAND_SILENCE_LIMIT`] after `patient_until`.
+/// channel once it has been silent for [`COMMAND_SILENCE_LIMIT`], counted from
+/// its last message or from `patient_until`, whichever is later, and on a
+/// connection that was cut off and cannot say so.
 async fn receive(
     channel: &mut ChannelReadHalf,
     out: mpsc::Sender<Chunk>,
@@ -731,9 +810,18 @@ async fn receive(
     let mut reply = Reply::new();
     let mut out = Some(out);
     loop {
-        let deadline = patient_until.max(Instant::now() + COMMAND_SILENCE_LIMIT);
-        let Ok(message) = timeout_at(deadline, channel.wait()).await else {
-            break;
+        let deadline = patient_until.max(Instant::now()) + COMMAND_SILENCE_LIMIT;
+        let message = tokio::select! {
+            biased;
+            // With the end reported, what is queued is still read, for the log.
+            () = link.severed(), if link.ended().is_none() => {
+                reply.undelivered = true;
+                break;
+            }
+            waited = timeout_at(deadline, channel.wait()) => match waited {
+                Ok(message) => message,
+                Err(_) => break,
+            },
         };
         let chunk = match message {
             Some(ChannelMsg::Data { data }) => {

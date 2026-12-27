@@ -37,8 +37,8 @@ use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet, Preferred, kex};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
-use tokio::sync::{Notify, mpsc};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::time::{Instant, timeout};
 
 const PATIENCE: Duration = Duration::from_secs(60);
@@ -129,7 +129,15 @@ impl Rig {
 
     /// An approved session.
     async fn active(&mut self) -> ActiveSession {
-        let pending = self.pending().await;
+        let stream = self.dial().await;
+        self.active_over(stream).await
+    }
+
+    async fn active_over(&mut self, stream: DuplexStream) -> ActiveSession {
+        let pending = timeout(PATIENCE, open(stream, &self.invite, &self.key(), LABEL))
+            .await
+            .unwrap()
+            .expect("a pending session");
         assert!(matches!(
             next(&mut self.events).await,
             HostEvent::ApprovalRequested { .. }
@@ -375,8 +383,11 @@ enum Script {
     Silent,
     /// Says something every 30 seconds for five minutes, then exit status 0.
     Talking,
-    /// Exit status 0 after ten minutes of silence.
-    Late,
+    /// This exit status after this much silence.
+    Late(Duration, u32),
+    /// Hundreds of messages that each take a place of their own in the
+    /// client's queue, and then goodbye.
+    Flood,
     /// An exit status, and the connection goes before the channel is ended.
     StatusOnly,
 }
@@ -431,24 +442,34 @@ impl Handler for Scripted {
         match self.script {
             Script::ByNumber | Script::HoldOpen => {}
             Script::Silent => return session.channel_success(channel),
-            Script::Talking | Script::Late => {
+            Script::Talking | Script::Late(..) => {
                 session.channel_success(channel)?;
                 let handle = session.handle();
-                let talking = self.script == Script::Talking;
+                let script = self.script;
                 tokio::spawn(async move {
-                    if talking {
+                    let status = if let Script::Late(after, status) = script {
+                        tokio::time::sleep(after).await;
+                        status
+                    } else {
                         for _ in 0..10 {
                             tokio::time::sleep(Duration::from_secs(30)).await;
                             let _ = handle.data(channel, "partial").await;
                         }
-                    } else {
-                        tokio::time::sleep(Duration::from_secs(600)).await;
-                    }
-                    let _ = handle.exit_status_request(channel, 0).await;
+                        0
+                    };
+                    let _ = handle.exit_status_request(channel, status).await;
                     let _ = handle.eof(channel).await;
                     let _ = handle.close(channel).await;
                 });
                 return Ok(());
+            }
+            Script::Flood => {
+                session.channel_success(channel)?;
+                for _ in 0..200 {
+                    session.data(channel, "x")?;
+                    session.exit_status_request(channel, 0)?;
+                }
+                return session.disconnect(Disconnect::ByApplication, "", "");
             }
             Script::StatusOnly => {
                 session.channel_success(channel)?;
@@ -529,7 +550,8 @@ async fn timed(session: &ActiveSession, limit: Duration) -> (Result<Exit, ExecEr
 async fn an_unanswered_channel_open_is_given_up() {
     let (session, _dir) = scripted(Script::HoldOpen).await;
     let (ended, took) = timed(&session, Duration::from_secs(1)).await;
-    assert_eq!(ended, Err(ExecError::Lost));
+    // Not sent, so not "lost".
+    assert_eq!(ended, Err(ExecError::Refused));
     assert!(
         took >= CONNECT_TIMEOUT && took < CONNECT_TIMEOUT * 2,
         "{took:?}"
@@ -542,12 +564,10 @@ async fn a_command_the_host_never_ends_is_given_up() {
     let limit = Duration::from_secs(200);
     let (ended, took) = timed(&session, limit).await;
     assert_eq!(ended, Err(ExecError::Lost));
-    // Not before the command's own time and the grace after it.
-    assert!(took >= limit + COMMAND_END_GRACE, "{took:?}");
-    assert!(
-        took < limit + COMMAND_END_GRACE + COMMAND_SILENCE_LIMIT,
-        "{took:?}"
-    );
+    // Silence counts from the end of the command's own time and the grace.
+    let patient = limit + COMMAND_END_GRACE + COMMAND_SILENCE_LIMIT;
+    assert!(took >= patient, "{took:?}");
+    assert!(took < patient + Duration::from_secs(10), "{took:?}");
     let written = records(&dir.path().join("helper"), "-helper.jsonl");
     assert!(matches!(
         written.last(),
@@ -567,9 +587,49 @@ async fn a_command_that_keeps_talking_is_not_given_up() {
 
 #[tokio::test(start_paused = true)]
 async fn silence_within_the_commands_own_time_is_not_given_up() {
-    let (session, _dir) = scripted(Script::Late).await;
+    let (session, _dir) = scripted(Script::Late(Duration::from_secs(600), 0)).await;
     let (ended, _) = timed(&session, Duration::from_secs(900)).await;
     assert_eq!(ended, Ok(Exit::Code(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_timed_out_status_is_still_reported() {
+    let limit = Duration::from_secs(100);
+    let late = limit + Duration::from_secs(45);
+    let (session, _dir) = scripted(Script::Late(late, 124)).await;
+    let (ended, _) = timed(&session, limit).await;
+    assert_eq!(ended, Ok(Exit::TimedOut));
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnect_ends_a_command_even_while_the_connection_is_stuck() {
+    let (session, dir) = scripted(Script::Flood).await;
+    // Held, and never read.
+    let (out, _chunks) = mpsc::channel(1);
+    let running = session.exec(None, "anything", LIMIT, out);
+    tokio::pin!(running);
+    // The host has said goodbye, but the connection is stuck behind the output
+    // nobody takes, so neither side of the helper has heard it.
+    let long = Duration::from_secs(600);
+    assert!(timeout(long, &mut running).await.is_err());
+    assert!(timeout(long, session.closed()).await.is_err());
+
+    let (ended, ()) = timeout(FOREVER, async {
+        tokio::join!(running, session.disconnect())
+    })
+    .await
+    .expect("disconnect ends the command");
+    assert_eq!(ended, Err(ExecError::Lost));
+    timeout(FOREVER, session.closed()).await.unwrap();
+    let written = records(&dir.path().join("helper"), "-helper.jsonl");
+    assert!(matches!(
+        written.as_slice(),
+        [
+            ..,
+            Record::CommandFinished { .. },
+            Record::SessionClosed { .. }
+        ]
+    ));
 }
 
 #[tokio::test]
@@ -957,6 +1017,106 @@ async fn the_log_is_not_closed_before_a_running_command_is_recorded() {
             Record::SessionClosed { .. }
         ]
     ));
+}
+
+/// A connection to the host on which what the host sends can be held back.
+async fn valve(rig: &Rig) -> (DuplexStream, watch::Sender<bool>) {
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let (mut from_helper, mut to_helper) = tokio::io::split(far);
+    let (mut from_host, mut to_host) = tokio::io::split(rig.dial().await);
+    let (open, mut opened) = watch::channel(true);
+    tokio::spawn(async move {
+        let _ = tokio::io::copy(&mut from_helper, &mut to_host).await;
+    });
+    tokio::spawn(async move {
+        let mut buffer = [0; 4096];
+        while let Ok(read @ 1..) = from_host.read(&mut buffer).await {
+            if opened.wait_for(|&open| open).await.is_err()
+                || to_helper.write_all(&buffer[..read]).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    (near, open)
+}
+
+/// Gets as many commands running at once as the host takes, trying again while
+/// it refuses. Hangs if a place was lost.
+async fn fill_every_place(rig: &Rig, session: ActiveSession) {
+    let session = Arc::new(session);
+    let (out, mut chunks) = mpsc::channel(MAX_CONCURRENT_COMMANDS);
+    let running: Vec<_> = (0..MAX_CONCURRENT_COMMANDS)
+        .map(|_| {
+            let (session, out) = (session.clone(), out.clone());
+            tokio::spawn(async move {
+                loop {
+                    let ended = session.exec(None, sleeper(), LIMIT, out.clone()).await;
+                    if ended != Err(ExecError::Refused) {
+                        return ended;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+    timeout(PATIENCE, async {
+        for _ in 0..MAX_CONCURRENT_COMMANDS {
+            chunks.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("every place is free again");
+    rig.handle.disconnect().await;
+    for task in running {
+        let _ = timeout(PATIENCE, task).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_channel_open_that_timed_out_returns_its_place() {
+    let mut rig = Rig::new().await;
+    let (stream, host_traffic) = valve(&rig).await;
+    let session = Arc::new(rig.active_over(stream).await);
+    tokio::time::pause();
+    host_traffic.send_replace(false);
+    let held: Vec<_> = (0..MAX_CONCURRENT_COMMANDS)
+        .map(|_| {
+            let session = session.clone();
+            tokio::spawn(async move {
+                let (out, _chunks) = mpsc::channel(1);
+                session.exec(None, hello(), LIMIT, out).await
+            })
+        })
+        .collect();
+    for task in held {
+        assert_eq!(task.await.unwrap(), Err(ExecError::Refused));
+    }
+    tokio::time::resume();
+    host_traffic.send_replace(true);
+    fill_every_place(&rig, Arc::into_inner(session).unwrap()).await;
+}
+
+#[tokio::test]
+async fn an_exec_dropped_while_its_channel_is_opening_returns_its_place() {
+    let mut rig = Rig::new().await;
+    let (stream, host_traffic) = valve(&rig).await;
+    let session = rig.active_over(stream).await;
+    tokio::time::pause();
+    host_traffic.send_replace(false);
+    for _ in 0..MAX_CONCURRENT_COMMANDS {
+        let (out, _chunks) = mpsc::channel(1);
+        // Dropped well before the limit of the open.
+        let ran = timeout(
+            Duration::from_millis(100),
+            session.exec(None, hello(), LIMIT, out),
+        )
+        .await;
+        assert!(ran.is_err(), "{ran:?}");
+    }
+    tokio::time::resume();
+    host_traffic.send_replace(true);
+    fill_every_place(&rig, session).await;
 }
 
 /// A stream whose closing never finishes; says when it is asked to close.
