@@ -4,14 +4,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use reach_audit::{AuditWriter, Record};
+use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
 
 /// A record could not be made durable. After that the writer takes no more.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AuditFailed;
 
-pub(crate) struct AuditLog(Arc<Mutex<AuditWriter>>);
+/// `None` once the log is closed.
+pub(crate) struct AuditLog(Arc<Mutex<Option<AuditWriter>>>);
 
 impl AuditLog {
     /// Creates `<dir>/<UTC time>-<first 8 of the session ID>-helper.jsonl`.
@@ -27,72 +28,39 @@ impl AuditLog {
             .ok()
             .and_then(Result::ok)
             .ok_or(AuditFailed)?;
-        Ok(Self(Arc::new(Mutex::new(writer))))
+        Ok(Self(Arc::new(Mutex::new(Some(writer)))))
     }
 
-    /// Returns once the record is on disk.
+    /// Returns once the record is on disk. Fails after [`Self::close`].
     pub(crate) async fn append(&self, record: Record) -> Result<(), AuditFailed> {
+        self.write(record, false).await
+    }
+
+    /// Writes the last record. Does nothing if the log is closed already.
+    pub(crate) async fn close(&self, record: Record) {
+        // Nothing to do about a failure: the log then shows as not closed.
+        let _ = self.write(record, true).await;
+    }
+
+    async fn write(&self, record: Record, last: bool) -> Result<(), AuditFailed> {
         let writer = self.0.clone();
         tokio::task::spawn_blocking(move || {
             // A poisoned lock means a write was interrupted: write nothing
             // after it.
-            let mut writer = writer.lock().map_err(|_| AuditFailed)?;
+            let mut slot = writer.lock().map_err(|_| AuditFailed)?;
+            let writer = slot.as_mut().ok_or(AuditFailed)?;
             let time = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |since| {
                     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
                 });
-            writer
-                .append(time, &record)
-                .map(|_| ())
-                .map_err(|_| AuditFailed)
+            let written = writer.append(time, &record);
+            if last {
+                *slot = None;
+            }
+            written.map(|_| ()).map_err(|_| AuditFailed)
         })
         .await
         .unwrap_or(Err(AuditFailed))
-    }
-}
-
-/// `YYYYMMDDThhmmssZ`, the proleptic Gregorian calendar in UTC. The host names
-/// its logs the same way.
-fn utc_stamp(time: SystemTime) -> String {
-    let seconds = time
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let (days, of_day) = (seconds / 86_400, seconds % 86_400);
-    // Howard Hinnant's `civil_from_days`, for days from 1970 on. The era
-    // starts on 1 March of year 0, so that a leap day is the last of a year.
-    let shifted = days + 719_468;
-    let era = shifted / 146_097;
-    let of_era = shifted % 146_097;
-    let year_of_era = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let march_month = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * march_month + 2) / 5 + 1;
-    let month = if march_month < 10 {
-        march_month + 3
-    } else {
-        march_month - 9
-    };
-    let year = year_of_era + era * 400 + u64::from(month <= 2);
-    format!(
-        "{year:04}{month:02}{day:02}T{:02}{:02}{:02}Z",
-        of_day / 3600,
-        of_day / 60 % 60,
-        of_day % 60
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    #[test]
-    fn stamps_are_utc_calendar_time() {
-        let at = |seconds| utc_stamp(UNIX_EPOCH + Duration::from_secs(seconds));
-        assert_eq!(at(0), "19700101T000000Z");
-        assert_eq!(at(951_782_400), "20000229T000000Z");
-        assert_eq!(at(1_798_372_800), "20261227T120000Z");
     }
 }

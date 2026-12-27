@@ -147,6 +147,16 @@ pub const PAIRING_GRACE: Duration = Duration::from_secs(10);
 /// how long a peer that stops reading can hold a session.
 pub const FORWARD_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long after a command's own timeout the helper still waits for the host
+/// without a limit on its silence. Covers sending the command text and the way
+/// back of the result.
+pub const COMMAND_END_GRACE: Duration = Duration::from_secs(30);
+
+/// Once [`COMMAND_END_GRACE`] has passed, how long the channel of a command may
+/// be silent before the helper gives the command up. Longer than the host waits
+/// for a helper that takes nothing ([`HELPER_SEND_TIMEOUT`]).
+pub const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
 /// Exit code reported for a command that was stopped by its timeout.
 pub const EXIT_TIMED_OUT: u8 = 124;
 

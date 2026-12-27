@@ -10,10 +10,12 @@
 
 mod platform;
 mod record;
+mod stamp;
 mod verify;
 mod writer;
 
 pub use record::{Exit, OutputDigest, Record, Side};
+pub use stamp::utc_stamp;
 pub use verify::{Verified, verify};
 pub use writer::AuditWriter;
 

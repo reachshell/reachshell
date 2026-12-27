@@ -8,9 +8,12 @@
 )]
 
 use std::borrow::Cow;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use reach_audit::{Exit, Record, Side};
@@ -24,16 +27,19 @@ use reach_host::{
 };
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
-use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+use reach_proto::limits::{
+    COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, MAX_COMMAND_LEN,
+    MAX_CONCURRENT_COMMANDS,
+};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet, Preferred, kex};
 use serde_json::Value;
 use tempfile::TempDir;
-use tokio::io::DuplexStream;
-use tokio::sync::mpsc;
-use tokio::time::timeout;
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::sync::{Notify, mpsc};
+use tokio::time::{Instant, timeout};
 
 const PATIENCE: Duration = Duration::from_secs(60);
 const LABEL: &str = "anna@laptop";
@@ -358,9 +364,30 @@ async fn invariant_2_server_without_mlkem_is_refused() {
     assert_eq!(attempts, 0);
 }
 
-/// A server that lets the helper in and ends each command in its own way,
-/// chosen by the command's number.
-struct Scripted;
+/// What a [`Scripted`] server does with a command.
+#[derive(Clone, Copy, PartialEq)]
+enum Script {
+    /// Each command ends in its own way, chosen by its number.
+    ByNumber,
+    /// The channel open of the first command is never answered.
+    HoldOpen,
+    /// The command is taken and nothing more is said.
+    Silent,
+    /// Says something every 30 seconds for five minutes, then exit status 0.
+    Talking,
+    /// Exit status 0 after ten minutes of silence.
+    Late,
+    /// An exit status, and the connection goes before the channel is ended.
+    StatusOnly,
+}
+
+/// A server that lets the helper in and treats its commands by the script.
+struct Scripted {
+    script: Script,
+    /// Channel opens so far; the first is the approval's.
+    opens: usize,
+    held: Vec<ChannelOpenHandle>,
+}
 
 impl Handler for Scripted {
     type Error = russh::Error;
@@ -386,7 +413,12 @@ impl Handler for Scripted {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        reply.accept().await;
+        self.opens += 1;
+        if self.script == Script::HoldOpen && self.opens > 1 {
+            self.held.push(reply);
+        } else {
+            reply.accept().await;
+        }
         Ok(())
     }
 
@@ -396,6 +428,34 @@ impl Handler for Scripted {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        match self.script {
+            Script::ByNumber | Script::HoldOpen => {}
+            Script::Silent => return session.channel_success(channel),
+            Script::Talking | Script::Late => {
+                session.channel_success(channel)?;
+                let handle = session.handle();
+                let talking = self.script == Script::Talking;
+                tokio::spawn(async move {
+                    if talking {
+                        for _ in 0..10 {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            let _ = handle.data(channel, "partial").await;
+                        }
+                    } else {
+                        tokio::time::sleep(Duration::from_secs(600)).await;
+                    }
+                    let _ = handle.exit_status_request(channel, 0).await;
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                });
+                return Ok(());
+            }
+            Script::StatusOnly => {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                return session.disconnect(Disconnect::ByApplication, "", "");
+            }
+        }
         let header: Value = serde_json::from_slice(data).unwrap();
         let seq = header["seq"].as_u64().unwrap();
         if seq == 2 {
@@ -419,8 +479,8 @@ impl Handler for Scripted {
     }
 }
 
-#[tokio::test]
-async fn only_what_the_host_said_is_a_result() {
+/// An approved session with a [`Scripted`] server.
+async fn scripted(script: Script) -> (ActiveSession, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -433,14 +493,96 @@ async fn only_what_the_host_said_is_a_result() {
     };
     let (near, far) = tokio::io::duplex(64 * 1024);
     let config = reach_host::server_config(host);
+    let server = Scripted {
+        script,
+        opens: 0,
+        held: Vec::new(),
+    };
     tokio::spawn(async move {
-        if let Ok(session) = russh::server::run_stream(config, far, Scripted).await {
+        if let Ok(session) = russh::server::run_stream(config, far, server).await {
             let _ = session.await;
         }
     });
     let pending = open(near, &invite, &key, LABEL).await.unwrap();
+    let session = pending.approved(&dir.path().join("helper")).await.unwrap();
+    (session, dir)
+}
+
+/// Far beyond every limit of the client, in paused time.
+const FOREVER: Duration = Duration::from_secs(3600);
+
+/// Runs one command in paused time and says how long it took.
+async fn timed(session: &ActiveSession, limit: Duration) -> (Result<Exit, ExecError>, Duration) {
+    let (out, mut chunks) = mpsc::channel(1);
+    let began = Instant::now();
+    let (ended, ()) = timeout(FOREVER, async {
+        tokio::join!(session.exec(None, "anything", limit, out), async {
+            while chunks.recv().await.is_some() {}
+        })
+    })
+    .await
+    .expect("the command is given an end");
+    (ended, began.elapsed())
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unanswered_channel_open_is_given_up() {
+    let (session, _dir) = scripted(Script::HoldOpen).await;
+    let (ended, took) = timed(&session, Duration::from_secs(1)).await;
+    assert_eq!(ended, Err(ExecError::Lost));
+    assert!(
+        took >= CONNECT_TIMEOUT && took < CONNECT_TIMEOUT * 2,
+        "{took:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_the_host_never_ends_is_given_up() {
+    let (session, dir) = scripted(Script::Silent).await;
+    let limit = Duration::from_secs(200);
+    let (ended, took) = timed(&session, limit).await;
+    assert_eq!(ended, Err(ExecError::Lost));
+    // Not before the command's own time and the grace after it.
+    assert!(took >= limit + COMMAND_END_GRACE, "{took:?}");
+    assert!(
+        took < limit + COMMAND_END_GRACE + COMMAND_SILENCE_LIMIT,
+        "{took:?}"
+    );
+    let written = records(&dir.path().join("helper"), "-helper.jsonl");
+    assert!(matches!(
+        written.last(),
+        Some(Record::CommandFinished {
+            exit: Exit::Killed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_command_that_keeps_talking_is_not_given_up() {
+    let (session, _dir) = scripted(Script::Talking).await;
+    let (ended, _) = timed(&session, Duration::from_secs(1)).await;
+    assert_eq!(ended, Ok(Exit::Code(0)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn silence_within_the_commands_own_time_is_not_given_up() {
+    let (session, _dir) = scripted(Script::Late).await;
+    let (ended, _) = timed(&session, Duration::from_secs(900)).await;
+    assert_eq!(ended, Ok(Exit::Code(0)));
+}
+
+#[tokio::test]
+async fn an_exit_status_without_an_end_of_the_channel_is_lost() {
+    let (session, _dir) = scripted(Script::StatusOnly).await;
+    let (ended, _, _) = exec(&session, "anything", LIMIT).await;
+    assert_eq!(ended, Err(ExecError::Lost));
+}
+
+#[tokio::test]
+async fn only_what_the_host_said_is_a_result() {
+    let (session, dir) = scripted(Script::ByNumber).await;
     let logs = dir.path().join("helper");
-    let session = pending.approved(&logs).await.unwrap();
 
     let expected = [
         Err(ExecError::Lost),
@@ -693,6 +835,185 @@ async fn a_command_cut_off_by_the_host_is_lost() {
         matches!(ended, Ok(Exit::Killed) | Err(ExecError::Lost)),
         "{ended:?}"
     );
+}
+
+/// A command that writes without end.
+fn flood() -> &'static str {
+    native(
+        "exec cat /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 65536; while ($true) { $o.Write($b,0,$b.Length) }",
+    )
+}
+
+#[tokio::test]
+async fn a_session_that_ends_does_not_wait_for_a_reader() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    // Held, and never read.
+    let (out, chunks) = mpsc::channel(1);
+    let cut = async {
+        while chunks.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        rig.handle.disconnect().await;
+    };
+    let (ended, ()) = timeout(PATIENCE, async {
+        tokio::join!(session.exec(None, flood(), LIMIT, out), cut)
+    })
+    .await
+    .expect("the command ends with the session");
+    assert_eq!(ended, Err(ExecError::Lost));
+    let written = records(&rig.helper_dir(), "-helper.jsonl");
+    assert!(matches!(
+        written.last(),
+        Some(Record::CommandFinished { .. })
+    ));
+}
+
+#[tokio::test]
+async fn disconnect_ends_running_commands_with_their_records() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let (out, mut chunks) = mpsc::channel(4);
+    let (other, mut others) = mpsc::channel(4);
+    let cut = async {
+        for running in [&mut chunks, &mut others] {
+            timeout(PATIENCE, running.recv()).await.unwrap().unwrap();
+        }
+        session.disconnect().await;
+    };
+    let (first, second, ()) = timeout(PATIENCE, async {
+        tokio::join!(
+            session.exec(None, sleeper(), LIMIT, out),
+            session.exec(None, sleeper(), LIMIT, other),
+            cut
+        )
+    })
+    .await
+    .expect("the commands end with the session");
+    assert_eq!(first, Err(ExecError::Lost));
+    assert_eq!(second, Err(ExecError::Lost));
+    let (after, _, _) = exec(&session, hello(), LIMIT).await;
+    assert_eq!(after, Err(ExecError::Lost));
+    // A second time does nothing.
+    session.disconnect().await;
+
+    let written = records(&rig.helper_dir(), "-helper.jsonl");
+    let count = |wanted: fn(&Record) -> bool| written.iter().filter(|r| wanted(r)).count();
+    let started = count(|r| matches!(r, Record::CommandStarted { .. }));
+    assert_eq!(
+        count(|r| matches!(r, Record::CommandFinished { .. })),
+        started
+    );
+    assert_eq!(started, 2);
+    assert_eq!(count(|r| matches!(r, Record::SessionClosed { .. })), 1);
+    assert_eq!(
+        written.last(),
+        Some(&Record::SessionClosed {
+            reason: "helper disconnected".to_owned()
+        })
+    );
+    let (_, reason) = rig.end().await;
+    assert!(
+        matches!(
+            reason,
+            EndReason::HelperDisconnected | EndReason::ConnectionLost
+        ),
+        "{reason:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_log_is_not_closed_before_a_running_command_is_recorded() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let (out, mut chunks) = mpsc::channel(4);
+    let running = session.exec(None, sleeper(), LIMIT, out);
+    tokio::pin!(running);
+    tokio::select! {
+        ended = &mut running => panic!("ended: {ended:?}"),
+        chunk = chunks.recv() => assert!(chunk.is_some()),
+    }
+    // From here on the command is not polled, so it cannot write its record.
+    let closing = session.disconnect();
+    tokio::pin!(closing);
+    tokio::select! {
+        () = &mut closing => panic!("closed without the command"),
+        _ = rig.end() => {}
+    }
+    tokio::time::pause();
+    assert!(
+        timeout(Duration::from_secs(1), &mut closing).await.is_err(),
+        "closed without the command"
+    );
+    let (ended, ()) = tokio::join!(running, closing);
+    assert_eq!(ended, Err(ExecError::Lost));
+    let written = records(&rig.helper_dir(), "-helper.jsonl");
+    assert!(matches!(
+        written.as_slice(),
+        [
+            ..,
+            Record::CommandFinished { .. },
+            Record::SessionClosed { .. }
+        ]
+    ));
+}
+
+/// A stream whose closing never finishes; says when it is asked to close.
+struct NeverCloses {
+    inner: DuplexStream,
+    asked: Arc<Notify>,
+}
+
+impl AsyncRead for NeverCloses {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for NeverCloses {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.asked.notify_one();
+        Poll::Pending
+    }
+}
+
+#[tokio::test]
+async fn a_denial_is_refused_even_while_the_goodbye_stalls() {
+    let mut rig = Rig::new().await;
+    let asked = Arc::new(Notify::new());
+    let stream = NeverCloses {
+        inner: rig.dial().await,
+        asked: asked.clone(),
+    };
+    let pending = open(stream, &rig.invite, &rig.key(), LABEL).await.unwrap();
+    next(&mut rig.events).await;
+    rig.handle.decide(Decision::Deny).await;
+    // The client has the goodbye and is closing the stream.
+    timeout(PATIENCE, asked.notified()).await.unwrap();
+    tokio::time::pause();
+    let failed = pending
+        .approved(&rig.helper_dir())
+        .await
+        .err()
+        .expect("no session");
+    assert!(matches!(failed, ConnectError::Refused), "{failed:?}");
 }
 
 #[tokio::test]
