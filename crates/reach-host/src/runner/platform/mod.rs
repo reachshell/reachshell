@@ -51,6 +51,10 @@ pub(super) trait OperatingSystem {
     /// Windows cannot tell; there the parent is what keeps others out.
     fn owned_by_user(entry: &std::fs::Metadata) -> bool;
 
+    /// Whether the error of taking a lock says that the file system has none,
+    /// beyond what the standard library calls unsupported.
+    fn has_no_locks(error: &io::Error) -> bool;
+
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
 }

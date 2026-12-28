@@ -93,6 +93,12 @@ impl OperatingSystem for Os {
         entry.uid() == rustix::process::geteuid().as_raw()
     }
 
+    fn has_no_locks(error: &io::Error) -> bool {
+        // What `flock` says on such a file system, on macOS another number than
+        // the one the standard library knows.
+        error.raw_os_error() == Some(Errno::NOTSUP.raw_os_error())
+    }
+
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
     }

@@ -158,6 +158,10 @@ fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
                     TryLockError::WouldBlock => Err(io::Error::other(
                         "the lock for command files is held by another program",
                     )),
+                    TryLockError::Error(error) if !never_locks(&error) => Err(io::Error::new(
+                        error.kind(),
+                        format!("the lock for command files cannot be taken: {error}"),
+                    )),
                     TryLockError::Error(_) => {
                         let name = path.file_stem().and_then(OsStr::to_str);
                         let random = name.and_then(|name| name.strip_prefix(PREFIX));
@@ -170,6 +174,11 @@ fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
         }
     }
     Err(refused.unwrap_or_else(|| io::Error::other("no lock for command files can be made")))
+}
+
+/// Whether the error says that this file system has no locks at all.
+fn never_locks(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Unsupported || Os::has_no_locks(error)
 }
 
 /// The run directory that an entry of the parent belongs to, if this user may
@@ -554,6 +563,16 @@ mod lock_tests {
         Err(TryLockError::Error(io::ErrorKind::Unsupported.into()))
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn the_answers_of_a_file_system_without_locks_are_told_apart() {
+        use rustix::io::Errno;
+
+        let of = |errno: Errno| never_locks(&io::Error::from_raw_os_error(errno.raw_os_error()));
+        assert!(of(Errno::NOTSUP) && of(Errno::OPNOTSUPP) && of(Errno::NOSYS));
+        assert!(!of(Errno::NOLCK) && !of(Errno::INTR) && !of(Errno::IO));
+    }
+
     /// Without locks nobody can tell what is left behind, so nothing is removed.
     #[test]
     fn a_host_that_cannot_lock_starts_and_clears_nothing() {
@@ -572,6 +591,21 @@ mod lock_tests {
         assert_eq!(names(&parent).len(), 1, "only the unlocked runner's");
         drop(runner);
         assert_eq!(names(&parent), Vec::<String>::new());
+    }
+
+    /// Only a file system that cannot lock is run without locks. Anything else
+    /// may be gone at the next start, and a directory made without a lock would
+    /// stay for ever.
+    #[test]
+    fn a_lock_that_fails_for_another_reason_fails_the_start_and_leaves_nothing() {
+        fn interrupted(_: &File) -> Result<(), TryLockError> {
+            Err(TryLockError::Error(io::Error::other("the disk says no")))
+        }
+        let (_temp, parent) = parent();
+        let before = names(&parent);
+        let failed = Runner::open(&parent, interrupted).err().expect("no runner");
+        assert!(failed.to_string().contains("the disk says no"), "{failed}");
+        assert_eq!(names(&parent), before);
     }
 
     #[test]

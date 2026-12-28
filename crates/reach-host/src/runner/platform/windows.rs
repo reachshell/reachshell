@@ -93,6 +93,12 @@ impl OperatingSystem for Os {
         true
     }
 
+    fn has_no_locks(error: &io::Error) -> bool {
+        // `ERROR_INVALID_FUNCTION`: what a driver without byte-range locks
+        // answers.
+        error.raw_os_error() == Some(1)
+    }
+
     fn is_elevated() -> bool {
         privilege::is_elevated().unwrap_or(true)
     }
