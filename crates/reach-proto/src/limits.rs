@@ -85,7 +85,7 @@ pub const MAX_IPC_MESSAGE: usize = 8 * 1024 * 1024;
 pub const MAX_SESSION_NAME_LEN: usize = 32;
 
 /// Most local connections the session process serves at once. A further one
-/// waits its turn.
+/// waits its turn. The last place is for `disconnect` alone.
 pub const MAX_IPC_CONNECTIONS: usize = 32;
 
 /// How long a local client has to send its request, and how long it waits for

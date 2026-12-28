@@ -19,10 +19,10 @@ impl LocalSockets {
     /// Sends `request` to the session process `name`.
     ///
     /// [`Request::Status`] and [`Request::Disconnect`] are answered within a
-    /// time limit. [`Request::Wait`] and [`Request::Exec`] take as long as the
-    /// approval or the command does.
+    /// time limit. The others take as long as the approval, the command, the
+    /// transfer or the host's answer does.
     ///
-    /// Dropping the replies of a command leaves it running on the host.
+    /// Dropping the replies of a command or transfer leaves it running.
     ///
     /// # Errors
     ///
@@ -39,7 +39,11 @@ impl LocalSockets {
         let limit: Option<Duration> = match request {
             Request::Status => Some(self.request_timeout),
             Request::Disconnect => Some(IPC_DISCONNECT_TIMEOUT),
-            Request::Wait | Request::Exec { .. } => None,
+            Request::Wait
+            | Request::Exec { .. }
+            | Request::Push { .. }
+            | Request::Pull { .. }
+            | Request::Info => None,
         };
         let connection = timeout(self.request_timeout, async {
             let mut connection = self.place.connect(name).await?;

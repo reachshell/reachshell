@@ -194,6 +194,7 @@ impl LocalSockets {
             released,
             request_timeout: self.request_timeout,
             stall_limit: self.stall_limit,
+            others: server::others(),
         };
         let server = tokio::spawn(server::serve(listener, shared, release, async {
             let _ = shutdown.await;
@@ -206,7 +207,7 @@ impl LocalSockets {
                     let active = Arc::new(active);
                     phase.send_replace(Phase::Active(active.clone()));
                     active.closed().await;
-                    None
+                    active.log_failed().then(Phase::not_recorded)
                 }
                 Err(error) => Some(Phase::not_approved(&error)),
             }
@@ -222,11 +223,12 @@ impl LocalSockets {
                 Phase::Active(active) => Some(active.clone()),
                 _ => None,
             };
+            // Before the goodbye, so that whoever asks meanwhile is told why.
+            phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
             if let Some(active) = &active {
                 // Also after the host has ended it: this closes the log.
                 active.disconnect().await;
             }
-            phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
             let _ = shut.send(());
             let _ = server.await;
         };

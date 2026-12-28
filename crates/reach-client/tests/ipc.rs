@@ -7,6 +7,7 @@
     clippy::indexing_slicing
 )]
 
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -14,7 +15,7 @@ use data_encoding::BASE64;
 use futures_util::StreamExt;
 use proptest::collection::vec;
 use proptest::prelude::*;
-use reach_client::ipc::frame::{ErrorKind, Reply, Request, State, decode, encode};
+use reach_client::ipc::frame::{ErrorKind, Reply, Request, State, decode, decode_reply, encode};
 use reach_client::ipc::{IpcError, LocalSockets, Replies, validate_name};
 use reach_client::{ConnectError, DaemonArgs, DaemonError, DeviceKey, Exit, TunnelError};
 use reach_host::{
@@ -23,9 +24,12 @@ use reach_host::{
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
-use reach_proto::limits::{MAX_COMMAND_LEN, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE};
+use reach_proto::limits::{
+    MAX_COMMAND_LEN, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
+};
+use reach_proto::transfer::{Failure, HostInfo};
 use tempfile::TempDir;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -253,6 +257,40 @@ fn exec(text: &str) -> Request {
     }
 }
 
+fn push(local: &Path, remote: &str, force: bool) -> Request {
+    Request::Push {
+        local: local.to_owned(),
+        remote: remote.to_owned(),
+        force,
+    }
+}
+
+fn pull(remote: &str, local: &Path, force: bool) -> Request {
+    Request::Pull {
+        remote: remote.to_owned(),
+        local: local.to_owned(),
+        force,
+    }
+}
+
+/// Sends a request on a connection that is there already and reads its last
+/// reply.
+async fn ask(mut connection: impl AsyncRead + AsyncWrite + Unpin, request: &Request) -> Reply {
+    connection
+        .write_all(&encode(request).unwrap())
+        .await
+        .unwrap();
+    timeout(PATIENCE, async {
+        let length = connection.read_u32().await.unwrap();
+        let mut frame = length.to_be_bytes().to_vec();
+        frame.resize(4 + usize::try_from(length).unwrap(), 0);
+        connection.read_exact(&mut frame[4..]).await.unwrap();
+        decode_reply(&frame).unwrap()
+    })
+    .await
+    .expect("a reply")
+}
+
 /// Standard output, standard error and the last reply of a command.
 async fn run(sockets: &LocalSockets, name: &str, text: &str) -> (Vec<u8>, Vec<u8>, Reply) {
     let mut replies = all(sockets, name, exec(text)).await;
@@ -329,10 +367,41 @@ fn frames_round_trip() {
         Request::Status,
         Request::Wait,
         exec("echo hi"),
+        push(Path::new("/a b"), "C:\\b", true),
+        pull("b", Path::new("/a"), false),
+        Request::Info,
         Request::Disconnect,
     ] {
         assert_eq!(decode(&encode(&request).unwrap()).unwrap(), request);
     }
+}
+
+#[test]
+fn replies_to_transfers_and_questions_round_trip() {
+    let info = r#"{"version":"1","os":"linux","arch":"x","release":null,"user":"anna","elevated":false,"default_shell":"sh","shells":["sh"]}"#;
+    let info: HostInfo = serde_json::from_str(info).unwrap();
+    for (reply, json) in [
+        (
+            Reply::Transferred {
+                size: 3,
+                sha256: "ab".to_owned(),
+                replaced: true,
+            },
+            r#"{"ev":"transferred","size":3,"sha256":"ab","replaced":true}"#,
+        ),
+        (
+            Reply::Failed {
+                local: true,
+                reason: Failure::NoSpace,
+            },
+            r#"{"ev":"failed","local":true,"reason":"no_space"}"#,
+        ),
+    ] {
+        assert_eq!(encode(&reply).unwrap(), framed(json));
+        assert_eq!(decode_reply(&framed(json)).unwrap(), reply);
+    }
+    let reply = Reply::Info { info };
+    assert_eq!(decode_reply(&encode(&reply).unwrap()).unwrap(), reply);
 }
 
 #[test]
@@ -372,6 +441,11 @@ fn unknown_request_fields_are_refused() {
         r#"{"op":"wait","extra":1}"#,
         r#"{"op":"disconnect","extra":1}"#,
         r#"{"op":"exec","shell":null,"text":"x","timeout_secs":1,"extra":1}"#,
+        r#"{"op":"push","local":"/a","remote":"b","force":true,"extra":1}"#,
+        r#"{"op":"pull","remote":"b","local":"/a","force":true,"extra":1}"#,
+        r#"{"op":"info","extra":1}"#,
+        r#"{"op":"push","local":"/a","remote":"b"}"#,
+        r#"{"op":"pull","remote":"b","force":true}"#,
         r#"{"op":"nonsense"}"#,
     ] {
         assert!(
@@ -1008,5 +1082,195 @@ async fn silent_clients_do_not_keep_the_others_out() {
         all(&sockets, "one", Request::Disconnect).await,
         vec![Reply::Done]
     );
+    ended(daemon).await;
+}
+
+#[tokio::test]
+async fn files_and_information_go_through_the_session_process() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let at = |name: &str| rig.dir.path().join(name);
+    let named = |name: &str| at(name).to_str().unwrap().to_owned();
+    std::fs::write(at("source"), b"new").unwrap();
+    let transferred = |replaced| {
+        vec![Reply::Transferred {
+            size: 3,
+            sha256: "11507a0e2f5e69d5dfa40a62a1bd7b6ee57e6bcd85c67c9b8431b36fff21c437".to_owned(),
+            replaced,
+        }]
+    };
+    let failed = |local, reason| vec![Reply::Failed { local, reason }];
+    let target = named("target");
+    for (request, expected) in [
+        (push(&at("source"), &target, false), transferred(false)),
+        (
+            push(&at("source"), &target, false),
+            failed(false, Failure::Exists),
+        ),
+        (push(&at("source"), &target, true), transferred(true)),
+        (pull(&target, &at("back"), false), transferred(false)),
+        (
+            pull(&target, &at("back"), false),
+            failed(true, Failure::Exists),
+        ),
+        (pull(&target, &at("back"), true), transferred(true)),
+        (
+            push(&at("none"), &target, true),
+            failed(true, Failure::NotFound),
+        ),
+    ] {
+        assert_eq!(all(&sockets, "one", request.clone()).await, expected);
+    }
+    assert_eq!(std::fs::read(at("back")).unwrap(), b"new");
+    match all(&sockets, "one", Request::Info).await.as_slice() {
+        [Reply::Info { info }] => assert_eq!(info.os, std::env::consts::OS),
+        other => panic!("{other:?}"),
+    }
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// The session process is in another directory than whoever asks.
+#[tokio::test]
+async fn a_relative_local_path_is_a_bad_request() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let absolute = rig.dir.path().join("file");
+    let long = "a".repeat(MAX_TRANSFER_PATH_LEN + 1);
+    let mut wrong = vec![
+        (PathBuf::from("Cargo.toml"), "remote"),
+        (PathBuf::new(), "remote"),
+        // The path on the host is looked at here too.
+        (absolute.clone(), ""),
+        (absolute.clone(), "a\0"),
+        (absolute, long.as_str()),
+    ];
+    if cfg!(windows) {
+        wrong.push((PathBuf::from("C:file"), "remote"));
+        wrong.push((PathBuf::from("\\file"), "remote"));
+    }
+    for (local, remote) in wrong {
+        for request in [push(&local, remote, true), pull(remote, &local, true)] {
+            let replies = all(&sockets, "one", request).await;
+            assert_eq!(error_kind(&replies), ErrorKind::BadRequest, "{local:?}");
+        }
+    }
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+    // Nothing reached the host.
+    let event = next(&mut rig.events).await;
+    assert!(matches!(event, HostEvent::SessionEnded { .. }), "{event:?}");
+}
+
+#[tokio::test]
+async fn without_an_active_session_nothing_is_transferred() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let local = rig.dir.path().join("file");
+    for request in [
+        push(&local, "remote", true),
+        pull("remote", &local, true),
+        Request::Info,
+    ] {
+        let replies = all(&sockets, "one", request).await;
+        assert_eq!(error_kind(&replies), ErrorKind::NotActive);
+    }
+    assert!(!local.exists());
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+#[tokio::test]
+async fn a_transfer_outlives_the_command_that_asked_for_it() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let source = rig.dir.path().join("source");
+    let target = rig.dir.path().join("target");
+    let size = 16 * 1024 * 1024;
+    std::fs::write(&source, vec![7; size]).unwrap();
+    let request = push(&source, target.to_str().unwrap(), false);
+    let replies = sockets.request("one", request).await.unwrap();
+    let event = next(&mut rig.events).await;
+    assert!(
+        matches!(event, HostEvent::TransferStarted { .. }),
+        "{event:?}"
+    );
+    assert!(!target.exists(), "it is still on its way");
+    drop(replies);
+    match next(&mut rig.events).await {
+        HostEvent::TransferFinished { size: moved, .. } => assert_eq!(moved, size as u64),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(std::fs::metadata(&target).unwrap().len(), size as u64);
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// On Windows the log cannot be removed while it is open.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_audit_log_that_cannot_be_written_ends_the_session() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    // Connected while the session is there, and asking once it is over.
+    let late = [
+        sockets.connect_raw("one").await.unwrap(),
+        sockets.connect_raw("one").await.unwrap(),
+    ];
+    // Whoever connects next is accepted after them.
+    all(&sockets, "one", Request::Status).await;
+    let logs = rig.dir.path().join("helper");
+    for entry in std::fs::read_dir(logs).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    let replies = all(&sockets, "one", exec("echo hi")).await;
+    let Reply::Error { kind, message } = &replies[0] else {
+        panic!("{replies:?}");
+    };
+    assert_eq!(*kind, ErrorKind::Lost);
+    assert!(message.contains("audit log"), "{message}");
+    // The host sees the session close, and no command.
+    let event = next(&mut rig.events).await;
+    assert!(matches!(event, HostEvent::SessionEnded { .. }), "{event:?}");
+    for (connection, request) in late.into_iter().zip([Request::Wait, exec("echo hi")]) {
+        assert_eq!(
+            ask(connection, &request).await,
+            Reply::Error {
+                kind: ErrorKind::Lost,
+                message: "the audit log could not be written".to_owned(),
+            }
+        );
+    }
+    ended(daemon).await;
+    none_listed(&sockets).await;
+}
+
+#[tokio::test]
+async fn disconnect_gets_through_when_every_other_place_is_taken() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let mut waiting = Vec::new();
+    for _ in 0..MAX_IPC_CONNECTIONS {
+        waiting.push(sockets.request("one", Request::Wait).await.unwrap());
+    }
+    let mut waiting = futures_util::stream::select_all(waiting);
+    // One finds only the place that is not for it, and is told at once.
+    let turned_away = timeout(PATIENCE, waiting.next()).await.expect("a reply");
+    match turned_away.unwrap().unwrap() {
+        Reply::Error { kind, message } => {
+            assert_eq!(kind, ErrorKind::Refused);
+            assert!(message.contains("too many requests"), "{message}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let replies = all(&sockets, "one", Request::Disconnect).await;
+    assert_eq!(replies, vec![Reply::Done]);
+    drop(waiting);
     ended(daemon).await;
 }

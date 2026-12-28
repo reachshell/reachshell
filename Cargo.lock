@@ -1260,6 +1260,7 @@ dependencies = [
  "reach-audit",
  "reach-host",
  "reach-proto",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",

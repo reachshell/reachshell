@@ -4,13 +4,14 @@
 //! Nothing a local client does, or fails to do, holds up the connection to the
 //! host: it has a time limit for its request, a limit on how long it may keep a
 //! message waiting, and one on how long it may hold back a command's output. A
-//! client that leaves or is given up does not end its command, which runs to
-//! its end on the host and is recorded.
+//! client that leaves or is given up does not end its command or transfer, which
+//! runs to its end and is recorded.
 //!
 //! A connection is closed by the session process only once its client has left
 //! or has been given up, since closing it can throw away what the client has
 //! not read. So the connections that exist are those of the limit.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -28,11 +29,21 @@ use tokio::time::{Instant, timeout};
 use super::frame::{self, ErrorKind, Reply, Request, State};
 use crate::platform::Listener;
 use crate::session::Phase;
-use crate::{Chunk, ExecError};
+use crate::transfer::is_remote_path;
+use crate::{ActiveSession, Chunk, ExecError, TransferError, Transferred};
 
 /// How long the session process, once its socket is gone, waits for the
 /// replies still on their way.
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The places a request other than `disconnect` can have. The one left over is
+/// for `disconnect`, so that commands and transfers that run for long cannot
+/// keep the helper from ending them.
+const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
+
+const BUSY: &str = "too many requests are running on this session; try again when one has ended";
+const LOCAL_NOT_ABSOLUTE: &str = "the path on this computer has to be absolute";
+const BAD_REMOTE: &str = "the path on the host has to be 1 to 4096 bytes long, without a NUL";
 
 /// What a connection needs to know of its session process.
 #[derive(Clone)]
@@ -46,6 +57,30 @@ pub(crate) struct Shared {
     pub(crate) released: watch::Receiver<bool>,
     pub(crate) request_timeout: Duration,
     pub(crate) stall_limit: Duration,
+    /// See [`OTHER_REQUESTS`].
+    pub(crate) others: Arc<Semaphore>,
+}
+
+/// The places of [`Shared::others`].
+pub(crate) fn others() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(OTHER_REQUESTS))
+}
+
+/// Why a request is not begun, as an error reply says it.
+type Denied = (ErrorKind, String);
+
+impl Shared {
+    /// The active session, or what to answer without one.
+    fn session(&self) -> Result<Arc<ActiveSession>, Denied> {
+        match &*self.phase.borrow() {
+            Phase::Active(session) => Ok(session.clone()),
+            Phase::Pending => {
+                let error = ExecError::NotActive;
+                Err((ErrorKind::NotActive, error.to_string()))
+            }
+            Phase::Ended(kind, why) => Err((*kind, why.clone())),
+        }
+    }
 }
 
 /// Accepts clients until `shutdown` resolves, then gives the name up, says so
@@ -103,6 +138,22 @@ where
         }
         _ => return,
     };
+    // Kept until the connection is closed.
+    let _place = match &request {
+        Request::Disconnect => None,
+        _ => match shared.others.clone().try_acquire_owned() {
+            Ok(place) => Some(place),
+            Err(_) => {
+                if send(&mut to, &failed(ErrorKind::Refused, BUSY))
+                    .await
+                    .is_ok()
+                {
+                    until_gone(&mut from).await;
+                }
+                return;
+            }
+        },
+    };
     let answer = async {
         match request {
             Request::Status => {
@@ -150,14 +201,9 @@ where
                     let message = super::IpcError::CommandTooLong.to_string();
                     return send(&mut to, &failed(ErrorKind::Refused, &message)).await;
                 }
-                let session = match &*shared.phase.borrow() {
-                    Phase::Active(session) => Some(session.clone()),
-                    _ => None,
-                };
-                let Some(session) = session else {
-                    let error = ExecError::NotActive;
-                    let reply = failed(ErrorKind::NotActive, &error.to_string());
-                    return send(&mut to, &reply).await;
+                let session = match shared.session() {
+                    Ok(session) => session,
+                    Err((kind, why)) => return send(&mut to, &failed(kind, &why)).await,
                 };
                 let limit = Duration::from_secs(timeout_secs.into());
                 let (out, chunks) = mpsc::channel(1);
@@ -173,6 +219,49 @@ where
                     }
                 };
                 forward(chunks, ending, &mut to, shared.stall_limit).await
+            }
+            Request::Push {
+                local,
+                remote,
+                force,
+            } => {
+                let reply = match transferable(&shared, &local, &remote) {
+                    Ok(session) => {
+                        let work = async move { session.push(&local, &remote, force).await };
+                        outlive(async { transferred(work.await) }).await
+                    }
+                    Err((kind, why)) => failed(kind, &why),
+                };
+                send(&mut to, &reply).await
+            }
+            Request::Pull {
+                remote,
+                local,
+                force,
+            } => {
+                let reply = match transferable(&shared, &local, &remote) {
+                    Ok(session) => {
+                        let work = async move { session.pull(&remote, &local, force).await };
+                        outlive(async { transferred(work.await) }).await
+                    }
+                    Err((kind, why)) => failed(kind, &why),
+                };
+                send(&mut to, &reply).await
+            }
+            Request::Info => {
+                let reply = match shared.session() {
+                    Ok(session) => {
+                        let work = async move {
+                            match session.info().await {
+                                Ok(info) => Reply::Info { info },
+                                Err(error) => failed(kind(error), &error.to_string()),
+                            }
+                        };
+                        outlive(work).await
+                    }
+                    Err((kind, why)) => failed(kind, &why),
+                };
+                send(&mut to, &reply).await
             }
         }
     };
@@ -197,6 +286,56 @@ async fn gone(from: &mut (impl AsyncRead + Unpin)) {
     let _ = from.read(&mut [0]).await;
 }
 
+/// Runs something in a task of its own: it goes on, and is recorded, whatever
+/// becomes of the client that waits here.
+async fn outlive(work: impl Future<Output = Reply> + Send + 'static) -> Reply {
+    tokio::spawn(work)
+        .await
+        .unwrap_or_else(|_| failed(ErrorKind::Lost, &ExecError::Lost.to_string()))
+}
+
+/// The session for a transfer between these paths, or what to answer instead.
+fn transferable(shared: &Shared, local: &Path, remote: &str) -> Result<Arc<ActiveSession>, Denied> {
+    // Against the directory of this process a relative path would name another
+    // file than its sender means.
+    if !local.is_absolute() {
+        return Err((ErrorKind::BadRequest, LOCAL_NOT_ABSOLUTE.to_owned()));
+    }
+    if !is_remote_path(remote) {
+        return Err((ErrorKind::BadRequest, BAD_REMOTE.to_owned()));
+    }
+    shared.session()
+}
+
+fn transferred(result: Result<Transferred, TransferError>) -> Reply {
+    let kind = match result {
+        Ok(done) => {
+            return Reply::Transferred {
+                size: done.size,
+                sha256: done.sha256,
+                replaced: done.replaced,
+            };
+        }
+        Err(TransferError::Local(reason)) => {
+            return Reply::Failed {
+                local: true,
+                reason,
+            };
+        }
+        Err(TransferError::Remote(reason)) => {
+            return Reply::Failed {
+                local: false,
+                reason,
+            };
+        }
+        Err(TransferError::NotActive) => ErrorKind::NotActive,
+        Err(TransferError::Refused) => ErrorKind::Refused,
+        Err(TransferError::Lost | TransferError::AuditLog) => ErrorKind::Lost,
+    };
+    let message = result.err().map(|error| error.to_string());
+    failed(kind, &message.unwrap_or_default())
+}
+
 fn failed(kind: ErrorKind, message: &str) -> Reply {
     Reply::Error {
         kind,
@@ -207,7 +346,8 @@ fn failed(kind: ErrorKind, message: &str) -> Reply {
 fn kind(error: ExecError) -> ErrorKind {
     match error {
         ExecError::NotActive => ErrorKind::NotActive,
-        ExecError::Refused => ErrorKind::Refused,
+        // Not `Lost`: the session goes on.
+        ExecError::Refused | ExecError::BadAnswer => ErrorKind::Refused,
         // Without its record the outcome is of no use to the caller.
         ExecError::Lost | ExecError::AuditLog => ErrorKind::Lost,
     }
@@ -308,6 +448,7 @@ mod tests {
             released: watch::channel(false).1,
             request_timeout: IPC_REQUEST_TIMEOUT,
             stall_limit: IPC_STALL_LIMIT,
+            others: others(),
         }
     }
 

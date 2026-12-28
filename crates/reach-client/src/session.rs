@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::ipc::frame::ErrorKind;
 use crate::{ActiveSession, ConnectError};
 
-/// Where the session stands. Only an active one can run a command.
+/// Where the session stands. Only an active one can run a command or transfer a file.
 #[derive(Clone)]
 pub(crate) enum Phase {
     /// Waiting for the host person's approval.
@@ -22,6 +22,14 @@ impl Phase {
         Self::Ended(
             ErrorKind::NotActive,
             "the session was disconnected".to_owned(),
+        )
+    }
+
+    /// The end of a session that can no longer be recorded.
+    pub(crate) fn not_recorded() -> Self {
+        Self::Ended(
+            ErrorKind::Lost,
+            "the audit log could not be written".to_owned(),
         )
     }
 

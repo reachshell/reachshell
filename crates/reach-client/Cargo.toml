@@ -27,6 +27,7 @@ futures-util = { workspace = true }
 getrandom = { workspace = true }
 reach-audit = { workspace = true }
 reach-proto = { workspace = true }
+reach-transfer = { workspace = true }
 reach-tunnel = { workspace = true }
 russh = { workspace = true }
 serde = { workspace = true }

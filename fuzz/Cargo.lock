@@ -1036,6 +1036,7 @@ dependencies = [
  "privilege",
  "reach-audit",
  "reach-proto",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",

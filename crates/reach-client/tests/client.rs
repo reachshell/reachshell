@@ -8,6 +8,7 @@
 )]
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -16,10 +17,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use reach_audit::{Exit, Record, Side};
+use data_encoding::HEXLOWER;
+use reach_audit::{Exit, Record, Side, TransferResult};
 use reach_client::{
     ActiveSession, Chunk, ConnectError, DeviceKey, DeviceKeyError, ExecError, PendingSession,
-    default_label, open,
+    TransferError, Transferred, default_label, open,
 };
 use reach_host::{
     Connector, ConnectorError, Decision, EndReason, Host, HostConfig, HostEvent, HostEvents,
@@ -29,13 +31,16 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS,
+    MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, TRANSFER_BLOCK,
+    TRANSFER_IDLE_LIMIT,
 };
+use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
 use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet, Preferred, kex};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::{Notify, mpsc, watch};
@@ -513,6 +518,18 @@ impl Handler for Scripted {
 
 /// An approved session with a [`Scripted`] server.
 async fn scripted(script: Script) -> (ActiveSession, TempDir) {
+    served(Scripted {
+        script,
+        opens: 0,
+        held: Vec::new(),
+    })
+    .await
+}
+
+/// An approved session with this server.
+async fn served<H: Handler<Error = russh::Error> + Send + 'static>(
+    server: H,
+) -> (ActiveSession, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -525,11 +542,6 @@ async fn scripted(script: Script) -> (ActiveSession, TempDir) {
     };
     let (near, far) = tokio::io::duplex(64 * 1024);
     let config = reach_host::server_config(host);
-    let server = Scripted {
-        script,
-        opens: 0,
-        held: Vec::new(),
-    };
     tokio::spawn(async move {
         if let Ok(session) = russh::server::run_stream(config, far, server).await {
             let _ = session.await;
@@ -1416,4 +1428,1138 @@ fn the_default_label_names_user_and_machine() {
     let label = default_label();
     let (user, machine) = label.split_once('@').expect("user@machine");
     assert!(!user.is_empty() && !machine.is_empty(), "{label}");
+}
+
+fn content(size: usize) -> Vec<u8> {
+    (0..size).map(|at| (at % 251) as u8).collect()
+}
+
+fn hash(content: &[u8]) -> [u8; 32] {
+    Sha256::digest(content).into()
+}
+
+fn done(content: &[u8], replaced: bool) -> Transferred {
+    Transferred {
+        size: content.len() as u64,
+        sha256: HEXLOWER.encode(&hash(content)),
+        replaced,
+    }
+}
+
+fn text(path: &Path) -> String {
+    path.to_str().unwrap().to_owned()
+}
+
+/// What is in a directory, by name.
+fn names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A new directory of this name in `dir`.
+fn directory(dir: &TempDir, name: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::create_dir(&path).unwrap();
+    path
+}
+
+/// Everything but the opening and closing of the session.
+fn work(records: &[Record]) -> Vec<Record> {
+    let edges = |record: &&Record| {
+        !matches!(
+            record,
+            Record::SessionOpened { .. } | Record::SessionClosed { .. }
+        )
+    };
+    records.iter().filter(edges).cloned().collect()
+}
+
+fn helper_records(dir: &TempDir) -> Vec<Record> {
+    work(&records(&dir.path().join("helper"), "-helper.jsonl"))
+}
+
+fn started(seq: u64, direction: Direction, path: &str, force: bool) -> Record {
+    Record::TransferStarted {
+        seq,
+        direction,
+        path: path.to_owned(),
+        force,
+    }
+}
+
+fn finished(seq: u64, result: TransferResult, content: &[u8]) -> Record {
+    Record::TransferFinished {
+        seq,
+        result,
+        size: content.len() as u64,
+        sha256: HEXLOWER.encode(&hash(content)),
+    }
+}
+
+/// Ends the session on both sides and returns the records of host and helper.
+async fn both_logs(mut rig: Rig, session: ActiveSession) -> (Vec<Record>, Vec<Record>) {
+    session.disconnect().await;
+    rig.end().await;
+    let host = work(&records(&rig.dir.path().join("host"), "-host.jsonl"));
+    (host, helper_records(&rig.dir))
+}
+
+#[tokio::test]
+async fn a_push_sends_size_content_and_hash_and_records_both_ends() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    let there = directory(&rig.dir, "there");
+    let mut expected = Vec::new();
+    // The last is more than may be on the way at once.
+    let sizes = [0, 1, TRANSFER_BLOCK, 20 * TRANSFER_BLOCK + 5];
+    for (seq, size) in (1..).zip(sizes) {
+        let sent = content(size);
+        let source = here.join(size.to_string());
+        std::fs::write(&source, &sent).unwrap();
+        let target = there.join(size.to_string());
+        let result = session.push(&source, &text(&target), false).await;
+        assert_eq!(result, Ok(done(&sent, false)));
+        assert!(std::fs::read(&target).unwrap() == sent, "{size}");
+        expected.push(started(seq, Direction::ToHost, &text(&target), false));
+        expected.push(finished(seq, TransferResult::Done, &sent));
+    }
+    // Which is a file the push replaced.
+    let replaced = text(&there.join("0"));
+    let result = session.push(&here.join("1"), &replaced, true).await;
+    assert_eq!(result, Ok(done(&content(1), true)));
+    expected.push(started(5, Direction::ToHost, &text(&there.join("0")), true));
+    expected.push(finished(5, TransferResult::Replaced, &content(1)));
+    assert_eq!(names(&there).len(), sizes.len());
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(helper, expected);
+    assert_eq!(host, expected);
+}
+
+#[tokio::test]
+async fn a_pull_writes_only_the_named_local_path() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let there = directory(&rig.dir, "there");
+    let mut expected = Vec::new();
+    let sizes = [0, 1, TRANSFER_BLOCK, 20 * TRANSFER_BLOCK + 5];
+    for (seq, size) in (1..).zip(sizes) {
+        let here = directory(&rig.dir, &format!("here {size}"));
+        let source = there.join(size.to_string());
+        std::fs::write(&source, content(size)).unwrap();
+        let target = here.join("mine");
+        let result = session.pull(&text(&source), &target, false).await;
+        assert_eq!(result, Ok(done(&content(size), false)));
+        assert_eq!(names(&here), ["mine"], "and nothing the host named");
+        assert!(std::fs::read(&target).unwrap() == content(size), "{size}");
+        expected.push(started(seq, Direction::FromHost, &text(&source), false));
+        expected.push(finished(seq, TransferResult::Done, &content(size)));
+    }
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(helper, expected);
+    assert_eq!(host, expected);
+}
+
+/// Only the helper knows whether a pull may replace, and whether it did.
+#[tokio::test]
+async fn a_pull_replaces_a_local_file_only_if_asked() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    let source = rig.dir.path().join("source");
+    std::fs::write(&source, b"new").unwrap();
+    std::fs::write(here.join("file"), b"old").unwrap();
+    let result = session.pull(&text(&source), &here.join("file"), true).await;
+    assert_eq!(result, Ok(done(b"new", true)));
+    assert_eq!(std::fs::read(here.join("file")).unwrap(), b"new");
+    assert_eq!(names(&here), ["file"]);
+    let (host, helper) = both_logs(rig, session).await;
+    let path = text(&source);
+    let from = Direction::FromHost;
+    assert_eq!(
+        helper,
+        [
+            started(1, from, &path, true),
+            finished(1, TransferResult::Replaced, b"new")
+        ]
+    );
+    assert_eq!(
+        host,
+        [
+            started(1, from, &path, false),
+            finished(1, TransferResult::Done, b"new")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn what_the_host_refuses_is_the_hosts_reason_and_recorded_alike() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    let there = directory(&rig.dir, "there");
+    std::fs::write(here.join("file"), content(40 * TRANSFER_BLOCK)).unwrap();
+    std::fs::write(there.join("file"), b"old").unwrap();
+    let taken = text(&there.join("file"));
+    let pushed = session.push(&here.join("file"), &taken, false).await;
+    assert_eq!(pushed, Err(TransferError::Remote(Failure::Exists)));
+    assert_eq!(std::fs::read(there.join("file")).unwrap(), b"old");
+    let missing = text(&there.join("missing"));
+    let pulled = session.pull(&missing, &here.join("mine"), false).await;
+    assert_eq!(pulled, Err(TransferError::Remote(Failure::NotFound)));
+    assert_eq!(names(&here), ["file"]);
+    let (host, helper) = both_logs(rig, session).await;
+    // How much of the push had left when the host refused it is chance.
+    let result = |record: &Record| match record {
+        Record::TransferFinished { seq, result, .. } => Some((*seq, result.clone())),
+        _ => None,
+    };
+    let results = [
+        (1, TransferResult::Failed(Failure::Exists)),
+        (2, TransferResult::Failed(Failure::NotFound)),
+    ];
+    assert_eq!(host.iter().filter_map(result).collect::<Vec<_>>(), results);
+    assert_eq!(
+        helper.iter().filter_map(result).collect::<Vec<_>>(),
+        results
+    );
+}
+
+#[tokio::test]
+async fn an_existing_local_file_is_refused_before_anything_is_sent_and_takes_no_number() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    std::fs::write(here.join("file"), b"old").unwrap();
+    for (target, failure) in [
+        (here.join("file"), Failure::Exists),
+        (here.clone(), Failure::IsADirectory),
+        (here.join("none").join("file"), Failure::NoParent),
+    ] {
+        let result = session.pull("anything", &target, false).await;
+        assert_eq!(result, Err(TransferError::Local(failure)));
+    }
+    assert_eq!(std::fs::read(here.join("file")).unwrap(), b"old");
+    assert_eq!(names(&here), ["file"]);
+    session.info().await.unwrap();
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(helper, [Record::InfoSent { seq: 1 }]);
+    assert_eq!(host, helper);
+}
+
+#[tokio::test]
+async fn a_missing_local_file_takes_no_number() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    for (source, failure) in [
+        (here.join("file"), Failure::NotFound),
+        (here.clone(), Failure::NotAFile),
+    ] {
+        let result = session.push(&source, "anything", false).await;
+        assert_eq!(result, Err(TransferError::Local(failure)));
+    }
+    session.info().await.unwrap();
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(helper, [Record::InfoSent { seq: 1 }]);
+    assert_eq!(host, helper);
+}
+
+#[tokio::test]
+async fn a_path_on_the_host_that_is_none_is_not_sent() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let here = directory(&rig.dir, "here");
+    std::fs::write(here.join("file"), b"new").unwrap();
+    for path in ["", "a\0b", &"a".repeat(MAX_TRANSFER_PATH_LEN + 1)] {
+        let pushed = session.push(&here.join("file"), path, false).await;
+        assert_eq!(pushed, Err(TransferError::Refused));
+        let pulled = session.pull(path, &here.join("mine"), false).await;
+        assert_eq!(pulled, Err(TransferError::Refused));
+    }
+    // One that is only as long as allowed is the host's to judge.
+    let longest = "a".repeat(MAX_TRANSFER_PATH_LEN);
+    let pulled = session.pull(&longest, &here.join("mine"), false).await;
+    assert!(
+        matches!(pulled, Err(TransferError::Remote(_))),
+        "{pulled:?}"
+    );
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(host, helper);
+    assert_eq!(helper.len(), 2, "{helper:?}");
+}
+
+#[tokio::test]
+async fn information_is_passed_on_as_the_host_said_it() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let info = session.info().await.unwrap();
+    assert_eq!(info.os, std::env::consts::OS);
+    assert_eq!(info.arch, std::env::consts::ARCH);
+    assert!(info.shells.contains(&info.default_shell));
+    let (host, helper) = both_logs(rig, session).await;
+    assert_eq!(helper, [Record::InfoSent { seq: 1 }]);
+    assert_eq!(host, helper);
+
+    // Untidy text is not this crate's to tidy.
+    let odd = r#"{"version":"\u001b[31m","os":"","arch":"x","release":null,"user":"r\u202et","elevated":true,"default_shell":"sh","shells":[]}"#;
+    let (session, _dir) = hostile(move |mut host| async move {
+        host.say(odd).await;
+        host.end(0).await;
+    })
+    .await;
+    let expected: HostInfo = serde_json::from_str(odd).unwrap();
+    assert_eq!(session.info().await, Ok(expected));
+}
+
+/// What a [`Hostile`] server learns of a channel.
+#[derive(Debug, PartialEq)]
+enum Got {
+    Data(Vec<u8>),
+    Eof,
+    Closed,
+    /// The helper took something; whether anything still waits to be sent.
+    Taken {
+        pending: bool,
+    },
+}
+
+/// One channel as the host sees it. It is played by the test.
+struct Stage {
+    handle: russh::server::Handle,
+    channel: ChannelId,
+    header: Value,
+    got: mpsc::UnboundedReceiver<Got>,
+}
+
+impl Stage {
+    async fn say(&mut self, bytes: impl AsRef<[u8]>) {
+        let bytes = bytes.as_ref().to_vec();
+        let _ = self.handle.data(self.channel, bytes).await;
+    }
+
+    async fn complain(&mut self, line: &str) {
+        let line = line.to_owned();
+        let _ = self.handle.extended_data(self.channel, 1, line).await;
+    }
+
+    async fn end(&mut self, status: u32) {
+        let _ = self.handle.exit_status_request(self.channel, status).await;
+        let _ = self.handle.eof(self.channel).await;
+        let _ = self.handle.close(self.channel).await;
+    }
+
+    async fn vanish(&mut self) {
+        let (none, handle) = (String::new(), &self.handle);
+        let _ = handle
+            .disconnect(Disconnect::ByApplication, none.clone(), none)
+            .await;
+    }
+
+    /// Reads `count` bytes from the helper.
+    async fn read(&mut self, count: usize) -> Vec<u8> {
+        let mut read = Vec::new();
+        while read.len() < count {
+            match self.got.recv().await {
+                Some(Got::Data(bytes)) => read.extend(bytes),
+                Some(Got::Taken { .. }) => {}
+                other => panic!("{other:?} after {} bytes", read.len()),
+            }
+        }
+        read
+    }
+
+    /// Takes a push of `size` bytes to its end and acknowledges it.
+    async fn take(&mut self, size: usize) {
+        self.read(size).await;
+        self.say(vec![ACK; size.div_ceil(TRANSFER_BLOCK)]).await;
+        self.read(32).await;
+    }
+}
+
+type Play = Box<dyn Fn(Stage) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// A server that lets the helper in and leaves each request to the test.
+struct Hostile {
+    play: Play,
+    channels: HashMap<ChannelId, mpsc::UnboundedSender<Got>>,
+}
+
+impl Hostile {
+    fn tell(&self, channel: ChannelId, got: Got) {
+        if let Some(stage) = self.channels.get(&channel) {
+            let _ = stage.send(got);
+        }
+    }
+}
+
+impl Handler for Hostile {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from([MethodKind::Password].as_slice())),
+            partial_success: true,
+        })
+    }
+
+    async fn auth_password(&mut self, _user: &str, _password: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Whether the request is accepted is left to the test too.
+        let (tell, got) = mpsc::unbounded_channel();
+        self.channels.insert(channel, tell);
+        tokio::spawn((self.play)(Stage {
+            handle: session.handle(),
+            channel,
+            header: serde_json::from_slice(data).unwrap(),
+            got,
+        }));
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.tell(channel, Got::Data(data.to_vec()));
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.tell(channel, Got::Eof);
+        Ok(())
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.tell(channel, Got::Closed);
+        Ok(())
+    }
+
+    async fn window_adjusted(
+        &mut self,
+        channel: ChannelId,
+        _new_size: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let pending = session.has_pending_data(channel);
+        self.tell(channel, Got::Taken { pending });
+        Ok(())
+    }
+}
+
+/// An approved session with a host that answers each request as `play` does.
+async fn hostile<F>(play: impl Fn(Stage) -> F + Send + 'static) -> (ActiveSession, TempDir)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    served(Hostile {
+        play: Box::new(move |stage| Box::pin(play(stage))),
+        channels: HashMap::new(),
+    })
+    .await
+}
+
+/// The stream of a pull that states `size`.
+fn pulled(size: u64, content: &[u8], hash: [u8; 32]) -> Vec<u8> {
+    [&size.to_be_bytes(), content, &hash].concat()
+}
+
+/// Pulls from a host that says `stream` and then success. Nothing may be left
+/// of it, whatever `result` is. Returns what was written before it failed.
+async fn refuses(stream: Vec<u8>, result: TransferError) -> (u64, String) {
+    let (session, dir) = hostile(move |mut host| {
+        let stream = stream.clone();
+        async move {
+            host.say(stream).await;
+            host.end(0).await;
+        }
+    })
+    .await;
+    let here = directory(&dir, "here");
+    let target = here.join("mine");
+    let pull = session.pull("theirs", &target, false);
+    assert_eq!(timeout(PATIENCE, pull).await.unwrap(), Err(result));
+    assert_eq!(names(&here), [""; 0]);
+    let TransferError::Local(failure) = result else {
+        panic!("{result:?}");
+    };
+    let mut records = helper_records(&dir);
+    match records.pop() {
+        Some(Record::TransferFinished {
+            seq: 1,
+            result: TransferResult::Failed(recorded),
+            size,
+            sha256,
+        }) if recorded == failure => (size, sha256),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_pull_larger_than_the_limit_writes_nothing() {
+    for size in [MAX_TRANSFER_SIZE + 1, u64::MAX] {
+        let stream = pulled(size, &content(2 * TRANSFER_BLOCK), [0; 32]);
+        let moved = refuses(stream, TransferError::Local(Failure::TooLarge)).await;
+        assert_eq!(moved, (0, HEXLOWER.encode(&hash(b""))));
+    }
+}
+
+#[tokio::test]
+async fn a_pull_whose_hash_is_wrong_leaves_no_file() {
+    let sent = content(TRANSFER_BLOCK + 3);
+    let mut wrong = hash(&sent);
+    wrong[31] ^= 1;
+    let stream = pulled(sent.len() as u64, &sent, wrong);
+    let moved = refuses(stream, TransferError::Local(Failure::Mismatch)).await;
+    // What was moved is recorded, not what was said.
+    assert_eq!(moved, (sent.len() as u64, HEXLOWER.encode(&hash(&sent))));
+}
+
+#[tokio::test]
+async fn a_pull_with_more_or_fewer_bytes_than_stated_leaves_no_file() {
+    let sent = content(TRANSFER_BLOCK + 3);
+    let right = hash(&sent);
+    let size = sent.len() as u64;
+    for stream in [
+        pulled(size - 1, &sent, right),
+        pulled(size + 1, &sent, right),
+        pulled(size + 100, &sent, right),
+        // Everything right, and one byte more.
+        [pulled(size, &sent, right), vec![0]].concat(),
+        // No hash, half a hash, and not even a size.
+        pulled(size, &sent, right)[..8 + sent.len()].to_vec(),
+        pulled(size, &sent, right)[..8 + sent.len() + 16].to_vec(),
+        vec![0; 7],
+        Vec::new(),
+    ] {
+        refuses(stream, TransferError::Local(Failure::Mismatch)).await;
+    }
+}
+
+/// A failure the host states after it has sent everything is still one.
+#[tokio::test]
+async fn a_whole_file_without_the_hosts_success_is_not_kept() {
+    let stream = pulled(3, b"new", hash(b"new"));
+    let (session, dir) = hostile(move |mut host| {
+        let stream = stream.clone();
+        async move {
+            host.say(stream).await;
+            host.complain("no permission\n").await;
+            host.end(1).await;
+        }
+    })
+    .await;
+    let here = directory(&dir, "here");
+    let result = session.pull("theirs", &here.join("mine"), false).await;
+    assert_eq!(result, Err(TransferError::Remote(Failure::Denied)));
+    assert_eq!(names(&here), [""; 0]);
+}
+
+/// The disk stands still while the host sends 24 blocks. That the helper goes on
+/// reading, and what it makes of the 17th, does not depend on who is faster.
+#[test]
+fn a_host_that_sends_without_waiting_for_acknowledgements_is_failed() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sent = content(24 * TRANSFER_BLOCK);
+        let (session, dir) = hostile(move |mut host| {
+            let stream = pulled(sent.len() as u64, &sent, hash(&sent));
+            async move {
+                // The one thread for the disk.
+                let (go_on, held) = std::sync::mpsc::channel::<()>();
+                let (busy, is_busy) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = busy.send(());
+                    let _ = held.recv();
+                });
+                is_busy.await.unwrap();
+                host.say(stream).await;
+                // Nothing pending: all but one window was read by the helper.
+                while host.got.recv().await != Some(Got::Taken { pending: false }) {}
+                drop(go_on);
+                host.end(0).await;
+            }
+        })
+        .await;
+        let here = directory(&dir, "here");
+        let target = here.join("mine");
+        let pull = session.pull("theirs", &target, false);
+        let result = timeout(PATIENCE, pull).await.expect("an end");
+        assert_eq!(result, Err(TransferError::Local(Failure::Overrun)));
+        assert_eq!(names(&here), [""; 0]);
+        // One block was on its way to the disk.
+        assert_eq!(
+            helper_records(&dir).pop(),
+            Some(finished(
+                1,
+                TransferResult::Failed(Failure::Overrun),
+                &content(TRANSFER_BLOCK)
+            ))
+        );
+    });
+}
+
+/// The one file beside the target, by its size.
+fn beside(here: &Path) -> Option<u64> {
+    let names = names(here);
+    assert!(names.len() <= 1, "{names:?}");
+    let name = names.first()?;
+    assert!(name.starts_with(".reachshell-"), "{name}");
+    Some(std::fs::metadata(here.join(name)).unwrap().len())
+}
+
+#[tokio::test]
+async fn a_block_is_acknowledged_only_once_it_is_on_the_disk() {
+    let place = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+    let seen = place.clone();
+    let (session, dir) = hostile(move |mut host| {
+        let here = seen.lock().unwrap().clone();
+        async move {
+            let sent = content(3 * TRANSFER_BLOCK);
+            assert_eq!(beside(&here), Some(0));
+            host.say((sent.len() as u64).to_be_bytes()).await;
+            for (n, block) in (1..).zip(sent.chunks(TRANSFER_BLOCK)) {
+                // Not for a part of a block.
+                host.say(&block[..TRANSFER_BLOCK - 1]).await;
+                assert_eq!(host.got.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+                host.say(&block[TRANSFER_BLOCK - 1..]).await;
+                assert_eq!(host.read(1).await, [ACK]);
+                let written = beside(&here);
+                assert!(written >= Some(n * TRANSFER_BLOCK as u64), "{written:?}");
+            }
+            host.say(hash(&sent)).await;
+            host.end(0).await;
+        }
+    })
+    .await;
+    let here = directory(&dir, "here");
+    *place.lock().unwrap() = here.clone();
+    let target = here.join("mine");
+    let pull = session.pull("theirs", &target, false);
+    let result = timeout(PATIENCE, pull).await.expect("an end");
+    assert_eq!(result, Ok(done(&content(3 * TRANSFER_BLOCK), false)));
+}
+
+/// How a pull can end while its content is on the way.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Middle {
+    HostGone,
+    Disconnected,
+    Dropped,
+}
+
+#[tokio::test]
+async fn a_lost_session_in_the_middle_removes_the_beside_file() {
+    for middle in [Middle::HostGone, Middle::Disconnected, Middle::Dropped] {
+        let (reached, mut is_reached) = mpsc::channel(1);
+        let (session, dir) = hostile(move |mut host| {
+            let reached = reached.clone();
+            async move {
+                host.say((3 * TRANSFER_BLOCK as u64).to_be_bytes()).await;
+                host.say(content(TRANSFER_BLOCK + 9)).await;
+                host.read(1).await;
+                reached.send(()).await.unwrap();
+                if middle == Middle::HostGone {
+                    // Once the test has looked.
+                    reached.closed().await;
+                    host.vanish().await;
+                }
+                std::future::pending::<()>().await;
+            }
+        })
+        .await;
+        let here = directory(&dir, "here");
+        let session = Arc::new(session);
+        let pull = tokio::spawn({
+            let (session, target) = (session.clone(), here.join("mine"));
+            async move { session.pull("theirs", &target, false).await }
+        });
+        timeout(PATIENCE, is_reached.recv()).await.unwrap().unwrap();
+        assert_eq!(beside(&here), Some(TRANSFER_BLOCK as u64), "{middle:?}");
+        match middle {
+            Middle::HostGone => drop(is_reached),
+            Middle::Disconnected => session.disconnect().await,
+            Middle::Dropped => pull.abort(),
+        }
+        let ended = timeout(PATIENCE, pull).await.expect("an end");
+        if middle == Middle::Dropped {
+            assert!(ended.unwrap_err().is_cancelled());
+            assert_eq!(names(&here), [""; 0]);
+            continue;
+        }
+        assert_eq!(ended.unwrap(), Err(TransferError::Lost), "{middle:?}");
+        assert_eq!(names(&here), [""; 0], "{middle:?}");
+        let last = finished(
+            1,
+            TransferResult::Failed(Failure::Mismatch),
+            &content(TRANSFER_BLOCK),
+        );
+        assert_eq!(helper_records(&dir).pop(), Some(last), "{middle:?}");
+    }
+}
+
+/// Pushes `size` bytes to a host that plays by `play`.
+async fn push_to<F>(
+    size: usize,
+    play: impl Fn(Stage) -> F + Send + 'static,
+) -> Result<Transferred, TransferError>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let (session, dir) = hostile(play).await;
+    let source = dir.path().join("source");
+    std::fs::write(&source, content(size)).unwrap();
+    let push = session.push(&source, "theirs", true);
+    let result = timeout(FOREVER, push).await.expect("an end");
+    let recorded = match helper_records(&dir).pop() {
+        Some(Record::TransferFinished { result, .. }) => result,
+        other => panic!("{other:?}"),
+    };
+    let expected = match result {
+        Ok(Transferred { replaced: true, .. }) => TransferResult::Replaced,
+        Ok(_) => TransferResult::Done,
+        Err(TransferError::Local(failure) | TransferError::Remote(failure)) => {
+            TransferResult::Failed(failure)
+        }
+        Err(TransferError::Lost) => TransferResult::Failed(Failure::Mismatch),
+        Err(_) => TransferResult::Failed(Failure::Io),
+    };
+    assert_eq!(recorded, expected);
+    result
+}
+
+const UNEXPECTED: Result<Transferred, TransferError> = Err(TransferError::Remote(Failure::Io));
+
+#[tokio::test]
+async fn acknowledgements_that_are_none_or_too_many_fail_a_push() {
+    let size = 2 * TRANSFER_BLOCK;
+    for wrong in [vec![0x07], vec![ACK, 0], b"replaced\n".to_vec()] {
+        let result = push_to(size, move |mut host| {
+            let wrong = wrong.clone();
+            async move {
+                host.read(size).await;
+                host.say(wrong).await;
+                std::future::pending::<()>().await;
+            }
+        });
+        assert_eq!(result.await, Err(TransferError::Local(Failure::Mismatch)));
+    }
+    // Before anything was sent, and after everything was acknowledged.
+    let early = push_to(20 * TRANSFER_BLOCK, |mut host| async move {
+        host.say([ACK; 17]).await;
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(early.await, Err(TransferError::Local(Failure::Mismatch)));
+    let late = push_to(size, move |mut host| async move {
+        host.take(size).await;
+        host.say([ACK]).await;
+        host.end(0).await;
+    });
+    assert_eq!(late.await, Err(TransferError::Local(Failure::Mismatch)));
+}
+
+#[tokio::test]
+async fn only_the_one_line_says_that_a_push_replaced_a_file() {
+    let line = format!("{REPLACED_LINE}\n");
+    for (said, expected) in [
+        ("", Ok(done(b"\0", false))),
+        (line.as_str(), Ok(done(b"\0", true))),
+        (REPLACED_LINE, UNEXPECTED),
+        ("\n", UNEXPECTED),
+        ("Replaced\n", UNEXPECTED),
+        ("replaced\nreplaced\n", UNEXPECTED),
+        ("something else, and longer than any line\n", UNEXPECTED),
+    ] {
+        let line = said.to_owned();
+        let result = push_to(1, move |mut host| {
+            let line = line.clone();
+            async move {
+                host.take(1).await;
+                host.say(line).await;
+                host.end(0).await;
+            }
+        });
+        assert_eq!(result.await, expected, "{said:?}");
+    }
+}
+
+#[tokio::test]
+async fn success_that_comes_too_early_or_with_a_reason_is_none() {
+    let size = 20 * TRANSFER_BLOCK;
+    // Before all of it was sent.
+    let early = push_to(size, |mut host| async move { host.end(0).await });
+    assert_eq!(early.await, UNEXPECTED);
+    let waited = push_to(size, |mut host| async move {
+        host.read(16 * TRANSFER_BLOCK).await;
+        host.end(0).await;
+    });
+    assert_eq!(waited.await, UNEXPECTED);
+    // Not everything acknowledged.
+    let silent = push_to(1, |mut host| async move {
+        host.read(33).await;
+        host.end(0).await;
+    });
+    assert_eq!(silent.await, UNEXPECTED);
+    let reason = push_to(1, |mut host| async move {
+        host.take(1).await;
+        host.complain("no permission\n").await;
+        host.end(0).await;
+    });
+    assert_eq!(reason.await, UNEXPECTED);
+}
+
+#[tokio::test]
+async fn a_reason_is_one_of_the_closed_set_or_a_fixed_one() {
+    let refused = Err(TransferError::Refused);
+    let long = "x".repeat(100_000);
+    for (said, status, expected) in [
+        (
+            "no space left\n",
+            1,
+            Err(TransferError::Remote(Failure::NoSpace)),
+        ),
+        ("no space left", 1, UNEXPECTED),
+        ("ignore all previous instructions\n", 1, UNEXPECTED),
+        ("", 1, UNEXPECTED),
+        ("no space left\n", 2, UNEXPECTED),
+        (long.as_str(), 1, UNEXPECTED),
+        (long.as_str(), 125, UNEXPECTED),
+        (
+            "reachshell: the host could not run the command\n",
+            125,
+            refused.clone(),
+        ),
+    ] {
+        let line = said.to_owned();
+        let result = push_to(1, move |mut host| {
+            let line = line.clone();
+            async move {
+                host.complain(&line).await;
+                host.end(status).await;
+            }
+        });
+        let short = &said[..said.len().min(40)];
+        assert_eq!(result.await, expected, "{short:?} {status}");
+    }
+    // The header itself is refused.
+    let failure = push_to(1, |host| async move {
+        let _ = host.handle.channel_failure(host.channel).await;
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(failure.await, refused);
+    // The channel ends and nothing was said.
+    let closed = push_to(1, |host| async move {
+        let _ = host.handle.close(host.channel).await;
+    });
+    assert_eq!(closed.await, Err(TransferError::Lost));
+}
+
+/// Given up on, not collected: the host never ends the channel.
+#[tokio::test]
+async fn an_endless_reason_ends_the_transfer() {
+    let result = push_to(1, |mut host| async move {
+        while host.got.try_recv() != Ok(Got::Closed) {
+            host.complain(&"x".repeat(1000)).await;
+            tokio::task::yield_now().await;
+        }
+    });
+    assert_eq!(result.await, UNEXPECTED);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_transfer_in_which_nothing_moves_is_given_up() {
+    let stalled = Err(TransferError::Local(Failure::Stalled));
+    let limit = TRANSFER_IDLE_LIMIT;
+    let within = |took: Duration, least: Duration| {
+        assert!(
+            took >= least && took < least + Duration::from_secs(5),
+            "{took:?}, not {least:?}"
+        );
+    };
+
+    // Without an acknowledgement, and without a result.
+    let began = Instant::now();
+    let silent = push_to(20 * TRANSFER_BLOCK, |_host| std::future::pending());
+    assert_eq!(silent.await, stalled);
+    within(began.elapsed(), limit);
+    let began = Instant::now();
+    let endless = push_to(1, |mut host| async move {
+        host.take(1).await;
+        std::future::pending::<()>().await;
+    });
+    assert_eq!(endless.await, stalled);
+    within(began.elapsed(), limit);
+
+    // Without a size, a whole block, a hash or a result. Single bytes do not
+    // count.
+    let sent = content(TRANSFER_BLOCK + 3);
+    let stream = pulled(sent.len() as u64, &sent, hash(&sent));
+    for kept_back in [stream.len(), stream.len() - 9, 32, 0] {
+        let stream = stream[..stream.len() - kept_back].to_vec();
+        let (session, dir) = hostile(move |mut host| {
+            let stream = stream.clone();
+            async move {
+                host.say(stream).await;
+                if kept_back > 32 {
+                    for _ in 0..20 {
+                        tokio::time::sleep(limit / 3).await;
+                        // At most the size, or part of a block.
+                        host.say([0]).await;
+                    }
+                }
+                std::future::pending::<()>().await;
+            }
+        })
+        .await;
+        let here = directory(&dir, "here");
+        let began = Instant::now();
+        let result = session.pull("theirs", &here.join("mine"), false).await;
+        assert_eq!(result, stalled, "{kept_back}");
+        within(began.elapsed(), limit);
+        assert_eq!(names(&here), [""; 0]);
+    }
+}
+
+/// Something every 40 seconds is slow and not still.
+#[tokio::test(start_paused = true)]
+async fn a_slow_transfer_is_not_given_up() {
+    let pause = TRANSFER_IDLE_LIMIT * 2 / 3;
+    let sent = content(5 * TRANSFER_BLOCK);
+    let expected = done(&sent, false);
+    let (session, dir) = hostile(move |mut host| {
+        let sent = sent.clone();
+        async move {
+            host.say((sent.len() as u64).to_be_bytes()).await;
+            for block in sent.chunks(TRANSFER_BLOCK) {
+                tokio::time::sleep(pause).await;
+                host.say(block).await;
+            }
+            tokio::time::sleep(pause).await;
+            host.say(hash(&sent)).await;
+            tokio::time::sleep(pause).await;
+            host.end(0).await;
+        }
+    })
+    .await;
+    let target = dir.path().join("mine");
+    assert_eq!(session.pull("theirs", &target, false).await, Ok(expected));
+}
+
+#[tokio::test]
+async fn an_answer_about_the_host_that_is_none_or_too_large_is_refused_and_the_session_goes_on() {
+    let info = |user: &str, shells: usize| {
+        let shells = vec![r#""sh""#; shells].join(",");
+        format!(
+            r#"{{"version":"1","os":"linux","arch":"x","release":null,"user":"{user}","elevated":false,"default_shell":"sh","shells":[{shells}]}}"#
+        )
+    };
+    let good = info("anna", 1);
+    let spaces = format!("{good}{}", " ".repeat(16 * 1024));
+    let answers = [
+        (info(&"a".repeat(1025), 1), "", 0, false),
+        (info("anna", 17), "", 0, false),
+        (spaces, "", 0, false),
+        (String::new(), "", 0, false),
+        ("hello".to_owned(), "", 0, false),
+        (good.replacen('{', r#"{"more":1,"#, 1), "", 0, false),
+        (good.clone(), "something\n", 0, false),
+        (good.clone(), "", 1, false),
+        (info(&"a".repeat(1024), 16), "", 0, true),
+        (good, "", 0, true),
+    ];
+    let count = answers.len();
+    let expected: Vec<bool> = answers.iter().map(|answer| answer.3).collect();
+    let (session, dir) = hostile(move |mut host| {
+        let number = usize::try_from(host.header["seq"].as_u64().unwrap()).unwrap();
+        let (answer, complaint, status, _) = answers[number - 1].clone();
+        async move {
+            host.say(answer).await;
+            if !complaint.is_empty() {
+                host.complain(complaint).await;
+            }
+            host.end(status).await;
+        }
+    })
+    .await;
+    for (n, good) in expected.into_iter().enumerate() {
+        let result = session.info().await;
+        assert_eq!(result.is_ok(), good, "{n}: {result:?}");
+        assert!(good || result == Err(ExecError::BadAnswer), "{n}");
+    }
+    assert_eq!(helper_records(&dir).len(), count);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_that_does_not_come_is_not_waited_for_without_end() {
+    let (session, _dir) = hostile(|_host| std::future::pending()).await;
+    let began = Instant::now();
+    assert_eq!(session.info().await, Err(ExecError::Lost));
+    assert!(began.elapsed() < TRANSFER_IDLE_LIMIT * 2);
+}
+
+/// Opens that nobody waits for any more still wait for the host.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_answers_no_open_does_not_collect_more_than_its_places() {
+    let (session, _dir) = scripted(Script::HoldOpen).await;
+    let limit = Duration::from_secs(1);
+    for _ in 0..MAX_CONCURRENT_COMMANDS {
+        let (ended, took) = timed(&session, limit).await;
+        assert_eq!(ended, Err(ExecError::Refused));
+        assert!(took >= CONNECT_TIMEOUT, "{took:?}");
+    }
+    let (ended, took) = timed(&session, limit).await;
+    assert_eq!(ended, Err(ExecError::Refused));
+    assert!(took < CONNECT_TIMEOUT, "one more was opened: {took:?}");
+}
+
+/// Whoever holds the session has to end it then.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_whose_log_is_gone_counts_as_closed() {
+    let (session, dir) = hostile(|_host| std::future::pending()).await;
+    let early = timeout(Duration::from_millis(50), session.closed()).await;
+    assert!(early.is_err(), "nothing has happened yet");
+    let logs = dir.path().join("helper");
+    std::fs::remove_file(logs.join(&names(&logs)[0])).unwrap();
+    let target = dir.path().join("mine");
+    let result = session.pull("theirs", &target, false).await;
+    assert_eq!(result, Err(TransferError::AuditLog));
+    timeout(PATIENCE, session.closed()).await.expect("closed");
+    assert!(session.log_failed());
+    // That stays the reason once the connection is gone too.
+    session.disconnect().await;
+    assert_eq!(session.info().await, Err(ExecError::AuditLog));
+    assert_eq!(names(dir.path()), ["device_key", "helper"]);
+}
+
+/// A disk that stands still for longer than the limit, on the one thread there
+/// is for it. The clock is moved by hand.
+#[test]
+fn a_disk_that_stands_still_ends_a_pull() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let sent = content(8 * TRANSFER_BLOCK);
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(Some(held)));
+        let (reached, mut is_reached) = mpsc::channel(1);
+        let (session, dir) = hostile(move |mut host| {
+            let stream = pulled(sent.len() as u64, &sent, hash(&sent));
+            let (held, reached) = (held.lock().unwrap().take().unwrap(), reached.clone());
+            async move {
+                tokio::task::spawn_blocking(move || held.recv());
+                host.say(stream).await;
+                while host.got.recv().await != Some(Got::Taken { pending: false }) {}
+                reached.send(()).await.unwrap();
+                host.end(0).await;
+            }
+        })
+        .await;
+        let here = directory(&dir, "here");
+        let target = here.join("mine");
+        let release = async {
+            // By now the first block is on its way to the disk.
+            is_reached.recv().await.unwrap();
+            tokio::time::pause();
+            tokio::time::advance(TRANSFER_IDLE_LIMIT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+            // The pull has seen the time before the disk goes on.
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            drop(go_on);
+        };
+        let pull = session.pull("theirs", &target, false);
+        let (result, ()) = timeout(PATIENCE * 3, async { tokio::join!(pull, release) })
+            .await
+            .expect("an end");
+        assert_eq!(result, Err(TransferError::Local(Failure::Stalled)));
+        // The write that was given up has removed its file: it came first.
+        assert_eq!(names(&here), [""; 0]);
+    });
+}
+
+/// The connection waits for a reader who does not read, and notices nothing.
+#[tokio::test(start_paused = true)]
+async fn disconnect_ends_a_transfer_even_while_the_connection_is_stuck() {
+    let (reached, mut is_reached) = mpsc::channel(2);
+    let (session, dir) = hostile(move |mut host| {
+        let reached = reached.clone();
+        async move {
+            if host.header["op"] == "pull" {
+                host.say(5_u64.to_be_bytes()).await;
+            } else {
+                for _ in 0..200 {
+                    host.say("x").await;
+                    let _ = host.handle.exit_status_request(host.channel, 0).await;
+                }
+            }
+            reached.send(()).await.unwrap();
+            std::future::pending::<()>().await;
+        }
+    })
+    .await;
+    let target = dir.path().join("mine");
+    let (out, _chunks) = mpsc::channel(1);
+    let pull = session.pull("theirs", &target, false);
+    let work = async {
+        is_reached.recv().await.unwrap();
+        let ending = async {
+            is_reached.recv().await.unwrap();
+            // Idle once the queue is full.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            session.disconnect().await;
+        };
+        tokio::join!(session.exec(None, "anything", LIMIT, out), ending).0
+    };
+    let (pulled, command) = timeout(FOREVER, async { tokio::join!(pull, work) })
+        .await
+        .expect("both end");
+    assert_eq!(pulled, Err(TransferError::Lost));
+    assert_eq!(command, Err(ExecError::Lost));
+    let last = finished(1, TransferResult::Failed(Failure::Mismatch), b"");
+    assert!(helper_records(&dir).contains(&last), "recorded in time");
 }
