@@ -19,6 +19,7 @@
     clippy::indexing_slicing
 )]
 
+mod hostile;
 mod keys;
 pub mod logs;
 mod mitm;
@@ -27,11 +28,12 @@ mod raw_ssh;
 mod rig;
 mod terminal;
 
+pub use hostile::{Asked, with_hostile_host};
 pub use keys::find_private_key;
 pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
 pub use rig::{
-    Asked, Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files,
-    everything_in, exec, native, only_log, start_relay, with_hostile_host, within,
+    Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
+    native, only_log, start_relay, within,
 };
 pub use terminal::Terminal;
