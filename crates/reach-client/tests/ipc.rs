@@ -1408,8 +1408,14 @@ async fn a_refused_question_about_the_host_is_not_worded_as_a_command() {
     let sockets = rig.sockets();
     let daemon = rig.active("one").await;
     let mut running = Vec::new();
+    // Longer than the test takes, however slowly the shells start; the
+    // disconnect ends them.
+    let holding = native(
+        "echo up; sleep 300",
+        "[Console]::Out.WriteLine('up'); Start-Sleep 300",
+    );
     for _ in 0..MAX_CONCURRENT_COMMANDS {
-        let mut replies = sockets.request("one", exec(slow())).await.unwrap();
+        let mut replies = sockets.request("one", exec(holding)).await.unwrap();
         let up = timeout(PATIENCE, replies.next()).await.unwrap();
         assert!(matches!(up, Some(Ok(Reply::Out { .. }))), "{up:?}");
         running.push(replies);
