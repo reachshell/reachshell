@@ -238,6 +238,10 @@ fn force_replaces_a_file_and_keeps_its_permission_bits_but_not_setuid() {
     let dir = temp();
     let target = dir.path().join("file");
     fs::write(&target, BEFORE).unwrap();
+    // On macOS a file has the group of its directory, and setgid cannot be set
+    // for a group this account is not in.
+    let group = rustix::process::getegid().as_raw();
+    std::os::unix::fs::chown(&target, None, Some(group)).unwrap();
     // Wider than a usual umask leaves, so that the umask is seen not to count.
     fs::set_permissions(&target, fs::Permissions::from_mode(0o6757)).unwrap();
     let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
