@@ -30,10 +30,10 @@ pub(super) fn judge(
     let cut_short = Ok(Some(Note::CutShort { seq }));
 
     // What an honest host never writes, whatever the helper has.
-    match host.map(|end| end.result) {
+    match host.map(|end| (end.result, end.size)) {
         // It replaces nothing when it sends a file.
-        Some(Replaced) if !to_host => return kind,
-        Some(Failed(reason)) if !host_can_fail(direction, *reason) => return kind,
+        Some((Replaced, _)) if !to_host => return kind,
+        Some((Failed(reason), size)) if !host_can_fail(direction, *reason, size) => return kind,
         _ => {}
     }
     let Some(helper) = helper else {
@@ -65,11 +65,21 @@ pub(super) fn judge(
     } else {
         (host, helper)
     };
+    // A host that was interrupted can have sent a block that it did not count. One
+    // that failed at its own file had counted all it sent.
+    let interrupted = matches!(host.result, Failed(Failure::Mismatch | Failure::Stalled));
+    let uncounted = if to_host || interrupted { BLOCK } else { 0 };
+    // Without any content only the host's disk can have failed.
+    let nothing_sent = !to_host && !interrupted && host.size == 0;
+    let on_disk = matches!(
+        helper.result,
+        Failed(Failure::Denied | Failure::NoSpace | Failure::Io)
+    );
     match (host.result, source) {
         (_, Source::Nobody) | (Failed(_), Source::HelperNaming) => kind,
         (Failed(_), Source::Host | Source::HostOrNaming) if helper.result != host.result => kind,
-        // One block can have left that the sender did not count.
-        (Failed(_), _) if !receiver.follows(sender, BLOCK) => content,
+        (Failed(_), _) if nothing_sent && on_disk && helper.result != host.result => kind,
+        (Failed(_), _) if !receiver.follows(sender, uncounted) => content,
         (Failed(_), _) => cut_short,
 
         (Done | Replaced, Source::Host | Source::HelperSending) => kind,
@@ -138,23 +148,20 @@ fn source(direction: Direction, reason: Failure) -> Source {
     }
 }
 
-/// Whether an honest host can have failed for this reason. Without "any other",
-/// like [`source`].
-fn host_can_fail(direction: Direction, reason: Failure) -> bool {
+/// Whether an honest host can have failed for this reason after `size` bytes.
+/// Without "any other", like [`source`].
+fn host_can_fail(direction: Direction, reason: Failure, size: u64) -> bool {
+    let to_host = direction == Direction::ToHost;
     match reason {
-        Failure::NotFound
-        | Failure::NotAFile
-        | Failure::Denied
-        | Failure::Mismatch
-        | Failure::Stalled
-        | Failure::Io => true,
-        // Of where a file is to go.
-        Failure::Exists | Failure::IsADirectory | Failure::NoParent | Failure::NoSpace => {
-            direction == Direction::ToHost
-        }
+        Failure::Denied | Failure::Mismatch | Failure::Stalled | Failure::Io => true,
+        // A file to be sent is looked at only before any of it is.
+        Failure::NotFound | Failure::NotAFile => to_host || size == 0,
+        // As is the directory that a file is to go to.
+        Failure::NoParent => to_host && size == 0,
+        Failure::Exists | Failure::IsADirectory | Failure::NoSpace => to_host,
         // Of the file to be sent. A `push` that states more is refused before it is
         // recorded.
-        Failure::TooLarge => direction == Direction::FromHost,
+        Failure::TooLarge => !to_host && size == 0,
         Failure::Overrun => false,
     }
 }

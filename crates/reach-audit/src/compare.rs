@@ -132,7 +132,7 @@ pub enum Note {
         side: Side,
     },
     /// Only the helper has it, and nothing in its record shows that the host had
-    /// begun.
+    /// begun: it did not arrive, it was refused, or the host's log leaves it out.
     RefusedBeforeText {
         /// Its number.
         seq: u64,
@@ -144,7 +144,8 @@ pub enum Note {
         /// Its number.
         seq: u64,
     },
-    /// The host sent the whole file and the helper did not keep it. What the
+    /// The host's log says that it sent the whole file, and the helper did not keep
+    /// it. What the
     /// helper had of it fits: less by no more than what was on the way, or the same.
     NotKept {
         /// Number of the transfer.

@@ -200,7 +200,7 @@ Not reported, because honest logs differ in it: time, and the order of records o
 - a transfer from the host with at least one byte of content, or that failed for another reason than `mismatch` (which is also how a lost one is recorded), `stalled` or `io`;
 - a transfer to the host of which more than 1 MiB was sent, or that failed for another reason than those three, `not_found` and `denied`. 1 MiB is the 16 blocks of 64 KiB that a helper sends without an acknowledgement: the host takes the request before it records it, so that much can be on its way to a host that then cannot write its log. The first acknowledgement follows the record.
 
-Otherwise it is a note: the request never left, or the host refused it before it recorded it. So is a start without an end, and a question, whose record holds no answer.
+Otherwise it is a note. So is a start without an end, and a question, whose record holds no answer. Honestly it comes about when the request never left, or when the host refused it before it recorded it. The note cannot tell that from a host that did what it was asked and left it out of its log.
 
 *A command that was cut short* is a note. That is one for which the helper or both logs have no end; one that the helper has as killed, which is how it records an end it did not learn, whatever exit the host has, or none; and one that both sides have as timed out (124 counts as that), after which the host drops output the helper had not taken. Where both logs have the end, of each stream what the helper kept has to be the start of what the host kept: the host records every piece before it sends it, and both keep the first 1 MiB. If the helper's log says there was more, the host's has to say so too. A command that the helper has as 125 and the host has at all is a difference: the helper writes that only if the host refused the request, which a host does only before it has a record.
 
@@ -212,7 +212,7 @@ Otherwise it is a note: the request never left, or the host refused it before it
 | `done` | `done` | `done` |
 | `replaced` | `replaced` | `done`: only the helper knows what was on its own disk |
 | `mismatch`, `stalled` | failed or none: note. `done`, `replaced`: note, the helper did not learn it | failed or none: note. `done`: note, not kept |
-| `io`, `denied` | failed or none: note | as above |
+| `io`, `denied` | failed or none: note | as above, but where the host failed and has no content, only the same, `mismatch` or `stalled` |
 | `no_space` | failed with the same: note | as above |
 | `not_found` | failed or none: note | failed with the same: note. `done`: note, not kept |
 | `not_a_file` | failed with the same: note | as above |
@@ -221,11 +221,11 @@ Otherwise it is a note: the request never left, or the host refused it before it
 | `too_large` | never | failed with the same: note |
 | `overrun` | never | never |
 
-What a host can fail with: to the host everything but `too_large` and `overrun`; from the host only `not_found`, `not_a_file`, `denied`, `too_large`, `mismatch`, `stalled` and `io`. The same size always has to be the same hash. Beyond that:
+What a host can fail with: to the host everything but `too_large` and `overrun`; from the host only `not_found`, `not_a_file`, `denied`, `too_large`, `mismatch`, `stalled` and `io`. It finds `not_found`, `not_a_file` and `too_large` of a file it is to send, and `no_parent` of one it is to receive, only before any content has moved: with a size other than 0 they are a difference, whatever the helper has. The same size always has to be the same hash. Beyond that:
 
 - Done on both sides, or done on the host and not learned by the helper: the same size and hash. The host is done only after the hash, which the helper sends last.
-- Done on the host and not kept by the helper: the helper has at most 1 MiB less, which is what the host sends without an acknowledgement. For `not_found`, `not_a_file`, `exists` and `is_a_directory` it has all of it: the helper finds these on its own disk only when it gives the file its name, and with less content they were the host's answer.
-- Failed on both sides: the sender has at most 1 MiB more than the receiver, and the receiver at most one block of 64 KiB more than the sender, who may not have counted it.
+- Done on the host and not kept by the helper: the helper has at most 1 MiB less, which is what the host sends without an acknowledgement. For `not_found`, `not_a_file`, `exists` and `is_a_directory` it has all of it: the helper finds these on its own disk only when it gives the file its name. With less content `exists` and `is_a_directory` cannot be, and the other two were the host's answer. An empty file has no less, so there they can be either.
+- Failed on both sides: the sender has at most 1 MiB more than the receiver, and the receiver at most one block of 64 KiB more than the sender, who may not have counted it. A host that sends and failed for another reason than `mismatch` or `stalled` was not interrupted and has counted everything: the helper has no more than it. If that is nothing, the helper had nothing to write, so its `io`, `denied` or `no_space` can only be the host's own reason.
 
 One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit, a finished transfer or a reason it can only have from the host or after the host's success, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
 
@@ -235,6 +235,11 @@ What `compare` cannot tell, or does not check:
 - the host's exit of a command that the helper has as killed;
 - of such a command, and of one that both sides have as timed out: output in the host's log that goes on from what the helper has, everything behind the first 1 MiB of a stream, and the hashes of the output;
 - a command that a host ran and left out of its log, if it sent no output but a line that looks like a refusal and answered 125 or nothing;
+- a transfer to the host that it left out of its log, if at most 1 MiB was sent and the host answered with no result, 125, `mismatch`, `stalled`, `io`, `not_found` or `denied`: it can have kept the file all the same;
+- a transfer from the host that it left out, if the helper got none of the content and the same answers but the last two: the host can have read the file;
+- a command or transfer that the host left out and of which the helper's log has only the start, and any question (`info`) that it left out: the helper's log does not say what came back;
+- a transfer from the host that it refused and has as `done`, if its log fits what the helper has: after `not_found` or `not_a_file` with an empty file, after `denied`, `io`, `no_space`, `mismatch` or `stalled` with any content of up to 1 MiB more than the helper got, because the helper can have found all of these itself;
+- whether something is true that a host told the helper and logged alike, such as a file it says it did not keep;
 - of a transfer that is not done on both sides: the hash where the sizes differ, and the reasons where the table allows different ones;
 - whether a log is consistent in itself: whether a hash belongs to the text or output beside it, whether times rise, and whether a reason such as `exists` goes with being allowed to replace a file;
 - what is only shown: label, privilege level, version, times and the reason of the end.

@@ -162,18 +162,22 @@ fn note_line(note: &Note) -> String {
             whose(side)
         ),
         Note::RefusedBeforeText { seq } => format!(
-            "number {seq} is only in the helper's log; it did not reach the host or was refused, \
-             as far as the helper knows"
+            "number {seq} is only in the helper's log; it did not reach the host, was refused, or \
+             the host's log leaves it out"
         ),
         Note::CutShort { seq } => format!(
             "number {seq} was cut short, or a log does not have its end; what the logs have of its \
              output or content may differ in length"
         ),
         Note::NotKept { seq } => {
-            format!("transfer {seq}: the host sent the whole file, the helper did not keep it")
+            format!(
+                "transfer {seq}: by its log the host sent the whole file; the helper did not keep it"
+            )
         }
         Note::EndUnseen { seq } => {
-            format!("transfer {seq}: the host has the whole file, the helper did not learn that")
+            format!(
+                "transfer {seq}: by its log the host has the whole file; the helper did not learn that"
+            )
         }
     }
 }

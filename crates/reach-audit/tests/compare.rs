@@ -500,94 +500,106 @@ fn ends() -> Vec<Option<TransferResult>> {
         .collect()
 }
 
-/// What two honest sides can have for one transfer, with all of the content on
-/// both. A row for each end of the helper, a column for each of the host.
+/// What two honest sides can have for one transfer. A row for each end of the
+/// helper, a column for each of the host; once for logs without any content, and
+/// once with the same content in both.
 ///
 /// `.` agree, `c` cut short, `u` end unseen, `k` not kept, `x` never.
-type Table = [(&'static str, &'static str); 15];
+type Table = [(&'static str, &'static str, &'static str); 15];
 
+#[rustfmt::skip]
 const TO_HOST: Table = [
-    //             -DR ENFDLPASMOTI
-    ("no end      ", "ccc ccccxccccxcc"),
-    ("done        ", "x.x xxxxxxxxxxxx"),
-    ("replaced    ", "xx. xxxxxxxxxxxx"),
-    ("Exists      ", "xxx cxxxxxxxxxxx"),
-    ("NotFound    ", "cxx ccccxccccxcc"),
-    ("NotAFile    ", "xxx xxcxxxxxxxxx"),
-    ("IsADirectory", "xxx xxxcxxxxxxxx"),
-    ("TooLarge    ", "xxx xxxxxxxxxxxx"),
-    ("NoParent    ", "xxx xxxxxcxxxxxx"),
-    ("Denied      ", "cxx ccccxccccxcc"),
-    ("NoSpace     ", "xxx xxxxxxxcxxxx"),
-    ("Mismatch    ", "cuu ccccxccccxcc"),
-    ("Overrun     ", "xxx xxxxxxxxxxxx"),
-    ("Stalled     ", "cuu ccccxccccxcc"),
-    ("Io          ", "cxx ccccxccccxcc"),
+    //              nothing moved       all of it moved
+    //              -DR ENFDLPASMOTI    -DR ENFDLPASMOTI
+    ("no end      ", "ccc ccccxccccxcc", "ccc ccccxxcccxcc"),
+    ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
+    ("replaced    ", "xx. xxxxxxxxxxxx", "xx. xxxxxxxxxxxx"),
+    ("Exists      ", "xxx cxxxxxxxxxxx", "xxx cxxxxxxxxxxx"),
+    ("NotFound    ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
+    ("NotAFile    ", "xxx xxcxxxxxxxxx", "xxx xxcxxxxxxxxx"),
+    ("IsADirectory", "xxx xxxcxxxxxxxx", "xxx xxxcxxxxxxxx"),
+    ("TooLarge    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("NoParent    ", "xxx xxxxxcxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("Denied      ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
+    ("NoSpace     ", "xxx xxxxxxxcxxxx", "xxx xxxxxxxcxxxx"),
+    ("Mismatch    ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
+    ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("Stalled     ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
+    ("Io          ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
 ];
 
+#[rustfmt::skip]
 const FROM_HOST: Table = [
-    //             -DR ENFDLPASMOTI
-    ("no end      ", "ccx xccxcxcxcxcc"),
-    ("done        ", "x.x xxxxxxxxxxxx"),
-    ("replaced    ", "x.x xxxxxxxxxxxx"),
-    ("Exists      ", "xkx xxxxxxxxxxxx"),
-    ("NotFound    ", "xkx xcxxxxxxxxxx"),
-    ("NotAFile    ", "xkx xxcxxxxxxxxx"),
-    ("IsADirectory", "xkx xxxxxxxxxxxx"),
-    ("TooLarge    ", "xxx xxxxcxxxxxxx"),
-    ("NoParent    ", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "ckx xccxcxcxcxcc"),
-    ("NoSpace     ", "ckx xccxcxcxcxcc"),
-    ("Mismatch    ", "ckx xccxcxcxcxcc"),
-    ("Overrun     ", "xxx xxxxxxxxxxxx"),
-    ("Stalled     ", "ckx xccxcxcxcxcc"),
-    ("Io          ", "ckx xccxcxcxcxcc"),
+    //              nothing moved       all of it moved
+    //              -DR ENFDLPASMOTI    -DR ENFDLPASMOTI
+    ("no end      ", "ccx xccxcxcxcxcc", "ccx xxxxxxcxcxcc"),
+    ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
+    ("replaced    ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
+    ("Exists      ", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("NotFound    ", "xkx xcxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("NotAFile    ", "xkx xxcxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("IsADirectory", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("TooLarge    ", "xxx xxxxcxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("NoParent    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("Denied      ", "ckx xxxxxxcxcxcx", "ckx xxxxxxcxcxcc"),
+    ("NoSpace     ", "ckx xxxxxxxxcxcx", "ckx xxxxxxcxcxcc"),
+    ("Mismatch    ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
+    ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("Stalled     ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
+    ("Io          ", "ckx xxxxxxxxcxcc", "ckx xxxxxxcxcxcc"),
 ];
 
-/// The host's log only has to be what an honest host can write; the reasons are in
-/// the report of this rule and in the code of the two sides.
+/// The reasons are in `docs/architecture/overview.md`, "Comparing the two logs".
 #[test]
 fn the_ends_of_a_transfer_are_judged_by_the_table() {
     let mut wrong = Vec::new();
     for (direction, table) in [(ToHost, TO_HOST), (FromHost, FROM_HOST)] {
-        let ends = ends();
-        assert_eq!(ends.len(), table.len(), "a reason without its row");
-        let log_of = |side, end: &Option<TransferResult>| {
-            let mut records = vec![transfer_to(direction, "/tmp/file", true)];
-            records.extend(end.clone().map(file));
-            whole(side, &records)
+        let empty = table.map(|(name, row, _)| (name, row));
+        let content = table.map(|(name, _, row)| (name, row));
+        judged(direction, "", &empty, &mut wrong);
+        judged(direction, "file", &content, &mut wrong);
+    }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Adds each cell that is not as in `table`, for logs that both have `text`.
+fn judged(direction: Direction, text: &str, table: &[(&str, &str)], wrong: &mut Vec<String>) {
+    let ends = ends();
+    assert_eq!(ends.len(), table.len(), "a reason without its row");
+    let log_of = |side, end: &Option<TransferResult>| {
+        let mut records = vec![transfer_to(direction, "/tmp/file", true)];
+        let end = end.clone();
+        records.extend(end.map(|end| moved(end, text.len() as u64, text)));
+        whole(side, &records)
+    };
+    let hosts: Vec<_> = ends.iter().map(|end| log_of(Side::Host, end)).collect();
+    for (helper, (name, row)) in ends.iter().zip(table) {
+        let said = match helper {
+            None => "no end".to_owned(),
+            Some(Failed(reason)) => format!("{reason:?}"),
+            Some(done) => format!("{done:?}").to_lowercase(),
         };
-        let hosts: Vec<_> = ends.iter().map(|end| log_of(Side::Host, end)).collect();
-        for (helper, (name, row)) in ends.iter().zip(table) {
-            let said = match helper {
-                None => "no end".to_owned(),
-                Some(Failed(reason)) => format!("{reason:?}"),
-                Some(done) => format!("{done:?}").to_lowercase(),
+        assert_eq!(said, name.trim(), "the rows are in this order");
+        let log = log_of(Side::Helper, helper);
+        let row: Vec<char> = row.chars().filter(|c| *c != ' ').collect();
+        assert_eq!(row.len(), ends.len(), "a reason without its column");
+        for ((host, end), wanted) in hosts.iter().zip(&ends).zip(row) {
+            let found = compare(&log, host).unwrap();
+            let got = match (found.differences.as_slice(), found.notes.as_slice()) {
+                ([], []) => '.',
+                ([], [Note::CutShort { .. }]) => 'c',
+                ([], [Note::EndUnseen { .. }]) => 'u',
+                ([], [Note::NotKept { .. }]) => 'k',
+                ([D::Kind { seq: 1 }], []) => 'x',
+                _ => '?',
             };
-            assert_eq!(said, name.trim(), "the rows are in this order");
-            let log = log_of(Side::Helper, helper);
-            let row: Vec<char> = row.chars().filter(|c| *c != ' ').collect();
-            assert_eq!(row.len(), ends.len(), "a reason without its column");
-            for ((host, end), wanted) in hosts.iter().zip(&ends).zip(row) {
-                let found = compare(&log, host).unwrap();
-                let seq = 1;
-                let got = match (found.differences.as_slice(), found.notes.as_slice()) {
-                    ([], []) => '.',
-                    ([], [Note::CutShort { .. }]) => 'c',
-                    ([], [Note::EndUnseen { .. }]) => 'u',
-                    ([], [Note::NotKept { .. }]) => 'k',
-                    ([difference], []) if *difference == (D::Kind { seq }) => 'x',
-                    _ => '?',
-                };
-                if got != wanted {
-                    wrong.push(format!(
-                        "{direction:?}, helper {said}, host {end:?}: got {got}, wanted {wanted}"
-                    ));
-                }
+            if got != wanted {
+                wrong.push(format!(
+                    "{direction:?}, \"{text}\", helper {said}, host {end:?}: got {got}, wanted {wanted}"
+                ));
             }
         }
     }
-    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// A block, which the sender may not have counted although it left.
@@ -690,6 +702,26 @@ fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
             let found = compared(sent, received);
             assert_eq!(found.differences, [D::Content { seq: 1 }], "{direction:?}");
         }
+    }
+}
+
+/// A host whose own disk failed had counted all it sent. Only one that was
+/// interrupted can have sent a block that it did not count.
+#[test]
+fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
+    use Failure::{Denied, Io, Mismatch, NoSpace, NotFound, Stalled};
+    let pull = |reason, size| [transfer(FromHost), part(Failed(reason), size)];
+    let content = D::Content { seq: 1 };
+    for reason in [Denied, Io] {
+        for own in [NoSpace, Mismatch, Stalled] {
+            noted(&pull(own, BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+            let more = pull(own, BLOCK + 1);
+            differ(&more, &pull(reason, BLOCK), content.clone());
+        }
+    }
+    differ(&pull(Mismatch, 1), &pull(NotFound, 0), content);
+    for reason in [Mismatch, Stalled] {
+        noted(&pull(NoSpace, BLOCK), &pull(reason, 0), CUT_SHORT);
     }
 }
 
