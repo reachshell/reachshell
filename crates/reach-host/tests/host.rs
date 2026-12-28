@@ -60,10 +60,17 @@ struct Streams {
     streams: mpsc::Receiver<Result<DuplexStream, ConnectorError>>,
     /// Set when the host lets go of the connector.
     dropped: Arc<AtomicBool>,
+    /// How long the relay takes to give the host its place.
+    place_after: Duration,
 }
 
 impl Connector for Streams {
     type Stream = DuplexStream;
+
+    async fn register(&mut self) -> Result<(), ConnectorError> {
+        sleep(self.place_after).await;
+        Ok(())
+    }
 
     async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
         self.streams
@@ -99,18 +106,24 @@ async fn config(audit: PathBuf) -> HostConfig {
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_a_place_after(Duration::ZERO).await
+    }
+
+    async fn with_a_place_after(place_after: Duration) -> Self {
         let audit = tempfile::tempdir().unwrap();
         let (connector, streams) = mpsc::channel(16);
         let dropped = Arc::new(AtomicBool::new(false));
         let streams = Streams {
             streams,
             dropped: dropped.clone(),
+            place_after,
         };
         let (handle, mut events) =
             Host::start_with(config(audit.path().join("logs")).await, streams)
                 .await
                 .unwrap();
-        let invite = match next(&mut events).await {
+        let first = timeout(place_after + PATIENCE, events.recv()).await;
+        let invite = match first.expect("in time").expect("an event") {
             HostEvent::InviteReady { invite, expires_in } => {
                 assert_eq!(expires_in, INVITE_TTL);
                 Invite::decode(&invite).unwrap()
@@ -1001,6 +1014,7 @@ async fn a_host_that_cannot_write_its_audit_folder_does_not_start() {
     let streams = Streams {
         streams,
         dropped: Arc::default(),
+        place_after: Duration::ZERO,
     };
     let started = Host::start_with(config(logs).await, streams).await;
     assert!(matches!(started, Err(reach_host::HostError::AuditDir(_))));
@@ -1435,6 +1449,16 @@ async fn a_relay_that_refuses_access_ends_the_host() {
         ));
         rig.closed().await;
     }
+}
+
+/// The invite's own clock, which decides whether a helper is let in, starts
+/// when it is shown, however long the relay took until then.
+#[tokio::test(start_paused = true)]
+async fn an_invite_shown_late_still_lets_its_helper_in() {
+    let mut rig = Rig::with_a_place_after(INVITE_TTL * 2).await;
+    // The handshake waits for work that the paused clock does not see.
+    tokio::time::resume();
+    rig.session().await;
 }
 
 #[tokio::test(start_paused = true)]
