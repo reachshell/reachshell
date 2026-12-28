@@ -63,48 +63,48 @@ const STDERR: u32 = 1;
 /// Pieces of output between the runner and the place that hands them on.
 const CHUNK_QUEUE: usize = 4;
 
-/// Why a command was not run, or a request was not accepted. The helper reads
-/// the text on standard error; every one is fixed here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    BadHeader,
-    OldNumber,
-    TextTooEarly,
-    TooLong,
-    TextTimedOut,
-    NotUtf8,
-    AuditFailed,
-    NulByte,
-    ShellNotFound,
-    NotStarted,
-    NoLiveView,
-    Busy,
-    BadPath,
-    FileTooLarge,
+/// Writes [`Refusal`] and what it says, so that no reason can be missing in the
+/// list the test goes through.
+macro_rules! refusals {
+    ($($name:ident => $message:literal,)+) => {
+        /// Why a command was not run, or a request was not accepted. The helper
+        /// reads the text on standard error; every one is fixed here.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Refusal {
+            $($name,)+
+        }
+
+        impl Refusal {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$name),+];
+
+            fn message(self) -> &'static str {
+                match self {
+                    $(Self::$name => $message,)+
+                }
+            }
+        }
+    };
+}
+
+refusals! {
+    BadHeader => "reachshell: the command request is not valid\n",
+    OldNumber => "reachshell: the command number must be higher than the one before\n",
+    TextTooEarly => "reachshell: command text came before its request\n",
+    TooLong => "reachshell: the command is too long\n",
+    TextTimedOut => "reachshell: the command text did not arrive in time\n",
+    NotUtf8 => "reachshell: the command text is not UTF-8\n",
+    AuditFailed => "reachshell: the host cannot write its audit log\n",
+    NulByte => "reachshell: the command contains a NUL byte\n",
+    ShellNotFound => "reachshell: that shell is not available on the host\n",
+    NotStarted => "reachshell: the host could not run the command\n",
+    NoLiveView => "reachshell: the host cannot show the command\n",
+    Busy => "reachshell: too many commands at once\n",
+    BadPath => "reachshell: the path is not valid\n",
+    FileTooLarge => "reachshell: the file is larger than 512 MiB\n",
 }
 
 impl Refusal {
-    fn message(self) -> &'static str {
-        match self {
-            Self::BadHeader => "reachshell: the command request is not valid\n",
-            Self::OldNumber => {
-                "reachshell: the command number must be higher than the one before\n"
-            }
-            Self::TextTooEarly => "reachshell: command text came before its request\n",
-            Self::TooLong => "reachshell: the command is too long\n",
-            Self::TextTimedOut => "reachshell: the command text did not arrive in time\n",
-            Self::NotUtf8 => "reachshell: the command text is not UTF-8\n",
-            Self::AuditFailed => "reachshell: the host cannot write its audit log\n",
-            Self::NulByte => "reachshell: the command contains a NUL byte\n",
-            Self::ShellNotFound => "reachshell: that shell is not available on the host\n",
-            Self::NotStarted => "reachshell: the host could not run the command\n",
-            Self::NoLiveView => "reachshell: the host cannot show the command\n",
-            Self::Busy => "reachshell: too many commands at once\n",
-            Self::BadPath => "reachshell: the path is not valid\n",
-            Self::FileTooLarge => "reachshell: the file is larger than 512 MiB\n",
-        }
-    }
-
     fn of(error: &RunError) -> Self {
         match error {
             RunError::ShellNotFound(_) => Self::ShellNotFound,
@@ -707,22 +707,7 @@ mod tests {
     /// `reach_audit::compare` knows a refusal by this form.
     #[test]
     fn a_refusal_is_one_short_line_of_the_program() {
-        for refusal in [
-            Refusal::BadHeader,
-            Refusal::OldNumber,
-            Refusal::TextTooEarly,
-            Refusal::TooLong,
-            Refusal::TextTimedOut,
-            Refusal::NotUtf8,
-            Refusal::AuditFailed,
-            Refusal::NulByte,
-            Refusal::ShellNotFound,
-            Refusal::NotStarted,
-            Refusal::NoLiveView,
-            Refusal::Busy,
-            Refusal::BadPath,
-            Refusal::FileTooLarge,
-        ] {
+        for refusal in Refusal::ALL {
             let said = refusal.message();
             assert!(said.starts_with("reachshell: "), "{said:?}");
             assert_eq!(said.find('\n'), Some(said.len() - 1), "{said:?}");
