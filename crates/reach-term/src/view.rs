@@ -84,14 +84,12 @@ const KILLED: &str = "(command {command} was stopped)";
 const SKIPPED: &str =
     "(command {command}: {n} bytes of output are missing above, the screen could not keep up)";
 
-const TO_HOST: &str = "Transfer {command}, to this computer ({n} bytes):";
-const TO_HOST_REPLACING: &str =
-    "Transfer {command}, to this computer ({n} bytes), replacing any file there:";
+const TO_HOST: &str = "Transfer {command}, to this computer ({n}):";
 const FROM_HOST: &str = "Transfer {command}, from this computer:";
-const WRITTEN: &str = "(transfer {command} finished: {n} bytes written, SHA-256 {sha256})";
+const WRITTEN: &str = "(transfer {command} finished: written, SHA-256 {sha256})";
 const REPLACED: &str =
-    "(transfer {command} finished: {n} bytes written, a file was replaced, SHA-256 {sha256})";
-const SENT: &str = "(transfer {command} finished: {n} bytes sent, SHA-256 {sha256})";
+    "(transfer {command} finished: replaced the file that was there, SHA-256 {sha256})";
+const SENT: &str = "(transfer {command} finished: sent {n}, SHA-256 {sha256})";
 const TRANSFER_FAILED: &str = "(transfer {command} failed: {n})";
 const INFO_SENT: &str = "The helper asked what kind of computer this is.";
 
@@ -194,6 +192,19 @@ fn filled(text: &str, command: u64, n: impl std::fmt::Display) -> String {
         .replace("{n}", &n.to_string())
 }
 
+/// A size in the largest unit it reaches, the decimal cut off: rounded up it
+/// could read as 1024 of a unit.
+fn readable(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    let (unit, name) = match bytes {
+        0..KIB => return format!("{bytes} B"),
+        KIB..MIB => (KIB, "KiB"),
+        _ => (MIB, "MiB"),
+    };
+    format!("{}.{} {name}", bytes / unit, bytes % unit * 10 / unit)
+}
+
 impl View {
     /// What this event adds to the screen. Never holds a verification code.
     #[must_use]
@@ -250,40 +261,15 @@ impl View {
                 direction,
                 path,
                 size,
-                force,
-            } => {
-                let intro = match direction {
-                    Direction::ToHost if *force => TO_HOST_REPLACING,
-                    Direction::ToHost => TO_HOST,
-                    Direction::FromHost => FROM_HOST,
-                };
-                line(&mut out, &filled(intro, *seq, size.unwrap_or_default()));
-                let mut block = Block::new(&COMMAND_MARKERS);
-                block.push(&mut out, path);
-                block.close(&mut out);
-                self.transfers.insert(*seq, *direction);
-                // Output that follows says again whose it is.
-                self.last = None;
-            }
+                force: _,
+            } => self.transfer_started(&mut out, *seq, *direction, path, *size),
             HostEvent::TransferFinished {
                 seq,
                 result,
                 size,
                 sha256,
             } => {
-                let direction = self.transfers.remove(seq);
-                let how = match result {
-                    TransferResult::Done if direction == Some(Direction::FromHost) => {
-                        filled(SENT, *seq, size)
-                    }
-                    TransferResult::Done => filled(WRITTEN, *seq, size),
-                    TransferResult::Replaced => filled(REPLACED, *seq, size),
-                    TransferResult::Failed(failure) => {
-                        filled(TRANSFER_FAILED, *seq, failure.line())
-                    }
-                };
-                line(&mut out, &how.replace("{sha256}", sha256));
-                self.last = None;
+                self.transfer_finished(&mut out, *seq, result, *size, sha256);
             }
             HostEvent::InfoSent { .. } => {
                 line(&mut out, INFO_SENT);
@@ -375,6 +361,50 @@ impl View {
         }
         self.commands.insert(seq, Command::default());
         self.last = Some(seq);
+    }
+
+    /// The path is the helper's, so it is shown under the rules of a command's
+    /// text.
+    fn transfer_started(
+        &mut self,
+        out: &mut String,
+        seq: u64,
+        direction: Direction,
+        path: &str,
+        size: Option<u64>,
+    ) {
+        let intro = match direction {
+            Direction::ToHost => filled(TO_HOST, seq, readable(size.unwrap_or_default())),
+            Direction::FromHost => filled(FROM_HOST, seq, 0),
+        };
+        line(out, &intro);
+        let mut block = Block::new(&COMMAND_MARKERS);
+        block.push(out, path);
+        block.close(out);
+        self.transfers.insert(seq, direction);
+        // Output that follows says again whose it is.
+        self.last = None;
+    }
+
+    fn transfer_finished(
+        &mut self,
+        out: &mut String,
+        seq: u64,
+        result: &TransferResult,
+        size: u64,
+        sha256: &str,
+    ) {
+        let direction = self.transfers.remove(&seq);
+        let how = match *result {
+            TransferResult::Done if direction == Some(Direction::FromHost) => {
+                filled(SENT, seq, readable(size))
+            }
+            TransferResult::Done => filled(WRITTEN, seq, 0),
+            TransferResult::Replaced => filled(REPLACED, seq, 0),
+            TransferResult::Failed(failure) => filled(TRANSFER_FAILED, seq, failure.line()),
+        };
+        line(out, &how.replace("{sha256}", sha256));
+        self.last = None;
     }
 
     fn output(&mut self, out: &mut String, seq: u64, stderr: bool, bytes: &[u8]) {

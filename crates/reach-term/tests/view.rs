@@ -514,13 +514,14 @@ fn a_label_cannot_put_a_code_on_the_screen() {
     assert!(render(&request("pc-123", false)).contains("pc-123"));
 }
 
-fn events_of(bytes: &[u8]) -> [HostEvent; 4] {
+fn events_of(bytes: &[u8]) -> [HostEvent; 5] {
     let text = String::from_utf8_lossy(bytes).into_owned();
     [
         output(bytes),
         piece(1, true, bytes),
         command(&text),
         request(&text, false),
+        transfer(&text),
     ]
 }
 
@@ -560,7 +561,9 @@ proptest! {
             prop_assert!(shown.lines().all(|line| width(line) <= 78), "{shown:?}");
             prop_assert!(harmless(&plain(&shown)), "{shown:?}");
             let markers: &[&str] = match &event {
-                HostEvent::CommandStarted { .. } => &["> ", ">+", ">^"],
+                HostEvent::CommandStarted { .. } | HostEvent::TransferStarted { .. } => {
+                    &["> ", ">+", ">^"]
+                }
                 HostEvent::CommandOutput { stderr: false, .. } => &["    ", "   +", "   ^"],
                 HostEvent::CommandOutput { .. } => &["  ! ", "  !+", "  !^"],
                 _ => {
@@ -582,7 +585,9 @@ proptest! {
                     continue;
                 }
             };
-            if let HostEvent::CommandStarted { text, .. } = &event {
+            if let HostEvent::CommandStarted { text, .. }
+            | HostEvent::TransferStarted { path: text, .. } = &event
+            {
                 // Every carriage return and odd space leaves a sign, and none
                 // is passed on.
                 let signs = text.chars().filter(|&c| c == '\r' || ODD_SPACES.contains(&c)).count();
@@ -642,19 +647,19 @@ fn a_transfer_shows_its_path_like_a_command() {
             Direction::ToHost,
             false,
             TransferResult::Done,
-            "17 bytes written",
+            "finished: written, SHA-256 9f2c",
         ),
         (
             Direction::ToHost,
             true,
             TransferResult::Replaced,
-            "was replaced",
+            "replaced the file that was there",
         ),
         (
             Direction::FromHost,
             false,
             TransferResult::Done,
-            "17 bytes sent",
+            "finished: sent 17 B, SHA-256 9f2c",
         ),
         (
             Direction::ToHost,
@@ -670,11 +675,10 @@ fn a_transfer_shows_its_path_like_a_command() {
         let shown = plain(&shown);
         let (intro, path) = shown.split_once('\n').unwrap();
         let way = match direction {
-            Direction::ToHost => "to this computer (17 bytes)",
+            Direction::ToHost => "to this computer (17 B)",
             Direction::FromHost => "from this computer",
         };
         assert!(intro.starts_with(&format!("Transfer 4, {way}")), "{intro}");
-        assert_eq!(intro.contains("replac"), force);
         assert!(
             path.starts_with("> /a\u{fffd}b\u{fffd}\n> (transfer"),
             "{path}"
@@ -751,4 +755,168 @@ fn nothing_is_said_of_an_invite_that_was_never_shown() {
         expires_in: Duration::from_secs(900),
     });
     assert!(view.render(&spent).contains("no longer valid"));
+}
+
+fn transfer(path: &str) -> HostEvent {
+    HostEvent::TransferStarted {
+        seq: 4,
+        direction: Direction::ToHost,
+        path: path.to_owned(),
+        size: Some(17),
+        force: false,
+    }
+}
+
+fn transferred(result: TransferResult, size: u64) -> HostEvent {
+    HostEvent::TransferFinished {
+        seq: 4,
+        result,
+        size,
+        sha256: HASH.to_owned(),
+    }
+}
+
+const HASH: &str = "9f2c4a1b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2fe1";
+
+#[test]
+fn a_transfer_is_shown_with_direction_size_and_path() {
+    let mut view = View::default();
+    let mut shown = view.render(&HostEvent::TransferStarted {
+        seq: 4,
+        direction: Direction::ToHost,
+        path: "/home/anna/fix/config.yaml".to_owned(),
+        size: Some(2_202_010),
+        force: false,
+    });
+    shown += &view.render(&transferred(TransferResult::Done, 2_202_010));
+    shown += &view.render(&HostEvent::TransferStarted {
+        seq: 5,
+        direction: Direction::FromHost,
+        path: "/var/log/app/error.log".to_owned(),
+        size: None,
+        force: false,
+    });
+    shown += &view.render(&HostEvent::TransferFinished {
+        seq: 5,
+        result: TransferResult::Done,
+        size: 19_293_799,
+        sha256: HASH.to_owned(),
+    });
+    assert_eq!(
+        plain(&shown),
+        format!(
+            "Transfer 4, to this computer (2.1 MiB):\n\
+             > /home/anna/fix/config.yaml\n\
+             (transfer 4 finished: written, SHA-256 {HASH})\n\
+             Transfer 5, from this computer:\n\
+             > /var/log/app/error.log\n\
+             (transfer 5 finished: sent 18.4 MiB, SHA-256 {HASH})\n"
+        )
+    );
+}
+
+/// One decimal is cut off and not rounded, so that no size reads as 1024 of a
+/// unit.
+#[test]
+fn a_size_is_said_in_the_unit_that_fits() {
+    for (bytes, said) in [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KiB"),
+        (1_048_575, "1023.9 KiB"),
+        (1_048_576, "1.0 MiB"),
+        (536_870_912, "512.0 MiB"),
+    ] {
+        let shown = plain(&render(&HostEvent::TransferStarted {
+            seq: 1,
+            direction: Direction::ToHost,
+            path: "/a".to_owned(),
+            size: Some(bytes),
+            force: false,
+        }));
+        assert_eq!(
+            shown,
+            format!("Transfer 1, to this computer ({said}):\n> /a\n")
+        );
+    }
+}
+
+/// The path is exactly as visible as a command text of the same characters.
+#[test]
+fn a_path_with_controls_bidi_and_odd_spaces_is_shown_like_command_text() {
+    let mut hostile = vec![
+        "a\x1b[2Jb\rc\x07\u{9b}\x7f\u{202e}\td".to_owned(),
+        "a\r\nb".to_owned(),
+        "/x\r".to_owned(),
+        "a\r\r\n".to_owned(),
+        "x\nSession ended.\n\n(transfer 4 failed: no space left)".to_owned(),
+        "אבג > x\n\ny".to_owned(),
+        "e\u{301}\u{301}\u{301}\u{301}".to_owned(),
+    ];
+    hostile.extend(ODD_SPACES.map(|space| format!("/rm{space}x")));
+    for text in hostile {
+        let body = |shown: String| shown.split_once('\n').unwrap().1.to_owned();
+        let as_path = body(render(&transfer(&text)));
+        assert_eq!(as_path, body(render(&command(&text))), "{text:?}");
+        assert!(harmless(&plain(&as_path)), "{as_path:?}");
+    }
+    assert_eq!(
+        render(&transfer("/a\u{a0}אבג\r")),
+        "Transfer 4, to this computer (17 B):\n> \u{2068}/a\u{fffd}אבג\u{fffd}\u{2069}\n"
+    );
+}
+
+#[test]
+fn a_long_path_is_wrapped_by_the_program_with_markers() {
+    let path = format!("/{}(transfer 4 finished: written)", " ".repeat(300));
+    let shown = plain(&render(&transfer(&path)));
+    let lines: Vec<&str> = shown.lines().skip(1).collect();
+    assert!(lines.len() > 1, "{shown}");
+    assert!(lines[0].starts_with("> /"), "{shown}");
+    assert!(
+        lines[1..].iter().all(|line| line.starts_with(">+")),
+        "{shown}"
+    );
+    assert!(lines.iter().all(|line| width(line) <= 78), "{shown}");
+    let whole: String = lines.iter().map(|line| &line[2..]).collect();
+    assert_eq!(whole, path);
+}
+
+#[test]
+fn a_replaced_file_is_said_to_be_replaced() {
+    assert_eq!(
+        render(&transferred(TransferResult::Replaced, 17)),
+        format!("(transfer 4 finished: replaced the file that was there, SHA-256 {HASH})\n")
+    );
+}
+
+#[test]
+fn a_failed_transfer_names_its_reason() {
+    for failure in [Failure::Exists, Failure::NoSpace, Failure::Stalled] {
+        assert_eq!(
+            render(&transferred(TransferResult::Failed(failure), 17)),
+            format!("(transfer 4 failed: {})\n", failure.line())
+        );
+    }
+}
+
+#[test]
+fn a_request_for_information_is_one_line() {
+    assert_eq!(
+        render(&HostEvent::InfoSent { seq: 6 }),
+        "The helper asked what kind of computer this is.\n"
+    );
+}
+
+/// A command can choose the name of a file it leaves behind.
+#[test]
+fn a_hostile_name_of_a_file_that_stays_is_harmless() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/run/command_files".into(),
+        entry: "/run/command_files/a\x1b[2J\u{202e}b\r\u{9b}c".into(),
+        reason: "Permission denied".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(harmless(&shown), "{shown:?}");
+    assert!(shown.contains("a\u{fffd}[2J\u{fffd}b"), "{shown:?}");
 }

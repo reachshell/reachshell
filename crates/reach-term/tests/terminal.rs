@@ -12,13 +12,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
+use reach_audit::TransferResult;
 use reach_client::{Chunk, DeviceKey, PendingSession, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
-use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN};
+use reach_proto::transfer::Direction;
 use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, VIEW_DEADLINE, run};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, DuplexStream};
@@ -767,4 +769,63 @@ async fn invariant_5_a_command_the_screen_cannot_show_in_time_ends_the_session()
     assert!(log.contains("\"killed\""), "{end:?}");
     let (result, _) = rig.finished().await;
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+/// Takes a kilobyte a second, which is progress all the time, and gets these
+/// events, more than it can show within the deadline.
+async fn too_many_for_a_slow_screen(events: Vec<HostEvent>) {
+    let host = Synthetic::new().await;
+    let (send, shown_events) = mpsc::channel(events.len());
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (screen, mut read) = tokio::io::duplex(1024);
+    let began = Instant::now();
+    let front_end = tokio::spawn(run(
+        host.handle.clone(),
+        shown_events,
+        BufReader::new(input),
+        screen,
+        std::future::pending(),
+    ));
+    for event in events {
+        send.send(event).await.unwrap();
+    }
+    let mut shown = Vec::new();
+    slowly_until(
+        &mut read,
+        &mut shown,
+        1024,
+        Duration::from_secs(1),
+        "could not show what happens fast enough",
+    )
+    .await;
+    // Not before the deadline; the rest is what the last line took to read.
+    let waited = began.elapsed();
+    assert!(waited >= VIEW_DEADLINE, "{waited:?}");
+    assert!(waited <= VIEW_DEADLINE + CLOSE_TIMEOUT, "{waited:?}");
+    timeout(PATIENCE, host.handle.closed()).await.unwrap();
+    drop(send);
+    let result = timeout(PATIENCE, front_end).await.unwrap().unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+}
+
+/// The start of a transfer, its end and a request for information are never left
+/// out, so a screen that cannot show them in time is no live view.
+#[tokio::test(start_paused = true)]
+async fn a_transfer_that_cannot_be_shown_within_ten_seconds_ends_the_session() {
+    let started = |seq| HostEvent::TransferStarted {
+        seq,
+        direction: Direction::FromHost,
+        path: format!("/{}", "x".repeat(MAX_TRANSFER_PATH_LEN - 1)),
+        size: None,
+        force: false,
+    };
+    let finished = |seq| HostEvent::TransferFinished {
+        seq,
+        result: TransferResult::Done,
+        size: 1,
+        sha256: "a".repeat(64),
+    };
+    too_many_for_a_slow_screen((1..=8).map(started).collect()).await;
+    too_many_for_a_slow_screen((1..=400).map(finished).collect()).await;
+    too_many_for_a_slow_screen((1..=1000).map(|seq| HostEvent::InfoSent { seq }).collect()).await;
 }
