@@ -39,9 +39,9 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
-    pub(crate) fn kill(&mut self) {
-        // It fails if the process has ended already.
-        let _ = self.child.start_kill();
+    /// One that has ended already is no failure.
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        self.child.start_kill()
     }
 }
 

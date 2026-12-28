@@ -36,8 +36,8 @@ pub(crate) struct Detached {
 }
 
 impl Detached {
-    pub(crate) fn kill(&mut self) {
-        super::handle_list::terminate(&self.process);
+    pub(crate) fn kill(&mut self) -> io::Result<()> {
+        super::handle_list::terminate(&self.process)
     }
 }
 

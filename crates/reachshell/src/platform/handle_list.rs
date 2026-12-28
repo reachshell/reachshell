@@ -12,12 +12,14 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr;
 
-use windows_sys::Win32::Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation};
+use windows_sys::Win32::Foundation::{
+    HANDLE, HANDLE_FLAG_INHERIT, STILL_ACTIVE, SetHandleInformation,
+};
 use windows_sys::Win32::System::Threading::{
     CREATE_UNICODE_ENVIRONMENT, CreateProcessW, DeleteProcThreadAttributeList,
-    EXTENDED_STARTUPINFO_PRESENT, InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    TerminateProcess, UpdateProcThreadAttribute,
+    EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, InitializeProcThreadAttributeList,
+    LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROCESS_INFORMATION,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, TerminateProcess, UpdateProcThreadAttribute,
 };
 
 fn done(answer: i32) -> io::Result<()> {
@@ -141,11 +143,21 @@ pub(crate) fn create_process(
     Ok(process)
 }
 
-/// Ends a process. A failure means it has ended already.
-pub(crate) fn terminate(process: &OwnedHandle) {
-    // SAFETY: the handle is open, and was returned with the right to end the
-    // process.
-    unsafe { TerminateProcess(process.as_raw_handle(), 1) };
+/// Ends a process. One that has ended already is no failure.
+pub(crate) fn terminate(process: &OwnedHandle) -> io::Result<()> {
+    // SAFETY: the handle is open for the duration of the call, which takes no
+    // pointer.
+    if unsafe { TerminateProcess(process.as_raw_handle(), 1) } != 0 {
+        return Ok(());
+    }
+    let failed = io::Error::last_os_error();
+    let mut status = 0;
+    // SAFETY: the handle is open, and `status` is writable for the call.
+    let asked = unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut status) };
+    if asked != 0 && status != STILL_ACTIVE as u32 {
+        return Ok(());
+    }
+    Err(failed)
 }
 
 #[cfg(test)]
@@ -185,5 +197,18 @@ mod tests {
             assert_eq!(refused.raw_os_error(), None, "{refused}");
             assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[test]
+    fn a_process_that_cannot_be_ended_is_said_and_one_that_has_is_not() {
+        let file = std::fs::OpenOptions::new().write(true).open("NUL").unwrap();
+        assert!(terminate(&OwnedHandle::from(file)).is_err());
+
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        child.wait().unwrap();
+        terminate(&OwnedHandle::from(child)).unwrap();
     }
 }

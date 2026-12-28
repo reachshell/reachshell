@@ -85,8 +85,11 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
     if read.is_err() {
         // No test: a session process bounds each of its steps and answers well
         // within this, so only one that is stuck gets here, after minutes.
-        child.kill();
-        return output::fail("the session process did not answer in time; try a new invite");
+        let why = "the session process did not answer in time; try a new invite";
+        return match child.kill() {
+            Ok(()) => output::fail(why),
+            Err(error) => output::fail(format_args!("{why} (it could not be ended: {error})")),
+        };
     }
     let answer = answer.trim_end();
     if let Some(error) = answer.strip_prefix(ERROR) {
