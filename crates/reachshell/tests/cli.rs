@@ -1399,8 +1399,7 @@ fn printed(output: &Output) -> String {
     text(&output.stdout).trim_end().to_owned()
 }
 
-/// Exit 1 for a refusal and 125 for every other end, with one line that says
-/// which session ended and why.
+/// The exit code, and one line that says which session ended and why.
 fn assert_ended(output: &Output, code: i32, name: &str, why: &str) {
     assert_eq!(output.status.code(), Some(code), "{}", text(&output.stderr));
     assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
@@ -1469,18 +1468,25 @@ fn every_command_that_needs_a_session_says_why_it_ended() {
         &["info"],
         &["disconnect"],
     ];
-    for command in commands {
+    // A refusal is 1 to `wait` only: of every other command 125 says that it
+    // did not run, and the status of `exec` is otherwise the host command's.
+    for (kind, command) in [ErrorKind::NotActive, ErrorKind::Refused]
+        .into_iter()
+        .flat_map(|kind| commands.map(|command| (kind, command)))
+    {
+        let code = if kind == ErrorKind::Refused && command == ["wait"] {
+            1
+        } else {
+            125
+        };
         for named in [true, false] {
-            world
-                .sockets()
-                .leave_note("gone", ErrorKind::NotActive, "why")
-                .unwrap();
+            world.sockets().leave_note("gone", kind, "why").unwrap();
             let mut args = vec![command[0]];
             if named {
                 args.extend(["-s", "gone"]);
             }
             args.extend(&command[1..]);
-            assert_ended(&world.run(&args), 125, "gone", "why");
+            assert_ended(&world.run(&args), code, "gone", "why");
             assert!(!world.note_file("gone").exists(), "{args:?}");
         }
     }
@@ -1650,12 +1656,16 @@ fn sessions_says_which_session_process_does_not_say_how_it_is() {
         .sockets()
         .leave_note("leaving", ErrorKind::Lost, "a\nb\u{202e}")
         .unwrap();
-    // A note of the last session of a name says nothing of the one that runs.
+    // A note of the last session of a name says nothing of the one whose
+    // process is there, whatever it answers, and stays.
     standing_in(&world, "again", Some(status(State::Active)));
-    world
-        .sockets()
-        .leave_note("again", ErrorKind::Lost, "stale")
-        .unwrap();
+    let kept = ["again", "busy", "mute-1", "odd", "steering"];
+    for name in kept {
+        world
+            .sockets()
+            .leave_note(name, ErrorKind::Lost, "stale")
+            .unwrap();
+    }
 
     let since = Instant::now();
     let listed = printed(&world.run(&["sessions"]));
@@ -1677,6 +1687,9 @@ fn sessions_says_which_session_process_does_not_say_how_it_is() {
          steering  pending  code 1\u{fffd}[2J\u{fffd}\n\
          leaving  ended  a\u{fffd}b\u{fffd}"
     );
+    for name in kept {
+        assert!(world.note_file(name).exists(), "{name}");
+    }
 }
 
 #[cfg(unix)]
@@ -1706,4 +1719,28 @@ fn what_a_note_says_steers_no_terminal() {
     // Escaped, not altered.
     let read: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(read[0]["message"], hostile);
+}
+
+/// A device key named relatively would put the notes under whatever directory a
+/// command is run in.
+#[cfg(windows)]
+#[test]
+fn a_note_beside_a_relative_device_key_is_not_read() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let planted = world.dir.path().join("sessions");
+    std::fs::create_dir_all(&planted).unwrap();
+    std::fs::write(
+        planted.join("planted.ended"),
+        r#"{"kind":"lost","message":"planted"}"#,
+    )
+    .unwrap();
+    let mut command = world.command(&["wait", "-s", "planted"]);
+    command
+        .env_remove("REACHSHELL_RUNTIME_DIR")
+        .env("REACHSHELL_DEVICE_KEY", "key")
+        .current_dir(world.dir.path());
+    assert_own_failure(&finish(command, b"", PATIENCE), "reachshell connect");
+    assert!(planted.join("planted.ended").exists());
 }

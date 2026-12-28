@@ -77,25 +77,26 @@ fn not_active(name: &str, message: &str) -> String {
 /// only one. A session that has ended unasked says why here, once. Otherwise
 /// says why there is none to ask, and the exit code of that.
 async fn reach(name: Option<&str>, request: Request) -> Result<(String, Replies), ExitCode> {
+    let waits = matches!(request, Request::Wait);
     let sockets = paths::sockets().map_err(output::fail)?;
     let name = match sockets.resolve(name) {
         Ok(name) => name,
-        Err(IpcError::NoSession) => return Err(none_runs(&sockets)),
+        Err(IpcError::NoSession) => return Err(none_runs(&sockets, waits)),
         Err(error) => return Err(output::fail(error)),
     };
     match sockets.request(&name, request).await {
         Ok(replies) => Ok((name, replies)),
-        Err(IpcError::NoSession) => Err(gone(&sockets, &name)),
+        Err(IpcError::NoSession) => Err(gone(&sockets, &name, waits)),
         Err(error) => Err(output::fail(error)),
     }
 }
 
 /// What to say when no name was given and no session is running.
-fn none_runs(sockets: &LocalSockets) -> ExitCode {
+fn none_runs(sockets: &LocalSockets, waits: bool) -> ExitCode {
     let names: Vec<_> = sockets.notes().into_iter().map(|note| note.0).collect();
     match names.as_slice() {
         [] => output::fail(IpcError::NoSession),
-        [name] => gone(sockets, name),
+        [name] => gone(sockets, name, waits),
         _ => output::fail(format_args!(
             "no session is running; several have ended, name one of them: {}",
             names.join(", ")
@@ -104,8 +105,10 @@ fn none_runs(sockets: &LocalSockets) -> ExitCode {
 }
 
 /// What to say of the session `name`, which nothing serves: why it ended, if it
-/// left that, with the exit code `wait` has for the reason.
-fn gone(sockets: &LocalSockets, name: &str) -> ExitCode {
+/// left that. A refusal is 1 to `wait`, as when it hears of it itself. Every
+/// other command has not run, which is 125: the status of `exec` is otherwise
+/// the host command's own.
+fn gone(sockets: &LocalSockets, name: &str, waits: bool) -> ExitCode {
     let Some((kind, message)) = sockets.take_note(name) else {
         return output::fail(IpcError::NoSession);
     };
@@ -115,7 +118,7 @@ fn gone(sockets: &LocalSockets, name: &str) -> ExitCode {
         in_line(&message)
     ));
     match kind {
-        ErrorKind::Refused => ExitCode::from(1),
+        ErrorKind::Refused if waits => ExitCode::from(1),
         _ => ExitCode::from(EXIT_REACHSHELL_ERROR),
     }
 }

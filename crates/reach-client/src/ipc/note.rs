@@ -20,6 +20,10 @@ use super::{IpcError, LocalSockets, validate_name};
 use crate::platform;
 
 const SUFFIX: &str = ".ended";
+/// How the name of the file a note is written in begins and ends. No socket,
+/// lock or note is named so.
+const BESIDE_PREFIX: &str = ".note-";
+const BESIDE_SUFFIX: &str = ".ended-tmp";
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -48,7 +52,7 @@ impl LocalSockets {
         text.push(b'\n');
         // Written beside and moved into place: it is never there half written.
         // A temporary file is its owner's only from the start.
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
+        let mut file = beside(&directory)?;
         file.write_all(&text)?;
         file.as_file().sync_all()?;
         file.persist(path).map_err(|failed| failed.error)?;
@@ -60,41 +64,38 @@ impl LocalSockets {
     /// none.
     pub fn take_note(&self, name: &str) -> Option<(ErrorKind, String)> {
         let (_, path) = self.note_path(name).ok()?;
-        let note = match read(&path) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            note => note,
-        };
-        let removed = fs::remove_file(&path).is_ok();
-        note.ok()
-            .filter(|_| removed)
-            .map(|note| (note.kind, note.message))
+        let note = read_or_discard(&path, read)?;
+        fs::remove_file(&path).ok()?;
+        Some((note.kind, note.message))
     }
 
     /// The notes that are there, sorted by name. They stay; what is no note is
     /// removed.
     pub fn notes(&self) -> Vec<(String, ErrorKind, String)> {
         let mut notes: Vec<_> = self
-            .note_files()
-            .filter_map(|(name, path)| match read(&path) {
-                Ok(note) => Some((name, note.kind, note.message)),
-                Err(_) => {
-                    let _ = fs::remove_file(path);
-                    None
-                }
+            .files()
+            .filter_map(|(file, path)| {
+                let name = note_name(&file)?;
+                let note = read_or_discard(&path, read)?;
+                Some((name.to_owned(), note.kind, note.message))
             })
             .collect();
         notes.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         notes
     }
 
-    /// Removes the notes written longer than `older_than` ago.
+    /// Removes the notes written longer than `older_than` ago, and the files
+    /// that old which a process left that was killed while it wrote one.
     pub fn clear_old_notes(&self, older_than: Duration) {
-        for (_, path) in self.note_files() {
-            let age = fs::symlink_metadata(&path)
-                .and_then(|file| file.modified())
-                .ok()
-                .and_then(|written| written.elapsed().ok());
-            if age.is_some_and(|age| age > older_than) {
+        for (file, path) in self.files() {
+            // Of the file itself, never of what a link leads to.
+            let Ok(found) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            let beside =
+                file.starts_with(BESIDE_PREFIX) && file.ends_with(BESIDE_SUFFIX) && found.is_file();
+            let age = found.modified().ok().and_then(|at| at.elapsed().ok());
+            if (beside || note_name(&file).is_some()) && age.is_some_and(|age| age > older_than) {
                 let _ = fs::remove_file(path);
             }
         }
@@ -109,17 +110,43 @@ impl LocalSockets {
         Ok((directory, path))
     }
 
-    /// The name and the path of every file that is named as a note is.
-    fn note_files(&self) -> impl Iterator<Item = (String, PathBuf)> {
+    /// The name and the path of everything in the directory of the notes.
+    fn files(&self) -> impl Iterator<Item = (String, PathBuf)> {
         let directory = self.place.note_dir().ok();
         let entries = directory.and_then(|directory| fs::read_dir(directory).ok());
         entries.into_iter().flatten().filter_map(|entry| {
             let entry = entry.ok()?;
-            let file = entry.file_name().into_string().ok()?;
-            let name = file.strip_suffix(SUFFIX)?;
-            validate_name(name).ok()?;
-            Some((name.to_owned(), entry.path()))
+            Some((entry.file_name().into_string().ok()?, entry.path()))
         })
+    }
+}
+
+/// The session whose note a file of this name is.
+fn note_name(file: &str) -> Option<&str> {
+    let name = file.strip_suffix(SUFFIX)?;
+    validate_name(name).ok()?;
+    Some(name)
+}
+
+/// The file a note is written in before it takes its name.
+fn beside(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(BESIDE_PREFIX)
+        .suffix(BESIDE_SUFFIX)
+        .tempfile_in(directory)
+}
+
+/// The note that `reader` finds at `path`. What is there and is no note is
+/// removed; where nothing was, nothing is: another may have been renamed into
+/// place since.
+fn read_or_discard(path: &Path, reader: impl FnOnce(&Path) -> io::Result<Note>) -> Option<Note> {
+    match reader(path) {
+        Ok(note) => Some(note),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => {
+            let _ = fs::remove_file(path);
+            None
+        }
     }
 }
 
@@ -145,4 +172,78 @@ fn parse(text: &[u8]) -> io::Result<Note> {
 #[doc(hidden)]
 pub fn parse_note(text: &[u8]) -> Option<(ErrorKind, String)> {
     parse(text).ok().map(|note| (note.kind, note.message))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::time::SystemTime;
+
+    use super::*;
+
+    /// Another process took the note and a new one was renamed into place,
+    /// between the look that found nothing and what follows it.
+    #[test]
+    fn a_note_that_was_not_there_to_read_is_not_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("one.ended");
+        fs::write(&path, "the new one").unwrap();
+        let found = read_or_discard(&path, |_| Err(io::ErrorKind::NotFound.into()));
+        assert!(found.is_none());
+        assert!(path.exists());
+    }
+
+    fn age(path: &Path, by: Duration) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - by)
+            .unwrap();
+    }
+
+    /// What a session process that was killed while it wrote leaves.
+    #[test]
+    fn an_old_file_beside_a_note_is_cleared_and_nothing_else_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let sockets = LocalSockets::at(&run);
+        sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+        let directory = sockets.note_path("one").unwrap().0;
+        let day = Duration::from_secs(24 * 60 * 60);
+        let left = |directory: &Path| beside(directory).unwrap().keep().unwrap().1;
+        let (old, fresh) = (left(&directory), left(&directory));
+        age(&old, 2 * day);
+        // Not of this program's making.
+        let others = [".note-x", "x.ended-tmp", ".probe-x", "one.lock"].map(|name| {
+            let path = directory.join(name);
+            fs::write(&path, "").unwrap();
+            age(&path, 2 * day);
+            path
+        });
+        sockets.clear_old_notes(day);
+        assert!(!old.exists(), "{}", old.display());
+        assert!(fresh.exists());
+        for path in others {
+            assert!(path.exists(), "{}", path.display());
+        }
+    }
+
+    /// Only a regular file is one of these.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_that_is_named_like_a_file_beside_a_note_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = dir.path().join("run");
+        let sockets = LocalSockets::at(&run);
+        sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+        let target = dir.path().join("target");
+        fs::write(&target, "kept").unwrap();
+        let link = run.join(".note-abcdef.ended-tmp");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        sockets.clear_old_notes(Duration::ZERO);
+        assert!(fs::symlink_metadata(&link).is_ok());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept");
+    }
 }

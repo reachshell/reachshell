@@ -119,18 +119,12 @@ impl World {
     /// The sessions of this world as its `reachshell` sees them, notes
     /// included.
     pub fn sockets(&self) -> LocalSockets {
-        let sockets = LocalSockets::at(&self.dir.path().join("run"));
-        // On Windows the notes are with the device key.
-        if cfg!(windows) {
-            sockets.notes_in(&self.dir.path().join("key/sessions"))
-        } else {
-            sockets
-        }
+        LocalSockets::at(&self.dir.path().join("run"))
     }
 
     /// The file of the note of the session `name`.
     pub fn note_file(&self, name: &str) -> PathBuf {
-        let directory = if cfg!(windows) { "key/sessions" } else { "run" };
+        let directory = if cfg!(windows) { "run/sessions" } else { "run" };
         self.dir
             .path()
             .join(directory)

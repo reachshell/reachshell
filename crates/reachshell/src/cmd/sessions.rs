@@ -52,10 +52,11 @@ async fn list() -> Result<Vec<Listed>, IpcError> {
     let mut listed: Vec<_> = join_all(asked).await.into_iter().flatten().collect();
     // Read after the answers: a session that ended meanwhile has its note now.
     for (name, _, _) in sockets.notes() {
-        // Of a session that runs, the note is that of an earlier one.
-        let runs =
-            |session: &Listed| session.name == name && matches!(session.state, PENDING | ACTIVE);
-        if listed.iter().any(runs) {
+        // While a session process is there, whatever it answers, a note of its
+        // name is that of an earlier one: only one that says its session has
+        // ended is on the way out.
+        let there = |session: &Listed| session.name == name && session.state != ENDED;
+        if listed.iter().any(there) {
             continue;
         }
         if let Some((_, message)) = sockets.take_note(&name) {

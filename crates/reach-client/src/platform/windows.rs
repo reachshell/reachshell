@@ -298,6 +298,10 @@ impl Place {
             .notes
             .clone()
             .ok_or_else(|| io::Error::other("there is no directory for the notes"))?;
+        // A relative one is another in every directory a command is run in.
+        if !directory.is_absolute() {
+            return Err(IpcError::UnsafeDirectory);
+        }
         create_private_dir(&directory)?;
         if std::fs::symlink_metadata(&directory)?.is_dir() {
             Ok(directory)

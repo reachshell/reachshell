@@ -79,6 +79,9 @@ impl Shared {
                 let error = ExecError::NotActive;
                 Err((ErrorKind::NotActive, error.to_string()))
             }
+            // Nothing has been sent to the host, so no outcome is unknown,
+            // whatever ended the session.
+            Phase::Ended(ErrorKind::Lost, why) => Err((ErrorKind::NotActive, why.clone())),
             Phase::Ended(kind, why) => Err((*kind, why.clone())),
         }
     }
@@ -542,6 +545,51 @@ mod tests {
             ),
         ] {
             assert_eq!(no_info(error), failed(kind, says));
+        }
+    }
+
+    /// What was asked for after the end never went to the host, so nobody is
+    /// to be sent there to look what became of it.
+    #[tokio::test]
+    async fn what_is_asked_of_a_lost_session_is_not_of_unknown_outcome() {
+        let there = std::env::temp_dir().join("there");
+        for (ended, why) in [
+            (Phase::lost(), "the connection to the host was lost"),
+            (Phase::not_recorded(), "the audit log could not be written"),
+        ] {
+            for request in [
+                Request::Exec {
+                    shell: None,
+                    text: "true".to_owned(),
+                    timeout_secs: 1,
+                },
+                Request::Push {
+                    local: there.clone(),
+                    remote: "there".to_owned(),
+                    force: false,
+                },
+                Request::Pull {
+                    remote: "there".to_owned(),
+                    local: there.clone(),
+                    force: false,
+                },
+                Request::Info,
+            ] {
+                let (mut client, server) = tokio::io::duplex(1024);
+                let shared = Shared {
+                    phase: watch::channel(ended.clone()).1,
+                    ..shared()
+                };
+                let task = tokio::spawn(handle(server, shared));
+                client
+                    .write_all(&frame::encode(&request).unwrap())
+                    .await
+                    .unwrap();
+                let reply: Reply = frame::read(&mut client).await.unwrap();
+                assert_eq!(reply, failed(ErrorKind::NotActive, why), "{request:?}");
+                drop(client);
+                task.await.unwrap();
+            }
         }
     }
 
