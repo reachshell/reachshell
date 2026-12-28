@@ -91,9 +91,8 @@ mod tests {
         String::from_utf16(&line).unwrap()
     }
 
-    /// The rules of the C runtime for reading a command line.
     #[test]
-    fn arguments_are_read_back_as_they_were() {
+    fn arguments_are_quoted_by_the_rules_of_the_c_runtime() {
         for (word, quoted) in [
             ("plain", r#""plain""#),
             ("", r#""""#),
@@ -107,6 +106,71 @@ mod tests {
             assert_eq!(line(&[word]), quoted, "{word}");
         }
         assert_eq!(line(&["a", "b c"]), r#""a" "b c""#);
+    }
+
+    /// What the program started by [`arguments_are_read_back_as_they_were`]
+    /// prints, one line for each argument after `--`, as code units.
+    #[cfg(windows)]
+    const PRINTED: &str = "argument:";
+
+    #[cfg(windows)]
+    fn units(word: &str) -> String {
+        word.encode_utf16()
+            .map(|unit| format!("{unit:04x}"))
+            .collect()
+    }
+
+    /// Not a test of its own: the other end of the one below.
+    #[cfg(windows)]
+    #[test]
+    fn prints_its_arguments() {
+        for argument in std::env::args().skip_while(|word| word != "--").skip(1) {
+            println!("{PRINTED}{}", units(&argument));
+        }
+    }
+
+    /// The line is given to a new program as it is, and that program says what
+    /// it read.
+    #[cfg(windows)]
+    #[test]
+    fn arguments_are_read_back_as_they_were() {
+        use std::os::windows::process::CommandExt as _;
+
+        let words = [
+            "plain",
+            "",
+            "two words",
+            "a\"b",
+            r"C:\a\b",
+            "ends\\",
+            r#"a\"b"#,
+            r#"--label=x" --name=y"#,
+            "two\\\\",
+            "tab\tand\nline",
+            "%PATH% ^& | > <",
+            "Grüße 世界",
+        ];
+        let wide: Vec<_> = words.iter().map(|word| wide(word)).collect();
+        let mut line = command_line(&wide).unwrap();
+        assert_eq!(line.pop(), Some(0));
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::command_line::tests::prints_its_arguments",
+                "--nocapture",
+                "--",
+            ])
+            .raw_arg(String::from_utf16(&line).unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let read: Vec<_> = String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .filter_map(|line| line.split_once(PRINTED))
+            .map(|(_, units)| units.to_owned())
+            .collect();
+        assert_eq!(read, words.map(units));
     }
 
     #[test]
