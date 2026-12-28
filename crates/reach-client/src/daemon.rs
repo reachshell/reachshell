@@ -1,7 +1,7 @@
 //! The session process: it connects to the host, holds the session and serves
 //! the local socket until the session is over.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use tokio::time::timeout;
 
 use crate::ipc::server::{self, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
+use crate::platform;
 use crate::session::Phase;
 use crate::{ConnectError, DeviceKey, open};
 
@@ -39,6 +40,9 @@ pub enum DaemonError {
     /// The host cannot be reached.
     #[error(transparent)]
     Connect(#[from] ConnectError),
+    /// The session could not be recorded. The text names the directory.
+    #[error("the folder for the audit log cannot be used: {0}")]
+    AuditDir(String),
     /// It was told to stop, or its socket was lost, before it had a session.
     #[error("the session process was told to stop")]
     Stopped,
@@ -132,6 +136,12 @@ impl LocalSockets {
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let fail = ExitCode::from(EXIT_REACHSHELL_ERROR);
+        // Found out before anything is claimed or an invite used: a session
+        // whose log cannot be written would end at its approval, unseen.
+        if let Err(why) = usable_audit_dir(&args.audit_dir).await {
+            ready(Err(DaemonError::AuditDir(why)));
+            return fail;
+        }
         let claimed = match validate_name(&args.name) {
             Ok(()) => self.place.bind(&args.name).await,
             Err(error) => Err(error),
@@ -224,4 +234,22 @@ impl LocalSockets {
         let _ = timeout(SESSION_STOP_LIMIT, closing).await;
         ExitCode::SUCCESS
     }
+}
+
+/// Creates the directory of the audit logs and shows that a file can be written
+/// there. The error names the directory and the reason.
+async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
+    let at = directory.to_owned();
+    tokio::task::spawn_blocking(move || {
+        platform::create_private_dir(&at)?;
+        // A new file under a random name, removed again: no log is touched.
+        tempfile::Builder::new()
+            .prefix(".probe-")
+            .tempfile_in(&at)?
+            .close()
+    })
+    .await
+    .map_err(std::io::Error::other)
+    .and_then(|made| made)
+    .map_err(|error| format!("{}: {error}", directory.display()))
 }

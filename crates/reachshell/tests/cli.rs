@@ -493,6 +493,31 @@ fn the_relay_token_is_not_in_the_session_process() {
     }
 }
 
+/// A session whose commands could not be recorded is not started: `connect` says
+/// so, naming the directory, and leaves nothing behind.
+#[test]
+fn connect_refuses_an_audit_directory_it_cannot_use() {
+    let world = World::new();
+    let host = world.host();
+    let in_the_way = world.dir.path().join("not-a-directory");
+    std::fs::write(&in_the_way, "").unwrap();
+    let mut command = world.command(&["connect", "-", "--name", "unrecorded"]);
+    command.env("REACHSHELL_AUDIT_DIR", &in_the_way);
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+    let said = text(&output.stderr);
+    assert!(said.contains("not-a-directory"), "{said}");
+    let left: Vec<_> = std::fs::read_dir(world.dir.path().join("run"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    // The invite was not used up.
+    let connected = world.connect(&host, &["--name", "unrecorded"]);
+    assert_eq!(connected.name, "unrecorded");
+}
+
 #[test]
 fn an_empty_command_is_refused() {
     let world = World::new();
