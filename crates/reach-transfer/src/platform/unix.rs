@@ -166,11 +166,13 @@ impl Drop for Beside {
 /// Gives an open file these rights. The owner stays who this process is.
 ///
 /// A process may give a file only to a group it is in, unless it is root. If it
-/// may not, the group's bits go: they were not meant for the group the file has.
+/// may not, only the owner's bits stay, so that nobody gains access: the group's
+/// were not meant for the group the file has, and members of the old group, whom
+/// the old bits may have shut out, are now among the others.
 pub(crate) fn take_rights(file: &File, rights: &Rights) -> io::Result<()> {
     let mode = match fchown(file, None, Some(rights.group)) {
         Ok(()) => rights.mode,
-        Err(_) => rights.mode - Mode::RWXG,
+        Err(_) => rights.mode & Mode::RWXU,
     };
     Ok(fchmod(file, mode)?)
 }
@@ -203,7 +205,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_group_that_cannot_be_given_leaves_no_bits_for_another() {
+    fn a_group_that_cannot_be_given_leaves_the_file_to_its_owner() {
         use std::os::unix::fs::MetadataExt;
 
         if rustix::process::geteuid().is_root() {
@@ -216,15 +218,19 @@ mod tests {
         }
         let file = tempfile::tempfile().unwrap();
         let before = file.metadata().unwrap().gid();
-        // A number no account is given.
-        let rights = Rights {
-            mode: Mode::from_raw_mode(0o664),
-            group: Gid::from_raw(3_999_999),
-        };
-        take_rights(&file, &rights).unwrap();
-        let after = file.metadata().unwrap();
-        assert_eq!(after.gid(), before);
-        assert_eq!(after.mode() & 0o7777, 0o604);
+        // The second shuts its group out, whose members are others to a file of
+        // another group.
+        for (mode, expected) in [(0o664, 0o600), (0o604, 0o600), (0o755, 0o700)] {
+            let rights = Rights {
+                mode: Mode::from_raw_mode(mode),
+                // A number no account is given.
+                group: Gid::from_raw(3_999_999),
+            };
+            take_rights(&file, &rights).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(after.gid(), before);
+            assert_eq!(after.mode() & 0o7777, expected, "{mode:o}");
+        }
     }
 
     #[test]
