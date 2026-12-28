@@ -25,4 +25,14 @@ exclude_re = [
     # as little.
     'std::fmt::Debug for Registered>::fmt',
     'fmt::Debug for TunnelStream>::fmt',
+    # reach-proto: how much output one local message carries, and how much a
+    # slow local client has to take within the stall limit. Both only tune
+    # throughput and patience. The bounds that protect something are pinned in
+    # limits.rs and stay in the run. Named by line, as a constant has no other
+    # name here: if the lines move, the two come back and this is updated.
+    'reach-proto/src/limits\.rs:(109|119):\d+: replace \* with [+/]$',
+    # reach-proto: a longer password is refused all the same by the check of
+    # the two parts' lengths, and so is a shorter one. The first check only
+    # spares the search for the dot.
+    'replace > with < in AuthPassword::parse',
 ]
