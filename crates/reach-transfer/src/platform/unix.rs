@@ -6,6 +6,10 @@
 //! And a device, pipe or socket that appears at the target in the moment between
 //! the last look at it and a rename with `force` is replaced: no rename spares
 //! only those.
+//!
+//! A known limit: exFAT on macOS has neither a rename that does not replace nor a
+//! second name for a file. A transfer onto it without `force` fails with
+//! [`Failure::Io`], and only once all content has arrived.
 
 use std::ffi::OsString;
 use std::fs::File;

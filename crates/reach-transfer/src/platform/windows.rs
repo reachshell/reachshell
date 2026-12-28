@@ -24,7 +24,8 @@ use reach_proto::transfer::Failure;
 use tempfile::TempPath;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
+    SECURITY_IDENTIFICATION, VOLUME_NAME_DOS,
 };
 
 use super::{Entry, beside_name, split};
@@ -58,6 +59,10 @@ fn hold(parent: &Path) -> Result<File, Failure> {
         .read(true)
         // Not `FILE_SHARE_DELETE`, which a rename needs as well.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        // The path may turn out to be a pipe. Whoever serves it may learn who opens
+        // it, not act as them. No test shows it: a server can only try once
+        // something was written to it, and nothing is.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
         // Without this no directory can be opened.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(parent)
@@ -166,6 +171,8 @@ pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
     refuse_drive_without_root(path)?;
     let file = OpenOptions::new()
         .read(true)
+        // As in `hold`.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
         // So that a directory is opened and can be told from a file that is not
         // allowed to be read.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)

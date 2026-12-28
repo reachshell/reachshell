@@ -615,6 +615,10 @@ fn only_a_regular_file_is_sent() {
     let dir = temp();
     assert_eq!(not_opened(dir.path()), Failure::NotAFile);
     assert_eq!(not_opened(&dir.path().join("missing")), Failure::NotFound);
+    // Under something that is no directory there is nothing.
+    let file = dir.path().join("file");
+    fs::write(&file, CONTENT).unwrap();
+    assert_eq!(not_opened(&file.join("x")), Failure::NotFound);
     special_files_are_not_sent(dir.path());
 }
 

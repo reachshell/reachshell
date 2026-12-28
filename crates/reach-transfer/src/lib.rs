@@ -43,7 +43,7 @@ pub fn resolve(base: &Path, named: &str) -> PathBuf {
 /// What an error of the operating system is to the other side.
 fn failure(error: &io::Error) -> Failure {
     match error.kind() {
-        io::ErrorKind::NotFound => Failure::NotFound,
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory => Failure::NotFound,
         io::ErrorKind::AlreadyExists => Failure::Exists,
         io::ErrorKind::IsADirectory => Failure::IsADirectory,
         io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Failure::Denied,
@@ -60,6 +60,7 @@ mod tests {
     fn an_error_of_the_system_becomes_one_of_the_closed_set() {
         for (kind, expected) in [
             (io::ErrorKind::NotFound, Failure::NotFound),
+            (io::ErrorKind::NotADirectory, Failure::NotFound),
             (io::ErrorKind::AlreadyExists, Failure::Exists),
             (io::ErrorKind::IsADirectory, Failure::IsADirectory),
             (io::ErrorKind::PermissionDenied, Failure::Denied),
