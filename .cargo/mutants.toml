@@ -35,4 +35,11 @@ exclude_re = [
     # the two parts' lengths, and so is a shorter one. The first check only
     # spares the search for the dot.
     'replace > with < in AuthPassword::parse',
+    # reach-term: what kind of overfull queue it was is read from the type of
+    # this error; its text is never shown, as the executable says nothing for a
+    # timed-out front end.
+    'std::fmt::Display for Overfull>::fmt',
+    # reach-term: splitting the helper's name one column earlier is as good.
+    # The mutant that halves the width stays in the run.
+    'replace > with >= in label_pieces',
 ]
