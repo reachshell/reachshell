@@ -1,0 +1,225 @@
+//! Unix: everything happens relative to the directory above the target, which is
+//! opened once. Swapping a part of its path afterwards redirects nothing.
+//!
+//! Not guaranteed: anything against somebody who may write in that directory.
+//! They can replace the file beside the target as they can the target itself.
+
+use std::ffi::OsString;
+use std::fs::File;
+use std::io;
+use std::os::fd::OwnedFd;
+use std::path::Path;
+
+use reach_proto::transfer::Failure;
+use rustix::fs::{
+    AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, linkat, open, openat, renameat,
+    renameat_with, statat, unlinkat,
+};
+use rustix::io::Errno;
+
+use super::{Entry, beside_name, split};
+use crate::failure;
+
+/// The lower nine permission bits.
+pub(crate) type Rights = Mode;
+
+/// The directory above a target, held open, and the name in it.
+#[derive(Debug)]
+pub(crate) struct Target {
+    directory: OwnedFd,
+    name: OsString,
+}
+
+impl Target {
+    pub(crate) fn find(target: &Path) -> Result<Self, Failure> {
+        let (parent, name) = split(target)?;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let directory = open(parent, flags, Mode::empty()).map_err(|error| match error {
+            Errno::NOENT | Errno::NOTDIR => Failure::NoParent,
+            error => failure(&error.into()),
+        })?;
+        Ok(Self {
+            directory,
+            name: name.to_owned(),
+        })
+    }
+
+    pub(crate) fn entry(&self) -> io::Result<Option<Entry>> {
+        let stat = match statat(&self.directory, &self.name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        Ok(Some(match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => Entry::Directory,
+            // Never setuid, setgid or sticky: the content is another one.
+            FileType::RegularFile => Entry::File(
+                Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO),
+            ),
+            _ => Entry::Other,
+        }))
+    }
+
+    pub(crate) fn create_beside(self) -> io::Result<(Beside, File)> {
+        // Only the name is taken from `tempfile`, which knows no directory but by
+        // its path: it neither creates the file nor removes it. The directory
+        // named here is never used.
+        let (file, path) = beside_name()
+            .disable_cleanup(true)
+            .make_in("/", |path| {
+                let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+                create_new(&self.directory, name.as_ref())
+            })?
+            .into_parts();
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        let beside = Beside {
+            name: name.to_owned(),
+            target: self,
+            renamed: false,
+        };
+        Ok((beside, file))
+    }
+}
+
+/// Creates a file for its owner only. Fails if anything has the name, also a link
+/// that leads nowhere.
+fn create_new(directory: &OwnedFd, name: &Path) -> io::Result<File> {
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let file = openat(directory, name, flags, Mode::RUSR | Mode::WUSR)?;
+    Ok(file.into())
+}
+
+/// The file beside a target.
+#[derive(Debug)]
+pub(crate) struct Beside {
+    target: Target,
+    name: OsString,
+    renamed: bool,
+}
+
+impl Beside {
+    pub(crate) fn target(&self) -> &Target {
+        &self.target
+    }
+
+    /// Renames onto the target, and fails if anything is there.
+    pub(crate) fn rename_to_free_name(&mut self) -> io::Result<()> {
+        let Target { directory, name } = &self.target;
+        let flags = RenameFlags::NOREPLACE;
+        match renameat_with(directory, &self.name, directory, name, flags) {
+            Ok(()) => {
+                self.renamed = true;
+                Ok(())
+            }
+            // An old kernel, or a file system that has no such rename. No test
+            // comes here: those of the test machines all have it.
+            Err(error)
+                if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP]
+                    .contains(&error) =>
+            {
+                self.link_to_free_name()
+            }
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    /// The same in two steps: a second name for the file, which fails if anything
+    /// has it, and then the first name goes, when this is dropped.
+    fn link_to_free_name(&self) -> io::Result<()> {
+        let Target { directory, name } = &self.target;
+        linkat(directory, &self.name, directory, name, AtFlags::empty())?;
+        Ok(())
+    }
+
+    /// Renames onto the target, whatever is there. The system itself refuses a
+    /// directory.
+    pub(crate) fn rename_replacing(&mut self) -> io::Result<()> {
+        let Target { directory, name } = &self.target;
+        renameat(directory, &self.name, directory, name)?;
+        self.renamed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if !self.renamed {
+            // Nobody is left to tell if this fails.
+            let _ = unlinkat(&self.target.directory, &self.name, AtFlags::empty());
+        }
+    }
+}
+
+/// Gives an open file these rights.
+pub(crate) fn take_rights(file: &File, rights: &Rights) -> io::Result<()> {
+    Ok(fchmod(file, *rights)?)
+}
+
+/// Opens a regular file to read.
+pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
+    // `NONBLOCK`: opening a pipe would otherwise wait for somebody to write. It
+    // means nothing for a regular file.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOCTTY | OFlags::CLOEXEC;
+    let file = open(path, flags, Mode::empty()).map_err(|error| {
+        // What a socket answers, on Linux and on macOS.
+        if [Errno::NXIO, Errno::OPNOTSUPP].contains(&error) {
+            Failure::NotAFile
+        } else {
+            failure(&error.into())
+        }
+    })?;
+    let stat = fstat(&file).map_err(|error| failure(&error.into()))?;
+    if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile {
+        return Err(Failure::NotAFile);
+    }
+    Ok(file.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn a_planted_name_is_not_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "before").unwrap();
+        symlink(dir.path().join("file"), dir.path().join("link")).unwrap();
+        symlink(dir.path().join("nothing"), dir.path().join("dangling")).unwrap();
+        let target = Target::find(&dir.path().join("target")).unwrap();
+        for name in ["file", "link", "dangling"] {
+            let error = create_new(&target.directory, name.as_ref()).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::AlreadyExists, "{name}");
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("file")).unwrap(),
+            "before"
+        );
+        assert!(!dir.path().join("nothing").exists());
+    }
+
+    /// The file systems of the tests all have the rename that does not replace,
+    /// so what stands in for it is called directly.
+    #[test]
+    fn a_second_name_stands_in_for_the_rename_and_does_not_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target");
+        let beside = || Target::find(&path).unwrap().create_beside().unwrap().0;
+
+        let first = beside();
+        first.link_to_free_name().unwrap();
+        drop(first);
+        assert!(path.is_file());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+
+        fs::write(&path, "before").unwrap();
+        let second = beside();
+        let error = second.link_to_free_name().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        drop(second);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "before");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+}

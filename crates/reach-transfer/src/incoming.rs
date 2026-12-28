@@ -1,0 +1,200 @@
+//! The receiving side: a file beside the target that takes its name when whole.
+
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+
+use reach_proto::limits::MAX_TRANSFER_SIZE;
+use reach_proto::transfer::Failure;
+use sha2::{Digest, Sha256};
+
+use crate::failure;
+use crate::platform::{self, Beside, Entry, Target};
+
+/// A file that is arriving. Its content goes into a file beside the target, which
+/// [`commit`](Self::commit) renames once size and hash are right. Dropping it
+/// before that removes the file beside the target and leaves the target alone.
+#[derive(Debug)]
+pub struct Incoming {
+    // Before `beside`, so that it is closed when the file is removed.
+    file: File,
+    beside: Beside,
+    force: bool,
+    written: u64,
+    hash: Sha256,
+    /// The first failure to write. What is in the file is unknown after one.
+    failed: Option<Failure>,
+}
+
+impl Incoming {
+    /// Creates the file beside `target`. What is at the target is replaced only
+    /// with `force`, and a directory never is.
+    ///
+    /// The directory above the target is found once, here. Whatever happens to
+    /// the path afterwards, the file arrives in that directory.
+    ///
+    /// # Errors
+    ///
+    /// What can be refused now, before any content is sent:
+    /// [`Failure::NoParent`], [`Failure::IsADirectory`], [`Failure::Exists`]
+    /// without `force`, and what the operating system refuses.
+    pub fn create(target: &Path, force: bool) -> Result<Self, Failure> {
+        let target = Target::find(target)?;
+        // A courtesy to the sender: `commit` is what holds against anything that
+        // changes from here on.
+        match target.entry().map_err(|error| failure(&error))? {
+            Some(Entry::Directory) => return Err(Failure::IsADirectory),
+            Some(_) if !force => return Err(Failure::Exists),
+            _ => {}
+        }
+        let (beside, file) = target.create_beside().map_err(|error| failure(&error))?;
+        Ok(Self {
+            file,
+            beside,
+            force,
+            written: 0,
+            hash: Sha256::new(),
+            failed: None,
+        })
+    }
+
+    /// Writes the next bytes of the content, however many.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Mismatch`] if the content would be larger than
+    /// [`MAX_TRANSFER_SIZE`], otherwise what the operating system refuses. After
+    /// an error every further call fails, and so does [`commit`](Self::commit).
+    pub fn write(&mut self, block: &[u8]) -> Result<(), Failure> {
+        if let Some(failed) = self.failed {
+            return Err(failed);
+        }
+        let result = self.append(block);
+        self.failed = result.err();
+        result
+    }
+
+    fn append(&mut self, block: &[u8]) -> Result<(), Failure> {
+        let written = self.written.saturating_add(block.len() as u64);
+        if written > MAX_TRANSFER_SIZE {
+            return Err(Failure::Mismatch);
+        }
+        self.file
+            .write_all(block)
+            .map_err(|error| failure(&error))?;
+        self.hash.update(block);
+        self.written = written;
+        Ok(())
+    }
+
+    /// Gives the file its name, if its content has the stated size and hash.
+    /// Returns whether something was replaced.
+    ///
+    /// # Errors
+    ///
+    /// [`Failure::Mismatch`] for another size or hash, [`Failure::Exists`] if
+    /// something is at the target and `force` was not given,
+    /// [`Failure::IsADirectory`], and what the operating system refuses. The
+    /// target is as it was then, and the file beside it is removed.
+    pub fn commit(mut self, size: u64, sha256: &[u8; 32]) -> Result<bool, Failure> {
+        if let Some(failed) = self.failed {
+            return Err(failed);
+        }
+        if self.written() != (size, *sha256) {
+            return Err(Failure::Mismatch);
+        }
+        if self.force {
+            self.replace()
+        } else {
+            self.appear()
+        }
+    }
+
+    /// Renames onto a name that must be free. The rename itself checks that, so
+    /// nothing can appear in between.
+    fn appear(&mut self) -> Result<bool, Failure> {
+        self.sync()?;
+        let Err(error) = self.beside.rename_to_free_name() else {
+            return Ok(false);
+        };
+        let failure = failure(&error);
+        if failure == Failure::Exists
+            && matches!(self.beside.target().entry(), Ok(Some(Entry::Directory)))
+        {
+            return Err(Failure::IsADirectory);
+        }
+        Err(failure)
+    }
+
+    /// Renames onto whatever is there. What appears or changes between the look
+    /// and the rename is replaced too, which `force` asked for; only the answer
+    /// and the permission bits are then those of a moment before. A directory is
+    /// refused by the rename itself as well; the look before it says so by its
+    /// name on Windows, which only answers that it is not allowed.
+    fn replace(&mut self) -> Result<bool, Failure> {
+        let entry = self
+            .beside
+            .target()
+            .entry()
+            .map_err(|error| failure(&error))?;
+        match &entry {
+            Some(Entry::Directory) => return Err(Failure::IsADirectory),
+            Some(Entry::File(rights)) => {
+                platform::take_rights(&self.file, rights).map_err(|error| failure(&error))?;
+            }
+            Some(Entry::Other) | None => {}
+        }
+        self.sync()?;
+        self.beside
+            .rename_replacing()
+            .map_err(|error| failure(&error))?;
+        Ok(entry.is_some())
+    }
+
+    /// Content and rights reach the disk before the name does. Otherwise a crash
+    /// could leave the name on a file that is not whole, which no test can show.
+    fn sync(&self) -> Result<(), Failure> {
+        self.file.sync_all().map_err(|error| failure(&error))
+    }
+
+    /// How many bytes were written so far, and their SHA-256.
+    pub fn written(&self) -> (u64, [u8; 32]) {
+        (self.written, self.hash.clone().finalize().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    #[test]
+    fn more_than_the_limit_is_not_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut incoming = Incoming::create(&dir.path().join("file"), false).unwrap();
+        // As if that much had been written, which would take a while.
+        incoming.written = MAX_TRANSFER_SIZE - 3;
+        incoming.write(b"abc").unwrap();
+        assert_eq!(incoming.write(b"d"), Err(Failure::Mismatch));
+        assert_eq!(incoming.file.metadata().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn a_failed_write_cannot_be_made_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        let mut incoming = Incoming::create(&target, false).unwrap();
+        // A file that is open for reading only cannot be written.
+        let readable = dir.path().join("readable");
+        fs::write(&readable, b"").unwrap();
+        let writable = std::mem::replace(&mut incoming.file, File::open(&readable).unwrap());
+        let failed = incoming.write(b"abc").unwrap_err();
+        incoming.file = writable;
+        assert_eq!(incoming.write(b"abc"), Err(failed));
+        let (size, sha256) = incoming.written();
+        assert_eq!(size, 0);
+        assert_eq!(incoming.commit(size, &sha256), Err(failed));
+        assert!(!target.exists());
+    }
+}

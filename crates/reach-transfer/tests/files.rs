@@ -1,0 +1,618 @@
+//! The files of a transfer: what is at the target before, during and after, and
+//! what is refused.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::fs::{self, File};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use reach_proto::limits::MAX_TRANSFER_SIZE;
+use reach_proto::transfer::Failure;
+use reach_transfer::{Incoming, Outgoing, resolve};
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const CONTENT: &[u8] = b"what the sender sent";
+const BEFORE: &[u8] = b"what was there before";
+
+fn sha256(content: &[u8]) -> [u8; 32] {
+    Sha256::digest(content).into()
+}
+
+fn temp() -> TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+/// The names in a directory, sorted.
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A transfer of `CONTENT` to `target` that only has to be committed.
+fn arrived(target: &Path, force: bool) -> Incoming {
+    let mut incoming = Incoming::create(target, force).unwrap();
+    incoming.write(CONTENT).unwrap();
+    incoming
+}
+
+fn commit(incoming: Incoming) -> Result<bool, Failure> {
+    incoming.commit(CONTENT.len() as u64, &sha256(CONTENT))
+}
+
+fn refused(target: &Path, force: bool) -> Failure {
+    match Incoming::create(target, force) {
+        Ok(_) => panic!("{} was accepted", target.display()),
+        Err(failure) => failure,
+    }
+}
+
+#[cfg(unix)]
+fn link(to: &Path, at: &Path) -> bool {
+    std::os::unix::fs::symlink(to, at).unwrap();
+    true
+}
+
+/// Windows lets only some accounts make symbolic links. Where this one may not,
+/// the test says that it did not run that case.
+#[cfg(windows)]
+fn link(to: &Path, at: &Path) -> bool {
+    let made = if to.is_dir() {
+        std::os::windows::fs::symlink_dir(to, at)
+    } else {
+        std::os::windows::fs::symlink_file(to, at)
+    };
+    if made.is_err() {
+        // Written past the capture of the test runner, so that it shows.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED in part: this account cannot make a symbolic link to {}",
+            to.display()
+        );
+    }
+    made.is_ok()
+}
+
+#[cfg(windows)]
+type Link = fn(&Path, &Path) -> bool;
+
+/// A junction leads to a directory the same way, and any account may make one.
+#[cfg(windows)]
+fn junction(to: &Path, at: &Path) -> bool {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, to])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    true
+}
+
+#[test]
+fn a_file_arrives_whole_under_its_name() {
+    let dir = temp();
+    let target = dir.path().join("a name with spaces and ü.txt");
+    let mut incoming = Incoming::create(&target, false).unwrap();
+    assert_eq!(incoming.written(), (0, sha256(b"")));
+    let (first, second) = CONTENT.split_at(7);
+    incoming.write(first).unwrap();
+    assert_eq!(incoming.written(), (7, sha256(first)));
+    incoming.write(b"").unwrap();
+    incoming.write(second).unwrap();
+    assert_eq!(commit(incoming), Ok(false));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(names(dir.path()), ["a name with spaces and ü.txt"]);
+}
+
+#[test]
+fn an_empty_file_arrives() {
+    let dir = temp();
+    let target = dir.path().join("empty");
+    let incoming = Incoming::create(&target, false).unwrap();
+    assert_eq!(incoming.commit(0, &sha256(b"")), Ok(false));
+    assert_eq!(fs::read(&target).unwrap(), b"");
+}
+
+#[test]
+fn nothing_is_at_the_target_before_commit() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    let incoming = arrived(&target, false);
+    assert!(!target.exists());
+    let beside = names(dir.path());
+    assert_eq!(beside.len(), 1);
+    let random = beside[0]
+        .strip_prefix(".reachshell-")
+        .and_then(|name| name.strip_suffix(".part"))
+        .unwrap();
+    assert_eq!(random.len(), 16);
+    commit(incoming).unwrap();
+    assert!(target.exists());
+
+    // Nor is what was there touched.
+    fs::write(&target, BEFORE).unwrap();
+    let incoming = arrived(&target, true);
+    assert_eq!(fs::read(&target).unwrap(), BEFORE);
+    assert_eq!(commit(incoming), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+}
+
+#[test]
+fn a_wrong_hash_leaves_no_file_and_no_beside_file() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    let size = CONTENT.len() as u64;
+    let result = arrived(&target, false).commit(size, &sha256(b"something else"));
+    assert_eq!(result, Err(Failure::Mismatch));
+    assert_eq!(names(dir.path()), [""; 0]);
+
+    fs::write(&target, BEFORE).unwrap();
+    let result = arrived(&target, true).commit(size, &sha256(b"something else"));
+    assert_eq!(result, Err(Failure::Mismatch));
+    assert_eq!(names(dir.path()), ["file"]);
+    assert_eq!(fs::read(&target).unwrap(), BEFORE);
+}
+
+#[test]
+fn a_wrong_size_leaves_no_file() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    let size = CONTENT.len() as u64;
+    // Short of what was stated, and longer, each with the hash of what came.
+    for stated in [size + 1, size - 1] {
+        let result = arrived(&target, false).commit(stated, &sha256(CONTENT));
+        assert_eq!(result, Err(Failure::Mismatch));
+        assert_eq!(names(dir.path()), [""; 0]);
+    }
+}
+
+#[test]
+fn dropping_removes_the_beside_file() {
+    let dir = temp();
+    let incoming = arrived(&dir.path().join("file"), false);
+    assert_eq!(names(dir.path()).len(), 1);
+    drop(incoming);
+    assert_eq!(names(dir.path()), [""; 0]);
+}
+
+#[test]
+fn an_existing_target_is_refused_without_force() {
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, BEFORE).unwrap();
+    assert_eq!(refused(&file, false), Failure::Exists);
+
+    let to_file = dir.path().join("link");
+    if link(&file, &to_file) {
+        assert_eq!(refused(&to_file, false), Failure::Exists);
+    }
+    let dangling = dir.path().join("dangling");
+    if link(&dir.path().join("nothing"), &dangling) {
+        assert_eq!(refused(&dangling, false), Failure::Exists);
+        assert!(!names(dir.path()).contains(&"nothing".to_owned()));
+    }
+    assert_eq!(fs::read(&file).unwrap(), BEFORE);
+}
+
+#[test]
+fn a_target_that_appears_during_the_transfer_is_not_replaced_without_force() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    let incoming = arrived(&target, false);
+    fs::write(&target, BEFORE).unwrap();
+    assert_eq!(commit(incoming), Err(Failure::Exists));
+    assert_eq!(fs::read(&target).unwrap(), BEFORE);
+    assert_eq!(names(dir.path()), ["file"]);
+
+    // A link counts as well, also one that leads nowhere.
+    let at = dir.path().join("link");
+    let incoming = arrived(&at, false);
+    if link(&dir.path().join("nothing"), &at) {
+        assert_eq!(commit(incoming), Err(Failure::Exists));
+        assert!(fs::symlink_metadata(&at).unwrap().is_symlink());
+        assert_eq!(names(dir.path()), ["file", "link"]);
+    }
+
+    let at = dir.path().join("directory");
+    let incoming = arrived(&at, false);
+    fs::create_dir(&at).unwrap();
+    assert_eq!(commit(incoming), Err(Failure::IsADirectory));
+    assert!(at.is_dir());
+}
+
+/// Unix only: Windows has no permission bits.
+#[cfg(unix)]
+#[test]
+fn force_replaces_a_file_and_keeps_its_permission_bits_but_not_setuid() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp();
+    let target = dir.path().join("file");
+    fs::write(&target, BEFORE).unwrap();
+    // Wider than a usual umask leaves, so that the umask is seen not to count.
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o6757)).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&target), 0o6757, "the bits could not be set");
+    let incoming = arrived(&target, true);
+    let beside = dir.path().join(&names(dir.path())[0]);
+    assert_eq!(mode(&beside), 0o600, "open to others before it is whole");
+    assert_eq!(commit(incoming), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(mode(&target), 0o757);
+}
+
+#[test]
+fn force_replaces_a_link_and_leaves_what_it_pointed_to() {
+    let dir = temp();
+    let pointee = dir.path().join("pointee");
+    fs::write(&pointee, BEFORE).unwrap();
+    let target = dir.path().join("target");
+    if !link(&pointee, &target) {
+        return;
+    }
+    assert_eq!(commit(arrived(&target, true)), Ok(true));
+    assert!(fs::symlink_metadata(&target).unwrap().is_file());
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(fs::read(&pointee).unwrap(), BEFORE);
+}
+
+/// Unix only: the bits a link leads to are not those of the replaced entry.
+#[cfg(unix)]
+#[test]
+fn the_permission_bits_behind_a_link_are_not_taken() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp();
+    let pointee = dir.path().join("pointee");
+    fs::write(&pointee, BEFORE).unwrap();
+    fs::set_permissions(&pointee, fs::Permissions::from_mode(0o644)).unwrap();
+    let target = dir.path().join("target");
+    link(&pointee, &target);
+    commit(arrived(&target, true)).unwrap();
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600);
+}
+
+/// Unix only: on Windows a link to a directory is refused like the directory.
+#[cfg(unix)]
+#[test]
+fn force_replaces_a_link_to_a_directory_and_not_the_directory() {
+    let dir = temp();
+    let pointee = dir.path().join("pointee");
+    fs::create_dir(&pointee).unwrap();
+    let target = dir.path().join("target");
+    link(&pointee, &target);
+    assert_eq!(commit(arrived(&target, true)), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(names(&pointee), [""; 0]);
+}
+
+#[test]
+fn a_directory_is_never_replaced() {
+    let dir = temp();
+    let target = dir.path().join("directory");
+    fs::create_dir(&target).unwrap();
+    for force in [false, true] {
+        assert_eq!(refused(&target, force), Failure::IsADirectory);
+    }
+
+    // One that appears during the transfer.
+    let target = dir.path().join("later");
+    let incoming = arrived(&target, true);
+    fs::create_dir(&target).unwrap();
+    assert_eq!(commit(incoming), Err(Failure::IsADirectory));
+    assert!(target.is_dir());
+    assert_eq!(names(dir.path()), ["directory", "later"]);
+}
+
+/// Windows only: there a link to a directory is a directory itself.
+#[cfg(windows)]
+#[test]
+fn a_link_or_junction_to_a_directory_is_never_replaced() {
+    for link in [link as Link, junction as Link] {
+        let dir = temp();
+        let pointee = dir.path().join("pointee");
+        fs::create_dir(&pointee).unwrap();
+        let target = dir.path().join("target");
+        if !link(&pointee, &target) {
+            continue;
+        }
+        for force in [false, true] {
+            assert_eq!(refused(&target, force), Failure::IsADirectory);
+        }
+        let target = dir.path().join("later");
+        let incoming = arrived(&target, true);
+        link(&pointee, &target);
+        assert_eq!(commit(incoming), Err(Failure::IsADirectory));
+        assert_eq!(names(&pointee), [""; 0]);
+        assert_eq!(names(dir.path()), ["later", "pointee", "target"]);
+    }
+}
+
+/// Windows only: a name with a colon is a stream of another file there.
+#[cfg(windows)]
+#[test]
+fn a_stream_of_a_file_is_not_written() {
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, BEFORE).unwrap();
+    for name in ["file:stream", "file::$DATA"] {
+        for force in [false, true] {
+            let result =
+                Incoming::create(&dir.path().join(name), force).and_then(|mut incoming| {
+                    incoming.write(CONTENT)?;
+                    commit(incoming)
+                });
+            assert!(result.is_err(), "{name} was written");
+            assert_eq!(fs::read(&file).unwrap(), BEFORE);
+            assert_eq!(names(dir.path()), ["file"]);
+        }
+    }
+    assert!(File::open(dir.path().join("file:stream")).is_err());
+}
+
+/// Windows only: it leaves out a dot or space at the end of a name.
+#[cfg(windows)]
+#[test]
+fn a_name_that_ends_in_a_dot_is_the_one_windows_makes_of_it() {
+    let dir = temp();
+    fs::write(dir.path().join("file"), BEFORE).unwrap();
+    for name in ["file.", "file "] {
+        assert_eq!(refused(&dir.path().join(name), false), Failure::Exists);
+    }
+    assert_eq!(commit(arrived(&dir.path().join("file."), true)), Ok(true));
+    assert_eq!(names(dir.path()), ["file"]);
+}
+
+#[test]
+fn a_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
+    let dir = temp();
+    for name in ["new/", "new/.", "new/..", ".", ".."] {
+        // `join` keeps these as they are written.
+        let target = dir.path().join(name);
+        assert_eq!(refused(&target, false), Failure::IsADirectory, "{name}");
+    }
+    assert_eq!(names(dir.path()), [""; 0]);
+}
+
+#[test]
+fn a_missing_parent_is_said() {
+    let dir = temp();
+    let target = dir.path().join("missing").join("file");
+    assert_eq!(refused(&target, false), Failure::NoParent);
+    assert_eq!(names(dir.path()), [""; 0]);
+
+    fs::write(dir.path().join("a file"), BEFORE).unwrap();
+    let target = dir.path().join("a file").join("file");
+    assert_eq!(refused(&target, true), Failure::NoParent);
+}
+
+/// Unix only: Windows refuses to rename the parent, see
+/// `the_parent_cannot_be_renamed_during_a_transfer`.
+#[cfg(unix)]
+#[test]
+fn the_parent_swapped_for_a_link_does_not_redirect_the_file() {
+    for force in [false, true] {
+        let dir = temp();
+        let parent = dir.path().join("parent");
+        let away = dir.path().join("away");
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&parent).unwrap();
+        fs::create_dir(&elsewhere).unwrap();
+        let incoming = arrived(&parent.join("file"), force);
+        fs::rename(&parent, &away).unwrap();
+        link(&elsewhere, &parent);
+        assert_eq!(commit(incoming), Ok(false));
+        assert_eq!(names(&elsewhere), [""; 0]);
+        assert_eq!(names(&away), ["file"]);
+        assert_eq!(fs::read(away.join("file")).unwrap(), CONTENT);
+    }
+}
+
+/// Unix only, because Windows refuses to rename the parent.
+#[cfg(unix)]
+#[test]
+fn the_beside_file_is_removed_also_from_a_parent_that_was_renamed() {
+    let dir = temp();
+    let parent = dir.path().join("parent");
+    let away = dir.path().join("away");
+    fs::create_dir(&parent).unwrap();
+    let incoming = arrived(&parent.join("file"), false);
+    fs::rename(&parent, &away).unwrap();
+    drop(incoming);
+    assert_eq!(names(&away), [""; 0]);
+}
+
+/// Windows only: the counterpart of the swapped parent. There the directory
+/// cannot be renamed away while the transfer holds it.
+#[cfg(windows)]
+#[test]
+fn the_parent_cannot_be_renamed_during_a_transfer() {
+    let dir = temp();
+    let above = dir.path().join("above");
+    let parent = above.join("parent");
+    fs::create_dir_all(&parent).unwrap();
+    let incoming = arrived(&parent.join("file"), false);
+    fs::rename(&parent, above.join("away")).unwrap_err();
+    fs::rename(&above, dir.path().join("away")).unwrap_err();
+    commit(incoming).unwrap();
+    assert_eq!(fs::read(parent.join("file")).unwrap(), CONTENT);
+    // Not for longer than the transfer.
+    fs::rename(&parent, above.join("away")).unwrap();
+}
+
+/// Windows only: a junction on the way to the parent can be pointed elsewhere,
+/// because nothing holds the junction itself.
+#[cfg(windows)]
+#[test]
+fn a_junction_changed_during_a_transfer_does_not_redirect_the_file() {
+    let dir = temp();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    let parent = dir.path().join("parent");
+    junction(&first, &parent);
+    let incoming = arrived(&parent.join("file"), false);
+    fs::remove_dir(&parent).unwrap();
+    junction(&second, &parent);
+    commit(incoming).unwrap();
+    assert_eq!(names(&first), ["file"]);
+    assert_eq!(names(&second), [""; 0]);
+}
+
+/// Unix only: on Windows a file gets the rights its directory hands down.
+#[cfg(unix)]
+#[test]
+fn a_new_file_is_for_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp();
+    let target = dir.path().join("file");
+    // The umask must not be what keeps others out. It counts for the whole
+    // process; no other test here depends on it.
+    rustix::process::umask(rustix::fs::Mode::empty());
+    commit(arrived(&target, false)).unwrap();
+    let mode = fs::metadata(&target).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600);
+}
+
+fn not_opened(path: &Path) -> Failure {
+    match Outgoing::open(path) {
+        Ok(_) => panic!("{} was opened", path.display()),
+        Err(failure) => failure,
+    }
+}
+
+/// Reads to the end in pieces of an odd size.
+fn read_all(outgoing: &mut Outgoing) -> Result<Vec<u8>, Failure> {
+    let mut content = Vec::new();
+    let mut block = [0; 1000];
+    loop {
+        let read = outgoing.read(&mut block)?;
+        if read == 0 {
+            return Ok(content);
+        }
+        content.extend_from_slice(&block[..read]);
+    }
+}
+
+#[test]
+fn a_file_is_read_whole_also_through_a_link() {
+    let dir = temp();
+    let content = CONTENT.repeat(5000);
+    let file = dir.path().join("file");
+    fs::write(&file, &content).unwrap();
+    let mut paths = vec![file.clone()];
+    let to_file = dir.path().join("link");
+    if link(&file, &to_file) {
+        paths.push(to_file);
+    }
+    for path in paths {
+        let mut outgoing = Outgoing::open(&path).unwrap();
+        assert_eq!(outgoing.size(), content.len() as u64);
+        assert_eq!(outgoing.read(&mut []), Ok(0));
+        assert!(read_all(&mut outgoing).unwrap() == content);
+        assert_eq!(outgoing.finish(), sha256(&content));
+    }
+}
+
+#[test]
+fn only_a_regular_file_is_sent() {
+    let dir = temp();
+    assert_eq!(not_opened(dir.path()), Failure::NotAFile);
+    assert_eq!(not_opened(&dir.path().join("missing")), Failure::NotFound);
+    special_files_are_not_sent(dir.path());
+}
+
+/// A pipe without a writer must not be waited for either.
+#[cfg(unix)]
+fn special_files_are_not_sent(dir: &Path) {
+    let fifo = dir.join("fifo");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    let socket = dir.join("socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    for path in [&fifo, &socket, Path::new("/dev/null")] {
+        assert_eq!(not_opened(path), Failure::NotAFile, "{}", path.display());
+    }
+}
+
+/// The null device: to the standard library it is a file, of size 0.
+#[cfg(windows)]
+fn special_files_are_not_sent(_dir: &Path) {
+    assert_eq!(not_opened(Path::new(r"\\.\NUL")), Failure::NotAFile);
+}
+
+#[test]
+fn a_file_over_the_limit_is_not_opened() {
+    let dir = temp();
+    let path = dir.path().join("file");
+    let file = File::create(&path).unwrap();
+    // Takes no time and hardly any space: nothing is written.
+    file.set_len(MAX_TRANSFER_SIZE + 1).unwrap();
+    assert_eq!(not_opened(&path), Failure::TooLarge);
+    file.set_len(MAX_TRANSFER_SIZE).unwrap();
+    assert_eq!(Outgoing::open(&path).unwrap().size(), MAX_TRANSFER_SIZE);
+}
+
+#[test]
+fn a_file_that_shrinks_while_read_is_a_mismatch() {
+    let dir = temp();
+    let path = dir.path().join("file");
+    fs::write(&path, [7; 5000]).unwrap();
+    let mut outgoing = Outgoing::open(&path).unwrap();
+    assert_eq!(outgoing.read(&mut [0; 1000]), Ok(1000));
+    let file = File::options().write(true).open(&path).unwrap();
+    file.set_len(3000).unwrap();
+    assert_eq!(read_all(&mut outgoing), Err(Failure::Mismatch));
+}
+
+#[test]
+fn a_file_that_grows_while_read_is_a_mismatch() {
+    let dir = temp();
+    let path = dir.path().join("file");
+    // Also one that was empty.
+    for size in [5000, 0] {
+        fs::write(&path, vec![7; size]).unwrap();
+        let mut outgoing = Outgoing::open(&path).unwrap();
+        let mut file = File::options().append(true).open(&path).unwrap();
+        file.write_all(b"more").unwrap();
+        // The read that reaches the size says it: a sender stops there.
+        let mut block = vec![0; size + 100];
+        assert_eq!(outgoing.read(&mut block), Err(Failure::Mismatch));
+    }
+}
+
+#[test]
+fn a_relative_name_is_under_the_base_and_nothing_is_expanded() {
+    let base = std::env::temp_dir();
+    for named in [
+        "file",
+        "~",
+        "~/file",
+        "$HOME/file",
+        "%TEMP%",
+        "../file",
+        "a/../b",
+        "*",
+    ] {
+        let mut expected = base.clone();
+        expected.push(named);
+        let resolved = resolve(&base, named);
+        assert_eq!(resolved, expected);
+        assert!(resolved.starts_with(&base));
+        assert!(resolved.to_str().unwrap().ends_with(named), "{named}");
+    }
+    let absolute: PathBuf = std::env::current_dir().unwrap().join("file");
+    assert_eq!(resolve(&base, absolute.to_str().unwrap()), absolute);
+}

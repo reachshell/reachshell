@@ -174,6 +174,9 @@ crates/
                channel headers, shared types and limits. Pure: no I/O, no
                async, no clock.
   reach-audit     audit-log writer and verifier.
+  reach-transfer  the files of a transfer: writes one beside its target and renames
+               it when it is whole, reads one to send, counts what may be on
+               the way. Blocking, no network. Not used by the two cores yet.
   reach-tunnel    relay client: turns a relay WebSocket into an async byte stream.
   reach-relay     the relay, as a library.
   reach-host      host core: SSH server role, authentication, approval state machine,
@@ -192,9 +195,9 @@ Dependency direction, top to bottom:
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → `reach-host`
 - `reach-term` → `reach-host`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
-- `reach-host`, `reach-client` → `reach-tunnel`, `reach-audit`, `reach-proto`
+- `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only
-- `reach-tunnel`, `reach-audit` → `reach-proto`
+- `reach-tunnel`, `reach-audit`, `reach-transfer` → `reach-proto`
 
 Nothing depends on `reachshell`, `reach-gui` or `reach-term`. `reach-host` and `reach-client` do not depend on each other; they meet only in `reach-e2e`.
 

@@ -79,6 +79,7 @@ jobs:
           - reach-audit
           - reach-relay
           - reach-tunnel
+          - reach-transfer
           - reach-host
           - reach-client
           - reach-term
