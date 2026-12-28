@@ -322,8 +322,10 @@ fn clear_entry(
     let dir = parent.join(run);
     let lock = parent.join(format!("{run}{LOCK_SUFFIX}"));
     // A directory with a lock is seen to where the lock is listed: once.
-    if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| usable(&lock, owned)) {
-        return Look::Done;
+    if found.is_dir()
+        && let Some(look) = at_lock(fs::symlink_metadata(&lock), owned)
+    {
+        return look;
     }
     match clear(&dir, &lock, deadline, allowed, owned) {
         Ok(()) => Look::Done,
@@ -334,6 +336,17 @@ fn clear_entry(
         Err(_) if gone(&dir) && gone(&lock) => Look::Done,
         Err(Stays::Left) => Look::Left,
         Err(Stays::Failed) => Look::Again,
+    }
+}
+
+/// What becomes of a run directory given what a look at its lock said. It has
+/// one allowance, so it is removed where one of the two is listed: at the lock
+/// if there is a usable one, and here only if there is surely none.
+fn at_lock(lock: io::Result<Metadata>, owned: Owned) -> Option<Look> {
+    match lock {
+        Ok(lock) => usable(&lock, owned).then_some(Look::Done),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => Some(Look::Again),
     }
 }
 
@@ -503,6 +516,71 @@ mod tests {
         let (dir, _) = left_behind(temp.path());
         cleared_with(temp.path(), Metadata::is_file);
         assert!(dir.join("command").is_file());
+    }
+
+    #[cfg(unix)]
+    mod second_look {
+        use std::cell::RefCell;
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::*;
+
+        thread_local! {
+            /// Where [`top_up`] adds files, and how many it has added.
+            static TOPPED: RefCell<(PathBuf, usize)> = RefCell::default();
+        }
+
+        /// Says yes, and adds files to the directory each time it is asked about
+        /// one: more than one directory's allowance.
+        fn top_up(found: &Metadata) -> bool {
+            if found.is_dir() {
+                TOPPED.with_borrow_mut(|(dir, added)| {
+                    for _ in 0..2 * MAX_LEFT_COMMAND_FILES {
+                        fs::write(dir.join(format!("{added}")), "").expect("a file");
+                        *added += 1;
+                    }
+                });
+            }
+            true
+        }
+
+        /// A look that removes files and then fails is followed by another,
+        /// which has only what the first one left of the allowance.
+        #[test]
+        fn a_second_look_has_what_the_first_left_of_the_allowance() {
+            // Root removes from a directory whatever its mode.
+            if rustix::process::geteuid().is_root() {
+                return;
+            }
+            let temp = tempfile::tempdir().expect("a directory");
+            let (dir, lock) = left_behind(temp.path());
+            fs::remove_file(lock).expect("removed");
+            fs::remove_file(dir.join("command")).expect("removed");
+            TOPPED.set((dir.clone(), 0));
+            // Its files can be removed, the directory itself cannot.
+            let mode = |mode| fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode));
+            mode(0o500).expect("its mode");
+            let cleared = cleared_with(temp.path(), top_up);
+            mode(0o700).expect("its mode");
+            assert!(!cleared);
+            let added = TOPPED.with_borrow(|(_, added)| *added);
+            let left = fs::read_dir(&dir).expect("it is there").count();
+            assert_eq!(added - left, MAX_LEFT_COMMAND_FILES);
+        }
+    }
+
+    /// The directory and the lock of a run are two entries: only one of them
+    /// removes it, so that it has one allowance.
+    #[test]
+    fn a_directory_whose_lock_cannot_be_looked_up_is_left_to_a_later_look() {
+        let failed = Err(io::ErrorKind::PermissionDenied.into());
+        assert!(matches!(at_lock(failed, any_owner), Some(Look::Again)));
+        let none = Err(io::ErrorKind::NotFound.into());
+        assert!(at_lock(none, any_owner).is_none());
+        let temp = tempfile::tempdir().expect("a directory");
+        let (_, lock) = left_behind(temp.path());
+        let found = fs::symlink_metadata(lock);
+        assert!(matches!(at_lock(found, any_owner), Some(Look::Done)));
     }
 
     /// The time is looked at before every entry, in the first pass as in the
