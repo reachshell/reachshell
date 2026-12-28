@@ -219,7 +219,17 @@ fn a_signal_ends_a_host_that_is_still_clearing_away() {
     for n in 0..PLANTED {
         std::fs::File::create(parent.join(format!("run-{n:016}.lock"))).unwrap();
     }
-    let left = || std::fs::read_dir(&parent).unwrap().count();
+    // Only what was planted: the host adds entries of its own, which would
+    // change a count of all of them before anything is cleared away.
+    let left = || {
+        std::fs::read_dir(&parent)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("run-00000000000")
+            })
+            .count()
+    };
 
     let mut terminal = host(&world, 80);
     let by = Instant::now() + PATIENCE;
