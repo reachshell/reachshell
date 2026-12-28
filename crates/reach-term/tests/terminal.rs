@@ -215,6 +215,43 @@ async fn warning_precedes_invite() {
     rig.finished().await.0.unwrap();
 }
 
+/// The executable hands over the events of the host as they are.
+#[tokio::test(start_paused = true)]
+async fn the_events_of_a_host_reach_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: dir.path().join("host"),
+        command_files: Some(dir.path().join("command_files")),
+    };
+    let (_connector, streams) = mpsc::channel(1);
+    let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
+    let (_keyboard, input) = tokio::io::duplex(64);
+    let (output, mut screen) = tokio::io::duplex(64 * 1024);
+    let front_end = tokio::spawn(run(
+        handle.clone(),
+        events,
+        BufReader::new(input),
+        output,
+        std::future::pending(),
+    ));
+    let mut shown = Vec::new();
+    while !plain(&shown).contains("15 minutes") {
+        let got = timeout(PATIENCE, screen.read_buf(&mut shown))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(got > 0, "no invite in {:?}", plain(&shown));
+    }
+    handle.disconnect().await;
+    timeout(PATIENCE, front_end)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 #[tokio::test]
 async fn typed_code_becomes_pick_and_deny_becomes_deny() {
     let mut rig = Rig::new().await;

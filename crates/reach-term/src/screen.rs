@@ -362,6 +362,155 @@ mod tests {
 
     use super::*;
 
+    fn output(at: Instant, seq: u64, len: usize) -> Taken {
+        Taken {
+            at,
+            what: ToScreen::Event(HostEvent::CommandOutput {
+                seq,
+                stderr: false,
+                bytes: Bytes::from(vec![b'x'; len]),
+            }),
+        }
+    }
+
+    fn notice(at: Instant) -> Taken {
+        Taken {
+            at,
+            what: ToScreen::Notice("notice"),
+        }
+    }
+
+    /// The bytes named as left out at the front, for each command.
+    fn left_out(backlog: &mut Backlog, now: Instant) -> Vec<(u64, u64)> {
+        backlog.take_left_out(now).into_iter().collect()
+    }
+
+    /// The bound counts what an entry costs beside its bytes. The oldest goes
+    /// first, and what went is named for each command.
+    #[tokio::test]
+    async fn output_over_the_bound_is_left_out_oldest_first_and_counted() {
+        let now = Instant::now();
+        let mut backlog = Backlog::default();
+        // Four of these are exactly as much as waits.
+        let quarter = OUTPUT_BACKLOG / 4 - ENTRY;
+        let bytes = quarter as u64;
+        for seq in [1, 1, 2, 3] {
+            backlog.push(output(now, seq, quarter));
+        }
+        assert_eq!(left_out(&mut backlog, now), []);
+        backlog.push(output(now, 3, 1));
+        assert_eq!(left_out(&mut backlog, now), [(1, bytes)]);
+        // Exactly as much as there is room for again, then one byte more.
+        backlog.push(output(now, 3, quarter - 1 - 2 * ENTRY));
+        assert_eq!(left_out(&mut backlog, now), []);
+        backlog.push(output(now, 3, 1));
+        assert_eq!(left_out(&mut backlog, now), [(1, bytes)]);
+    }
+
+    #[tokio::test]
+    async fn what_is_left_out_in_a_row_is_named_together() {
+        let now = Instant::now();
+        let mut backlog = Backlog::default();
+        let quarter = OUTPUT_BACKLOG / 4 - ENTRY;
+        let bytes = quarter as u64;
+        for seq in [1, 1, 2] {
+            backlog.push(output(now, seq, quarter));
+        }
+        for _ in 0..4 {
+            backlog.push(output(now, 3, quarter));
+        }
+        assert_eq!(left_out(&mut backlog, now), [(1, 2 * bytes), (2, bytes)]);
+    }
+
+    #[tokio::test]
+    async fn output_that_has_waited_too_long_is_left_out() {
+        let then = Instant::now();
+        let later = then + Duration::from_secs(1);
+        let too_late = then + OUTPUT_DEADLINE + Duration::from_millis(1);
+        let mut backlog = Backlog::default();
+        let quarter = OUTPUT_BACKLOG / 4 - ENTRY;
+        backlog.push(output(then, 1, quarter));
+        backlog.push(output(then, 1, quarter));
+        backlog.push(output(later, 2, quarter));
+        assert_eq!(left_out(&mut backlog, then + OUTPUT_DEADLINE), []);
+        assert_eq!(left_out(&mut backlog, too_late), [(1, 2 * quarter as u64)]);
+        // Their room is free again, and no more than theirs.
+        for _ in 0..3 {
+            backlog.push(output(later, 3, quarter));
+        }
+        assert_eq!(left_out(&mut backlog, too_late), []);
+        backlog.push(output(later, 3, 1));
+        assert_eq!(left_out(&mut backlog, too_late), [(2, quarter as u64)]);
+    }
+
+    /// The deadline that holds while something else is being written.
+    #[tokio::test]
+    async fn the_screen_is_due_when_the_oldest_line_to_be_shown_is() {
+        let then = Instant::now();
+        let second = Duration::from_secs(1);
+        let mut backlog = Backlog::default();
+        backlog.push(output(then, 1, 1));
+        assert_eq!(backlog.due(), None);
+        backlog.push(notice(then + second));
+        backlog.push(notice(then + 2 * second));
+        assert_eq!(backlog.due(), Some(then + second + VIEW_DEADLINE));
+    }
+
+    #[tokio::test]
+    async fn the_queue_is_overfull_only_past_its_bound() {
+        let mut backlog = Backlog::default();
+        let mut left = OTHER_BACKLOG;
+        while left > 0 {
+            let len = (left - ENTRY).min(MAX_COMMAND_LEN);
+            backlog.push(Taken {
+                at: Instant::now(),
+                what: ToScreen::Event(HostEvent::CommandStarted {
+                    seq: 1,
+                    shell: Shell::Sh,
+                    text: "x".repeat(len),
+                }),
+            });
+            left -= len + ENTRY;
+        }
+        assert!(!backlog.overfull());
+        backlog.push(notice(Instant::now()));
+        assert!(backlog.overfull());
+    }
+
+    /// A terminal that takes everything at once does not make the queue take
+    /// one entry at a time: what waits is held to its bound all the same.
+    #[tokio::test]
+    async fn all_that_waits_is_taken_before_more_is_written() {
+        let (queue, queued) = mpsc::channel(16);
+        for _ in 0..8 {
+            let taken = output(Instant::now(), 1, 32 * 1024);
+            assert!(queue.try_send(taken).is_ok());
+        }
+        drop(queue);
+        let mut screen = Vec::new();
+        timeout(Duration::from_secs(5), write_out(&mut screen, queued))
+            .await
+            .unwrap()
+            .unwrap();
+        let shown = String::from_utf8_lossy(&screen);
+        assert!(shown.contains("were not shown because"), "{shown:.200}");
+    }
+
+    #[tokio::test]
+    async fn what_arrives_while_the_screen_is_idle_is_written() {
+        let (queue, queued) = mpsc::channel(1);
+        let mut screen = Vec::new();
+        let writing = timeout(Duration::from_secs(5), write_out(&mut screen, queued));
+        let arriving = async {
+            tokio::task::yield_now().await;
+            assert!(queue.send(notice(Instant::now())).await.is_ok());
+            drop(queue);
+        };
+        let (written, ()) = tokio::join!(writing, arriving);
+        written.unwrap().unwrap();
+        assert_eq!(screen, b"notice\n");
+    }
+
     fn started(seq: u64) -> Taken {
         Taken {
             at: Instant::now(),
