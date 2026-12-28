@@ -166,7 +166,8 @@ fn note_line(note: &Note) -> String {
              as far as the helper knows"
         ),
         Note::CutShort { seq } => format!(
-            "number {seq} was cut short, or its end is missing; only what both logs have of it was compared"
+            "number {seq} was cut short, or a log does not have its end; what the logs have of its \
+             output or content may differ in length"
         ),
         Note::NotKept { seq } => {
             format!("transfer {seq}: the host sent the whole file, the helper did not keep it")
