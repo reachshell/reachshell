@@ -9,12 +9,13 @@
 
 use std::time::Duration;
 
-use reach_audit::{Record, Side, Verified};
-use reach_client::{Exit, open};
+use reach_audit::{Note, Record, Verified, compare};
+use reach_client::{ExecError, Exit, TransferError, open};
 use reach_e2e::{LABEL, Rig, exec, native, start_relay, within};
 use reach_host::{ConnectorError, EndReason, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::relay::Role;
+use reach_proto::transfer::Failure;
 use reach_tunnel::TunnelError;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -75,35 +76,6 @@ fn log(dir: &std::path::Path) -> Verified {
     reach_audit::verify(&files.pop().unwrap()).expect("the chain holds")
 }
 
-/// What the two logs have to agree on, per command.
-fn commands(log: &Verified) -> Vec<(u64, String)> {
-    let mut commands: Vec<(u64, String)> = log
-        .records
-        .iter()
-        .filter_map(|(_, record)| match record {
-            Record::CommandStarted {
-                seq,
-                text,
-                text_sha256,
-                ..
-            } => Some((*seq, format!("started {text_sha256} {text}"))),
-            Record::CommandFinished {
-                seq,
-                exit,
-                stdout_sha256,
-                stderr_sha256,
-                ..
-            } => Some((
-                *seq,
-                format!("finished {exit:?} {stdout_sha256} {stderr_sha256}"),
-            )),
-            _ => None,
-        })
-        .collect();
-    commands.sort();
-    commands
-}
-
 #[tokio::test]
 async fn both_audit_logs_verify_and_agree_per_command() {
     let mut rig = Rig::start().await;
@@ -121,27 +93,67 @@ async fn both_audit_logs_verify_and_agree_per_command() {
 
     let host = log(&rig.host_logs());
     let helper = log(&rig.helper_logs());
-    assert!(host.closed && helper.closed);
-    assert_eq!(commands(&host).len(), 6);
-    assert_eq!(commands(&host), commands(&helper));
-    let opened = |log: &Verified| match &log.records[0].1 {
-        Record::SessionOpened {
-            side,
-            session_id,
-            host_key,
-            device_key,
-            verification_code,
-            ..
-        } => (
-            side.clone(),
-            [session_id, host_key, device_key, verification_code].map(String::clone),
-        ),
-        other => panic!("a log starts with the opening, not {other:?}"),
+    // Three commands, the opening and the end.
+    assert_eq!((host.records.len(), helper.records.len()), (8, 8));
+    let Record::SessionOpened {
+        verification_code, ..
+    } = &host.records[0].1
+    else {
+        panic!("a log starts with the opening");
     };
-    let ((host_side, host_said), (helper_side, helper_said)) = (opened(&host), opened(&helper));
-    assert_eq!((host_side, helper_side), (Side::Host, Side::Helper));
-    assert_eq!(host_said, helper_said);
-    assert_eq!(host_said[3], code.to_string());
+    assert_eq!(*verification_code, code.to_string());
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!((found.differences, found.notes), (vec![], vec![]));
+}
+
+/// A command, a transfer each way, a question and a push the host refuses.
+#[tokio::test]
+async fn the_logs_of_a_session_with_transfers_agree() {
+    let mut rig = Rig::start().await;
+    let session = rig.session().await;
+    let place = |name: &str| rig.dir.path().join(name);
+    let on_host = place("on-host").to_str().unwrap().to_owned();
+    let (local, fetched) = (place("local"), place("fetched"));
+    std::fs::write(&local, "content").unwrap();
+
+    exec(&session, both_streams(), LIMIT).await.ended.unwrap();
+    let push = || session.push(&local, &on_host, false);
+    within("the push", push()).await.unwrap();
+    // Replacing is known to the helper alone.
+    std::fs::write(&fetched, "old").unwrap();
+    let pull = session.pull(&on_host, &fetched, true);
+    assert!(within("the pull", pull).await.unwrap().replaced);
+    within("the question", session.info()).await.unwrap();
+    assert_eq!(
+        within("the refused push", push()).await,
+        Err(TransferError::Remote(Failure::Exists))
+    );
+    within("disconnect", session.disconnect()).await;
+    rig.spent().await;
+
+    let found = compare(&log(&rig.helper_logs()), &log(&rig.host_logs())).unwrap();
+    assert_eq!(found.differences, []);
+    assert_eq!(found.notes, [Note::CutShort { seq: 5 }]);
+}
+
+/// The session ends under a command: the host kills it, the helper loses it.
+#[tokio::test]
+async fn the_logs_of_a_session_that_ends_under_a_command_agree() {
+    let mut rig = Rig::start().await;
+    let session = rig.session().await;
+    let slow = native("echo begun; sleep 600", "'begun'; Start-Sleep 600");
+    let running = exec(&session, slow, Duration::from_secs(900));
+    let end = async {
+        while !matches!(rig.event().await, HostEvent::CommandOutput { .. }) {}
+        within("disconnect", session.disconnect()).await;
+    };
+    let (ran, ()) = tokio::join!(running, end);
+    assert_eq!(ran.ended, Err(ExecError::Lost));
+    rig.spent().await;
+
+    let found = compare(&log(&rig.helper_logs()), &log(&rig.host_logs())).unwrap();
+    assert_eq!(found.differences, []);
+    assert_eq!(found.notes, [Note::CutShort { seq: 1 }]);
 }
 
 #[tokio::test]
