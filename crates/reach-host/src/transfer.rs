@@ -373,14 +373,15 @@ impl Commands {
             Ok(result) => (result, Vec::new(), 0),
             Err(failure) => {
                 tracing::info!(seq, ?failure, "transfer failed");
-                let line = if shown {
+                let (line, status) = if shown {
                     let line = format!("{}\n", failure.line());
-                    (true, Bytes::from(line))
+                    ((true, Bytes::from(line)), EXIT_TRANSFER_FAILED)
                 } else {
-                    reason(Refusal::NoLiveView)
+                    // Not begun, which is no reason a transfer fails for.
+                    (reason(Refusal::NoLiveView), EXIT_REACHSHELL_ERROR)
                 };
                 let result = TransferResult::Failed(failure);
-                (result, vec![line], EXIT_TRANSFER_FAILED.into())
+                (result, vec![line], status.into())
             }
         };
 

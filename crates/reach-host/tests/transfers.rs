@@ -1082,7 +1082,11 @@ async fn a_transfer_the_front_end_does_not_take_writes_nothing() {
     let dir = directory();
     let target = dir.path().join("file");
     let reply = push(&client, push_header(17, &target, 1, false), &stream(b"a")).await;
-    assert_ne!(reply.exit, Some(0));
+    // Not one of the reasons a transfer fails for: it was not begun.
+    assert_eq!(
+        (said(&reply).as_str(), reply.exit),
+        ("reachshell: the host cannot show the command\n", Some(125))
+    );
     assert_eq!(names(dir.path()), [""; 0]);
     let end = loop {
         match rig.event().await {
