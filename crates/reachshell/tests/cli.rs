@@ -1185,6 +1185,28 @@ fn a_path_that_is_not_utf8_is_refused_in_words() {
     assert_own_failure(&output, "--help");
 }
 
+/// The path as it was typed is plain text; the current directory is what is not.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_current_directory_that_is_not_utf8_is_named_as_the_reason() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(world) = World::new() else {
+        return;
+    };
+    let odd = world.dir.path().join(OsStr::from_bytes(b"od\xffd"));
+    std::fs::create_dir(&odd).unwrap();
+    for args in [["push", "plain", "there"], ["pull", "there", "plain"]] {
+        let mut command = world.command(&args);
+        command.current_dir(&odd);
+        assert_own_failure(
+            &finish(command, b"", PATIENCE),
+            "taken from the current directory, is not UTF-8",
+        );
+    }
+}
+
 #[test]
 fn the_new_commands_are_known_to_the_command_line_check() {
     let Some(world) = World::new() else {

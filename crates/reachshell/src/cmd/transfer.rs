@@ -51,19 +51,31 @@ fn shown(path: &Path) -> String {
 
 /// The local path as the session process takes it, which has a directory of its
 /// own: absolute, and no link resolved. Or why the two paths cannot be named.
-fn prepare(local: &Path, remote: &str) -> Result<PathBuf, String> {
+fn prepare(given: &Path, remote: &str) -> Result<PathBuf, String> {
     if remote.is_empty() || remote.len() > MAX_TRANSFER_PATH_LEN {
         return Err(format!(
             "the path on the host has to be 1 to {MAX_TRANSFER_PATH_LEN} bytes long"
         ));
     }
-    let local = std::path::absolute(local)
+    let local = std::path::absolute(given)
         .map_err(|error| format!("the path on this computer cannot be used: {error}"))?;
     // The frames of the local socket carry text.
     if local.to_str().is_none() {
-        return Err("the path on this computer is not UTF-8; nothing was sent".to_owned());
+        return Err(not_utf8(given));
     }
     Ok(local)
+}
+
+/// Why the absolute form of `given` is no text: the path itself, or what the
+/// current directory added to it.
+fn not_utf8(given: &Path) -> String {
+    let why = if given.to_str().is_some() {
+        "the path on this computer, taken from the current directory, is not UTF-8: the name of \
+         that directory is not"
+    } else {
+        "the path on this computer is not UTF-8"
+    };
+    format!("{why}; nothing was sent")
 }
 
 fn run(name: Option<&str>, request: Request, done: &str) -> ExitCode {
@@ -116,5 +128,20 @@ fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
         ErrorKind::Busy => format!("the transfer was not started: {message}"),
         ErrorKind::Lost => format!("{message}; check the target before trying again"),
         ErrorKind::BadRequest => format!("the session process refused the request: {message}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only Linux lets a test make such a current directory.
+    #[test]
+    fn a_path_that_is_text_blames_the_current_directory() {
+        assert_eq!(
+            not_utf8(Path::new("plain")),
+            "the path on this computer, taken from the current directory, is not UTF-8: the name \
+             of that directory is not; nothing was sent"
+        );
     }
 }
