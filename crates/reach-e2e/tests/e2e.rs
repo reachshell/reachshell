@@ -136,6 +136,42 @@ async fn the_logs_of_a_session_with_transfers_agree() {
     assert_eq!(found.notes, [Note::CutShort { seq: 5 }]);
 }
 
+/// The session ends under a transfer, wherever that has got to, and the host
+/// refuses one. The two sides count what they moved for themselves.
+#[tokio::test]
+async fn the_logs_of_a_session_that_ends_under_a_transfer_agree() {
+    for to_host in [true, false] {
+        let mut rig = Rig::start().await;
+        let session = rig.session().await;
+        let place = |name: &str| rig.dir.path().join(name);
+        let (from, to) = (place("from"), place("to"));
+        let missing = place("missing").to_str().unwrap().to_owned();
+        let refused = within("the refusal", session.pull(&missing, &to, false)).await;
+        assert_eq!(refused, Err(TransferError::Remote(Failure::NotFound)));
+
+        std::fs::write(&from, vec![7; 64 * 1024 * 1024]).unwrap();
+        let (from_text, to_text) = (from.to_str().unwrap(), to.to_str().unwrap());
+        let running = async {
+            if to_host {
+                session.push(&from, to_text, false).await
+            } else {
+                session.pull(from_text, &to, false).await
+            }
+        };
+        let end = async {
+            while !matches!(rig.event().await, HostEvent::TransferStarted { seq: 2, .. }) {}
+            within("disconnect", session.disconnect()).await;
+        };
+        // Usually lost; done if the end came too late.
+        let (_, ()) = tokio::join!(running, end);
+        rig.spent().await;
+
+        let found = compare(&log(&rig.helper_logs()), &log(&rig.host_logs())).unwrap();
+        assert_eq!(found.differences, [], "to the host: {to_host}");
+        assert_eq!(found.notes.first(), Some(&Note::CutShort { seq: 1 }));
+    }
+}
+
 /// The session ends under a command: the host kills it, the helper loses it.
 #[tokio::test]
 async fn the_logs_of_a_session_that_ends_under_a_command_agree() {
