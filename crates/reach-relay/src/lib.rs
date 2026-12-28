@@ -30,3 +30,22 @@ pub fn parse_headers(
         server::bearer_token(headers),
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::HeaderMap;
+    use tokio_tungstenite::tungstenite::http::header::AUTHORIZATION;
+
+    /// A fuzz target that reaches neither parser would find nothing.
+    #[test]
+    fn the_fuzzed_entry_point_runs_both_header_parsers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        headers.insert(AUTHORIZATION, "Bearer secret".parse().unwrap());
+        assert_eq!(
+            parse_headers(&headers),
+            ("203.0.113.9".parse().ok(), Some("secret"))
+        );
+    }
+}

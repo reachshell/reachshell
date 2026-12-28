@@ -52,3 +52,41 @@ impl<R: AsyncBufRead + Unpin> Lines<R> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::BufReader;
+
+    use super::*;
+
+    /// What is read from `typed`, which arrives `at_once` bytes at a time.
+    async fn lines(typed: &[u8], at_once: usize) -> Vec<String> {
+        let mut lines = Lines::new(BufReader::with_capacity(at_once, typed));
+        let mut read = Vec::new();
+        while let Some(line) = lines.next().await.unwrap() {
+            read.push(line);
+            assert!(read.len() <= typed.len(), "lines without end");
+        }
+        read
+    }
+
+    /// A line that is too long is no answer, however it arrives, and the next
+    /// one is read as usual.
+    #[tokio::test]
+    async fn a_line_longer_than_an_answer_can_be_comes_as_an_empty_one() {
+        let longest = "7".repeat(MAX_LINE);
+        let typed = format!("{longest}\n{longest}7\ndeny\n");
+        for at_once in [7, 40, 4096] {
+            assert_eq!(
+                lines(typed.as_bytes(), at_once).await,
+                [longest.as_str(), "", "deny"],
+                "{at_once} bytes at a time"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn what_the_input_ends_in_the_middle_of_is_no_line() {
+        assert_eq!(lines(b"deny\n12345", 4096).await, ["deny"]);
+    }
+}

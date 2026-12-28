@@ -323,6 +323,21 @@ mod tests {
         assert_eq!(Invite::decode(&text).unwrap(), i);
     }
 
+    /// A buffer that had to grow leaves a copy of the secret behind in freed
+    /// memory, and one larger than needed shows that it was not sized for what
+    /// goes in.
+    #[test]
+    fn encoding_sizes_its_buffer_for_exactly_the_invite() {
+        let mut invite = sample();
+        for (token, path) in [(0, 1), (1, 40), (MAX_ACCESS_TOKEN_LEN, 400)] {
+            invite.access_token =
+                (token > 0).then(|| AccessToken::parse(&"t".repeat(token)).unwrap());
+            invite.relay = RelayUrl::parse(&format!("wss://h/{}", "a".repeat(path))).unwrap();
+            let text = invite.encode();
+            assert_eq!(text.capacity(), text.len(), "token {token}, path {path}");
+        }
+    }
+
     #[test]
     fn starts_with_prefix() {
         assert!(sample().encode().starts_with("rs1."));

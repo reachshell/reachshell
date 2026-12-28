@@ -708,6 +708,23 @@ async fn a_limit_of_zero_drops_everything_and_keeps_no_record() {
     assert_eq!(core.usage(), Usage::default());
 }
 
+/// What the tests read to see that nothing is left behind has to count what is
+/// there.
+#[tokio::test(start_paused = true)]
+async fn usage_counts_sessions_connections_and_clients() {
+    let core = open(RelayLimits::default());
+    let _pair = pair(&core, sid(1)).await;
+    let _waiting = join_from(&core, OTHER_PEER, sid(2), Role::Host).await;
+    assert_eq!(
+        core.usage(),
+        Usage {
+            slots: 2,
+            connections: 3,
+            addresses: 2,
+        }
+    );
+}
+
 /// The global cap counts handshaking, waiting and paired connections.
 #[tokio::test(start_paused = true)]
 async fn all_connections_together_are_capped() {

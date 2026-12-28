@@ -185,3 +185,19 @@ fn write_error(error: Error) -> io::Error {
         _ => io::Error::new(io::ErrorKind::BrokenPipe, "the tunnel is closed"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever writes can tell a failing network from a tunnel that was closed.
+    #[test]
+    fn a_failed_write_keeps_the_kind_of_the_network_error() {
+        let failed = Error::Io(io::ErrorKind::ConnectionReset.into());
+        assert_eq!(write_error(failed).kind(), io::ErrorKind::ConnectionReset);
+        assert_eq!(
+            write_error(Error::AlreadyClosed).kind(),
+            io::ErrorKind::BrokenPipe
+        );
+    }
+}

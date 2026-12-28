@@ -476,3 +476,50 @@ fn spent_text(reason: SpendReason) -> &'static str {
         SpendReason::HostClosed => SPENT_HOST_CLOSED,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use bytes::Bytes;
+
+    use super::*;
+
+    #[test]
+    fn an_approval_request_ends_with_the_question() {
+        let shown = render(&HostEvent::ApprovalRequested {
+            label: "anna".to_owned(),
+            device: DeviceKeyFingerprint([7; 32]),
+            candidates: ["111111", "222222", "333333"].map(|c| c.parse().unwrap()),
+            elevated: false,
+        });
+        assert!(shown.ends_with(&format!("{PROMPT}\n")), "{shown}");
+    }
+
+    #[test]
+    fn a_command_its_output_and_its_end_read_in_this_order() {
+        let mut view = View::default();
+        let shown: String = [
+            HostEvent::CommandStarted {
+                seq: 1,
+                shell: Shell::Sh,
+                text: "echo hi".to_owned(),
+            },
+            HostEvent::CommandOutput {
+                seq: 1,
+                stderr: false,
+                bytes: Bytes::from_static(b"hi\n\xe2"),
+            },
+            HostEvent::CommandFinished {
+                seq: 1,
+                exit: Exit::Code(0),
+                output_skipped: 0,
+            },
+        ]
+        .iter()
+        .map(|event| view.render(event))
+        .collect();
+        assert_eq!(
+            shown.replace([ISOLATE, END_ISOLATE], ""),
+            "Command 1 (sh):\n> echo hi\n    hi\n    \u{fffd}\n(command 1 ended with exit code 0)\n"
+        );
+    }
+}

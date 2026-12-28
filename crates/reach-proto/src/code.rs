@@ -116,9 +116,14 @@ mod tests {
         text.parse().unwrap()
     }
 
-    /// splitmix64, so that a failing case can be replayed from its seed.
+    /// splitmix64, so that a failing case can be replayed from its seed. No
+    /// test needs more than a few draws: one that keeps drawing is failed here
+    /// instead of running for ever.
     fn seeded(mut state: u64) -> impl FnMut() -> [u8; 4] {
+        let mut left = 1000;
         move || {
+            assert!(left > 0, "usable bytes keep being refused");
+            left -= 1;
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = state;
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
