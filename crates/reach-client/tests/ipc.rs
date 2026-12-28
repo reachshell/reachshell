@@ -29,7 +29,7 @@ use reach_proto::limits::{
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use tempfile::TempDir;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
@@ -275,7 +275,13 @@ fn pull(remote: &str, local: &Path, force: bool) -> Request {
 
 /// Sends a request on a connection that is there already and reads its last
 /// reply.
-async fn ask(mut connection: impl AsyncRead + AsyncWrite + Unpin, request: &Request) -> Reply {
+#[cfg(unix)]
+async fn ask(
+    mut connection: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    request: &Request,
+) -> Reply {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
     connection
         .write_all(&encode(request).unwrap())
         .await
