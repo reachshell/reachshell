@@ -177,46 +177,67 @@ One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC t
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so the two files can be lined up record by record. `reachshell audit verify` checks one file's chain; `reachshell audit compare` checks both chains and then lines the two files up.
 
-**Comparing the two logs.** Either log may have been forged, so whatever two honest logs cannot say about one event is a *difference*. The rules rest on two orders: the helper records a start before it sends it, and the host records a start before it does anything and an end before it answers. So what the helper's record has from the host shows which records the host must have. The two files have to be one host's and one helper's log with the same session ID, each with exactly one opening, at its start; otherwise they are not compared. Keys, verification code and relay have to be the same. For each number, these have to be the same: what it stands for; the text of a command and its hash; the shell, if the helper named one; exit, output hashes and the kept start of the output; path and direction of a transfer, and to the host also whether it might replace a file; result, size and content hash. A record that a log has twice, an end without its start, or anything after the end of the session is a difference.
+**Comparing the two logs.** Either log may have been forged. `compare` reports a *difference* where the two logs contradict each other by the rules below, and a *note* where they leave something open. The rules rest on two orders: the helper records a start before it sends it, and the host records a start before it does anything and an end before it answers. So what the helper's record has from the host shows which records the host must have. The two files have to be one host's and one helper's log with the same session ID, each with exactly one opening, at its start; otherwise they are not compared.
 
-What honest logs differ in, and is not reported:
+A difference is:
 
-- time, and the order of records of different numbers;
-- the shell, where the helper's log says `default` and the host's which one that was;
-- the privilege level, which the helper does not know, and the version;
-- the helper label, which the host's log has sanitised;
-- the reason in the last record;
-- for a transfer from the host, whether it might replace a file, which is not sent to the host, and `replaced` on the helper's side against `done` on the host's: only the helper knows what was on its own disk.
+- another key, verification code or relay;
+- a number that stands for two different things, a record that a log has twice, an end without its start, or anything after the end of the session;
+- a command, transfer or question that only the host has;
+- a command or transfer that only the helper has, if its record shows that the host had begun (below);
+- another text of a command or hash of it, or another shell than the one the helper named;
+- another exit of a command, another output hash, another kept start of the output, or another word on whether it was longer than what is kept. For a command that was cut short, see below;
+- another path or direction of a transfer, or, to the host, another word on whether it might replace a file;
+- a file that was replaced although that was not asked for;
+- two ends of a transfer that the table below does not have, or that do not fit in size and hash.
 
-What honest logs can leave open is a *note*, and the logs still agree:
+Not reported, because honest logs differ in it: time, and the order of records of different numbers; the shell, where the helper's log says `default`; the privilege level, which the helper does not know, and the version; the helper label, which the host's log has sanitised; the reason in the last record; whether a transfer from the host might replace a file, which is not sent to the host.
 
-- A log is not closed: the session ended uncleanly or still runs, or the end was cut off.
-- A command, transfer or question is only in the helper's log, and nothing in its record shows that the host had begun: the request never left, or the host refused it before it recorded it. The record of a question holds no answer, so it never shows that.
-- Something was cut short, or a log has its start and no end. That is one of these:
-  - the helper has no end, whatever the host has, also nothing;
-  - the helper has a command as killed, which is how it records an end it did not learn, whatever exit the host has, or none;
-  - both sides have a timeout (124 counts as one), after which the host drops output the helper had not taken;
-  - both sides have a transfer as failed, or the helper has and the host has no end. Reasons, size and hash may differ, except for the reasons named below that only the host can state.
-- The host sent a whole file and the helper did not keep it (the content did not match, its disk was full). The helper has no more bytes than the host sent, and the same hash if it has as many. If it has fewer, the hash cannot be compared.
-- The host has a file from the helper, and the helper lost the session (`mismatch`) or gave up waiting (`stalled`) before it learned that. Size and hash are the same: the host is done only after the hash, which the helper sends after all of the content.
-
-Of a command that was cut short, the output is still compared where both logs have its end: of each stream, what the helper kept has to be the start of what the host kept. The host records every piece before it sends it, and both keep the first 1 MiB. What lies behind that, and what the host has more than the helper, is not compared.
-
-A command or transfer that only the helper has is a difference, and not a note, if the helper's record shows that the host had begun:
+*Only the helper has it.* The host had begun, and so has to have a record, if the helper has
 
 - a command with an exit other than killed and 125, with any standard output, or with a standard error other than one line of at most 256 bytes that starts with `reachshell: `, which is how a host refuses;
 - a transfer that is done;
-- a transfer from the host with at least one byte of content, or that failed for another reason than lost (`mismatch`), stalled or `io`;
-- a transfer to the host of which more than 1 MiB was sent, or that failed for a reason only the host can state (a file is there, not a regular file, a directory, too large, no directory above, no space, more sent than acknowledged). 1 MiB is the 16 blocks of 64 KiB that a helper sends without an acknowledgement: the host takes the request before it records it, so that much can be on its way to a host that then cannot write its log. The first acknowledgement follows the record.
+- a transfer from the host with at least one byte of content, or that failed for another reason than `mismatch` (which is also how a lost one is recorded), `stalled` or `io`;
+- a transfer to the host of which more than 1 MiB was sent, or that failed for another reason than those three, `not_found` and `denied`. 1 MiB is the 16 blocks of 64 KiB that a helper sends without an acknowledgement: the host takes the request before it records it, so that much can be on its way to a host that then cannot write its log. The first acknowledgement follows the record.
 
-If both logs have the start, these are differences too, because two honest logs never have them:
+Otherwise it is a note: the request never left, or the host refused it before it recorded it. So is a start without an end, and a question, whose record holds no answer.
 
-- a command that the helper has as 125, whatever the host has of it: the helper writes that only if the host refused the request, which a host does only before it has a record;
-- a transfer to the host that failed for the helper with one of the reasons only the host can state, unless the host's log has it as failed with the same reason;
-- a transfer to the host that the host has as done and that failed for the helper with any reason but `mismatch` and `stalled`;
-- a transfer from the host that the host has as done and that failed for the helper as `too_large` or `overrun`: the host had then broken the rules.
+*A command that was cut short* is a note. That is one for which the helper or both logs have no end; one that the helper has as killed, which is how it records an end it did not learn, whatever exit the host has, or none; and one that both sides have as timed out (124 counts as that), after which the host drops output the helper had not taken. Where both logs have the end, of each stream what the helper kept has to be the start of what the host kept: the host records every piece before it sends it, and both keep the first 1 MiB. If the helper's log says there was more, the host's has to say so too. A command that the helper has as 125 and the host has at all is a difference: the helper writes that only if the host refused the request, which a host does only before it has a record.
 
-One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit, a finished transfer or a reason only the host can state, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
+*The ends of a transfer* that an honest run can leave, everything else being a difference:
+
+| Helper's end | To the host: the host's end | From the host: the host's end |
+|---|---|---|
+| none | any it can have, or none: note | any it can have, or none: note |
+| `done` | `done` | `done` |
+| `replaced` | `replaced` | `done`: only the helper knows what was on its own disk |
+| `mismatch`, `stalled` | failed or none: note. `done`, `replaced`: note, the helper did not learn it | failed or none: note. `done`: note, not kept |
+| `io`, `denied` | failed or none: note | as above |
+| `no_space` | failed with the same: note | as above |
+| `not_found` | failed or none: note | failed with the same: note. `done`: note, not kept |
+| `not_a_file` | failed with the same: note | as above |
+| `exists`, `is_a_directory` | failed with the same: note | `done`: note, not kept |
+| `no_parent` | failed with the same: note | never |
+| `too_large` | never | failed with the same: note |
+| `overrun` | never | never |
+
+What a host can fail with: to the host everything but `too_large` and `overrun`; from the host only `not_found`, `not_a_file`, `denied`, `too_large`, `mismatch`, `stalled` and `io`. The same size always has to be the same hash. Beyond that:
+
+- Done on both sides, or done on the host and not learned by the helper: the same size and hash. The host is done only after the hash, which the helper sends last.
+- Done on the host and not kept by the helper: the helper has at most 1 MiB less, which is what the host sends without an acknowledgement. For `not_found`, `not_a_file`, `exists` and `is_a_directory` it has all of it: the helper finds these on its own disk only when it gives the file its name, and with less content they were the host's answer.
+- Failed on both sides: the sender has at most 1 MiB more than the receiver, and the receiver at most one block of 64 KiB more than the sender, who may not have counted it.
+
+One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit, a finished transfer or a reason it can only have from the host or after the host's success, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
+
+What `compare` cannot tell, or does not check:
+
+- which of two logs that contradict each other is the false one, and anything that both leave out, such as a number neither has;
+- the host's exit of a command that the helper has as killed;
+- of such a command, and of one that both sides have as timed out: output in the host's log that goes on from what the helper has, everything behind the first 1 MiB of a stream, and the hashes of the output;
+- a command that a host ran and left out of its log, if it sent no output but a line that looks like a refusal and answered 125 or nothing;
+- of a transfer that is not done on both sides: the hash where the sizes differ, and the reasons where the table allows different ones;
+- whether a log is consistent in itself: whether a hash belongs to the text or output beside it, whether times rise, and whether a reason such as `exists` goes with being allowed to replace a file;
+- what is only shown: label, privilege level, version, times and the reason of the end.
 
 Before each record the writer makes sure that the log is still where it was created: on Unix that the path names the open file (same device and inode), and if not, the append fails; on Windows the file is opened shared for reading only, so that nobody can remove, rename or write it meanwhile. On every system it also makes sure that the file is as long as what it has written itself: a log emptied, cut or added to in place takes no further record. A host that cannot append ends the session (also when this shows only at its last record), and a helper's `exec` reports the failure.
 

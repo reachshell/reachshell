@@ -42,7 +42,8 @@ macro_rules! failures {
         }
 
         impl Failure {
-            const ALL: &[Self] = &[$(Self::$name),+];
+            /// Every one there is.
+            pub const ALL: &[Self] = &[$(Self::$name),+];
 
             /// The line that says this to the other side, without a line end.
             pub fn line(self) -> &'static str {

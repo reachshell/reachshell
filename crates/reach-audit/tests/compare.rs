@@ -435,41 +435,6 @@ fn a_transfer_with_another_hash_is_a_difference() {
     }
 }
 
-#[test]
-fn a_pull_the_helper_did_not_keep_is_a_note() {
-    for failure in [Failure::Mismatch, Failure::NoSpace] {
-        for (size, content) in [(0, ""), (1, "f"), (4, "file")] {
-            noted(
-                &[transfer(FromHost), moved(Failed(failure), size, content)],
-                &[transfer(FromHost), file(Done)],
-                Note::NotKept { seq: 1 },
-            );
-        }
-    }
-}
-
-#[test]
-fn a_pull_of_more_or_other_content_than_the_host_sent_is_a_difference() {
-    for (size, content) in [(5, "file!"), (4, "elif")] {
-        differ(
-            &[
-                transfer(FromHost),
-                moved(Failed(Failure::Mismatch), size, content),
-            ],
-            &[transfer(FromHost), file(Done)],
-            D::Content { seq: 1 },
-        );
-    }
-    // A host that is done has not broken these rules.
-    for failure in [Failure::TooLarge, Failure::Overrun] {
-        differ(
-            &[transfer(FromHost), moved(Failed(failure), 0, "")],
-            &[transfer(FromHost), file(Done)],
-            D::Kind { seq: 1 },
-        );
-    }
-}
-
 /// Rule a.
 #[test]
 fn a_transfer_the_host_never_had_and_the_helper_saw_fail_is_a_note() {
@@ -525,88 +490,246 @@ fn a_transfer_that_the_host_had_begun_cannot_be_missing_from_its_log() {
     differ(&[transfer(ToHost), end], &[], ONLY_HELPER);
 }
 
-/// Rule b.
+/// Every end a record can have, in the order of the tables: none, done, replaced,
+/// and failed for each reason.
+fn ends() -> Vec<Option<TransferResult>> {
+    let failed = Failure::ALL.iter().map(|&reason| Some(Failed(reason)));
+    [None, Some(Done), Some(Replaced)]
+        .into_iter()
+        .chain(failed)
+        .collect()
+}
+
+/// What two honest sides can have for one transfer, with all of the content on
+/// both. A row for each end of the helper, a column for each of the host.
+///
+/// `.` agree, `c` cut short, `u` end unseen, `k` not kept, `x` never.
+type Table = [(&'static str, &'static str); 15];
+
+const TO_HOST: Table = [
+    //             -DR ENFDLPASMOTI
+    ("no end      ", "ccc ccccxccccxcc"),
+    ("done        ", "x.x xxxxxxxxxxxx"),
+    ("replaced    ", "xx. xxxxxxxxxxxx"),
+    ("Exists      ", "xxx cxxxxxxxxxxx"),
+    ("NotFound    ", "cxx ccccxccccxcc"),
+    ("NotAFile    ", "xxx xxcxxxxxxxxx"),
+    ("IsADirectory", "xxx xxxcxxxxxxxx"),
+    ("TooLarge    ", "xxx xxxxxxxxxxxx"),
+    ("NoParent    ", "xxx xxxxxcxxxxxx"),
+    ("Denied      ", "cxx ccccxccccxcc"),
+    ("NoSpace     ", "xxx xxxxxxxcxxxx"),
+    ("Mismatch    ", "cuu ccccxccccxcc"),
+    ("Overrun     ", "xxx xxxxxxxxxxxx"),
+    ("Stalled     ", "cuu ccccxccccxcc"),
+    ("Io          ", "cxx ccccxccccxcc"),
+];
+
+const FROM_HOST: Table = [
+    //             -DR ENFDLPASMOTI
+    ("no end      ", "ccx xccxcxcxcxcc"),
+    ("done        ", "x.x xxxxxxxxxxxx"),
+    ("replaced    ", "x.x xxxxxxxxxxxx"),
+    ("Exists      ", "xkx xxxxxxxxxxxx"),
+    ("NotFound    ", "xkx xcxxxxxxxxxx"),
+    ("NotAFile    ", "xkx xxcxxxxxxxxx"),
+    ("IsADirectory", "xkx xxxxxxxxxxxx"),
+    ("TooLarge    ", "xxx xxxxcxxxxxxx"),
+    ("NoParent    ", "xxx xxxxxxxxxxxx"),
+    ("Denied      ", "ckx xccxcxcxcxcc"),
+    ("NoSpace     ", "ckx xccxcxcxcxcc"),
+    ("Mismatch    ", "ckx xccxcxcxcxcc"),
+    ("Overrun     ", "xxx xxxxxxxxxxxx"),
+    ("Stalled     ", "ckx xccxcxcxcxcc"),
+    ("Io          ", "ckx xccxcxcxcxcc"),
+];
+
+/// The host's log only has to be what an honest host can write; the reasons are in
+/// the report of this rule and in the code of the two sides.
 #[test]
-fn a_push_whose_end_the_helper_did_not_see_is_a_note() {
-    for failure in [Failure::Mismatch, Failure::Stalled] {
-        for host in [Done, Replaced] {
-            noted(
-                &[transfer(ToHost), file(Failed(failure))],
-                &[transfer(ToHost), file(host.clone())],
-                Note::EndUnseen { seq: 1 },
-            );
-            // The host is done only after the hash, which the helper sends last.
-            for (size, content) in [(0, ""), (1, "f"), (5, "file!"), (4, "elif")] {
-                differ(
-                    &[transfer(ToHost), moved(Failed(failure), size, content)],
-                    &[transfer(ToHost), file(host.clone())],
-                    D::Content { seq: 1 },
-                );
+fn the_ends_of_a_transfer_are_judged_by_the_table() {
+    let mut wrong = Vec::new();
+    for (direction, table) in [(ToHost, TO_HOST), (FromHost, FROM_HOST)] {
+        let ends = ends();
+        assert_eq!(ends.len(), table.len(), "a reason without its row");
+        let log_of = |side, end: &Option<TransferResult>| {
+            let mut records = vec![transfer_to(direction, "/tmp/file", true)];
+            records.extend(end.clone().map(file));
+            whole(side, &records)
+        };
+        let hosts: Vec<_> = ends.iter().map(|end| log_of(Side::Host, end)).collect();
+        for (helper, (name, row)) in ends.iter().zip(table) {
+            let said = match helper {
+                None => "no end".to_owned(),
+                Some(Failed(reason)) => format!("{reason:?}"),
+                Some(done) => format!("{done:?}").to_lowercase(),
+            };
+            assert_eq!(said, name.trim(), "the rows are in this order");
+            let log = log_of(Side::Helper, helper);
+            let row: Vec<char> = row.chars().filter(|c| *c != ' ').collect();
+            assert_eq!(row.len(), ends.len(), "a reason without its column");
+            for ((host, end), wanted) in hosts.iter().zip(&ends).zip(row) {
+                let found = compare(&log, host).unwrap();
+                let seq = 1;
+                let got = match (found.differences.as_slice(), found.notes.as_slice()) {
+                    ([], []) => '.',
+                    ([], [Note::CutShort { .. }]) => 'c',
+                    ([], [Note::EndUnseen { .. }]) => 'u',
+                    ([], [Note::NotKept { .. }]) => 'k',
+                    ([difference], []) if *difference == (D::Kind { seq }) => 'x',
+                    _ => '?',
+                };
+                if got != wanted {
+                    wrong.push(format!(
+                        "{direction:?}, helper {said}, host {end:?}: got {got}, wanted {wanted}"
+                    ));
+                }
             }
         }
     }
+    assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// A block, which the sender may not have counted although it left.
+const BLOCK: u64 = 64 * 1024;
+
+/// An end with `size` bytes of a content, hashed as the same sender would.
+fn part(result: TransferResult, size: u64) -> Record {
+    moved(result, size, &format!("the first {size}"))
 }
 
 #[test]
-fn a_push_that_failed_otherwise_cannot_be_done_in_the_hosts_log() {
-    use Failure::{
-        Denied, Exists, Io, IsADirectory, NoParent, NoSpace, NotAFile, NotFound, Overrun, TooLarge,
-    };
-    for failure in [
-        Exists,
-        IsADirectory,
-        NoParent,
-        NoSpace,
-        NotAFile,
-        Overrun,
-        TooLarge,
-        // Reading its own file failed, so the helper did not send all of it.
-        Denied,
-        NotFound,
-        Io,
-    ] {
-        for host in [Done, Replaced] {
-            differ(
-                &[transfer(ToHost), file(Failed(failure))],
-                &[transfer(ToHost), file(host)],
-                D::Kind { seq: 1 },
-            );
+fn a_file_the_host_finished_has_to_fit_in_size_and_hash() {
+    let content = D::Content { seq: 1 };
+    // The host is done only after the hash, which the helper sends last.
+    for failure in [Failure::Mismatch, Failure::Stalled] {
+        let helper = |end| [transfer(ToHost), end];
+        let host = [transfer(ToHost), file(Done)];
+        noted(
+            &helper(file(Failed(failure))),
+            &host,
+            Note::EndUnseen { seq: 1 },
+        );
+        for (size, text) in [(0, ""), (1, "f"), (5, "file!"), (4, "elif")] {
+            let end = moved(Failed(failure), size, text);
+            differ(&helper(end), &host, content.clone());
+        }
+    }
+    // Of a file from the host, the helper may lack what was on the way.
+    let whole = 4 * UNACKNOWLEDGED;
+    let host = [transfer(FromHost), part(Done, whole)];
+    use Failure::{Denied, Io, Mismatch, NoSpace, Stalled};
+    for failure in [Mismatch, Stalled, NoSpace, Denied, Io] {
+        let helper = |end| [transfer(FromHost), end];
+        for size in [whole, whole - 1, whole - UNACKNOWLEDGED] {
+            let end = part(Failed(failure), size);
+            noted(&helper(end), &host, Note::NotKept { seq: 1 });
+        }
+        for end in [
+            part(Failed(failure), whole + 1),
+            part(Failed(failure), whole - UNACKNOWLEDGED - 1),
+            moved(Failed(failure), whole, "other"),
+        ] {
+            differ(&helper(end), &host, content.clone());
+        }
+    }
+}
+
+/// The helper finds these on its own disk only when it gives the file its name.
+#[test]
+fn a_pull_refused_by_the_host_cannot_be_done_in_its_log() {
+    use Failure::{Exists, IsADirectory, NotAFile, NotFound};
+    let host = [transfer(FromHost), file(Done)];
+    for failure in [NotFound, NotAFile, Exists, IsADirectory] {
+        let helper = |end| [transfer(FromHost), end];
+        noted(
+            &helper(file(Failed(failure))),
+            &host,
+            Note::NotKept { seq: 1 },
+        );
+        for (size, text) in [(0, ""), (3, "fil")] {
+            let end = moved(Failed(failure), size, text);
+            differ(&helper(end), &host, D::Kind { seq: 1 });
+        }
+        for (size, text) in [(5, "file!"), (4, "elif")] {
+            let end = moved(Failed(failure), size, text);
+            differ(&helper(end), &host, D::Content { seq: 1 });
         }
     }
 }
 
 #[test]
-fn a_reason_only_the_host_can_state_has_to_be_in_its_log() {
-    let helper = [transfer(ToHost), moved(Failed(Failure::Exists), 0, "")];
-    noted(&helper, &helper, CUT_SHORT);
-    let other = moved(Failed(Failure::Stalled), 0, "");
-    differ(&helper, &[transfer(ToHost), other], D::Kind { seq: 1 });
-    // Also what an honest host leaves that could not write the end.
-    differ(&helper, &[transfer(ToHost)], D::Kind { seq: 1 });
+fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
+    let base = 2 * UNACKNOWLEDGED;
+    for direction in [ToHost, FromHost] {
+        let compared = |sent: Record, received: Record| {
+            let (sent, received) = ([transfer(direction), sent], [transfer(direction), received]);
+            match direction {
+                ToHost => compared(&sent, &received),
+                FromHost => compared(&received, &sent),
+            }
+        };
+        let failed = |size| part(Failed(Failure::Mismatch), size);
+        for (sent, received) in [
+            (base, base),
+            (base, base - UNACKNOWLEDGED),
+            (base, base + BLOCK),
+        ] {
+            let found = compared(failed(sent), failed(received));
+            assert_eq!(found.differences, [], "{direction:?} {sent} {received}");
+            assert_eq!(found.notes, [CUT_SHORT]);
+        }
+        for (sent, received) in [
+            (failed(base), failed(base - UNACKNOWLEDGED - 1)),
+            (failed(base), failed(base + BLOCK + 1)),
+            (
+                failed(base),
+                moved(Failed(Failure::Mismatch), base, "other"),
+            ),
+        ] {
+            let found = compared(sent, received);
+            assert_eq!(found.differences, [D::Content { seq: 1 }], "{direction:?}");
+        }
+    }
 }
 
-/// Rule c.
 #[test]
-fn only_a_replacement_on_the_helpers_own_disk_is_unknown_to_the_host() {
-    agree(
-        &[transfer(FromHost), file(Replaced)],
-        &[transfer(FromHost), file(Done)],
-    );
-    for (helper, host) in [(Done, Replaced), (Replaced, Done)] {
+fn nothing_is_replaced_without_leave() {
+    let kind = D::Kind { seq: 1 };
+    let to = |end| [transfer(ToHost), file(end)];
+    let mismatch = || Failed(Failure::Mismatch);
+    differ(&to(mismatch()), &to(Replaced), kind.clone());
+    differ(&to(Replaced), &to(Replaced), kind.clone());
+    differ(&[transfer(ToHost)], &to(Replaced), kind.clone());
+    let from = |end| [transfer(FromHost), file(end)];
+    differ(&from(Replaced), &from(Done), kind);
+}
+
+#[test]
+fn output_that_was_too_long_for_the_helpers_log_was_for_the_hosts() {
+    let end = |exit, truncated| {
+        let mut end = ended(1, exit, "out", "");
+        if let Record::CommandFinished { truncated: cut, .. } = &mut end {
+            *cut = truncated;
+        }
+        [command(1), end]
+    };
+    let differs = D::Output {
+        seq: 1,
+        stderr: false,
+    };
+    for exit in [Exit::Killed, Exit::TimedOut] {
         differ(
-            &[transfer(ToHost), file(helper)],
-            &[transfer(ToHost), file(host)],
-            D::Kind { seq: 1 },
+            &end(exit.clone(), true),
+            &end(exit.clone(), false),
+            differs.clone(),
         );
+        // The host can have more.
+        noted(&end(exit.clone(), false), &end(exit, true), CUT_SHORT);
     }
-    // The host replaces nothing when it sends a file.
-    for helper in [Done, Replaced, Failed(Failure::Mismatch)] {
-        differ(
-            &[transfer(FromHost), file(helper)],
-            &[transfer(FromHost), file(Replaced)],
-            D::Kind { seq: 1 },
-        );
-    }
+    let zero = || Exit::Code(0);
+    differ(&end(zero(), true), &end(zero(), false), differs.clone());
+    differ(&end(zero(), false), &end(zero(), true), differs);
 }
 
 /// Rule d.
@@ -663,32 +786,6 @@ fn an_end_the_helper_was_told_has_to_be_in_the_hosts_log() {
                 D::Kind { seq: 1 },
             );
         }
-    }
-}
-
-/// Rule f.
-#[test]
-fn a_transfer_done_for_the_helper_cannot_have_failed_on_the_host() {
-    for direction in [ToHost, FromHost] {
-        for helper in [Done, Replaced] {
-            differ(
-                &[transfer(direction), file(helper)],
-                &[transfer(direction), file(Failed(Failure::Mismatch))],
-                D::Kind { seq: 1 },
-            );
-        }
-    }
-}
-
-/// Rule g.
-#[test]
-fn a_transfer_both_sides_call_failed_is_a_note() {
-    for direction in [ToHost, FromHost] {
-        noted(
-            &[transfer(direction), moved(Failed(Failure::Mismatch), 0, "")],
-            &[transfer(direction), file(Failed(Failure::Stalled))],
-            CUT_SHORT,
-        );
     }
 }
 
