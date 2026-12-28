@@ -45,6 +45,7 @@ pub(crate) fn run(command: Command) -> ExitCode {
         Command::Sessions(args) => sessions::run(&args),
         Command::Disconnect(session) => disconnect::run(&session),
         Command::Audit(AuditCommand::Verify { file }) => audit::verify(&file),
+        Command::Audit(AuditCommand::Compare { mine, theirs }) => audit::compare(&mine, &theirs),
         Command::SessionDaemon(args) => daemon::run(args),
     }
 }

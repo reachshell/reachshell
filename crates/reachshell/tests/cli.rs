@@ -10,11 +10,13 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
 use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
+use reach_audit::{AuditWriter, Exit, Record, Side, TransferResult};
 use reach_client::ipc::frame::ErrorKind;
 #[cfg(unix)]
 use reach_client::ipc::frame::{Reply, State, encode};
@@ -26,6 +28,7 @@ use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::IPC_REQUEST_TIMEOUT;
 use reach_proto::limits::{MAX_IPC_CONNECTIONS, MAX_TRANSFER_PATH_LEN};
 use reach_proto::relay::Role;
+use reach_proto::transfer::Direction;
 #[cfg(unix)]
 use reach_proto::transfer::HostInfo;
 use reach_tunnel::TunnelError;
@@ -757,6 +760,158 @@ fn audit_verify_accepts_good_and_rejects_altered_log() {
 
     let missing = world.run(&["audit", "verify", "no-such-file"]);
     assert_eq!(missing.status.code(), Some(1));
+}
+
+/// Writes a log of one command and one transfer, with this exit, path and, if
+/// there is one, this reason of the end.
+fn write_log(path: &Path, side: Side, exit: i32, remote: &str, reason: Option<&str>) {
+    let mut writer = AuditWriter::create(path).unwrap();
+    let mut records = vec![
+        Record::SessionOpened {
+            side,
+            session_id: "00112233445566778899aabbccddeeff".into(),
+            host_key: "SHA256:host".into(),
+            device_key: "SHA256:device".into(),
+            helper_label: "anna".into(),
+            verification_code: "123456".into(),
+            relay: "wss://relay.example".into(),
+            elevated: None,
+            version: "0.1.0".into(),
+        },
+        Record::CommandStarted {
+            seq: 1,
+            shell: "sh".into(),
+            text: "id".into(),
+            text_sha256: "t".into(),
+        },
+        Record::CommandFinished {
+            seq: 1,
+            exit: Exit::Code(exit),
+            stdout_sha256: "o".into(),
+            stderr_sha256: "e".into(),
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+        },
+        Record::TransferStarted {
+            seq: 2,
+            direction: Direction::ToHost,
+            path: remote.into(),
+            force: false,
+        },
+        Record::TransferFinished {
+            seq: 2,
+            result: TransferResult::Done,
+            size: 1,
+            sha256: "c".into(),
+        },
+    ];
+    records.extend(reason.map(|reason| Record::SessionClosed {
+        reason: reason.into(),
+    }));
+    for record in records {
+        writer.append(1, &record).unwrap();
+    }
+}
+
+#[test]
+fn audit_compare_says_whether_two_logs_agree() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = |name: &str| world.dir.path().join(name).to_str().unwrap().to_owned();
+    let write = |name: &str, side, exit, remote: &str, reason| {
+        let path = file(name);
+        write_log(Path::new(&path), side, exit, remote, reason);
+        path
+    };
+    let helper = write("helper-log", Side::Helper, 0, "a", Some("x"));
+    let host = write("host-log", Side::Host, 0, "a", Some("y"));
+    let open = write("open-log", Side::Host, 0, "a", None);
+    let evil = "a\u{1b}[2J\nthe logs agree";
+    let other = write("other-log", Side::Host, 3, evil, Some("y"));
+
+    for [mine, theirs] in [[&helper, &host], [&host, &helper]] {
+        let output = world.run(&["audit", "compare", mine, theirs]);
+        assert_eq!(output.status.code(), Some(0));
+        assert_eq!(
+            text(&output.stdout),
+            "the logs agree (1 commands, 1 transfers)\n"
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    let output = world.run(&["audit", "compare", &helper, &open]);
+    let said = text(&output.stdout);
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    let mut lines = said.lines();
+    assert_eq!(
+        lines.next(),
+        Some("the logs agree (1 commands, 1 transfers)")
+    );
+    let note = lines.next().unwrap();
+    assert!(
+        note.starts_with("note: the host's log is not closed"),
+        "{note}"
+    );
+    assert_eq!(lines.next(), None);
+
+    let output = world.run(&["audit", "compare", &helper, &other]);
+    assert_eq!(output.status.code(), Some(1));
+    // Nothing of what a log says is repeated.
+    assert_eq!(
+        text(&output.stdout),
+        "difference: command 1 did not end the same in both logs\n\
+         difference: transfer 2 has another path in the other log\n"
+    );
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn audit_compare_names_the_file_it_cannot_use() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = |name: &str| world.dir.path().join(name).to_str().unwrap().to_owned();
+    let (helper, host) = (file("helper-log"), file("host-log"));
+    write_log(Path::new(&helper), Side::Helper, 0, "a", None);
+    write_log(Path::new(&host), Side::Host, 0, "a", None);
+    let broken = file("broken-log");
+    let good = std::fs::read_to_string(&host).unwrap();
+    std::fs::write(&broken, good.replacen("\"id\"", "\"ls\"", 1)).unwrap();
+    let no_opening = file("no-opening-log");
+    AuditWriter::create(Path::new(&no_opening))
+        .unwrap()
+        .append(1, &Record::InfoSent { seq: 1 })
+        .unwrap();
+
+    for (bad, says) in [
+        (&broken, "broken at line 3"),
+        (&no_opening, "opening"),
+        (&file("missing-log"), "missing-log"),
+    ] {
+        for [mine, theirs] in [[&helper, bad], [bad, &helper]] {
+            let output = world.run(&["audit", "compare", mine, theirs]);
+            let said = text(&output.stderr);
+            assert_eq!(output.status.code(), Some(2), "{said}");
+            assert!(output.stdout.is_empty());
+            assert_eq!(said.lines().count(), 1, "{said}");
+            assert!(said.contains(bad.as_str()), "{said}");
+            assert!(!said.contains(helper.as_str()), "{said}");
+            assert!(said.contains(says), "{said}");
+        }
+    }
+
+    let output = world.run(&["audit", "compare", &helper, &helper]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(text(&output.stderr).contains("same side"));
+
+    // The name of a file can come from the other side too.
+    let output = world.run(&["audit", "compare", "a\u{1b}[2J", &helper]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(!text(&output.stderr).contains('\u{1b}'));
+
+    assert_own_failure(&world.run(&["audit", "compare", &helper]), "THEIRS");
 }
 
 /// A child that is killed when this is dropped, so that a test that fails

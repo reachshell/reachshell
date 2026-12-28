@@ -295,6 +295,18 @@ pub(crate) enum AuditCommand {
         /// The log file.
         file: PathBuf,
     },
+    /// Check two logs and compare them: the helper's and the host's of one
+    /// session, in either order. Exit 0 if they agree, with a note for what they
+    /// leave open; 1 with a line for each difference; 2 if a file is not a usable
+    /// log or the two are not the two sides of one session.
+    Compare {
+        /// Your own log.
+        #[arg(value_name = "MINE")]
+        mine: PathBuf,
+        /// The log of the other side.
+        #[arg(value_name = "THEIRS")]
+        theirs: PathBuf,
+    },
 }
 
 #[derive(Debug, Args)]
