@@ -1,6 +1,6 @@
 # reachshell milestone 2 — the helper's commands, complete
 
-Date: 2026-12-28 · Status: proposed · Builds on: [v1 design](2026-12-26-reachshell-v1-design.md)
+Date: 2026-12-28 · Status: approved by the user on 2026-12-28 · Builds on: [v1 design](2026-12-26-reachshell-v1-design.md)
 
 Vocabulary: [GLOSSARY.md](../../../GLOSSARY.md). Shape today: [architecture overview](../../architecture/overview.md). Attacks and defences: [threat model](../../architecture/threat-model.md).
 
