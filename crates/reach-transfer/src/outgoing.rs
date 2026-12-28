@@ -1,7 +1,7 @@
 //! The sending side: one regular file, read as large as it was when opened.
 
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{self, ErrorKind, Read};
 use std::path::Path;
 
 use reach_proto::limits::MAX_TRANSFER_SIZE;
@@ -86,7 +86,7 @@ impl Outgoing {
         loop {
             match self.file.read(block) {
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                result => return result.map_err(|error| failure(&error)),
+                result => return result.map_err(|error| read_failure(&error)),
             }
         }
     }
@@ -100,5 +100,35 @@ impl Outgoing {
     /// [`read`](Self::read) has returned [`size`](Self::size) bytes.
     pub fn finish(self) -> [u8; 32] {
         self.hash.finalize().into()
+    }
+}
+
+/// Why an open file could not be read. The name was found and is not looked at
+/// again, and reading takes no room, whatever a system says (one that fetches the
+/// content only now, for example).
+fn read_failure(error: &io::Error) -> Failure {
+    match failure(error) {
+        Failure::Denied => Failure::Denied,
+        _ => Failure::Io,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reading_is_not_allowed_or_fails() {
+        for (kind, expected) in [
+            (ErrorKind::PermissionDenied, Failure::Denied),
+            (ErrorKind::StorageFull, Failure::Io),
+            (ErrorKind::QuotaExceeded, Failure::Io),
+            (ErrorKind::NotFound, Failure::Io),
+            (ErrorKind::AlreadyExists, Failure::Io),
+            (ErrorKind::IsADirectory, Failure::Io),
+            (ErrorKind::TimedOut, Failure::Io),
+        ] {
+            assert_eq!(read_failure(&kind.into()), expected, "{kind}");
+        }
     }
 }

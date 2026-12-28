@@ -1,7 +1,7 @@
 //! The receiving side: a file beside the target that takes its name when whole.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::Path;
 
 use reach_proto::limits::MAX_TRANSFER_SIZE;
@@ -84,7 +84,7 @@ impl Incoming {
         }
         self.file
             .write_all(block)
-            .map_err(|error| failure(&error))?;
+            .map_err(|error| write_failure(&error))?;
         self.hash.update(block);
         self.written = written;
         Ok(())
@@ -182,11 +182,36 @@ impl Incoming {
     }
 }
 
+/// Why content could not be written into the open file. No name is looked at for
+/// it, whatever a system says (when a network drive goes away, for example).
+fn write_failure(error: &io::Error) -> Failure {
+    match failure(error) {
+        reason @ (Failure::Denied | Failure::NoSpace) => reason,
+        _ => Failure::Io,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::io::ErrorKind;
 
     use super::*;
+
+    #[test]
+    fn writing_does_not_fail_for_a_name() {
+        for (kind, expected) in [
+            (ErrorKind::PermissionDenied, Failure::Denied),
+            (ErrorKind::StorageFull, Failure::NoSpace),
+            (ErrorKind::QuotaExceeded, Failure::NoSpace),
+            (ErrorKind::NotFound, Failure::Io),
+            (ErrorKind::AlreadyExists, Failure::Io),
+            (ErrorKind::IsADirectory, Failure::Io),
+            (ErrorKind::TimedOut, Failure::Io),
+        ] {
+            assert_eq!(write_failure(&kind.into()), expected, "{kind}");
+        }
+    }
 
     #[test]
     fn more_than_the_limit_is_not_written() {
