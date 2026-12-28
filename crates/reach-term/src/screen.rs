@@ -91,6 +91,7 @@ struct Backlog {
 fn weight(what: &ToScreen) -> usize {
     match what {
         ToScreen::Event(HostEvent::CommandStarted { text, .. }) => text.len() + ENTRY,
+        ToScreen::Event(HostEvent::TransferStarted { path, .. }) => path.len() + ENTRY,
         _ => ENTRY,
     }
 }
@@ -371,6 +372,18 @@ mod tests {
                 text: "x".repeat(MAX_COMMAND_LEN),
             }),
         }
+    }
+
+    #[test]
+    fn a_path_counts_with_its_bytes() {
+        let transfer = ToScreen::Event(HostEvent::TransferStarted {
+            seq: 1,
+            direction: reach_proto::transfer::Direction::FromHost,
+            path: "/a/path".to_owned(),
+            size: None,
+            force: false,
+        });
+        assert_eq!(weight(&transfer), 7 + ENTRY);
     }
 
     /// What the host accepts at once, the screen takes: the longest text on

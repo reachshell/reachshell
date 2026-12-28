@@ -57,6 +57,13 @@ pub(super) trait OperatingSystem {
 
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
+
+    /// The release of the system, if it gives one without elevated calls.
+    fn release() -> Option<String>;
+
+    /// The name of the user this process runs as. For people to read: it comes
+    /// from the environment, but for root's.
+    fn user_name() -> Option<String>;
 }
 
 /// A shell that was started in a kill group of its own.

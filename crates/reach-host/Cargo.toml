@@ -14,8 +14,10 @@ data-encoding = { workspace = true }
 getrandom = { workspace = true }
 reach-audit = { workspace = true }
 reach-proto = { workspace = true }
+reach-transfer = { workspace = true }
 reach-tunnel = { workspace = true }
 russh = { workspace = true }
+serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -25,7 +27,8 @@ zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { workspace = true }
-rustix = { workspace = true }
+# `system` for the release of the system.
+rustix = { workspace = true, features = ["system"] }
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]
@@ -33,7 +36,6 @@ privilege = { workspace = true }
 process-wrap = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 # `std` for the test that captures the diagnostic log.
 tracing = { workspace = true, features = ["std"] }
 reach-relay = { workspace = true }

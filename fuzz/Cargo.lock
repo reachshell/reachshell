@@ -1077,9 +1077,11 @@ dependencies = [
  "process-wrap",
  "reach-audit",
  "reach-proto",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",
+ "serde_json",
  "sha2",
  "tempfile",
  "thiserror",
@@ -1111,6 +1113,17 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tracing",
+]
+
+[[package]]
+name = "reach-transfer"
+version = "0.1.0"
+dependencies = [
+ "reach-proto",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -102,6 +102,14 @@ impl OperatingSystem for Os {
     fn is_elevated() -> bool {
         privilege::is_elevated().unwrap_or(true)
     }
+
+    fn release() -> Option<String> {
+        None
+    }
+
+    fn user_name() -> Option<String> {
+        std::env::var("USERNAME").ok()
+    }
 }
 
 /// The absolute path of the shell, searched for on `path`, or in the system

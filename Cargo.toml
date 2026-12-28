@@ -20,6 +20,7 @@ reach-host = { path = "crates/reach-host", version = "0.1.0" }
 reach-proto = { path = "crates/reach-proto", version = "0.1.0" }
 reach-relay = { path = "crates/reach-relay", version = "0.1.0" }
 reach-term = { path = "crates/reach-term", version = "0.1.0" }
+reach-transfer = { path = "crates/reach-transfer", version = "0.1.0" }
 reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
 
 aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }

@@ -21,6 +21,8 @@ use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 use reach_audit::Record;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
+use reach_proto::transfer::{PushHeader, Request, encode_request};
+use sha2::{Digest, Sha256};
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -205,6 +207,41 @@ async fn an_end_that_cannot_be_recorded_ends_the_session() {
     assert_eq!(reply.exit, Some(0), "it ran: its start was recorded");
     assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
     assert_eq!(rig.records().len(), 2);
+}
+
+/// The log fails at the start and at the end of a transfer.
+#[tokio::test]
+async fn the_audit_log_failing_ends_the_session_during_a_transfer() {
+    // Room for the session record, and for the start of the transfer as well.
+    for (records, written) in [(1, false), (2, true)] {
+        let mut rig = Rig::new(Some(records)).await;
+        let client = rig.session().await;
+        let directory = tempfile::tempdir().unwrap();
+        let target = directory.path().join("file");
+        let push = encode_request(&Request::Push(PushHeader {
+            seq: 1,
+            path: target.to_str().unwrap().to_owned(),
+            size: 0,
+            force: false,
+        }));
+        let nothing = Sha256::digest(b"");
+        let reply = run(&client, std::str::from_utf8(&push).unwrap(), &nothing).await;
+        assert_eq!(reply.exit, Some(if written { 0 } else { 125 }), "{reply:?}");
+        assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
+        assert_eq!(target.exists(), written, "written only with its record");
+        assert_eq!(rig.records().len(), records);
+    }
+}
+
+/// Nothing is said about this computer without a record of it.
+#[tokio::test]
+async fn information_that_cannot_be_recorded_is_not_sent() {
+    let mut rig = Rig::new(Some(1)).await;
+    let client = rig.session().await;
+    let reply = run(&client, r#"{"op":"info","seq":1}"#, b"").await;
+    assert_eq!(reply.exit, Some(125));
+    assert!(reply.stdout.is_empty());
+    assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
 }
 
 /// The audit failure ends the session however little the helper takes.

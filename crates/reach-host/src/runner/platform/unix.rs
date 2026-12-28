@@ -102,6 +102,23 @@ impl OperatingSystem for Os {
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
     }
+
+    fn release() -> Option<String> {
+        let name = rustix::system::uname();
+        name.release().to_str().ok().map(str::to_owned)
+    }
+
+    fn user_name() -> Option<String> {
+        let user = rustix::process::geteuid();
+        // `sudo` may have kept the environment of the person who called it.
+        if user.is_root() {
+            return Some("root".to_owned());
+        }
+        std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok()
+            .or_else(|| Some(user.as_raw().to_string()))
+    }
 }
 
 /// The shell. Its process ID is also the ID of its session and its group.

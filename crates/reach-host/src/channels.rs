@@ -1,35 +1,47 @@
 //! The session channels of one connection and where each one stands. One
-//! channel carries one command:
-//! opened, then collecting the command text, then running.
+//! channel carries one command, one transfer or one request for information. For
+//! a command it is opened, then collecting the command text, then running; the
+//! others run from their request on.
 //!
-//! The SSH handler moves a channel forward and takes it away; the command's
-//! task learns of both through the channels it was handed. Everything here is
-//! bounded: there are at most `MAX_CONCURRENT_COMMANDS` channels, and each
-//! holds at most `MAX_COMMAND_LEN` bytes of text.
+//! The SSH handler moves a channel forward and takes it away; the task behind it
+//! learns of both through what it was handed. Everything here is bounded: there
+//! are at most `MAX_CONCURRENT_COMMANDS` channels, and each holds at most
+//! `MAX_COMMAND_LEN` bytes of text or `MAX_UNACKED_BLOCKS` blocks of a file.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use reach_proto::exec::ExecHeader;
 use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_REFUSED_COMMANDS};
+use reach_proto::transfer::{self, InfoHeader};
 use russh::ChannelId;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot, watch};
 
 use crate::approval::Active;
 use crate::progress::Progress;
+use crate::transfer::{Intake, Permits, Transfer};
 
 /// An accepted `exec` request. It takes an approval to make one.
 pub(crate) struct Request {
     pub(crate) approval: Arc<Active>,
     pub(crate) channel: ChannelId,
-    pub(crate) header: ExecHeader,
-    /// The command text, once the helper has ended it.
-    pub(crate) text: oneshot::Receiver<Vec<u8>>,
+    pub(crate) work: Work,
     /// True once the helper has signalled; its sender is dropped when the
     /// helper closes the channel.
     pub(crate) cancelled: watch::Receiver<bool>,
     /// The channel's place among the concurrent ones.
     pub(crate) permit: Arc<OwnedSemaphorePermit>,
+}
+
+/// What a request asks for, with what the helper still sends for it.
+pub(crate) enum Work {
+    Command {
+        header: ExecHeader,
+        /// The command text, once the helper has ended it.
+        text: oneshot::Receiver<Vec<u8>>,
+    },
+    Transfer(Transfer),
+    Info(InfoHeader),
 }
 
 enum State {
@@ -43,6 +55,18 @@ enum State {
     },
     Running {
         /// Dropping it kills the command.
+        cancel: watch::Sender<bool>,
+    },
+    /// A file arrives.
+    Receiving {
+        intake: Arc<Intake>,
+        /// Dropping it ends the transfer.
+        cancel: watch::Sender<bool>,
+    },
+    /// A file is sent, and acknowledged.
+    Sending {
+        permits: Arc<Permits>,
+        /// Dropping it ends the transfer.
         cancel: watch::Sender<bool>,
     },
 }
@@ -123,38 +147,55 @@ impl Channels {
         )
     }
 
-    /// Starts to collect the text of the command. `None` unless the channel is
-    /// open and has not had its command.
-    pub(crate) fn collect(
+    /// Starts what `asked` names. `None` unless the channel is open and has not
+    /// had its request.
+    pub(crate) fn begin(
         &self,
         id: ChannelId,
         approval: Arc<Active>,
-        header: ExecHeader,
+        asked: transfer::Request,
     ) -> Option<Request> {
         let mut slots = self.slots();
         let slot = slots.get_mut(&id)?;
         if !matches!(slot.state, State::Open) {
             return None;
         }
-        let (send, text) = oneshot::channel();
         let (cancel, cancelled) = watch::channel(false);
-        slot.state = State::Collecting {
-            text: Vec::new(),
-            send,
-            cancel,
+        let work;
+        (slot.state, work) = match asked {
+            transfer::Request::Command(header) => {
+                let (send, text) = oneshot::channel();
+                let state = State::Collecting {
+                    text: Vec::new(),
+                    send,
+                    cancel,
+                };
+                (state, Work::Command { header, text })
+            }
+            transfer::Request::Push(header) => {
+                let intake = Arc::new(Intake::new(header.size));
+                let work = Work::Transfer(Transfer::Push(header, intake.clone()));
+                (State::Receiving { intake, cancel }, work)
+            }
+            transfer::Request::Pull(header) => {
+                let permits = Arc::new(Permits::new());
+                let work = Work::Transfer(Transfer::Pull(header, permits.clone()));
+                (State::Sending { permits, cancel }, work)
+            }
+            transfer::Request::Info(header) => (State::Running { cancel }, Work::Info(header)),
         };
         Some(Request {
             approval,
             channel: id,
-            header,
-            text,
+            work,
             cancelled,
             permit: slot.permit.clone(),
         })
     }
 
-    /// Keeps `data` if the channel is collecting; otherwise it is discarded,
-    /// and data ahead of the command marks the channel.
+    /// Hands `data` to what the channel does with it: the text of a command, the
+    /// content of a file, or acknowledgements. Otherwise it is discarded, and data
+    /// ahead of the request marks the channel. Never waits.
     pub(crate) fn append(&self, id: ChannelId, data: &[u8]) -> Appended {
         match self.slots().get_mut(&id).map(|slot| &mut slot.state) {
             Some(State::Collecting { text, .. }) => {
@@ -163,13 +204,16 @@ impl Channels {
                 }
                 text.extend_from_slice(data);
             }
+            Some(State::Receiving { intake, .. }) => intake.data(data),
+            Some(State::Sending { permits, .. }) => permits.data(data),
             Some(state @ State::Open) if !data.is_empty() => *state = State::Early,
             _ => {}
         }
         Appended::Ok
     }
 
-    /// The helper ended the text: it goes to the command's task.
+    /// The helper ended what it sends: a text goes to the command's task, and a
+    /// file is complete or cut short.
     pub(crate) fn end_of_text(&self, id: ChannelId) {
         let mut slots = self.slots();
         let Some(slot) = slots.get_mut(&id) else {
@@ -181,18 +225,26 @@ impl Channels {
                 let _ = send.send(text);
                 slot.state = State::Running { cancel };
             }
+            State::Receiving { intake, cancel } => {
+                intake.end();
+                slot.state = State::Receiving { intake, cancel };
+            }
             other => slot.state = other,
         }
     }
 
-    /// Kills the channel's command, if it has one, and discards its text.
+    /// Kills the channel's command, if it has one, and discards its text, or ends
+    /// its transfer.
     pub(crate) fn cancel(&self, id: ChannelId) {
         let mut slots = self.slots();
         let Some(slot) = slots.get_mut(&id) else {
             return;
         };
         match std::mem::replace(&mut slot.state, State::Open) {
-            State::Collecting { cancel, .. } | State::Running { cancel } => {
+            State::Collecting { cancel, .. }
+            | State::Running { cancel }
+            | State::Receiving { cancel, .. }
+            | State::Sending { cancel, .. } => {
                 cancel.send_replace(true);
                 slot.state = State::Running { cancel };
             }
@@ -225,7 +277,7 @@ impl Channels {
             .await;
     }
 
-    /// Forgets the channel, which kills its command.
+    /// Forgets the channel, which kills its command or ends its transfer.
     pub(crate) fn remove(&self, id: ChannelId) {
         self.slots().remove(&id);
     }

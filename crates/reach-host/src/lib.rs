@@ -23,12 +23,14 @@ mod entropy;
 mod events;
 mod exec;
 mod host;
+mod info;
 mod invite_state;
 mod platform;
 mod policy;
 mod progress;
 mod runner;
 mod ssh;
+mod transfer;
 
 pub use approval::{Active, Decision, Pending};
 pub use config::HostConfig;
@@ -47,11 +49,14 @@ pub use ssh::server_config;
 /// Parsers of what a helper sends, for their fuzz targets.
 #[doc(hidden)]
 pub mod fuzzing {
-    /// The `exec` header as the host reads it: number and timeout.
+    /// The `exec` header of a command as the host reads it: number and timeout.
     pub fn exec_header(payload: &[u8]) -> Option<(u64, u32)> {
-        crate::exec::parse_header(payload)
-            .ok()
-            .map(|header| (header.seq, header.timeout_secs))
+        match crate::exec::parse_header(payload) {
+            Ok(reach_proto::transfer::Request::Command(header)) => {
+                Some((header.seq, header.timeout_secs))
+            }
+            _ => None,
+        }
     }
 
     /// A user name as the host person gets to see it.

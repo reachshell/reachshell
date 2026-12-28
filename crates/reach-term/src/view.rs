@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use reach_audit::Exit;
+use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
+use reach_proto::transfer::Direction;
 
 use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, Marks, Utf8, columns, in_line};
 
@@ -83,6 +84,17 @@ const KILLED: &str = "(command {command} was stopped)";
 const SKIPPED: &str =
     "(command {command}: {n} bytes of output are missing above, the screen could not keep up)";
 
+const TO_HOST: &str = "Transfer {command}, to this computer ({n} bytes):";
+const TO_HOST_REPLACING: &str =
+    "Transfer {command}, to this computer ({n} bytes), replacing any file there:";
+const FROM_HOST: &str = "Transfer {command}, from this computer:";
+const WRITTEN: &str = "(transfer {command} finished: {n} bytes written, SHA-256 {sha256})";
+const REPLACED: &str =
+    "(transfer {command} finished: {n} bytes written, a file was replaced, SHA-256 {sha256})";
+const SENT: &str = "(transfer {command} finished: {n} bytes sent, SHA-256 {sha256})";
+const TRANSFER_FAILED: &str = "(transfer {command} failed: {n})";
+const INFO_SENT: &str = "The helper asked what kind of computer this is.";
+
 /// Said by a host program that will not start in this terminal.
 pub(crate) const NOT_INTERACTIVE: &str = "reachshell shows you everything the helper does and lets \
 you stop it. For that it must run in a terminal window, without input or output redirected.";
@@ -153,6 +165,8 @@ struct Open {
 #[derive(Default)]
 pub struct View {
     commands: BTreeMap<u64, Command>,
+    /// The transfers that are running, and which way each goes.
+    transfers: BTreeMap<u64, Direction>,
     open: Option<Open>,
     /// The command whose output was written last.
     last: Option<u64>,
@@ -230,6 +244,50 @@ impl View {
                     line(&mut out, &filled(SKIPPED, *seq, output_skipped));
                 }
                 line(&mut out, &how);
+            }
+            HostEvent::TransferStarted {
+                seq,
+                direction,
+                path,
+                size,
+                force,
+            } => {
+                let intro = match direction {
+                    Direction::ToHost if *force => TO_HOST_REPLACING,
+                    Direction::ToHost => TO_HOST,
+                    Direction::FromHost => FROM_HOST,
+                };
+                line(&mut out, &filled(intro, *seq, size.unwrap_or_default()));
+                let mut block = Block::new(&COMMAND_MARKERS);
+                block.push(&mut out, path);
+                block.close(&mut out);
+                self.transfers.insert(*seq, *direction);
+                // Output that follows says again whose it is.
+                self.last = None;
+            }
+            HostEvent::TransferFinished {
+                seq,
+                result,
+                size,
+                sha256,
+            } => {
+                let direction = self.transfers.remove(seq);
+                let how = match result {
+                    TransferResult::Done if direction == Some(Direction::FromHost) => {
+                        filled(SENT, *seq, size)
+                    }
+                    TransferResult::Done => filled(WRITTEN, *seq, size),
+                    TransferResult::Replaced => filled(REPLACED, *seq, size),
+                    TransferResult::Failed(failure) => {
+                        filled(TRANSFER_FAILED, *seq, failure.line())
+                    }
+                };
+                line(&mut out, &how.replace("{sha256}", sha256));
+                self.last = None;
+            }
+            HostEvent::InfoSent { .. } => {
+                line(&mut out, INFO_SENT);
+                self.last = None;
             }
             HostEvent::RelayConnecting { relay } => {
                 self.uninvited = true;

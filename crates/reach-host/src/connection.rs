@@ -531,6 +531,7 @@ impl FrontEnd<'_> {
                         events: self.events.clone(),
                         backlog: setup.backlog.clone(),
                         live: setup.live_tasks.clone(),
+                        elevated,
                         handle: connection.handle.clone(),
                         channels: running.channels.clone(),
                         ending: running.ending.subscribe(),

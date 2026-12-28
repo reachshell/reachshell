@@ -1311,6 +1311,7 @@ dependencies = [
  "reach-audit",
  "reach-proto",
  "reach-relay",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",

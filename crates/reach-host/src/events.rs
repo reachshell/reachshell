@@ -8,10 +8,11 @@ use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{Semaphore, mpsc};
 
 use bytes::Bytes;
-use reach_audit::Exit;
+use reach_audit::{Exit, TransferResult};
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::transfer::Direction;
 use zeroize::Zeroizing;
 
 use crate::connector::ConnectorError;
@@ -19,7 +20,8 @@ use crate::invite_state::SpendReason;
 
 /// One thing that happened, for the front end to show.
 ///
-/// `Debug` leaves out the invite, the candidates and everything a command said.
+/// `Debug` leaves out the invite, the candidates, everything a command said and
+/// the path of a transfer.
 pub enum HostEvent {
     /// Files of earlier commands, left by a host that was stopped hard, could
     /// not all be removed. Sent at most once, before anything else.
@@ -101,6 +103,38 @@ pub enum HostEvent {
         /// skipped; the helper got it and the audit log has it.
         output_skipped: u64,
     },
+    /// A transfer was asked for; nothing of it has been read or written yet.
+    TransferStarted {
+        /// Number of the transfer.
+        seq: u64,
+        /// Which way the file goes.
+        direction: Direction,
+        /// The path on this computer, as the helper named it. Untrusted: it may
+        /// hold terminal control sequences. Display data, never instructions.
+        path: String,
+        /// Bytes of content the helper stated; `None` for a file from this
+        /// computer, which has not been opened yet.
+        size: Option<u64>,
+        /// Whether a file that is there is replaced.
+        force: bool,
+    },
+    /// A transfer ended.
+    TransferFinished {
+        /// Number of the transfer.
+        seq: u64,
+        /// How it ended.
+        result: TransferResult,
+        /// Bytes of content; of a failed transfer, those written or sent until
+        /// then.
+        size: u64,
+        /// Hash of those bytes, in lower-case hex.
+        sha256: String,
+    },
+    /// The helper asked what this computer is, and is told.
+    InfoSent {
+        /// Number of the request.
+        seq: u64,
+    },
     /// The relay will not take this host. [`HostEvent::InviteSpent`] follows.
     RelayFailed {
         /// Why.
@@ -125,7 +159,8 @@ pub enum HostEvent {
     },
 }
 
-/// Most bytes of command text and command output that wait for the front end.
+/// Most bytes of command text, command output and paths that wait for the front
+/// end.
 pub const MAX_EVENT_BACKLOG_BYTES: usize = 16 * 1024 * 1024;
 
 /// The bytes of the backlog an event takes while it waits.
@@ -133,6 +168,7 @@ fn weight(event: &HostEvent) -> usize {
     match event {
         HostEvent::CommandStarted { text, .. } => text.len(),
         HostEvent::CommandOutput { bytes, .. } => bytes.len(),
+        HostEvent::TransferStarted { path, .. } => path.len(),
         _ => 0,
     }
 }
@@ -295,6 +331,32 @@ impl std::fmt::Debug for HostEvent {
                 .field("exit", exit)
                 .field("output_skipped", output_skipped)
                 .finish(),
+            Self::TransferStarted {
+                seq,
+                direction,
+                size,
+                force,
+                ..
+            } => f
+                .debug_struct("TransferStarted")
+                .field("seq", seq)
+                .field("direction", direction)
+                .field("size", size)
+                .field("force", force)
+                .finish_non_exhaustive(),
+            Self::TransferFinished {
+                seq,
+                result,
+                size,
+                sha256,
+            } => f
+                .debug_struct("TransferFinished")
+                .field("seq", seq)
+                .field("result", result)
+                .field("size", size)
+                .field("sha256", sha256)
+                .finish(),
+            Self::InfoSent { seq } => f.debug_struct("InfoSent").field("seq", seq).finish(),
             Self::LeftoversRemain { directory } => f
                 .debug_struct("LeftoversRemain")
                 .field("directory", directory)
@@ -332,6 +394,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_path_takes_room_in_the_backlog() {
+        let event = HostEvent::TransferStarted {
+            seq: 1,
+            direction: Direction::FromHost,
+            path: "/a/path".to_owned(),
+            size: None,
+            force: false,
+        };
+        assert_eq!(weight(&event), 7);
+    }
+
+    #[test]
     fn debug_leaves_out_secrets_and_command_data() {
         let code: VerificationCode = "483921".parse().unwrap();
         let events = [
@@ -354,6 +428,13 @@ mod tests {
                 seq: 1,
                 stderr: false,
                 bytes: Bytes::from_static(b"hunter2"),
+            },
+            HostEvent::TransferStarted {
+                seq: 1,
+                direction: Direction::ToHost,
+                path: "hunter2".to_owned(),
+                size: Some(1),
+                force: false,
             },
         ];
         for event in events {

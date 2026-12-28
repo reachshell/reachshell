@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use reach_audit::Exit;
+use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::transfer::{Direction, Failure};
 use reach_term::{View, render, require_interactive};
 use zeroize::Zeroizing;
 
@@ -615,6 +616,75 @@ fn a_mark_does_not_start_a_piece_of_the_label() {
         let label = format!("{}{}", "漢".repeat(before), "\u{301}x".repeat(20));
         let shown = render(&request(&label, false));
         assert!(!shown.contains("\u{2068}\u{301}"), "{before}: {shown}");
+    }
+}
+
+/// The path is the helper's, so it is shown like a command: whole, in a block of
+/// its own and with nothing in it that could steer the terminal.
+#[test]
+fn a_transfer_shows_its_path_like_a_command() {
+    let started = |direction, force| HostEvent::TransferStarted {
+        seq: 4,
+        direction,
+        path: "/a\u{a0}b\r\n(transfer 4 failed)\u{1b}[2J\u{202e}".to_owned(),
+        size: (direction == Direction::ToHost).then_some(17),
+        force,
+    };
+    let ended = |result| HostEvent::TransferFinished {
+        seq: 4,
+        result,
+        size: 17,
+        sha256: "9f2c".to_owned(),
+    };
+    let failed = TransferResult::Failed(Failure::Exists);
+    let cases = [
+        (
+            Direction::ToHost,
+            false,
+            TransferResult::Done,
+            "17 bytes written",
+        ),
+        (
+            Direction::ToHost,
+            true,
+            TransferResult::Replaced,
+            "was replaced",
+        ),
+        (
+            Direction::FromHost,
+            false,
+            TransferResult::Done,
+            "17 bytes sent",
+        ),
+        (
+            Direction::ToHost,
+            false,
+            failed,
+            "failed: a file is already there",
+        ),
+    ];
+    for (direction, force, result, says) in cases {
+        let mut view = View::default();
+        let shown = view.render(&started(direction, force));
+        assert!(harmless(&shown), "{shown:?}");
+        let shown = plain(&shown);
+        let (intro, path) = shown.split_once('\n').unwrap();
+        let way = match direction {
+            Direction::ToHost => "to this computer (17 bytes)",
+            Direction::FromHost => "from this computer",
+        };
+        assert!(intro.starts_with(&format!("Transfer 4, {way}")), "{intro}");
+        assert_eq!(intro.contains("replac"), force);
+        assert!(
+            path.starts_with("> /a\u{fffd}b\u{fffd}\n> (transfer"),
+            "{path}"
+        );
+        assert!(path.lines().all(|line| line.starts_with('>')), "{path}");
+        let end = view.render(&ended(result));
+        assert!(
+            end.starts_with("(transfer 4 ") && end.contains(says),
+            "{end}"
+        );
     }
 }
 

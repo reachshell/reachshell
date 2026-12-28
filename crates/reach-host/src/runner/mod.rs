@@ -125,6 +125,30 @@ pub fn is_elevated() -> bool {
     Os::is_elevated()
 }
 
+/// The shells a command can name on this computer.
+pub(crate) fn shells() -> Vec<Shell> {
+    [
+        Shell::Sh,
+        Shell::Bash,
+        Shell::Pwsh,
+        Shell::Powershell,
+        Shell::Cmd,
+    ]
+    .into_iter()
+    .filter(|&shell| Os::executable(shell).is_some())
+    .collect()
+}
+
+/// The release of the operating system, where it says so.
+pub(crate) fn release() -> Option<String> {
+    Os::release()
+}
+
+/// The name of the user this process runs as.
+pub(crate) fn user_name() -> Option<String> {
+    Os::user_name()
+}
+
 /// The groups of the running commands.
 #[derive(Default)]
 struct Groups {
@@ -435,7 +459,9 @@ impl Script {
     }
 }
 
-fn working_directory() -> PathBuf {
+/// Where commands start, and what a relative path of a transfer is under: the
+/// home directory of the user, or the temporary one without it.
+pub(crate) fn working_directory() -> PathBuf {
     std::env::home_dir()
         .filter(|home| home.is_absolute() && home.is_dir())
         .unwrap_or_else(std::env::temp_dir)

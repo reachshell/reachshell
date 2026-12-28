@@ -9,7 +9,8 @@
 //!
 //! After approval a helper may have several session channels, one command each:
 //! an `exec` request with the header, the text as channel data, end of file.
-//! The handler collects and hands over; `exec` runs.
+//! The handler collects and hands over; `exec` runs. The same request asks for a
+//! transfer or for information; `transfer` and `info` answer those.
 //!
 //! Nothing here waits for the SSH connection: the handler runs inside it.
 //!
@@ -28,6 +29,7 @@ use reach_proto::limits::{
     INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES,
     MAX_AUTH_PASSWORD_LEN, MAX_LABEL_CHARS,
 };
+use reach_proto::transfer;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{
     Auth, ChannelOpenHandle, Config, Handler, Msg, PublicKeyOffer, Session, VerifiedPublicKey,
@@ -100,9 +102,9 @@ pub(crate) struct HostHandler {
     admitted: bool,
     admitted_signal: Option<oneshot::Sender<Admitted>>,
     channels: Channels,
-    /// Where accepted commands go. `None` for a connection that runs none.
+    /// Where accepted requests go. `None` for a connection that runs none.
     requests: Option<mpsc::Sender<Request>>,
-    /// The number of the last command; the next one has to be higher.
+    /// The number of the last request; the next one has to be higher.
     last_seq: u64,
 }
 
@@ -130,8 +132,8 @@ impl HostHandler {
         }
     }
 
-    /// The `exec` request of a channel that has not had its command.
-    fn command(
+    /// The `exec` request of a channel that has not had one.
+    fn requested(
         &mut self,
         channel: ChannelId,
         payload: &[u8],
@@ -149,18 +151,20 @@ impl HostHandler {
         } else {
             parse_header(payload)
         };
+        // One sequence for commands, transfers and requests for information.
         let header = header.and_then(|header| {
-            (header.seq > self.last_seq)
-                .then_some(header)
+            let seq = number(&header);
+            (seq > self.last_seq)
+                .then_some((seq, header))
                 .ok_or(Refusal::OldNumber)
         });
         let refusal = match header {
-            Ok(header) => {
-                self.last_seq = header.seq;
+            Ok((seq, header)) => {
+                self.last_seq = seq;
                 // Each request holds a place, so there is room for all.
                 let handed_over = self
                     .channels
-                    .collect(channel, approval, header)
+                    .begin(channel, approval, header)
                     .is_some_and(|request| requests.try_send(request).is_ok());
                 if handed_over {
                     return session.channel_success(channel);
@@ -340,7 +344,7 @@ impl Handler for HostHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        self.command(channel, data, session)
+        self.requested(channel, data, session)
     }
 
     async fn window_adjusted(
@@ -359,7 +363,8 @@ impl Handler for HostHandler {
         Ok(())
     }
 
-    /// Command text. Data on a channel that collects none is discarded.
+    /// Command text, the content of a file or acknowledgements. Data on a channel
+    /// that takes none is discarded.
     async fn data(
         &mut self,
         channel: ChannelId,
@@ -398,7 +403,7 @@ impl Handler for HostHandler {
         _signal: Sig,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        // Every signal means the same here: kill the command.
+        // Every signal means the same here: kill the command, end the transfer.
         self.channels.cancel(channel);
         Ok(())
     }
@@ -459,6 +464,15 @@ impl Handler for HostHandler {
 
 fn only(method: MethodKind) -> MethodSet {
     MethodSet::from([method].as_slice())
+}
+
+fn number(request: &transfer::Request) -> u64 {
+    match request {
+        transfer::Request::Command(header) => header.seq,
+        transfer::Request::Push(header) => header.seq,
+        transfer::Request::Pull(header) => header.seq,
+        transfer::Request::Info(header) => header.seq,
+    }
 }
 
 fn is_ed25519(key: &PublicKey) -> bool {
