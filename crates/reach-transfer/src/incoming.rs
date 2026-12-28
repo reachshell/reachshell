@@ -22,7 +22,8 @@ pub struct Incoming {
     force: bool,
     written: u64,
     hash: Sha256,
-    /// The first failure to write. What is in the file is unknown after one.
+    /// The first failure to write or to sync. What is in the file is unknown
+    /// after one.
     failed: Option<Failure>,
 }
 
@@ -161,11 +162,18 @@ impl Incoming {
     ///
     /// # Errors
     ///
-    /// What the operating system refuses.
+    /// What the operating system refuses. After an error every further call
+    /// fails, and so does [`commit`](Self::commit): a second try may succeed
+    /// without the content being on the disk.
     // Content and rights reach the disk before the name does. Otherwise a crash
     // could leave the name on a file that is not whole, which no test can show.
-    pub fn sync(&self) -> Result<(), Failure> {
-        self.file.sync_all().map_err(|error| failure(&error))
+    pub fn sync(&mut self) -> Result<(), Failure> {
+        if let Some(failed) = self.failed {
+            return Err(failed);
+        }
+        let result = self.file.sync_all().map_err(|error| failure(&error));
+        self.failed = result.err();
+        result
     }
 
     /// How many bytes were written so far, and their SHA-256.
@@ -205,6 +213,31 @@ mod tests {
         assert_eq!(incoming.write(b"abc"), Err(failed));
         let (size, sha256) = incoming.written();
         assert_eq!(size, 0);
+        assert_eq!(incoming.commit(size, &sha256), Err(failed));
+        assert!(!target.exists());
+    }
+
+    #[test]
+    fn a_failed_sync_cannot_be_made_good() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        let mut incoming = Incoming::create(&target, false).unwrap();
+        incoming.write(b"abc").unwrap();
+        // What cannot be written out: a device on Unix, and on Windows a file
+        // that is open for reading only.
+        let other = if cfg!(windows) {
+            let readable = dir.path().join("readable");
+            fs::write(&readable, b"").unwrap();
+            File::open(&readable).unwrap()
+        } else {
+            File::open("/dev/null").unwrap()
+        };
+        let whole = std::mem::replace(&mut incoming.file, other);
+        let failed = incoming.sync().unwrap_err();
+        incoming.file = whole;
+        assert_eq!(incoming.sync(), Err(failed));
+        assert_eq!(incoming.write(b""), Err(failed));
+        let (size, sha256) = incoming.written();
         assert_eq!(incoming.commit(size, &sha256), Err(failed));
         assert!(!target.exists());
     }
