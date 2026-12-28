@@ -1,0 +1,15 @@
+# cargo-mutants: the nightly run changes the code in small ways and reports
+# each change that no test notices (docs/engineering/testing.md).
+
+# The nightly run is on Linux. Code that is only built on Windows would be
+# changed without being compiled, and every change reported as unnoticed.
+exclude_globs = [
+    "**/platform/windows.rs",
+    "crates/reachshell/src/platform/command_line.rs",
+    "crates/reachshell/src/platform/handle_list.rs",
+    "crates/reachshell/src/platform/breakaway.rs",
+]
+
+# Many tests wait for real processes; a shared runner is slower than the run
+# that measured the baseline.
+timeout_multiplier = 3.0

@@ -67,9 +67,15 @@ Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden
 
 ## CI
 
-Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check. A red main branch is the top priority.
+Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
 
 ## Outside automated tests
 
 - Before each release: a manual session on a freshly installed machine of each OS, following the user documentation exactly.
 - Before 1.0: an external security review of the invite, rendezvous and approval design.
+
+## The mutation run
+
+`cargo-mutants` changes the code in small ways, one at a time (a condition turned round, a function that returns at once), and runs the tests of the changed crate, each night on Linux. A change that no test notices is listed in the run's summary and its `mutants-<crate>` file. Each one is either a guard or branch without a test, which gets its test, or a change that makes no difference a test could see, which gets a line in `.cargo/mutants.toml` saying why. The list is read after each run that changed it; it does not fail the run.
+
+To try one crate at home: `cargo install --locked cargo-mutants@27.1.0`, then `cargo mutants -p reach-audit`. Code that is only built on Windows is left out, because the run is on Linux.
