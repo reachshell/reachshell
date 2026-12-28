@@ -73,3 +73,11 @@ _Avoid_: monitor, console, terminal
 **Audit log**:
 The tamper-evident record of one session that each side keeps locally.
 _Avoid_: history, transcript, debug log
+
+**Difference**:
+A point where the two audit logs of one session contradict each other in a way two honest logs do not.
+_Avoid_: mismatch, conflict, error
+
+**Comparison note**:
+Something the two audit logs of an honest session can leave open, such as the end of a command that was cut short. Not the note of an ended session.
+_Avoid_: warning

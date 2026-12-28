@@ -8,12 +8,14 @@
 //! This crate does blocking file I/O and reads no clock.
 #![forbid(unsafe_code)]
 
+mod compare;
 mod platform;
 mod record;
 mod stamp;
 mod verify;
 mod writer;
 
+pub use compare::{CompareError, Comparison, Difference, Note, compare};
 pub use record::{Exit, OutputDigest, Record, Side, TransferResult};
 pub use stamp::utc_stamp;
 #[doc(hidden)]
