@@ -1056,6 +1056,27 @@ fn a_relative_local_path_is_taken_from_the_current_directory() {
     assert_eq!(std::fs::read(work.join("sub/back")).unwrap(), b"abc");
 }
 
+/// The path on this computer is made absolute and no more: resolved, it would
+/// name the link's target, and `--force` would write through the link.
+#[cfg(unix)]
+#[test]
+fn pull_force_replaces_a_link_and_leaves_its_target() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.session(&mut host);
+    let [there, target, link] = ["there", "target", "link"].map(|file| at(&world, file));
+    std::fs::write(&there, "abc").unwrap();
+    std::fs::write(&target, "untouched").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    said(&world.run(&["pull", "--force", &there, &link]));
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_file());
+    assert_eq!(std::fs::read(&link).unwrap(), b"abc");
+    assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+}
+
 #[test]
 fn info_prints_what_the_host_said_and_json_is_one_object() {
     let Some(world) = World::new() else {
