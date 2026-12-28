@@ -102,7 +102,7 @@ pub(crate) struct HostArgs {
     pub(crate) relay_token: Option<Secret>,
     /// Where the audit logs are written [default: REACHSHELL_AUDIT_DIR, or
     /// reachshell/audit in the per-user state directory]. A host run by root
-    /// keeps them in /var/lib/reachshell/audit (macOS: /var/db/...) unless
+    /// keeps them in /var/lib/reachshell/audit (macOS: /private/var/db/...) unless
     /// named here; it does not read the variable. A directory named to root has
     /// to be root's, with everything above it.
     #[arg(long, value_name = "DIR")]

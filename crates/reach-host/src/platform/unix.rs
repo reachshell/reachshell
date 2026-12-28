@@ -9,7 +9,7 @@
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use super::SystemDirectories;
 
@@ -17,14 +17,15 @@ use super::SystemDirectories;
 const STATE_DIR: &str = if cfg!(target_os = "linux") {
     "/var/lib/reachshell"
 } else {
-    "/var/db/reachshell"
+    // Not `/var/db`: `/var` is a link there, and a path of root's has none.
+    "/private/var/db/reachshell"
 };
 
 /// What root needs only while it runs.
 const RUN_DIR: &str = if cfg!(target_os = "linux") {
     "/run/reachshell"
 } else {
-    "/var/db/reachshell"
+    "/private/var/db/reachshell"
 };
 
 /// Creates the directory, and any parent that is missing, for its owner only.
@@ -73,17 +74,6 @@ fn refusal(
     }
 }
 
-/// Why the directory above one of root's is not one in which only `trusted`,
-/// which is root, can write.
-fn refusal_above(owner: u32, mode: u32, trusted: u32) -> Option<String> {
-    (owner != trusted || mode & 0o022 != 0).then(|| {
-        format!(
-            "others than root can write in the directory above (user {owner}, mode {:o})",
-            mode & 0o777
-        )
-    })
-}
-
 fn unusable(directory: &Path, why: impl std::fmt::Display) -> io::Error {
     io::Error::other(format!("{}: {why}", directory.display()))
 }
@@ -120,12 +110,53 @@ pub(crate) fn private_directory(directory: &Path) -> io::Result<()> {
     own_directory(directory, effective_user(), 0)
 }
 
-fn below(base: &Path, name: &str, euid: u32) -> io::Result<PathBuf> {
-    let above = base.parent().unwrap_or(base);
-    let found = fs::metadata(above).map_err(|error| unusable(above, error))?;
-    if let Some(why) = refusal_above(found.uid(), found.mode(), euid) {
-        return Err(unusable(base, why));
+/// Fails unless `directory` and everything above it, from `assumed` down, is a
+/// directory of `trusted` that nobody else can write in, and no link: whoever
+/// could write in one of them, or aim a link, would decide what the path names.
+/// Nothing is resolved. With `create`, what is missing is made, for `trusted`
+/// alone, below what has passed. The error names the component.
+fn trusted_path(assumed: &Path, directory: &Path, trusted: u32, create: bool) -> io::Result<()> {
+    let judge = |at: &Path| {
+        let found = fs::symlink_metadata(at).map_err(|error| unusable(at, error))?;
+        let refused = refusal(
+            found.is_symlink(),
+            found.is_dir(),
+            found.uid(),
+            found.mode(),
+            trusted,
+            // Others may read and search; writing is what counts.
+            0o055,
+        );
+        refused.map_or(Ok(()), |why| Err(unusable(at, why)))
+    };
+    let below = directory
+        .strip_prefix(assumed)
+        .map_err(|error| unusable(directory, error))?;
+    let mut at = assumed.to_owned();
+    judge(&at)?;
+    for component in below.components() {
+        match component {
+            Component::Normal(name) => at.push(name),
+            _ => return Err(unusable(&at.join(component), "it leads back up the path")),
+        }
+        let missing =
+            fs::symlink_metadata(&at).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
+        if create && missing {
+            match DirBuilder::new().mode(0o700).create(&at) {
+                Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
+                    return Err(unusable(&at, error));
+                }
+                _ => {}
+            }
+        }
+        judge(&at)?;
     }
+    Ok(())
+}
+
+fn below(assumed: &Path, base: &Path, name: &str, euid: u32) -> io::Result<PathBuf> {
+    // What is above is the system's to make.
+    trusted_path(assumed, base.parent().unwrap_or(base), euid, false)?;
     own_directory(base, euid, 0)?;
     let directory = base.join(name);
     own_directory(&directory, euid, 0)?;
@@ -133,23 +164,33 @@ fn below(base: &Path, name: &str, euid: u32) -> io::Result<PathBuf> {
 }
 
 /// The directory `name` in the directory of the system `base`, both created if
-/// need be and checked: root's alone, in a directory only root can write.
+/// need be and checked: root's alone, on a path only root can write.
 ///
 /// # Errors
 ///
 /// Names the directory and the reason.
 pub fn prepare_system_directory(base: &Path, name: &str) -> io::Result<PathBuf> {
-    below(base, name, effective_user())
+    below(Path::new("/"), base, name, effective_user())
 }
 
 /// Checks a directory that root was told to use, creating it if it is missing:
-/// root's, not a link, and no other user can write in it.
+/// it and every component above it is root's, no other user can write in one,
+/// and none is a link.
 ///
 /// # Errors
 ///
-/// Names the directory and the reason.
+/// Names the component and the reason.
 pub fn prepare_chosen_directory(directory: &Path) -> io::Result<()> {
-    own_directory(directory, effective_user(), 0o055)
+    // Not resolved: a link stays one, to be refused. The system gives the
+    // working directory without any.
+    let directory = if directory.is_absolute() {
+        directory.to_owned()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| unusable(directory, error))?
+            .join(directory)
+    };
+    trusted_path(Path::new("/"), &directory, effective_user(), true)
 }
 
 #[cfg(test)]
@@ -175,7 +216,7 @@ mod tests {
         let (state, run) = if cfg!(target_os = "linux") {
             ("/var/lib/reachshell", "/run/reachshell")
         } else {
-            ("/var/db/reachshell", "/var/db/reachshell")
+            ("/private/var/db/reachshell", "/private/var/db/reachshell")
         };
         assert_eq!((STATE_DIR, RUN_DIR), (state, run));
     }
@@ -196,70 +237,126 @@ mod tests {
         }
     }
 
-    /// The directory above root's: no other user may be able to write in it.
+    /// Says why `directory` is refused below `assumed`, with `trusted` in root's
+    /// place.
+    fn refused(assumed: &Path, directory: &Path, trusted: u32) -> String {
+        trusted_path(assumed, directory, trusted, true)
+            .expect_err("refused")
+            .to_string()
+    }
+
     #[test]
-    fn roots_directory_is_in_one_that_only_root_can_write() {
-        assert_eq!(refusal_above(ROOT, 0o755, ROOT), None);
-        for refused in [
-            refusal_above(PERSON, 0o755, ROOT),
-            refusal_above(ROOT, 0o775, ROOT),
-            refusal_above(ROOT, 0o757, ROOT),
+    fn a_chosen_directory_is_made_and_may_be_read_by_others() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let chosen = temp.path().join("srv/reach/logs");
+        for _ in 0..2 {
+            trusted_path(temp.path(), &chosen, me(), true).expect("usable");
+            let found = fs::metadata(&chosen).expect("it is there");
+            assert_eq!(found.mode() & 0o022, 0);
+        }
+        mode(&chosen, 0o755);
+        trusted_path(temp.path(), &chosen, me(), true).expect("readable by others");
+    }
+
+    /// Whoever can write anywhere above it can put something else in its place.
+    #[test]
+    fn every_component_of_a_chosen_path_counts() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let top = temp.path();
+        let chosen = top.join("srv/reach/logs");
+        trusted_path(top, &chosen, me(), true).expect("made");
+        for component in [top, &top.join("srv"), &top.join("srv/reach"), &chosen] {
+            for writable in [0o720, 0o702, 0o1777] {
+                mode(component, writable);
+                let said = refused(top, &chosen, me());
+                let named = format!("{}: ", component.display());
+                assert!(said.starts_with(&named), "{said}");
+                assert!(said.contains("others have access"), "{said}");
+                mode(component, 0o700);
+            }
+        }
+        let said = refused(top, &chosen, me() + 1);
+        assert!(said.contains("belongs to user"), "{said}");
+    }
+
+    #[test]
+    fn no_component_of_a_chosen_path_is_a_link_or_a_file_or_a_way_back() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let top = temp.path();
+        create_private_dir(&top.join("real")).expect("made");
+        std::os::unix::fs::symlink(top.join("real"), top.join("way")).expect("a link");
+        fs::write(top.join("file"), "").expect("a file");
+        for (path, names, says) in [
+            ("way/planted", "way", "is a link"),
+            ("way", "way", "is a link"),
+            ("way/", "way", "is a link"),
+            ("file/logs", "file", "is not a directory"),
+            ("real/../logs", "real/..", "leads back"),
         ] {
-            assert!(refused.is_some());
+            let said = refused(top, &top.join(path), me());
+            let named = format!("{}: ", top.join(names).display());
+            assert!(said.starts_with(&named) && said.contains(says), "{said}");
+        }
+        assert!(!top.join("real/planted").exists());
+        assert!(!top.join("logs").exists());
+    }
+
+    /// Nothing is made below what is refused.
+    #[test]
+    fn nothing_is_made_below_a_component_that_is_refused() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let open = temp.path().join("open");
+        create_private_dir(&open).expect("made");
+        mode(&open, 0o777);
+        refused(temp.path(), &open.join("a/b"), me());
+        assert!(!open.join("a").exists());
+    }
+
+    /// The walk starts at the root of the file system, which these tests do not
+    /// own: unless they run as root, that is where they are turned back.
+    #[test]
+    fn roots_paths_are_walked_from_the_root_of_the_file_system() {
+        if me() == ROOT {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a directory");
+        for said in [
+            prepare_chosen_directory(&temp.path().join("logs")).map(|()| String::new()),
+            prepare_chosen_directory(Path::new("logs")).map(|()| String::new()),
+            prepare_system_directory(&temp.path().join("x"), "audit")
+                .map(|made| made.display().to_string()),
+        ] {
+            let said = said.expect_err("not root's").to_string();
+            assert!(said.starts_with("/: it belongs to user 0"), "{said}");
         }
     }
 
     #[test]
-    fn a_directory_of_the_system_is_made_private_below_one_that_is_checked() {
+    fn a_directory_of_the_system_is_made_private_below_a_path_that_is_checked() {
         let temp = tempfile::tempdir().expect("a directory");
-        let above = temp.path().join("var");
-        create_private_dir(&above).expect("made");
+        let top = temp.path();
+        let above = top.join("var/lib");
         let base = above.join("reachshell");
-        let made = below(&base, "audit", me()).expect("made");
+        // What the system should have is not made here.
+        assert!(below(top, &base, "audit", me()).is_err());
+        assert!(!top.join("var").exists());
+        create_private_dir(&above).expect("made");
+        let made = below(top, &base, "audit", me()).expect("made");
         assert_eq!(made, base.join("audit"));
         for directory in [&base, &made] {
             let found = fs::metadata(directory).expect("it is there");
             assert_eq!(found.mode() & 0o777, 0o700);
         }
-        for open in [&above, &base, &made] {
+        for open in [top, &top.join("var"), &above, &base, &made] {
             mode(open, 0o720);
-            let refused = below(&base, "audit", me()).expect_err("open to the group");
-            let said = refused.to_string();
-            assert!(said.contains("reachshell"), "{said}");
-            assert!(said.contains("mode 720"), "{said}");
+            let said = below(top, &base, "audit", me())
+                .expect_err("open to the group")
+                .to_string();
+            assert!(said.starts_with(&format!("{}: ", open.display())), "{said}");
             mode(open, 0o700);
         }
-    }
-
-    #[test]
-    fn a_chosen_directory_is_one_that_only_its_owner_can_write_and_no_link() {
-        let temp = tempfile::tempdir().expect("a directory");
-        let chosen = temp.path().join("logs");
-        prepare_chosen_directory(&chosen).expect("made");
-        // Others may read it: that is the choice of whoever named it.
-        mode(&chosen, 0o755);
-        prepare_chosen_directory(&chosen).expect("readable by others");
-        for writable in [0o720, 0o702] {
-            mode(&chosen, writable);
-            let said = prepare_chosen_directory(&chosen)
-                .expect_err("writable by others")
-                .to_string();
-            assert!(
-                said.contains("logs") && said.contains("others have access"),
-                "{said}"
-            );
-        }
-        mode(&chosen, 0o700);
-        let refused = |directory: &Path, euid, says: &str| {
-            let said = own_directory(directory, euid, 0o055)
-                .expect_err(says)
-                .to_string();
-            assert!(said.contains("logs") && said.contains(says), "{said}");
-        };
-        refused(&chosen, me() + 1, "belongs to user");
-        let link = temp.path().join("logs-by-link");
-        std::os::unix::fs::symlink(&chosen, &link).expect("a link");
-        refused(&link, me(), "is a link");
-        refused(&link.join(""), me(), "is a link");
+        // Those of root's own are for it alone.
+        mode(&base, 0o755);
+        assert!(below(top, &base, "audit", me()).is_err());
     }
 }
