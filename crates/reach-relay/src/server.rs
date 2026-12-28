@@ -632,4 +632,26 @@ mod tests {
             assert_eq!(message, Message::text(PAIRED));
         }
     }
+
+    #[test]
+    fn an_authorization_header_is_read_up_to_the_longest_token_and_no_longer() {
+        let read = |token: &str| {
+            let mut headers = HeaderMap::new();
+            let value = format!("{BEARER}{token}").parse().unwrap();
+            headers.insert(AUTHORIZATION, value);
+            bearer_token(&headers).map(str::len)
+        };
+        assert_eq!(read("short"), Some(5));
+        let longest = "t".repeat(MAX_ACCESS_TOKEN_LEN);
+        assert_eq!(read(&longest), Some(MAX_ACCESS_TOKEN_LEN));
+        assert_eq!(read(&format!("{longest}t")), None);
+    }
+
+    #[test]
+    fn logs_name_a_session_by_its_first_eight_characters_only() {
+        let session = SessionId::from_bytes([0xa7; 16]);
+        let whole = session.to_string();
+        assert!(whole.len() > 8);
+        assert_eq!(prefix(session), whole[..8]);
+    }
 }
