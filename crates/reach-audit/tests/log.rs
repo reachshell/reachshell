@@ -311,14 +311,14 @@ fn golden_log_is_read_and_reproduced_byte_for_byte() {
 #[test]
 fn a_log_from_before_this_change_with_a_boolean_still_verifies() {
     for (written, elevated) in [("true", true), ("false", false)] {
-        // Only the first line's flag differs, and no hash is put right after it,
-        // so the log with `false` is that line alone.
-        let log = match elevated {
-            true => BOOLEAN_GOLDEN.to_owned(),
-            false => {
-                let first = BOOLEAN_GOLDEN.lines().next().unwrap();
-                first.replace(r#""elevated":true"#, r#""elevated":false"#) + "\n"
-            }
+        // Each line carries the hash of the one before it. Changing the flag in
+        // the first line would break the chain at the second, so the log with
+        // `false` is the first line alone.
+        let log = if elevated {
+            BOOLEAN_GOLDEN.to_owned()
+        } else {
+            let first = BOOLEAN_GOLDEN.lines().next().unwrap();
+            first.replace(r#""elevated":true"#, r#""elevated":false"#) + "\n"
         };
         assert!(log.contains(&format!(r#""elevated":{written}"#)));
         let verified = verify_bytes(log.as_bytes()).unwrap();
