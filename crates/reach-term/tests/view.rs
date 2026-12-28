@@ -678,7 +678,13 @@ fn a_transfer_shows_its_path_like_a_command() {
             Direction::ToHost => "to this computer (17 B)",
             Direction::FromHost => "from this computer",
         };
-        assert!(intro.starts_with(&format!("Transfer 4, {way}")), "{intro}");
+        let announced = if force {
+            ", may replace a file that is there:"
+        } else {
+            ":"
+        };
+        assert_eq!(intro, format!("Transfer 4, {way}{announced}"));
+        assert_eq!(intro.contains("replac"), force);
         assert!(
             path.starts_with("> /a\u{fffd}b\u{fffd}\n> (transfer"),
             "{path}"

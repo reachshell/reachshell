@@ -81,6 +81,12 @@ Transfer 5, from this computer:
 (transfer 5 finished: sent 18.4 MiB, SHA-256 03ab…7c)
 ```
 
+A push that may replace a file says so before anything is written:
+
+```
+Transfer 6, to this computer (2.1 MiB), may replace a file that is there:
+```
+
 A replaced file is said to be replaced. A failed transfer names the reason. Start and end must reach the screen like a command's start and end, or the session ends.
 
 ### Audit records

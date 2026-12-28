@@ -85,6 +85,8 @@ const SKIPPED: &str =
     "(command {command}: {n} bytes of output are missing above, the screen could not keep up)";
 
 const TO_HOST: &str = "Transfer {command}, to this computer ({n}):";
+const TO_HOST_REPLACING: &str =
+    "Transfer {command}, to this computer ({n}), may replace a file that is there:";
 const FROM_HOST: &str = "Transfer {command}, from this computer:";
 const WRITTEN: &str = "(transfer {command} finished: written, SHA-256 {sha256})";
 const REPLACED: &str =
@@ -261,8 +263,8 @@ impl View {
                 direction,
                 path,
                 size,
-                force: _,
-            } => self.transfer_started(&mut out, *seq, *direction, path, *size),
+                force,
+            } => self.transfer_started(&mut out, *seq, *direction, path, *size, *force),
             HostEvent::TransferFinished {
                 seq,
                 result,
@@ -372,9 +374,13 @@ impl View {
         direction: Direction,
         path: &str,
         size: Option<u64>,
+        force: bool,
     ) {
         let intro = match direction {
-            Direction::ToHost => filled(TO_HOST, seq, readable(size.unwrap_or_default())),
+            Direction::ToHost => {
+                let intro = if force { TO_HOST_REPLACING } else { TO_HOST };
+                filled(intro, seq, readable(size.unwrap_or_default()))
+            }
             Direction::FromHost => filled(FROM_HOST, seq, 0),
         };
         line(out, &intro);
