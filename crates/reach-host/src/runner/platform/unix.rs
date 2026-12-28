@@ -17,9 +17,18 @@ use tokio::signal::unix::SignalKind;
 
 use super::super::shell;
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
-use crate::platform::{prepare_system_directory, private_directory, system_directories};
+use crate::platform::{
+    SystemDirectories, prepare_system_directory, private_directory, system_directories,
+};
 
 pub(in super::super) struct Os;
+
+/// The directory of the system in which root keeps its command files: they are
+/// needed only while it runs, and on Linux that one is in memory, so that no
+/// command text outlasts a restart.
+fn root_base(system: SystemDirectories) -> &'static str {
+    system.run
+}
 
 /// The `reachshell` directory in which a process of `euid` keeps its command
 /// files, from the runtime and the home directory the environment names.
@@ -59,7 +68,7 @@ impl OperatingSystem for Os {
 
     fn default_parent() -> io::Result<PathBuf> {
         if let Some(system) = system_directories() {
-            return prepare_system_directory(Path::new(system.state), "command_files");
+            return prepare_system_directory(Path::new(root_base(system)), "command_files");
         }
         // Absolute, because the shell starts in another directory.
         let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
@@ -168,6 +177,15 @@ impl Spawned for Process {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn root_keeps_them_where_nothing_outlasts_a_restart() {
+        let system = SystemDirectories {
+            state: "/kept",
+            run: "/while-running",
+        };
+        assert_eq!(root_base(system), "/while-running");
+    }
 
     #[test]
     fn a_person_keeps_them_in_the_runtime_or_the_state_directory() {

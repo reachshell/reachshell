@@ -170,6 +170,16 @@ mod tests {
         effective_user()
     }
 
+    #[test]
+    fn roots_directories_are_those_of_the_system() {
+        let (state, run) = if cfg!(target_os = "linux") {
+            ("/var/lib/reachshell", "/run/reachshell")
+        } else {
+            ("/var/db/reachshell", "/var/db/reachshell")
+        };
+        assert_eq!((STATE_DIR, RUN_DIR), (state, run));
+    }
+
     /// A directory, by what `lstat` says of it.
     #[test]
     fn only_a_private_directory_of_this_user_is_used() {
