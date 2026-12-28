@@ -14,15 +14,17 @@
 //!
 //! The task waits for the helper and for the disk, each time for at most
 //! [`TRANSFER_IDLE_LIMIT`]. The one wait without a limit is the last step of a
-//! push, the rename: a file that has taken its name must not be reported as
-//! failed. What takes long there, writing the content out, is done before it and
-//! under the limit.
+//! push, [`Incoming::commit`]: a file that has taken its name must not be
+//! reported as failed. What takes long there, writing the content out, is done
+//! before it and under the limit.
 //!
 //! The end of the session, a closed channel and a signal end a transfer between
 //! two steps on the disk, so that the file beside the target is gone before the
-//! end is recorded.
+//! end is recorded. The last look is right before the commit: only a commit that
+//! has begun can still give the file its name after one of them.
 
 use std::collections::VecDeque;
+use std::future::ready;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -464,7 +466,19 @@ impl Commands {
                 }
             }
         };
-        let sha256 = match arrived {
+        let whole = match arrived {
+            Ok(sha256) => {
+                incoming = on_disk(move || {
+                    incoming.sync()?;
+                    Ok(incoming)
+                })
+                .await?;
+                // That may have taken a while.
+                moving(wire, ready(sha256)).await
+            }
+            failed => failed,
+        };
+        let sha256 = match whole {
             Ok(sha256) => sha256,
             Err(failure) => {
                 // Gone before the failure is recorded.
@@ -476,11 +490,6 @@ impl Commands {
                 return Err(failure);
             }
         };
-        let incoming = on_disk(move || {
-            incoming.sync()?;
-            Ok(incoming)
-        })
-        .await?;
         // Without a limit: given up, it could still give the file its name.
         let replaced = spawn_blocking(move || incoming.commit(size, &sha256))
             .await

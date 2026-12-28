@@ -65,9 +65,13 @@ fn content(size: usize) -> Vec<u8> {
         .collect()
 }
 
+fn sha256(content: &[u8]) -> [u8; 32] {
+    Sha256::digest(content).into()
+}
+
 /// What a sender puts on the wire: the content and its hash.
 fn stream(content: &[u8]) -> Vec<u8> {
-    [content, Sha256::digest(content).as_slice()].concat()
+    [content, &sha256(content)].concat()
 }
 
 async fn open(client: &Client, header: Vec<u8>) -> Channel {
@@ -674,6 +678,44 @@ fn a_disk_that_stands_still_fails_the_transfer() {
             // The disk works off what waited for it in order.
             tokio::task::spawn_blocking(|| ()).await.unwrap();
             assert_eq!(names(dir.path()), [""; 0]);
+        }
+    });
+}
+
+/// The host person may end the session, or the helper take the push back, while
+/// the finished content is still on its way to the disk. The file does not get
+/// its name afterwards.
+#[test]
+fn a_push_ended_while_its_content_is_saved_does_not_appear() {
+    on_one_disk_thread(async {
+        for by_the_host in [true, false] {
+            let mut rig = Rig::new().await;
+            let client = rig.session().await;
+            let dir = directory();
+            let target = dir.path().join("file");
+            std::fs::write(&target, b"old").unwrap();
+            let sent = content(TRANSFER_BLOCK);
+            let mut channel = open(&client, push_header(1, &target, sent.len(), true)).await;
+            channel.data(sent.as_slice()).await.unwrap();
+            let mut reply = Reply::default();
+            until(&mut channel, &mut reply, |reply| reply.stdout.len() == 1).await;
+            let held = hold_the_disk();
+            channel.data(sha256(&sent).as_slice()).await.unwrap();
+            channel.eof().await.unwrap();
+            all_handled(&client).await;
+            if by_the_host {
+                rig.handle.disconnect().await;
+                // Long enough for every task of the session to know.
+                sleep(Duration::from_secs(1)).await;
+            } else {
+                channel.signal(russh::Sig::TERM).await.unwrap();
+                all_handled(&client).await;
+            }
+            drop(held);
+            let ended = shown(&mut rig, 1).await.1;
+            assert_eq!(ended, failed(Failure::Mismatch, &sent));
+            assert_eq!(names(dir.path()), ["file"]);
+            assert_eq!(std::fs::read(&target).unwrap(), b"old");
         }
     });
 }
