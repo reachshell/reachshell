@@ -96,11 +96,13 @@ impl RunDir {
 impl Drop for RunDir {
     fn drop(&mut self) {
         // Its own commands can plant in it too.
-        let removed = remove_dir(&self.path, Instant::now() + CLEAN_UP_LIMIT).and_then(|()| {
-            match &self.lock {
-                Some((_, lock_path)) => fs::remove_file(lock_path).map_err(Stays::from),
-                None => Ok(()),
-            }
+        let removed = {
+            let mut allowed = MAX_LEFT_COMMAND_FILES;
+            remove_dir(&self.path, Instant::now() + CLEAN_UP_LIMIT, &mut allowed)
+        }
+        .and_then(|()| match &self.lock {
+            Some((_, lock_path)) => fs::remove_file(lock_path).map_err(Stays::from),
+            None => Ok(()),
         });
         if removed.is_err() {
             tracing::warn!("the directory of the command files could not be removed");
@@ -210,18 +212,18 @@ enum Look {
 }
 
 /// Calls `settled` for each of `left` until it says yes, at most
-/// [`CLEAR_ATTEMPTS`] times and not past `deadline`. False if something never
-/// did.
-fn settle<T>(mut left: Vec<T>, deadline: Instant, mut settled: impl FnMut(&T) -> bool) -> bool {
+/// [`CLEAR_ATTEMPTS`] times and for none past `deadline`. False if something
+/// never did.
+fn settle<T>(mut left: Vec<T>, deadline: Instant, mut settled: impl FnMut(&mut T) -> bool) -> bool {
     for attempt in 0..CLEAR_ATTEMPTS {
+        if left.is_empty() {
+            break;
+        }
         if attempt > 0 {
-            if Instant::now() >= deadline {
-                break;
-            }
             thread::sleep(CLEAR_PAUSE);
         }
-        left.retain(|item| !settled(item));
-        if left.is_empty() {
+        left.retain_mut(|item| Instant::now() >= deadline || !settled(item));
+        if Instant::now() >= deadline {
             break;
         }
     }
@@ -248,21 +250,25 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
         match entry {
             Ok(entry) => {
                 let name = entry.file_name();
-                match clear_entry(parent, &name, deadline) {
+                // What one directory may still have looked at in this start.
+                let mut allowed = MAX_LEFT_COMMAND_FILES;
+                match clear_entry(parent, &name, deadline, &mut allowed) {
                     Look::Done => {}
                     // The bound keeps a parent full of failing entries from
                     // being collected in memory. No test: past the bound the
                     // entry counts as not cleared, as it would after failing
                     // again, so nothing observable differs but the memory.
-                    Look::Again if again.len() < MAX_LEFT_COMMAND_FILES => again.push(name),
+                    Look::Again if again.len() < MAX_LEFT_COMMAND_FILES => {
+                        again.push((name, allowed));
+                    }
                     Look::Left | Look::Again => all = false,
                 }
             }
             Err(error) => all &= error.kind() == io::ErrorKind::NotFound,
         }
     }
-    let settled = settle(again, deadline, |name| {
-        match clear_entry(parent, name, deadline) {
+    let settled = settle(again, deadline, |(name, allowed)| {
+        match clear_entry(parent, name, deadline, allowed) {
             Look::Done => true,
             Look::Left => {
                 all = false;
@@ -276,7 +282,7 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
 
 /// Removes what the entry `name` of `parent` belongs to, if it is this user's to
 /// clear away and nobody holds it.
-fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant) -> Look {
+fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant, allowed: &mut usize) -> Look {
     let gone = |path: &Path| {
         fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
@@ -299,7 +305,7 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant) -> Look {
     if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| usable(&lock)) {
         return Look::Done;
     }
-    match clear(&dir, &lock, deadline) {
+    match clear(&dir, &lock, deadline, allowed) {
         Ok(()) => Look::Done,
         // Another host may have removed it meanwhile. No test hits this every
         // time: it takes a removal between two of the calls above. Tried: the
@@ -322,7 +328,7 @@ fn usable(lock: &Metadata) -> bool {
 }
 
 /// Removes one run directory and its lock unless a living runner holds it.
-fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
+fn clear(dir: &Path, lock: &Path, deadline: Instant, allowed: &mut usize) -> Result<(), Stays> {
     match fs::symlink_metadata(lock) {
         // No test can make another user's file here without root: the decision
         // is tested by itself.
@@ -330,7 +336,7 @@ fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
             let file = OpenOptions::new().read(true).write(true).open(lock)?;
             match file.try_lock() {
                 Ok(()) => {
-                    remove_dir(dir, deadline)?;
+                    remove_dir(dir, deadline, allowed)?;
                     Ok(fs::remove_file(lock)?)
                 }
                 Err(TryLockError::WouldBlock) => Ok(()),
@@ -339,7 +345,7 @@ fn clear(dir: &Path, lock: &Path, deadline: Instant) -> Result<(), Stays> {
         }
         Ok(_) => Err(io::Error::other("the lock is not a file of this user").into()),
         // The lock is made first and removed last: nobody has this one.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => remove_dir(dir, deadline),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => remove_dir(dir, deadline, allowed),
         Err(error) => Err(error.into()),
     }
 }
@@ -356,10 +362,10 @@ fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
     })
 }
 
-/// Removes a run directory with the files in it, at most
-/// [`MAX_LEFT_COMMAND_FILES`] of them. Follows no link, neither at `dir` nor
+/// Removes a run directory with the files in it, looking at no more of its
+/// entries than `allowed` says, which counts down. Follows no link, neither at `dir` nor
 /// inside, and goes into no directory; what is not this user's directory stays.
-fn remove_dir(dir: &Path, deadline: Instant) -> Result<(), Stays> {
+fn remove_dir(dir: &Path, deadline: Instant, allowed: &mut usize) -> Result<(), Stays> {
     let gone_is_fine = |removed: io::Result<()>| match removed {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
@@ -370,10 +376,11 @@ fn remove_dir(dir: &Path, deadline: Instant) -> Result<(), Stays> {
         Err(error) => return gone_is_fine(Err(error)),
     }
     let mut planted = false;
-    for (n, entry) in fs::read_dir(dir)?.enumerate() {
-        if n >= MAX_LEFT_COMMAND_FILES || Instant::now() >= deadline {
+    for entry in fs::read_dir(dir)? {
+        if *allowed == 0 || Instant::now() >= deadline {
             return Err(Stays::Left);
         }
+        *allowed -= 1;
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
@@ -398,7 +405,7 @@ mod tests {
     fn what_fails_only_while_another_host_removes_it_does_not_count() {
         let later = Instant::now() + Duration::from_secs(60);
         let mut calls = Vec::new();
-        assert!(settle(vec!["passing", "going"], later, |&item| {
+        assert!(settle(vec!["passing", "going"], later, |&mut item| {
             calls.push(item);
             item == "passing" || calls.len() > 3
         }));
@@ -417,7 +424,46 @@ mod tests {
             looked += 1;
             false
         }));
-        assert_eq!(looked, 1, "no time to wait and look again");
+        assert_eq!(looked, 0, "no time to look at all");
+    }
+
+    /// The time is looked at before every entry, in the first pass as in the
+    /// others.
+    #[test]
+    fn no_entry_is_looked_at_again_once_the_time_is_up() {
+        let mut looked = Vec::new();
+        assert!(!settle(vec!["one", "two"], Instant::now(), |item| {
+            looked.push(*item);
+            true
+        }));
+        assert_eq!(looked, Vec::<&str>::new());
+
+        let soon = Instant::now() + Duration::from_millis(50);
+        assert!(!settle(vec!["one", "two"], soon, |item| {
+            looked.push(*item);
+            thread::sleep(Duration::from_millis(100));
+            true
+        }));
+        assert_eq!(looked, ["one"]);
+    }
+
+    /// Looking at a directory again does not give it its allowance again.
+    #[test]
+    fn a_directory_is_looked_into_no_further_the_second_time() {
+        let temp = tempfile::tempdir().expect("a directory");
+        for n in 0..5 {
+            fs::write(temp.path().join(n.to_string()), "").expect("a file");
+        }
+        let left = || fs::read_dir(temp.path()).expect("it is there").count();
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut allowed = 3;
+        for _ in 0..2 {
+            assert!(matches!(
+                remove_dir(temp.path(), later, &mut allowed),
+                Err(Stays::Left)
+            ));
+            assert_eq!(left(), 2);
+        }
     }
 
     /// The time bounds the removing of one directory too.
@@ -427,7 +473,7 @@ mod tests {
         let file = temp.path().join("file");
         fs::write(&file, "").expect("a file");
         assert!(matches!(
-            remove_dir(temp.path(), Instant::now()),
+            remove_dir(temp.path(), Instant::now(), &mut 8),
             Err(Stays::Left)
         ));
         assert!(file.is_file());
