@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use reach_client::ipc::LocalSockets;
 use reach_host::{Decision, Host, HostConfig, HostEvent, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
@@ -112,6 +113,37 @@ impl World {
             relay_core,
             dir: tempfile::tempdir().unwrap(),
             sessions: Arc::default(),
+        }
+    }
+
+    /// The sessions of this world as its `reachshell` sees them, notes
+    /// included.
+    pub fn sockets(&self) -> LocalSockets {
+        let sockets = LocalSockets::at(&self.dir.path().join("run"));
+        // On Windows the notes are with the device key.
+        if cfg!(windows) {
+            sockets.notes_in(&self.dir.path().join("key/sessions"))
+        } else {
+            sockets
+        }
+    }
+
+    /// The file of the note of the session `name`.
+    pub fn note_file(&self, name: &str) -> PathBuf {
+        let directory = if cfg!(windows) { "key/sessions" } else { "run" };
+        self.dir
+            .path()
+            .join(directory)
+            .join(format!("{name}.ended"))
+    }
+
+    /// Waits until no session process serves `name` any more.
+    pub fn until_over(&self, name: &str) {
+        let sockets = self.sockets();
+        let deadline = Instant::now() + PATIENCE;
+        while sockets.list_sessions().unwrap().iter().any(|n| n == name) {
+            assert!(Instant::now() < deadline, "session {name} is still served");
+            thread::sleep(Duration::from_millis(10));
         }
     }
 

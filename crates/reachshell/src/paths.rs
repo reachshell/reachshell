@@ -100,12 +100,13 @@ fn chosen(directory: PathBuf) -> io::Result<PathBuf> {
 /// The local sockets of the session processes.
 pub(crate) fn sockets() -> Result<LocalSockets, IpcError> {
     let system = system_directories().map(|system| system.run);
-    Ok(match helper_source(system, set(RUNTIME_DIR)) {
+    let sockets = match helper_source(system, set(RUNTIME_DIR)) {
         // Checked like the usual one before it is used.
         Source::Chosen(directory) => LocalSockets::at(&directory),
         Source::System(run) => LocalSockets::at(&prepare_system_directory(&run, "sessions")?),
         Source::User => LocalSockets::user()?,
-    })
+    };
+    Ok(platform::keep_notes(sockets, device_key))
 }
 
 /// `reachshell/device_key` in the per-user configuration directory.

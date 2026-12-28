@@ -77,6 +77,8 @@ pub(crate) enum Command {
     Pull(PullArgs),
     /// Ask the host what kind of computer it is.
     Info(InfoArgs),
+    /// List your sessions and their state.
+    Sessions(SessionsArgs),
     /// End the session.
     Disconnect(SessionArg),
     /// Work with audit logs.
@@ -266,6 +268,17 @@ pub(crate) struct InfoArgs {
     pub(crate) json: bool,
 }
 
+#[derive(Debug, Args)]
+#[command(
+    after_help = "A session that ended without a `disconnect` is shown once, with the \
+reason. The `<name>.lock` files in the directory of the sessions are kept on purpose."
+)]
+pub(crate) struct SessionsArgs {
+    /// One JSON array on one line.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 fn default_timeout() -> u32 {
     u32::try_from(DEFAULT_COMMAND_TIMEOUT.as_secs()).unwrap_or(u32::MAX)
 }
@@ -342,7 +355,7 @@ fn own_names(error: &clap::Error) -> String {
 }
 
 /// The subcommands an error message may name.
-const KNOWN: [&str; 10] = [
+const KNOWN: [&str; 11] = [
     "host",
     "relay",
     "connect",
@@ -351,6 +364,7 @@ const KNOWN: [&str; 10] = [
     "push",
     "pull",
     "info",
+    "sessions",
     "disconnect",
     "audit",
 ];

@@ -8,6 +8,7 @@ mod exec;
 mod host;
 mod info;
 mod relay;
+mod sessions;
 mod transfer;
 mod wait;
 
@@ -15,8 +16,10 @@ use std::future::Future;
 use std::process::ExitCode;
 
 use futures_util::StreamExt;
-use reach_client::ipc::IpcError;
-use reach_client::ipc::frame::{Reply, Request};
+use reach_client::ipc::frame::{ErrorKind, Reply, Request};
+use reach_client::ipc::{IpcError, LocalSockets, Replies};
+use reach_proto::limits::EXIT_REACHSHELL_ERROR;
+use reach_term::in_line;
 
 use crate::cli::{AuditCommand, Command};
 use crate::{output, paths};
@@ -39,6 +42,7 @@ pub(crate) fn run(command: Command) -> ExitCode {
         Command::Push(args) => transfer::push(args),
         Command::Pull(args) => transfer::pull(args),
         Command::Info(args) => info::run(&args),
+        Command::Sessions(args) => sessions::run(&args),
         Command::Disconnect(session) => disconnect::run(&session),
         Command::Audit(AuditCommand::Verify { file }) => audit::verify(&file),
         Command::SessionDaemon(args) => daemon::run(args),
@@ -69,11 +73,60 @@ fn not_active(name: &str, message: &str) -> String {
     )
 }
 
-/// The session a command is for, and the one reply to a request of it.
-async fn ask(name: Option<&str>, request: Request) -> Result<(String, Reply), IpcError> {
-    let sockets = paths::sockets()?;
-    let name = sockets.resolve(name)?;
-    let mut replies = sockets.request(&name, request).await?;
-    let reply = replies.next().await.ok_or(IpcError::Lost)??;
-    Ok((name, reply))
+/// Sends `request` to the session a command is for: the one `name`s, or the
+/// only one. A session that has ended unasked says why here, once. Otherwise
+/// says why there is none to ask, and the exit code of that.
+async fn reach(name: Option<&str>, request: Request) -> Result<(String, Replies), ExitCode> {
+    let sockets = paths::sockets().map_err(output::fail)?;
+    let name = match sockets.resolve(name) {
+        Ok(name) => name,
+        Err(IpcError::NoSession) => return Err(none_runs(&sockets)),
+        Err(error) => return Err(output::fail(error)),
+    };
+    match sockets.request(&name, request).await {
+        Ok(replies) => Ok((name, replies)),
+        Err(IpcError::NoSession) => Err(gone(&sockets, &name)),
+        Err(error) => Err(output::fail(error)),
+    }
+}
+
+/// What to say when no name was given and no session is running.
+fn none_runs(sockets: &LocalSockets) -> ExitCode {
+    let names: Vec<_> = sockets.notes().into_iter().map(|note| note.0).collect();
+    match names.as_slice() {
+        [] => output::fail(IpcError::NoSession),
+        [name] => gone(sockets, name),
+        _ => output::fail(format_args!(
+            "no session is running; several have ended, name one of them: {}",
+            names.join(", ")
+        )),
+    }
+}
+
+/// What to say of the session `name`, which nothing serves: why it ended, if it
+/// left that, with the exit code `wait` has for the reason.
+fn gone(sockets: &LocalSockets, name: &str) -> ExitCode {
+    let Some((kind, message)) = sockets.take_note(name) else {
+        return output::fail(IpcError::NoSession);
+    };
+    output::complain(format_args!(
+        "session \"{}\" ended: {}",
+        in_line(name),
+        in_line(&message)
+    ));
+    match kind {
+        ErrorKind::Refused => ExitCode::from(1),
+        _ => ExitCode::from(EXIT_REACHSHELL_ERROR),
+    }
+}
+
+/// The session a command is for, and the one reply to a request of it; see
+/// [`reach`].
+async fn ask(name: Option<&str>, request: Request) -> Result<(String, Reply), ExitCode> {
+    let (name, mut replies) = reach(name, request).await?;
+    match replies.next().await {
+        Some(Ok(reply)) => Ok((name, reply)),
+        Some(Err(error)) => Err(output::fail(error)),
+        None => Err(output::fail(IpcError::Lost)),
+    }
 }

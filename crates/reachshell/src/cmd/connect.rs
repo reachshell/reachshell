@@ -6,14 +6,14 @@ use std::process::ExitCode;
 
 use reach_client::default_label;
 use reach_proto::invite::Invite;
-use reach_proto::limits::CONNECT_TIMEOUT;
+use reach_proto::limits::{CONNECT_TIMEOUT, ENDED_NOTE_MAX_AGE};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
 use crate::cli::{ConnectArgs, RELAY_TOKEN};
 use crate::cmd::daemon::{CODE, ERROR};
-use crate::{output, platform};
+use crate::{output, paths, platform};
 
 /// Most bytes read of an invite, pasted with whatever a chat program added.
 pub(crate) const MAX_PASTE: u64 = 16 * 1024;
@@ -40,6 +40,10 @@ pub(crate) fn run(args: &ConnectArgs) -> ExitCode {
     });
     if let Err(error) = reach_client::ipc::validate_name(&name) {
         return output::fail(error);
+    }
+    // What stops this stops the session process too, which says so.
+    if let Ok(sockets) = paths::sockets() {
+        sockets.clear_old_notes(ENDED_NOTE_MAX_AGE);
     }
     let label = args.label.clone().unwrap_or_else(default_label);
     super::block_on(async { start(&name, &label, &invite.encode()).await })

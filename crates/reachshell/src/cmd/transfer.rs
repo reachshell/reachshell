@@ -82,7 +82,7 @@ fn run(name: Option<&str>, request: Request, done: &str) -> ExitCode {
     super::block_on(async {
         match super::ask(name, request).await {
             Ok((name, reply)) => outcome(&name, reply, done),
-            Err(error) => output::fail(error),
+            Err(code) => code,
         }
     })
 }

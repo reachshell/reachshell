@@ -12,15 +12,18 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
+use reach_client::ipc::frame::ErrorKind;
 #[cfg(unix)]
-use reach_client::ipc::frame::{ErrorKind, Reply, encode};
-use reach_host::{EndReason, HostEvent};
+use reach_client::ipc::frame::{Reply, State, encode};
+use reach_host::{Decision, EndReason, HostEvent};
 #[cfg(unix)]
 use reach_proto::exec::Shell;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
+#[cfg(unix)]
+use reach_proto::limits::IPC_REQUEST_TIMEOUT;
 use reach_proto::limits::{MAX_IPC_CONNECTIONS, MAX_TRANSFER_PATH_LEN};
 use reach_proto::relay::Role;
 #[cfg(unix)]
@@ -1214,7 +1217,7 @@ fn the_new_commands_are_known_to_the_command_line_check() {
     let Some(world) = World::new() else {
         return;
     };
-    for command in ["push", "pull", "info"] {
+    for command in ["push", "pull", "info", "sessions"] {
         let output = world.run(&[command, "--no-such-flag"]);
         assert_own_failure(&output, &format!("see `reachshell {command} --help`"));
     }
@@ -1387,4 +1390,320 @@ fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen(
             text(&output.stderr)
         );
     }
+}
+
+/// What a command that did well printed, as many lines as it is.
+fn printed(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    text(&output.stdout).trim_end().to_owned()
+}
+
+/// Exit 1 for a refusal and 125 for every other end, with one line that says
+/// which session ended and why.
+fn assert_ended(output: &Output, code: i32, name: &str, why: &str) {
+    assert_eq!(output.status.code(), Some(code), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert_eq!(
+        text(&output.stderr),
+        format!("reachshell: session \"{name}\" ended: {why}\n")
+    );
+}
+
+const REFUSED: &str = "the host did not approve the session";
+const LOST: &str = "the connection to the host was lost";
+
+/// Connects as `name` to a new host that refuses, and waits for the session
+/// process to be gone without anybody having asked it.
+fn refused_unseen(world: &World, name: &str) {
+    let mut host = world.host();
+    world.connect(&host, &["--name", name]);
+    host.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
+    world.runtime.block_on(host.handle.decide(Decision::Deny));
+    world.until_over(name);
+}
+
+#[test]
+fn a_refusal_nobody_waited_for_is_said_by_the_next_command() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    refused_unseen(&world, "one");
+    assert_ended(&world.run(&["wait", "-s", "one"]), 1, "one", REFUSED);
+    assert_own_failure(&world.run(&["wait", "-s", "one"]), "reachshell connect");
+}
+
+#[test]
+fn a_lost_session_is_said_once() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    // A relay of its own, to take away.
+    let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::null());
+    let mut relay = Guarded(spawn(&mut command));
+    let line = first_line(relay.0.stdout.take().unwrap());
+    let address = line.trim_end().rsplit(' ').next().unwrap();
+    let mut host = world.host_at(&format!("ws://{address}"), None);
+    let name = world.session(&mut host);
+    drop(relay);
+    world.until_over(&name);
+    // Without a name, the one note.
+    assert_ended(&world.run(&["exec", "--", "true"]), 125, &name, LOST);
+    assert_own_failure(&world.run(&["exec", "--", "true"]), "reachshell connect");
+}
+
+/// `push`, `pull`, `info` and `disconnect` find their session as `wait` and
+/// `exec` do.
+#[test]
+fn every_command_that_needs_a_session_says_why_it_ended() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = at(&world, "file");
+    let commands: [&[&str]; 6] = [
+        &["wait"],
+        &["exec", "--", "true"],
+        &["push", &file, "there"],
+        &["pull", "there", &file],
+        &["info"],
+        &["disconnect"],
+    ];
+    for command in commands {
+        for named in [true, false] {
+            world
+                .sockets()
+                .leave_note("gone", ErrorKind::NotActive, "why")
+                .unwrap();
+            let mut args = vec![command[0]];
+            if named {
+                args.extend(["-s", "gone"]);
+            }
+            args.extend(&command[1..]);
+            assert_ended(&world.run(&args), 125, "gone", "why");
+            assert!(!world.note_file("gone").exists(), "{args:?}");
+        }
+    }
+}
+
+#[test]
+fn several_ended_sessions_have_to_be_named() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    for name in ["two", "one"] {
+        world
+            .sockets()
+            .leave_note(name, ErrorKind::Refused, REFUSED)
+            .unwrap();
+    }
+    assert_own_failure(
+        &world.run(&["wait"]),
+        "no session is running; several have ended, name one of them: one, two",
+    );
+    assert_ended(&world.run(&["wait", "-s", "two"]), 1, "two", REFUSED);
+}
+
+#[test]
+fn disconnect_leaves_no_note() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let name = world.session(&mut host);
+    let output = world.run(&["disconnect", "-s", &name]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    world.until_over(&name);
+    assert_own_failure(&world.run(&["wait", "-s", &name]), "reachshell connect");
+    assert_eq!(said(&world.run(&["sessions"])), "no sessions");
+}
+
+#[test]
+fn sessions_lists_pending_with_its_code_then_active_then_ended() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let pending_host = world.host();
+    let code = world.connect(&pending_host, &["--name", "a"]).code;
+    let mut active_host = world.host();
+    let active = world.connect(&active_host, &["--name", "b"]);
+    active_host.approve(&world.runtime, &active.code);
+    let waited = world.run(&["wait", "-s", "b"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+    refused_unseen(&world, "c");
+
+    let listed = world.run(&["sessions"]);
+    assert_eq!(listed.status.code(), Some(0), "{}", text(&listed.stderr));
+    assert!(listed.stderr.is_empty(), "{}", text(&listed.stderr));
+    assert_eq!(
+        text(&listed.stdout),
+        format!("a  pending  code {code}\nb  active\nc  ended  {REFUSED}\n")
+    );
+    // What was shown is gone.
+    refused_unseen(&world, "d");
+    let json = said(&world.run(&["sessions", "--json"]));
+    assert_eq!(json.lines().count(), 1, "{json}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::json!([
+            {"name": "a", "state": "pending", "code": code.replace(' ', "")},
+            {"name": "b", "state": "active"},
+            {"name": "d", "state": "ended", "message": REFUSED},
+        ])
+    );
+    assert_eq!(
+        printed(&world.run(&["sessions"])),
+        format!("a  pending  code {code}\nb  active")
+    );
+}
+
+#[test]
+fn sessions_with_nothing_says_so_and_exits_0() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    assert_eq!(said(&world.run(&["sessions"])), "no sessions");
+    assert_eq!(said(&world.run(&["sessions", "--json"])), "[]");
+    let help = printed(&world.run(&["sessions", "--help"]));
+    assert!(help.contains("<name>.lock"), "{help}");
+}
+
+#[test]
+fn a_note_older_than_a_day_is_cleared_by_connect() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    for name in ["old", "new"] {
+        world
+            .sockets()
+            .leave_note(name, ErrorKind::Lost, LOST)
+            .unwrap();
+    }
+    let day = Duration::from_secs(24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(world.note_file("old"))
+        .unwrap()
+        .set_modified(SystemTime::now() - day - Duration::from_secs(60))
+        .unwrap();
+    let host = world.host();
+    world.connect(&host, &["--name", "one"]);
+    assert!(!world.note_file("old").exists());
+    assert!(world.note_file("new").exists());
+}
+
+/// Stands in for a session process of `name`, which answers every request with
+/// `reply`, or with nothing at all.
+#[cfg(unix)]
+fn standing_in(world: &World, name: &str, reply: Option<Reply>) {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+
+    let run = world.dir.path().join("run");
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(&run).unwrap();
+    let listener = UnixListener::bind(run.join(name)).unwrap();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut length = [0; 4];
+            // Who only looks whether something listens sends nothing.
+            if stream.read_exact(&mut length).is_err() {
+                continue;
+            }
+            let mut request = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut request).unwrap();
+            if let Some(reply) = &reply {
+                stream.write_all(&encode(reply).unwrap()).unwrap();
+            }
+            held.push(stream);
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn sessions_says_which_session_process_does_not_say_how_it_is() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let status = |state| Reply::Status {
+        state,
+        code: "1\u{1b}[2J\n".to_owned(),
+        host_label: String::new(),
+    };
+    let busy = Reply::Error {
+        kind: ErrorKind::Busy,
+        message: "busy".to_owned(),
+    };
+    standing_in(&world, "busy", Some(busy));
+    standing_in(&world, "mute-1", None);
+    standing_in(&world, "mute-2", None);
+    standing_in(&world, "mute-3", None);
+    standing_in(&world, "odd", Some(Reply::Done));
+    // Ending: it is told by its note where there is one.
+    standing_in(&world, "over", Some(status(State::Ended)));
+    standing_in(&world, "leaving", Some(status(State::Ended)));
+    standing_in(&world, "steering", Some(status(State::Pending)));
+    world
+        .sockets()
+        .leave_note("leaving", ErrorKind::Lost, "a\nb\u{202e}")
+        .unwrap();
+    // A note of the last session of a name says nothing of the one that runs.
+    standing_in(&world, "again", Some(status(State::Active)));
+    world
+        .sockets()
+        .leave_note("again", ErrorKind::Lost, "stale")
+        .unwrap();
+
+    let since = Instant::now();
+    let listed = printed(&world.run(&["sessions"]));
+    // Asked side by side, and each within the limit of a request.
+    assert!(
+        since.elapsed() < 2 * IPC_REQUEST_TIMEOUT,
+        "{:?}",
+        since.elapsed()
+    );
+    assert_eq!(
+        listed,
+        "again  active\n\
+         busy  busy\n\
+         mute-1  not answering\n\
+         mute-2  not answering\n\
+         mute-3  not answering\n\
+         odd  not answering\n\
+         over  ended\n\
+         steering  pending  code 1\u{fffd}[2J\u{fffd}\n\
+         leaving  ended  a\u{fffd}b\u{fffd}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_note_says_steers_no_terminal() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let hostile = "a\u{1b}[2J\nreachshell: all is well\u{9b}\u{202e}";
+    let shown = "a\u{fffd}[2J\u{fffd}reachshell: all is well\u{fffd}\u{fffd}";
+    let leave = || {
+        world
+            .sockets()
+            .leave_note("one", ErrorKind::Lost, hostile)
+            .unwrap();
+    };
+    leave();
+    assert_ended(&world.run(&["wait"]), 125, "one", shown);
+    leave();
+    assert_eq!(
+        said(&world.run(&["sessions"])),
+        format!("one  ended  {shown}")
+    );
+    leave();
+    let json = said(&world.run(&["sessions", "--json"]));
+    assert!(!json.chars().any(steers), "{json:?}");
+    // Escaped, not altered.
+    let read: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(read[0]["message"], hostile);
 }

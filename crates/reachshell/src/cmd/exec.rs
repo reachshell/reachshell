@@ -12,7 +12,7 @@ use reach_client::ipc::frame::{ErrorKind, Reply, Request};
 use reach_proto::limits::{EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, MAX_COMMAND_LEN};
 
 use crate::cli::ExecArgs;
-use crate::{output, paths};
+use crate::output;
 
 /// Passed on for a status that is not 0 to 255.
 const OUT_OF_RANGE: u8 = 255;
@@ -53,15 +53,9 @@ fn read_command(input: impl Read) -> Result<String, String> {
 }
 
 async fn execute(name: Option<&str>, request: Request) -> ExitCode {
-    let started = async {
-        let sockets = paths::sockets()?;
-        let name = sockets.resolve(name)?;
-        let replies = sockets.request(&name, request).await?;
-        Ok::<_, IpcError>((name, replies))
-    };
-    let (name, mut replies) = match started.await {
-        Ok(started) => started,
-        Err(error) => return output::fail(error),
+    let (name, mut replies) = match super::reach(name, request).await {
+        Ok(reached) => reached,
+        Err(code) => return code,
     };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     while let Some(reply) = replies.next().await {

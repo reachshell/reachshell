@@ -14,7 +14,7 @@ pub(crate) fn run(args: &InfoArgs) -> ExitCode {
     super::block_on(async {
         match super::ask(args.session.name.as_deref(), Request::Info).await {
             Ok((name, reply)) => outcome(&name, reply, args.json),
-            Err(error) => output::fail(error),
+            Err(code) => code,
         }
     })
 }

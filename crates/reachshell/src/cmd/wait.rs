@@ -9,7 +9,7 @@ pub(crate) fn run(session: &SessionArg) -> ExitCode {
     super::block_on(async {
         match super::ask(session.name.as_deref(), Request::Wait).await {
             Ok((name, reply)) => outcome(&name, reply),
-            Err(error) => output::fail(error),
+            Err(code) => code,
         }
     })
 }
