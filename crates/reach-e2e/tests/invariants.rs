@@ -13,13 +13,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use aws_lc_rs::digest;
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
     AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal,
-    beside_files, everything_in, exec, find_private_key, logs, native, process, start_relay,
-    with_hostile_host, within,
+    beside_files, content, everything_in, exec, find_private_key, logs, native, process,
+    push_header, start_relay, whole, with_hostile_host, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -27,7 +26,7 @@ use reach_proto::ids::{AccessToken, HostKeyFingerprint, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{MAX_TRANSFER_SIZE, TRANSFER_BLOCK, TRANSFER_HASH_LEN};
 use reach_proto::relay::Role;
-use reach_proto::transfer::{ACK, Failure, PushHeader, REPLACED_LINE, Request, encode_request};
+use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_term::require_interactive;
 use russh::keys::key::safe_rng;
 use russh::keys::ssh_key::private::KeypairData;
@@ -859,22 +858,12 @@ fn invariant_8_relay_has_no_ssh_dependency() {
 const BEFORE: &[u8] = b"what was there before";
 
 /// More than a block, and not whole blocks.
-fn content() -> Vec<u8> {
-    (0..2 * TRANSFER_BLOCK + 9)
-        .map(|at| (at / TRANSFER_BLOCK + at * 7) as u8)
-        .collect()
-}
-
-/// Content and its hash, as an honest sender ends a file.
-fn whole(content: &[u8]) -> Vec<u8> {
-    let hash = digest::digest(&digest::SHA256, content);
-    [content, hash.as_ref()].concat()
-}
+const SIZE: usize = 2 * TRANSFER_BLOCK + 9;
 
 /// What can be wrong with the stream of a file of which the sender says that it
-/// is [`content`]: each with a name.
+/// is [`content`] of [`SIZE`]: each with a name.
 fn wrong_streams() -> Vec<(&'static str, Vec<u8>)> {
-    let right = content();
+    let right = content(SIZE);
     let size = right.len();
     let mut altered = whole(&right);
     altered[TRANSFER_BLOCK + 1] ^= 1;
@@ -920,10 +909,6 @@ impl Place {
         Self { dir, target }
     }
 
-    fn target(&self) -> &str {
-        self.target.to_str().unwrap()
-    }
-
     fn everything(&self) -> BTreeMap<PathBuf, Found> {
         everything_in(self.dir.path())
     }
@@ -967,15 +952,6 @@ fn link(to: &Path, at: &Path) -> bool {
     made
 }
 
-fn push_header(seq: u32, place: &Place, force: bool) -> Vec<u8> {
-    encode_request(&Request::Push(PushHeader {
-        seq: seq.into(),
-        path: place.target().to_owned(),
-        size: content().len() as u64,
-        force,
-    }))
-}
-
 /// A helper that breaks the rules of a push, against the host.
 async fn a_push_that_is_not_whole() {
     let mut rig = Rig::start().await;
@@ -987,7 +963,8 @@ async fn a_push_that_is_not_whole() {
             seq += 1;
             let place = Place::new(occupied);
             let before = place.everything();
-            raw.request(seq, &push_header(seq, &place, occupied)).await;
+            raw.request(seq, &push_header(seq, &place.target, SIZE, occupied))
+                .await;
             raw.data(seq, &stream).await;
             raw.eof(seq).await;
             let said = raw.end(seq).await;
@@ -1000,11 +977,12 @@ async fn a_push_that_is_not_whole() {
     // And the one that is right, which makes the others mean something.
     let place = Place::new(true);
     let before = place.everything();
-    raw.request(100, &push_header(100, &place, true)).await;
-    raw.data(100, &whole(&content())).await;
+    raw.request(100, &push_header(100, &place.target, SIZE, true))
+        .await;
+    raw.data(100, &whole(&content(SIZE))).await;
     raw.eof(100).await;
     assert_eq!(raw.end(100).await.exit, Some(0));
-    place.has_only_gained(before, &content());
+    place.has_only_gained(before, &content(SIZE));
 }
 
 /// A link appears at the target of a push once its first block is on the disk.
@@ -1013,9 +991,10 @@ async fn a_link_planted_during_a_push() {
     let mut raw = rig.raw_session().await;
     for (seq, force) in [(1, false), (2, true)] {
         let place = Place::new(false);
-        let stream = whole(&content());
+        let stream = whole(&content(SIZE));
         let (first, rest) = stream.split_at(TRANSFER_BLOCK);
-        raw.request(seq, &push_header(seq, &place, force)).await;
+        raw.request(seq, &push_header(seq, &place.target, SIZE, force))
+            .await;
         raw.data(seq, first).await;
         raw.until(seq, |said| said.stdout == [ACK]).await;
         place.is_under_way();
@@ -1031,7 +1010,7 @@ async fn a_link_planted_during_a_push() {
             assert_eq!(said.exit, Some(0), "{said:?}");
             let replaced = format!("{REPLACED_LINE}\n");
             assert!(said.stdout.ends_with(replaced.as_bytes()), "{said:?}");
-            place.has_only_gained(before, &content());
+            place.has_only_gained(before, &content(SIZE));
         } else {
             let line = format!("{}\n", Failure::Exists.line());
             assert_eq!((said.exit, said.stderr), (Some(1), line.into_bytes()));
@@ -1053,8 +1032,9 @@ async fn a_session_that_ends_in_a_push(leaving: Leaving, occupied: bool) {
     let mut raw = rig.raw_session().await;
     let place = Place::new(occupied);
     let before = place.everything();
-    raw.request(1, &push_header(1, &place, occupied)).await;
-    raw.data(1, &content()[..TRANSFER_BLOCK]).await;
+    raw.request(1, &push_header(1, &place.target, SIZE, occupied))
+        .await;
+    raw.data(1, &content(SIZE)[..TRANSFER_BLOCK]).await;
     raw.until(1, |said| said.stdout == [ACK]).await;
     place.is_under_way();
     match leaving {
@@ -1082,8 +1062,8 @@ fn sized(size: u64, rest: &[u8]) -> Vec<u8> {
 
 fn hostile_answers() -> Vec<Answer> {
     const PATH: &str = "../elsewhere/pointee";
-    let size = content().len() as u64;
-    let right = sized(size, &whole(&content()));
+    let size = SIZE as u64;
+    let right = sized(size, &whole(&content(SIZE)));
     let local = |name, stream, failure| Answer {
         name,
         stream,
@@ -1097,7 +1077,7 @@ fn hostile_answers() -> Vec<Answer> {
         .collect();
     let named = [PATH.as_bytes(), b"\n", &right].concat();
     let behind = [&right[..], PATH.as_bytes()].concat();
-    let over = sized(MAX_TRANSFER_SIZE + 1, &whole(&content()));
+    let over = sized(MAX_TRANSFER_SIZE + 1, &whole(&content(SIZE)));
     answers.extend([
         local("over the limit", over, Failure::TooLarge),
         // The first eight bytes are the size, whatever they are meant as.
@@ -1128,8 +1108,8 @@ async fn a_pull_that_is_not_whole_or_names_another_file() {
                 asked.end(answer.status).await;
             }
             None => {
-                let size = content().len() as u64;
-                asked.say(sized(size, &whole(&content()))).await;
+                let size = SIZE as u64;
+                asked.say(sized(size, &whole(&content(SIZE)))).await;
                 asked.end(0).await;
             }
         }
@@ -1151,7 +1131,7 @@ async fn a_pull_that_is_not_whole_or_names_another_file() {
     let before = place.everything();
     let pull = session.pull("../elsewhere/pointee", &place.target, true);
     assert!(within("the pull", pull).await.unwrap().replaced);
-    place.has_only_gained(before, &content());
+    place.has_only_gained(before, &content(SIZE));
 }
 
 /// A host that sends the first block of a file, says so on the channel, and goes
@@ -1170,7 +1150,7 @@ async fn halfway(
     let (session, dir) = with_hostile_host(move |mut asked| {
         let (reached, told) = (reached.clone(), Arc::clone(&told));
         async move {
-            let stream = sized(content().len() as u64, &whole(&content()));
+            let stream = sized(SIZE as u64, &whole(&content(SIZE)));
             let (first, rest) = stream.split_at(8 + TRANSFER_BLOCK);
             asked.say(first).await;
             // The block is on the disk.
@@ -1210,7 +1190,7 @@ async fn a_link_planted_during_a_pull() {
         };
         if force {
             assert!(ended.unwrap().replaced);
-            place.has_only_gained(before, &content());
+            place.has_only_gained(before, &content(SIZE));
         } else {
             assert_eq!(ended, Err(TransferError::Local(Failure::Exists)));
             assert_eq!(place.everything(), before);

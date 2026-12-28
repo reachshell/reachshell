@@ -13,7 +13,7 @@ use reach_audit::{Note, Record, compare};
 use reach_client::ipc::IpcError;
 use reach_client::ipc::frame::{ErrorKind, Reply, Request, State};
 use reach_client::{ExecError, Exit, TransferError, open};
-use reach_e2e::{LABEL, Rig, beside_files, exec, native, only_log, start_relay, within};
+use reach_e2e::{LABEL, Rig, beside_files, content, exec, native, only_log, start_relay, within};
 use reach_host::{ConnectorError, EndReason, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::limits::TRANSFER_BLOCK;
@@ -141,9 +141,7 @@ async fn a_file_goes_to_the_host_and_comes_back_the_same() {
         .into_iter()
         .enumerate()
     {
-        let content: Vec<u8> = (0..size)
-            .map(|at| (at / TRANSFER_BLOCK + at * 7) as u8)
-            .collect();
+        let content = content(size);
         let place = |what: &str| dir.path().join(format!("{what} {n} \u{fc}"));
         let (local, there, back) = (place("local"), place("there"), place("back"));
         std::fs::write(&local, &content).unwrap();

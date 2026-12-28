@@ -19,7 +19,8 @@ use reach_client::ipc::frame::{Reply, Request, State};
 use reach_client::{ActiveSession, ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
     AuthReply, Direction, Family, LABEL, Leg, Mitm, PATIENCE, RawSsh, Rig, SessionProcess,
-    SshMessage, Wire, beside_files, exec, native, only_log, process, within,
+    SshMessage, Wire, beside_files, content, exec, native, only_log, process, pull_header,
+    push_header, whole, within,
 };
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -28,9 +29,7 @@ use reach_proto::limits::{
     MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
     TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
-use reach_proto::transfer::{
-    ACK, Failure, PullHeader, PushHeader, REPLACED_LINE, Request as Header, encode_request,
-};
+use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, PrivateKey};
@@ -548,34 +547,6 @@ async fn drop_at_each_step() {
     }
 }
 
-fn bytes(size: usize) -> Vec<u8> {
-    (0..size)
-        .map(|at| (at / TRANSFER_BLOCK + at * 7) as u8)
-        .collect()
-}
-
-/// Content and its hash, as a push ends.
-fn whole(content: &[u8]) -> Vec<u8> {
-    let hash = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, content);
-    [content, hash.as_ref()].concat()
-}
-
-fn push_header(seq: u32, path: &Path, size: usize) -> Vec<u8> {
-    encode_request(&Header::Push(PushHeader {
-        seq: seq.into(),
-        path: path.to_str().unwrap().to_owned(),
-        size: size as u64,
-        force: false,
-    }))
-}
-
-fn pull_header(seq: u32, path: &Path) -> Vec<u8> {
-    encode_request(&Header::Pull(PullHeader {
-        seq: seq.into(),
-        path: path.to_str().unwrap().to_owned(),
-    }))
-}
-
 /// How the first transfer of a log ended, if it says so.
 fn end_of_transfer(records: &[(u64, Record)]) -> Option<&TransferResult> {
     records.iter().find_map(|(_, record)| match record {
@@ -599,10 +570,10 @@ async fn push_dropped_after(step: PushStep) {
     let mut rig = Rig::start().await;
     let dir = tempfile::tempdir().unwrap();
     let target = dir.path().join("target");
-    let content = bytes(2 * TRANSFER_BLOCK);
+    let content = content(2 * TRANSFER_BLOCK);
     let stream = whole(&content);
     let mut raw = rig.raw_session().await;
-    raw.request(1, &push_header(1, &target, content.len()))
+    raw.request(1, &push_header(1, &target, content.len(), false))
         .await;
     raw.until(1, |said| said.accepted).await;
     if step != PushStep::Requested {
@@ -621,7 +592,8 @@ async fn push_dropped_after(step: PushStep) {
         // Everything is there but the word that this was all, and the host waits
         // for it: a push that begins later comes to its end first.
         let later = dir.path().join("later");
-        raw.request(2, &push_header(2, &later, content.len())).await;
+        raw.request(2, &push_header(2, &later, content.len(), false))
+            .await;
         raw.data(2, &stream).await;
         raw.eof(2).await;
         assert_eq!(raw.end(2).await.exit, Some(0));
@@ -657,7 +629,7 @@ async fn transfer_cut(to_host: bool, way: Direction, after: usize) -> bool {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("in")).unwrap();
     let (from, to) = (dir.path().join("from"), dir.path().join("in").join("to"));
-    let content = bytes(20 * TRANSFER_BLOCK);
+    let content = content(20 * TRANSFER_BLOCK);
     std::fs::write(&from, &content).unwrap();
     wire.cut_after(way, after);
     let ended = within("the transfer", async {
@@ -706,7 +678,7 @@ async fn push_whose_result_is_lost() {
     let dir = tempfile::tempdir().unwrap();
     let (from, to) = (dir.path().join("from"), dir.path().join("to"));
     // Few enough blocks to be sent without an acknowledgement.
-    let content = bytes(8 * TRANSFER_BLOCK);
+    let content = content(8 * TRANSFER_BLOCK);
     std::fs::write(&from, &content).unwrap();
     // Enough for the answers to the opening of the channel and to the request,
     // and not for all acknowledgements and the result.
@@ -777,9 +749,9 @@ async fn eight_transfers_at_once_and_the_ninth_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("source");
     // The host cannot send all of it before the first acknowledgement.
-    let sent = bytes((MAX_UNACKED_BLOCKS + 1) * TRANSFER_BLOCK);
+    let sent = content((MAX_UNACKED_BLOCKS + 1) * TRANSFER_BLOCK);
     std::fs::write(&source, &sent).unwrap();
-    let pushed = bytes(TRANSFER_BLOCK + 1);
+    let pushed = content(TRANSFER_BLOCK + 1);
     let target = |n: u32| dir.path().join(format!("target {n}"));
     let mut raw = rig.raw_session().await;
     // Half to the host and half from it, each held in its middle until the test
@@ -790,7 +762,7 @@ async fn eight_transfers_at_once_and_the_ninth_is_refused() {
             let most = 8 + MAX_UNACKED_BLOCKS * TRANSFER_BLOCK;
             raw.until(n, |said| said.stdout.len() == most).await;
         } else {
-            raw.request(n, &push_header(n, &target(n), pushed.len()))
+            raw.request(n, &push_header(n, &target(n), pushed.len(), false))
                 .await;
             raw.data(n, &pushed[..TRANSFER_BLOCK]).await;
             raw.until(n, |said| said.stdout == [ACK]).await;
@@ -803,7 +775,7 @@ async fn eight_transfers_at_once_and_the_ninth_is_refused() {
     raw.data(1, &whole(&pushed)[TRANSFER_BLOCK..]).await;
     raw.eof(1).await;
     assert_eq!(raw.end(1).await.exit, Some(0));
-    raw.request(9, &push_header(9, &target(9), pushed.len()))
+    raw.request(9, &push_header(9, &target(9), pushed.len(), false))
         .await;
     raw.data(9, &pushed[..TRANSFER_BLOCK]).await;
     raw.until(9, |said| said.stdout == [ACK]).await;
@@ -907,7 +879,7 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir(dir.path().join("in")).unwrap();
     let (from, to) = (dir.path().join("from"), dir.path().join("in").join("to"));
-    let content = bytes(40 * TRANSFER_BLOCK);
+    let content = content(40 * TRANSFER_BLOCK);
     std::fs::write(&from, &content).unwrap();
 
     let clock = Clock::stop();
