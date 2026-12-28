@@ -12,7 +12,7 @@ use std::path::Path;
 use data_encoding::{BASE64, HEXLOWER};
 use reach_audit::{
     AuditWriter, CompareError, Comparison, Difference, Exit, Note, Record, Side, TransferResult,
-    Verified, compare, verify,
+    Verified, check_opening, compare, verify,
 };
 use reach_proto::transfer::{Direction, Failure};
 use sha2::{Digest, Sha256};
@@ -324,31 +324,74 @@ fn a_command_that_the_host_had_begun_cannot_be_missing_from_its_log() {
 
 #[test]
 fn a_killed_command_with_different_output_is_a_note_not_a_difference() {
+    let others = [Exit::Killed, Exit::Code(0), Exit::Code(125)];
+    let timed_out = [Exit::TimedOut, Exit::Code(124)];
     // The helper did not learn the end: the host may have any.
-    for helper in [Exit::Killed, Exit::Code(125)] {
-        for host in [
-            Exit::Killed,
-            Exit::TimedOut,
-            Exit::Code(0),
-            Exit::Code(124),
-            Exit::Code(125),
+    let killed = others.iter().chain(&timed_out).map(|e| (Exit::Killed, e));
+    let slow = timed_out
+        .iter()
+        .flat_map(|helper| timed_out.iter().map(|host| (helper.clone(), host)));
+    for (helper, host) in killed.chain(slow) {
+        // The helper has the start of what the host has, or all of it.
+        for (stdout, stderr) in [("", ""), ("o", "er"), ("out", "err")] {
+            noted(
+                &[command(1), ended(1, helper.clone(), stdout, stderr)],
+                &[command(1), ended(1, host.clone(), "out", "err")],
+                CUT_SHORT,
+            );
+        }
+    }
+}
+
+/// The host records output before it sends it.
+#[test]
+fn output_the_helper_has_and_the_host_not_is_a_difference_however_it_ended() {
+    for (helper, host) in [
+        (Exit::Killed, Exit::Code(0)),
+        (Exit::Killed, Exit::Killed),
+        (Exit::TimedOut, Exit::TimedOut),
+        (Exit::TimedOut, Exit::Code(124)),
+    ] {
+        for (stdout, stderr, is_stderr) in [
+            ("x", "", false),
+            ("outer", "", false),
+            ("", "x", true),
+            ("ou", "error", true),
         ] {
-            noted(
-                &[command(1), ended(1, helper.clone(), "o", "")],
-                &[command(1), ended(1, host, "out", "err")],
-                CUT_SHORT,
+            differ(
+                &[command(1), ended(1, helper.clone(), stdout, stderr)],
+                &[command(1), ended(1, host.clone(), "out", "err")],
+                D::Output {
+                    seq: 1,
+                    stderr: is_stderr,
+                },
             );
         }
-    }
-    for helper in [Exit::TimedOut, Exit::Code(124)] {
-        for host in [Exit::TimedOut, Exit::Code(124)] {
-            noted(
-                &[command(1), ended(1, helper.clone(), "o", "")],
-                &[command(1), ended(1, host, "out", "err")],
-                CUT_SHORT,
-            );
+        // Not what the writer keeps.
+        let mut broken = ended(1, host, "out", "");
+        if let Record::CommandFinished { stdout, .. } = &mut broken {
+            *stdout = "?".into();
         }
+        differ(
+            &[command(1), ended(1, helper, "", "")],
+            &[command(1), broken],
+            D::Output {
+                seq: 1,
+                stderr: false,
+            },
+        );
     }
+}
+
+/// The host refuses a request only if it has not begun, and so has no record.
+#[test]
+fn a_command_refused_for_the_helper_cannot_be_in_the_hosts_log() {
+    let helper = [command(1), ended(1, Exit::Code(125), "", "")];
+    for exit in [Exit::Code(0), Exit::Code(125), Exit::Killed, Exit::TimedOut] {
+        let host = [command(1), ended(1, exit, "", "")];
+        differ(&helper, &host, D::Exit { seq: 1 });
+    }
+    differ(&helper, &[command(1)], D::Exit { seq: 1 });
 }
 
 #[test]
@@ -395,10 +438,34 @@ fn a_transfer_with_another_hash_is_a_difference() {
 #[test]
 fn a_pull_the_helper_did_not_keep_is_a_note() {
     for failure in [Failure::Mismatch, Failure::NoSpace] {
-        noted(
-            &[transfer(FromHost), moved(Failed(failure), 1, "f")],
+        for (size, content) in [(0, ""), (1, "f"), (4, "file")] {
+            noted(
+                &[transfer(FromHost), moved(Failed(failure), size, content)],
+                &[transfer(FromHost), file(Done)],
+                Note::NotKept { seq: 1 },
+            );
+        }
+    }
+}
+
+#[test]
+fn a_pull_of_more_or_other_content_than_the_host_sent_is_a_difference() {
+    for (size, content) in [(5, "file!"), (4, "elif")] {
+        differ(
+            &[
+                transfer(FromHost),
+                moved(Failed(Failure::Mismatch), size, content),
+            ],
             &[transfer(FromHost), file(Done)],
-            Note::NotKept { seq: 1 },
+            D::Content { seq: 1 },
+        );
+    }
+    // A host that is done has not broken these rules.
+    for failure in [Failure::TooLarge, Failure::Overrun] {
+        differ(
+            &[transfer(FromHost), moved(Failed(failure), 0, "")],
+            &[transfer(FromHost), file(Done)],
+            D::Kind { seq: 1 },
         );
     }
 }
@@ -461,21 +528,30 @@ fn a_transfer_that_the_host_had_begun_cannot_be_missing_from_its_log() {
 /// Rule b.
 #[test]
 fn a_push_whose_end_the_helper_did_not_see_is_a_note() {
-    use Failure::{Denied, Io, Mismatch, NotFound, Stalled};
-    for failure in [Mismatch, Stalled, Io, Denied, NotFound] {
+    for failure in [Failure::Mismatch, Failure::Stalled] {
         for host in [Done, Replaced] {
             noted(
-                &[transfer(ToHost), moved(Failed(failure), 1, "f")],
-                &[transfer(ToHost), file(host)],
+                &[transfer(ToHost), file(Failed(failure))],
+                &[transfer(ToHost), file(host.clone())],
                 Note::EndUnseen { seq: 1 },
             );
+            // The host is done only after the hash, which the helper sends last.
+            for (size, content) in [(0, ""), (1, "f"), (5, "file!"), (4, "elif")] {
+                differ(
+                    &[transfer(ToHost), moved(Failed(failure), size, content)],
+                    &[transfer(ToHost), file(host.clone())],
+                    D::Content { seq: 1 },
+                );
+            }
         }
     }
 }
 
 #[test]
-fn a_push_the_host_said_had_failed_cannot_be_done_in_its_log() {
-    use Failure::{Exists, IsADirectory, NoParent, NoSpace, NotAFile, Overrun, TooLarge};
+fn a_push_that_failed_otherwise_cannot_be_done_in_the_hosts_log() {
+    use Failure::{
+        Denied, Exists, Io, IsADirectory, NoParent, NoSpace, NotAFile, NotFound, Overrun, TooLarge,
+    };
     for failure in [
         Exists,
         IsADirectory,
@@ -484,6 +560,10 @@ fn a_push_the_host_said_had_failed_cannot_be_done_in_its_log() {
         NotAFile,
         Overrun,
         TooLarge,
+        // Reading its own file failed, so the helper did not send all of it.
+        Denied,
+        NotFound,
+        Io,
     ] {
         for host in [Done, Replaced] {
             differ(
@@ -493,6 +573,16 @@ fn a_push_the_host_said_had_failed_cannot_be_done_in_its_log() {
             );
         }
     }
+}
+
+#[test]
+fn a_reason_only_the_host_can_state_has_to_be_in_its_log() {
+    let helper = [transfer(ToHost), moved(Failed(Failure::Exists), 0, "")];
+    noted(&helper, &helper, CUT_SHORT);
+    let other = moved(Failed(Failure::Stalled), 0, "");
+    differ(&helper, &[transfer(ToHost), other], D::Kind { seq: 1 });
+    // Also what an honest host leaves that could not write the end.
+    differ(&helper, &[transfer(ToHost)], D::Kind { seq: 1 });
 }
 
 /// Rule c.
@@ -595,7 +685,7 @@ fn a_transfer_done_for_the_helper_cannot_have_failed_on_the_host() {
 fn a_transfer_both_sides_call_failed_is_a_note() {
     for direction in [ToHost, FromHost] {
         noted(
-            &[transfer(direction), moved(Failed(Failure::Exists), 0, "")],
+            &[transfer(direction), moved(Failed(Failure::Mismatch), 0, "")],
             &[transfer(direction), file(Failed(Failure::Stalled))],
             CUT_SHORT,
         );
@@ -676,6 +766,28 @@ fn a_log_that_is_not_closed_is_noted() {
     assert_eq!(found.notes, [Note::NotClosed { side: Side::Host }]);
 }
 
+#[test]
+fn a_record_after_the_end_is_a_difference() {
+    let honest = [command(1), ended(1, Exit::Code(0), "", "")];
+    let after = |side: Side, late: &[Record]| {
+        let mut all = vec![opened(side)];
+        all.extend_from_slice(&honest);
+        all.push(closed("x"));
+        all.extend_from_slice(late);
+        log(&all)
+    };
+    for late in [
+        vec![closed("y")],
+        vec![Record::InfoSent { seq: 2 }, closed("y")],
+    ] {
+        // Both logs have the same, so that nothing else differs.
+        let (helper, host) = (after(Side::Helper, &late), after(Side::Host, &late));
+        let found = compare(&helper, &host).unwrap();
+        let differences = [Side::Helper, Side::Host].map(|side| D::AfterClosed { side });
+        assert_eq!(found.differences, differences);
+    }
+}
+
 /// The host's log with its opening changed.
 fn host_opened(change: impl FnOnce(&mut [&mut String; 5])) -> Verified {
     let mut opening = opened(Side::Host);
@@ -698,6 +810,7 @@ fn two_logs_of_one_side_or_of_two_sessions_cannot_be_compared() {
     let (helper, host) = (whole(Side::Helper, &[]), whole(Side::Host, &[]));
     assert_eq!(compare(&helper, &helper), Err(CompareError::SameSide));
     assert_eq!(compare(&host, &host), Err(CompareError::SameSide));
+    assert_eq!(check_opening(&helper), Ok(()));
     let other = host_opened(|said| *said[0] = "ff".into());
     assert_eq!(compare(&helper, &other), Err(CompareError::OtherSession));
     // No opening, one that comes late, and two.
@@ -707,6 +820,7 @@ fn two_logs_of_one_side_or_of_two_sessions_cannot_be_compared() {
         vec![opened(Side::Host), command(1), opened(Side::Host)],
     ] {
         let bad = log(&records);
+        assert_eq!(check_opening(&bad), Err(CompareError::NoOpening));
         assert_eq!(compare(&helper, &bad), Err(CompareError::NoOpening));
         assert_eq!(compare(&bad, &helper), Err(CompareError::NoOpening));
     }

@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use data_encoding::{BASE64, HEXLOWER};
-use reach_proto::limits::{MAX_UNACKED_BLOCKS, TRANSFER_BLOCK};
+use reach_proto::limits::{MAX_REFUSAL_LEN, MAX_UNACKED_BLOCKS, TRANSFER_BLOCK};
 use reach_proto::transfer::{Direction, Failure};
 use sha2::{Digest, Sha256};
 
@@ -63,6 +63,11 @@ pub enum Difference {
         /// Its number.
         seq: u64,
     },
+    /// Something that a log has after the end of the session.
+    AfterClosed {
+        /// Whose log it is.
+        side: Side,
+    },
     /// The text of a command.
     Text {
         /// Number of the command.
@@ -73,7 +78,8 @@ pub enum Difference {
         /// Number of the command.
         seq: u64,
     },
-    /// How a command ended, or that the host's log does not say.
+    /// How a command ended, or that the host's log does not say, or has one that
+    /// the helper saw refused.
     Exit {
         /// Number of the command.
         seq: u64,
@@ -126,23 +132,35 @@ pub enum Note {
         /// Its number.
         seq: u64,
     },
-    /// It was cut short, or a log does not have its end. Output, size and hash
-    /// were not compared.
+    /// It was cut short, or a log does not have its end. The output the helper has
+    /// is the start of the host's, if both have an end; size and hash of a failed
+    /// transfer were not compared.
     CutShort {
         /// Its number.
         seq: u64,
     },
-    /// The host sent the whole file and the helper did not keep it.
+    /// The host sent the whole file and the helper did not keep it. What the
+    /// helper had of it fits: no more than the host sent, and the same if as much.
     NotKept {
         /// Number of the transfer.
         seq: u64,
     },
-    /// The host has the file, and the helper did not learn that. Size and hash
-    /// were not compared.
+    /// The host has the file, and the helper did not learn that. Size and hash are
+    /// the same.
     EndUnseen {
         /// Number of the transfer.
         seq: u64,
     },
+}
+
+/// Whether a log begins with the opening of a session and has no second one, as
+/// [`compare`] needs it.
+///
+/// # Errors
+///
+/// [`CompareError::NoOpening`] if not.
+pub fn check_opening(log: &Verified) -> Result<(), CompareError> {
+    Opening::of(log).map(|_| ())
 }
 
 /// Compares the two logs of one session, given in either order.
@@ -184,6 +202,10 @@ pub fn compare(mine: &Verified, theirs: &Verified) -> Result<Comparison, Compare
             let side = side.clone();
             found.differences.push(Difference::OnlyOn { side, seq });
         }
+        if log.goes_on {
+            let side = side.clone();
+            found.differences.push(Difference::AfterClosed { side });
+        }
         if !log.closed {
             found.notes.push(Note::NotClosed { side: side.clone() });
         }
@@ -209,6 +231,14 @@ pub fn compare(mine: &Verified, theirs: &Verified) -> Result<Comparison, Compare
 struct Stream<'a> {
     sha256: &'a str,
     kept: &'a str,
+}
+
+impl Stream<'_> {
+    /// Whether what is kept of this is the start of what is kept of `whole`.
+    fn begins(self, whole: Self) -> bool {
+        let kept = |stream: Self| BASE64.decode(stream.kept.as_bytes());
+        matches!((kept(self), kept(whole)), (Ok(start), Ok(whole)) if whole.starts_with(&start))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +287,32 @@ struct Opening<'a> {
     relay: &'a str,
 }
 
+impl<'a> Opening<'a> {
+    /// The first record, which has to be the only one of its kind.
+    fn of(log: &'a Verified) -> Result<Self, CompareError> {
+        let is_opening = |record: &Record| matches!(record, Record::SessionOpened { .. });
+        let mut records = log.records.iter().map(|(_, record)| record);
+        match records.next() {
+            Some(Record::SessionOpened {
+                side,
+                session_id,
+                host_key,
+                device_key,
+                verification_code,
+                relay,
+                ..
+            }) if !records.any(is_opening) => Ok(Self {
+                side,
+                session_id,
+                keys: [host_key, device_key],
+                code: verification_code,
+                relay,
+            }),
+            _ => Err(CompareError::NoOpening),
+        }
+    }
+}
+
 /// A log sorted by number. It borrows, so its memory is a small part of what
 /// `verify` took.
 struct Log<'a> {
@@ -267,45 +323,32 @@ struct Log<'a> {
     /// overlooked could be a command that nobody is told about.
     surplus: Vec<u64>,
     closed: bool,
+    /// Whether there is anything after the end of the session. The writers close
+    /// the file with that record.
+    goes_on: bool,
 }
 
 impl<'a> Log<'a> {
     fn read(log: &'a Verified) -> Result<Self, CompareError> {
-        let mut records = log.records.iter().map(|(_, record)| record);
-        let Some(Record::SessionOpened {
-            side,
-            session_id,
-            host_key,
-            device_key,
-            verification_code,
-            relay,
-            ..
-        }) = records.next()
-        else {
-            return Err(CompareError::NoOpening);
-        };
         let mut read = Self {
-            opening: Opening {
-                side,
-                session_id,
-                keys: [host_key, device_key],
-                code: verification_code,
-                relay,
-            },
+            opening: Opening::of(log)?,
             events: BTreeMap::new(),
             surplus: Vec::new(),
             closed: log.closed,
+            goes_on: false,
         };
-        for record in records {
-            read.add(record)?;
+        let mut over = false;
+        for (_, record) in &log.records {
+            read.goes_on |= over;
+            over |= matches!(record, Record::SessionClosed { .. });
+            read.add(record);
         }
         Ok(read)
     }
 
-    fn add(&mut self, record: &'a Record) -> Result<(), CompareError> {
+    fn add(&mut self, record: &'a Record) {
         match record {
-            Record::SessionOpened { .. } => return Err(CompareError::NoOpening),
-            Record::SessionClosed { .. } => {}
+            Record::SessionOpened { .. } | Record::SessionClosed { .. } => {}
             Record::CommandStarted {
                 seq,
                 shell,
@@ -379,7 +422,6 @@ impl<'a> Log<'a> {
                 _ => self.surplus.push(*seq),
             },
         }
-        Ok(())
     }
 
     /// Never replaces what the number stands for already.
@@ -440,22 +482,40 @@ impl Comparison {
         // Without a named one the host takes its own.
         let same = helper.shell == "default" || helper.shell == host.shell;
         self.unless(same, Difference::Shell { seq });
-        let Some(helper) = helper.end.filter(|end| !end.unlearned()) else {
+        let Some(helper) = helper.end else {
             self.notes.push(Note::CutShort { seq });
             return;
         };
-        // The helper was told the exit, which an honest host has recorded before.
+        let lost = *helper.exit == Exit::Killed;
         let Some(host) = host.end else {
-            self.differences.push(Difference::Exit { seq });
+            if lost {
+                self.notes.push(Note::CutShort { seq });
+            } else {
+                // The helper was told the exit, which an honest host has recorded
+                // before.
+                self.differences.push(Difference::Exit { seq });
+            }
             return;
         };
         let timed_out = |exit: &Exit| matches!(exit, Exit::TimedOut | Exit::Code(124));
-        if timed_out(helper.exit) && timed_out(host.exit) {
-            // The host drops what the helper had not taken by then.
-            self.notes.push(Note::CutShort { seq });
+        if lost || (timed_out(helper.exit) && timed_out(host.exit)) {
+            // The helper may lack the rest of the output, but the host records
+            // every piece before it sends it, and both keep as much of the start.
+            let streams = [
+                (helper.stdout.begins(host.stdout), false),
+                (helper.stderr.begins(host.stderr), true),
+            ];
+            if streams.iter().all(|(same, _)| *same) {
+                self.notes.push(Note::CutShort { seq });
+            }
+            for (same, stderr) in streams {
+                self.unless(same, Difference::Output { seq, stderr });
+            }
             return;
         }
-        if helper.exit != host.exit {
+        // Also a helper's 125: the host refused the request, which it does only
+        // before it has begun, and it has a record.
+        if helper.exit != host.exit || *helper.exit == Exit::Code(125) {
             self.differences.push(Difference::Exit { seq });
             return;
         }
@@ -482,45 +542,67 @@ impl Comparison {
         let same = !to_host || helper.force == host.force;
         self.unless(same, Difference::Force { seq });
 
-        let results = (
-            helper.end.map(|end| end.result),
-            host.end.map(|end| end.result),
-        );
-        match results {
+        let kind = Difference::Kind { seq };
+        if !to_host && host.end.is_some_and(|end| *end.result == Replaced) {
             // The host replaces nothing when it sends a file.
-            (_, Some(Replaced)) if !to_host => self.differences.push(Difference::Kind { seq }),
-            (None, _) | (Some(Failed(_)), None | Some(Failed(_))) => {
-                self.notes.push(Note::CutShort { seq });
-            }
-            (Some(Failed(_)), Some(Done | Replaced)) if !to_host => {
-                self.notes.push(Note::NotKept { seq });
-            }
-            // The helper has this reason from the host, which recorded it before.
-            (Some(Failed(reason)), Some(Done | Replaced)) if said_by_host(*reason) => {
-                self.differences.push(Difference::Kind { seq });
-            }
-            (Some(Failed(_)), Some(Done | Replaced)) => {
-                self.notes.push(Note::EndUnseen { seq });
-            }
+            self.differences.push(kind);
+            return;
+        }
+        let Some(helper) = helper.end else {
+            self.notes.push(Note::CutShort { seq });
+            return;
+        };
+        let host = host.end;
+        match (helper.result, host.map(|end| end.result)) {
             // The helper has its result only after the host's success, which an
             // honest host has recorded before.
-            (Some(Done | Replaced), None | Some(Failed(_))) => {
-                self.differences.push(Difference::Kind { seq });
-            }
-            (Some(mine @ (Done | Replaced)), Some(theirs @ (Done | Replaced))) => {
+            (Done | Replaced, None | Some(Failed(_))) => self.differences.push(kind),
+            (mine @ (Done | Replaced), Some(theirs)) => {
                 // Only the helper knows what was on its own disk.
-                self.unless(!to_host || mine == theirs, Difference::Kind { seq });
-                let same =
-                    helper.end.map(TransferEnd::content) == host.end.map(TransferEnd::content);
+                self.unless(!to_host || mine == theirs, kind);
+                let same = host.is_some_and(|host| helper.content() == host.content());
                 self.unless(same, Difference::Content { seq });
+            }
+            (Failed(reason), None | Some(Failed(_))) => {
+                // Such a reason is the host's, which has recorded it before.
+                let same = host.is_some_and(|host| host.result == helper.result);
+                if to_host && said_by_host(*reason) && !same {
+                    self.differences.push(kind);
+                } else {
+                    self.notes.push(Note::CutShort { seq });
+                }
+            }
+            (Failed(reason), Some(Done | Replaced)) => {
+                let (can_be, note) = if to_host {
+                    // The host is done only after the hash, which the helper sends
+                    // last: after that it can only lose or give up the host.
+                    let can_be = matches!(reason, Failure::Mismatch | Failure::Stalled);
+                    (can_be, Note::EndUnseen { seq })
+                } else {
+                    // The host is not done if it broke one of these limits.
+                    let can_be = !matches!(reason, Failure::TooLarge | Failure::Overrun);
+                    (can_be, Note::NotKept { seq })
+                };
+                let fits = host.is_some_and(|host| {
+                    // The helper may lack the end of what it was sent.
+                    let less = !to_host && helper.size < host.size;
+                    less || helper.content() == host.content()
+                });
+                if !can_be {
+                    self.differences.push(kind);
+                } else if !fits {
+                    self.differences.push(Difference::Content { seq });
+                } else {
+                    self.notes.push(note);
+                }
             }
         }
     }
 }
 
 impl CommandEnd<'_> {
-    /// Whether the helper was never told how the command ended: it records an exit
-    /// status of 125 and a lost command as killed, and a refused request as 125.
+    /// Whether the helper was not told an exit: it records an exit status of 125
+    /// and a lost command as killed, and a refused request as 125.
     fn unlearned(&self) -> bool {
         matches!(self.exit, Exit::Killed | Exit::Code(125))
     }
@@ -544,13 +626,10 @@ impl CommandEnd<'_> {
             .and_then(|line| line.strip_suffix(b"\n"));
         !self.truncated
             && sha256_of(&said) == self.stderr.sha256
-            && said.len() <= MAX_REFUSAL
+            && said.len() <= MAX_REFUSAL_LEN
             && line.is_some_and(|line| !line.contains(&b'\n'))
     }
 }
-
-/// Longest refusal of a host, in bytes. The longest there is has 65.
-const MAX_REFUSAL: usize = 256;
 
 /// The most of a file that a helper sends without an acknowledgement. The host
 /// takes the request before it records it, so this much can be on its way to a
@@ -580,8 +659,8 @@ impl<'a> TransferEnd<'a> {
     }
 }
 
-/// Whether a transfer to the host that failed for the helper with this reason has
-/// it from the host. The others the helper also finds itself, when it reads its
+/// Whether the reason of a transfer to the host that failed for the helper can
+/// only be the host's. The others the helper also finds itself, when it reads its
 /// file or waits.
 fn said_by_host(reason: Failure) -> bool {
     match reason {

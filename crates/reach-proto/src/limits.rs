@@ -160,6 +160,10 @@ pub const HELPER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 /// ending because of a fault.
 pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Longest line with which the host refuses a request, in bytes with its newline.
+/// The longest there is has 66; the rest is room for hosts of later versions.
+pub const MAX_REFUSAL_LEN: usize = 256;
+
 /// Most commands of one session the host refuses; one more ends the session.
 pub const MAX_REFUSED_COMMANDS: usize = 64;
 

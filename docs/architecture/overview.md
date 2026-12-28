@@ -177,7 +177,7 @@ One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC t
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so the two files can be lined up record by record. `reachshell audit verify` checks one file's chain; `reachshell audit compare` checks both chains and then lines the two files up.
 
-**Comparing the two logs.** Either log may have been forged, so whatever two honest logs cannot say about one event is a *difference*. The rules rest on two orders: the helper records a start before it sends it, and the host records a start before it does anything and an end before it answers. So what the helper's record has from the host shows which records the host must have. The two files have to be one host's and one helper's log with the same session ID, each with exactly one opening, at its start; otherwise they are not compared. Keys, verification code and relay have to be the same. For each number, these have to be the same: what it stands for; the text of a command and its hash; the shell, if the helper named one; exit, output hashes and the kept start of the output; path and direction of a transfer, and to the host also whether it might replace a file; result, size and content hash. A record that a log has twice, or an end without its start, is a difference.
+**Comparing the two logs.** Either log may have been forged, so whatever two honest logs cannot say about one event is a *difference*. The rules rest on two orders: the helper records a start before it sends it, and the host records a start before it does anything and an end before it answers. So what the helper's record has from the host shows which records the host must have. The two files have to be one host's and one helper's log with the same session ID, each with exactly one opening, at its start; otherwise they are not compared. Keys, verification code and relay have to be the same. For each number, these have to be the same: what it stands for; the text of a command and its hash; the shell, if the helper named one; exit, output hashes and the kept start of the output; path and direction of a transfer, and to the host also whether it might replace a file; result, size and content hash. A record that a log has twice, an end without its start, or anything after the end of the session is a difference.
 
 What honest logs differ in, and is not reported:
 
@@ -192,9 +192,15 @@ What honest logs can leave open is a *note*, and the logs still agree:
 
 - A log is not closed: the session ended uncleanly or still runs, or the end was cut off.
 - A command, transfer or question is only in the helper's log, and nothing in its record shows that the host had begun: the request never left, or the host refused it before it recorded it. The record of a question holds no answer, so it never shows that.
-- Something was cut short, or a log has its start and no end; output, size and hash are not compared. That is: the helper has no end, whatever the host has, also nothing; the helper has a command as killed or as 125, which is how it records an end it did not learn, whatever exit the host has; both sides have a timeout (124 counts as one), after which the host drops output the helper had not taken; both sides have a transfer as failed, for whatever reasons; the helper has a command as killed or a transfer as failed, and the host has no end.
-- The host sent a whole file and the helper did not keep it (the content did not match, its disk was full).
-- The host has a file from the helper, and the helper gave up or lost the session before it learned that.
+- Something was cut short, or a log has its start and no end. That is one of these:
+  - the helper has no end, whatever the host has, also nothing;
+  - the helper has a command as killed, which is how it records an end it did not learn, whatever exit the host has, or none;
+  - both sides have a timeout (124 counts as one), after which the host drops output the helper had not taken;
+  - both sides have a transfer as failed, or the helper has and the host has no end. Reasons, size and hash may differ, except for the reasons named below that only the host can state.
+- The host sent a whole file and the helper did not keep it (the content did not match, its disk was full). The helper has no more bytes than the host sent, and the same hash if it has as many. If it has fewer, the hash cannot be compared.
+- The host has a file from the helper, and the helper lost the session (`mismatch`) or gave up waiting (`stalled`) before it learned that. Size and hash are the same: the host is done only after the hash, which the helper sends after all of the content.
+
+Of a command that was cut short, the output is still compared where both logs have its end: of each stream, what the helper kept has to be the start of what the host kept. The host records every piece before it sends it, and both keep the first 1 MiB. What lies behind that, and what the host has more than the helper, is not compared.
 
 A command or transfer that only the helper has is a difference, and not a note, if the helper's record shows that the host had begun:
 
@@ -203,9 +209,14 @@ A command or transfer that only the helper has is a difference, and not a note, 
 - a transfer from the host with at least one byte of content, or that failed for another reason than lost (`mismatch`), stalled or `io`;
 - a transfer to the host of which more than 1 MiB was sent, or that failed for a reason only the host can state (a file is there, not a regular file, a directory, too large, no directory above, no space, more sent than acknowledged). 1 MiB is the 16 blocks of 64 KiB that a helper sends without an acknowledgement: the host takes the request before it records it, so that much can be on its way to a host that then cannot write its log. The first acknowledgement follows the record.
 
-With one of those same reasons in the helper's log, a transfer to the host that the host has as done is a difference too.
+If both logs have the start, these are differences too, because two honest logs never have them:
 
-One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit or a finished transfer, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
+- a command that the helper has as 125, whatever the host has of it: the helper writes that only if the host refused the request, which a host does only before it has a record;
+- a transfer to the host that failed for the helper with one of the reasons only the host can state, unless the host's log has it as failed with the same reason;
+- a transfer to the host that the host has as done and that failed for the helper with any reason but `mismatch` and `stalled`;
+- a transfer from the host that the host has as done and that failed for the helper as `too_large` or `overrun`: the host had then broken the rules.
+
+One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit, a finished transfer or a reason only the host can state, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
 
 Before each record the writer makes sure that the log is still where it was created: on Unix that the path names the open file (same device and inode), and if not, the append fails; on Windows the file is opened shared for reading only, so that nobody can remove, rename or write it meanwhile. On every system it also makes sure that the file is as long as what it has written itself: a log emptied, cut or added to in place takes no further record. A host that cannot append ends the session (also when this shows only at its last record), and a helper's `exec` reports the failure.
 

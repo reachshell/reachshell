@@ -644,7 +644,7 @@ fn started(seq: u64, shell: Shell, text: &str) -> Record {
 
 #[cfg(test)]
 mod tests {
-    use reach_proto::limits::MAX_EXEC_HEADER_LEN;
+    use reach_proto::limits::{MAX_EXEC_HEADER_LEN, MAX_REFUSAL_LEN};
 
     use super::*;
 
@@ -701,6 +701,32 @@ mod tests {
                 "{:?}",
                 String::from_utf8_lossy(payload)
             );
+        }
+    }
+
+    /// `reach_audit::compare` knows a refusal by this form.
+    #[test]
+    fn a_refusal_is_one_short_line_of_the_program() {
+        for refusal in [
+            Refusal::BadHeader,
+            Refusal::OldNumber,
+            Refusal::TextTooEarly,
+            Refusal::TooLong,
+            Refusal::TextTimedOut,
+            Refusal::NotUtf8,
+            Refusal::AuditFailed,
+            Refusal::NulByte,
+            Refusal::ShellNotFound,
+            Refusal::NotStarted,
+            Refusal::NoLiveView,
+            Refusal::Busy,
+            Refusal::BadPath,
+            Refusal::FileTooLarge,
+        ] {
+            let said = refusal.message();
+            assert!(said.starts_with("reachshell: "), "{said:?}");
+            assert_eq!(said.find('\n'), Some(said.len() - 1), "{said:?}");
+            assert!(said.len() <= MAX_REFUSAL_LEN, "{said:?}");
         }
     }
 

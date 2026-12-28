@@ -2,7 +2,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use data_encoding::HEXLOWER;
-use reach_audit::{CompareError, Difference, Note, Record, Side, Verified};
+use reach_audit::{Difference, Note, Record, Side, Verified};
 use reach_term::in_line;
 
 use crate::output;
@@ -82,10 +82,9 @@ pub(crate) fn compare(mine: &Path, theirs: &Path) -> ExitCode {
 /// The log in `file`, or a line that names the file and says what is wrong.
 fn usable(file: &Path) -> Option<Verified> {
     let wrong = match reach_audit::verify(file) {
-        Ok(log) => match reach_audit::compare(&log, &log) {
-            // With itself, so that the error is about this file.
-            Err(error @ CompareError::NoOpening) => error.to_string(),
-            _ => return Some(log),
+        Ok(log) => match reach_audit::check_opening(&log) {
+            Ok(()) => return Some(log),
+            Err(error) => error.to_string(),
         },
         Err(error) => with_cause(&error),
     };
@@ -127,6 +126,9 @@ fn difference_line(difference: &Difference) -> String {
                 whose(side)
             )
         }
+        Difference::AfterClosed { side } => {
+            format!("{} goes on after the end of the session", whose(side))
+        }
         Difference::Text { seq } => format!("command {seq} has another text in the other log"),
         Difference::Shell { seq } => {
             format!("command {seq} ran in another shell than the helper named")
@@ -164,14 +166,13 @@ fn note_line(note: &Note) -> String {
              as far as the helper knows"
         ),
         Note::CutShort { seq } => format!(
-            "number {seq} was cut short, or its end is missing; what it gave was not compared"
+            "number {seq} was cut short, or its end is missing; only what both logs have of it was compared"
         ),
         Note::NotKept { seq } => {
             format!("transfer {seq}: the host sent the whole file, the helper did not keep it")
         }
-        Note::EndUnseen { seq } => format!(
-            "transfer {seq}: the host has the file, the helper did not learn that; size and hash \
-             were not compared"
-        ),
+        Note::EndUnseen { seq } => {
+            format!("transfer {seq}: the host has the whole file, the helper did not learn that")
+        }
     }
 }

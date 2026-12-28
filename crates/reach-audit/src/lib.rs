@@ -15,7 +15,7 @@ mod stamp;
 mod verify;
 mod writer;
 
-pub use compare::{CompareError, Comparison, Difference, Note, compare};
+pub use compare::{CompareError, Comparison, Difference, Note, check_opening, compare};
 pub use record::{Exit, OutputDigest, Record, Side, TransferResult};
 pub use stamp::utc_stamp;
 #[doc(hidden)]
