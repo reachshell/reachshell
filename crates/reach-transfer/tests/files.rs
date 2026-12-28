@@ -345,7 +345,8 @@ const SPECIAL: [Special; 2] = [
     |at| Some(std::os::unix::net::UnixListener::bind(at).unwrap()),
 ];
 
-/// Unix only: Windows has no such files in a directory.
+/// Unix only: on Windows a pipe has no entry in a directory, and a socket file
+/// cannot be told from a regular one, so it is replaced.
 #[cfg(unix)]
 #[test]
 fn a_pipe_or_socket_is_never_replaced() {

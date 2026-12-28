@@ -5,12 +5,16 @@
 //! its path is then taken from the open handle, without a link or junction. On
 //! NTFS neither the directory nor one above it can be renamed or removed as long
 //! as it is held. While it is empty it can still be made a junction, so the file
-//! beside the target is asked where it is once it exists; from then on the
-//! directory is not empty.
+//! beside the target is asked where it is once it exists.
 //!
 //! Not guaranteed: the same on file systems and network shares that do not refuse
-//! such a rename; and, as on Unix, that somebody who may write in the directory
-//! leaves the file beside the target or the target alone.
+//! such a rename; and, as on Unix, anything against somebody who may write in the
+//! directory. That person can move the file beside the target away, make the
+//! directory, empty again, a junction and so send the rename elsewhere.
+//!
+//! A socket file (`AF_UNIX`) cannot be told from a regular file here, so replacing
+//! takes it for one. Pipes and devices have no entry in a directory, so
+//! [`Entry::Special`] is not expected on Windows.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
