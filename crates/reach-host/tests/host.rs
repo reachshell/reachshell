@@ -30,7 +30,7 @@ use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
     MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS, OUTPUT_EVENT_RESERVE,
 };
-use rig::{Rig, Streams, config, longest_text, next, sha, tasks_come_to};
+use rig::{Rig, config, longest_text, next, sha, tasks_come_to};
 use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
@@ -808,7 +808,7 @@ async fn a_host_that_cannot_write_its_audit_folder_does_not_start() {
         return;
     }
     let (_connector, streams) = mpsc::channel(1);
-    let streams = Streams {
+    let streams = rig::Streams {
         streams,
         dropped: Arc::default(),
         place_after: Duration::ZERO,
