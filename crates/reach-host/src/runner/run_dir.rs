@@ -450,6 +450,19 @@ fn usable(lock: &Metadata, owned: Owned) -> bool {
     is_usable_lock(lock.is_file(), owned(lock))
 }
 
+/// Does `work` under the lock of `file`, if nobody holds it.
+///
+/// The lock is given up, not left to the closing of the file: a child that this
+/// process starts meanwhile has a copy of the open file until it runs its
+/// program, and the lock would last as long as the copy.
+fn while_locked<T>(file: &File, work: impl FnOnce() -> T) -> Result<T, TryLockError> {
+    file.try_lock()?;
+    let done = work();
+    // If this fails the lock goes with the last copy of the file.
+    let _ = file.unlock();
+    Ok(done)
+}
+
 /// Removes one run directory and its lock unless a living runner holds it.
 fn clear(
     dir: &Path,
@@ -461,11 +474,12 @@ fn clear(
     match fs::symlink_metadata(lock) {
         Ok(found) if usable(&found, owned) => {
             let file = OpenOptions::new().read(true).write(true).open(lock)?;
-            match file.try_lock() {
-                Ok(()) => {
-                    remove_dir(dir, deadline, allowed, owned).map_err(|stays| stays.of(dir))?;
-                    Ok(fs::remove_file(lock)?)
-                }
+            let cleared = while_locked(&file, || {
+                remove_dir(dir, deadline, allowed, owned).map_err(|stays| stays.of(dir))?;
+                Ok(fs::remove_file(lock)?)
+            });
+            match cleared {
+                Ok(cleared) => cleared,
                 Err(TryLockError::WouldBlock) => Ok(()),
                 Err(TryLockError::Error(error)) => Err(error.into()),
             }
@@ -623,6 +637,28 @@ mod tests {
         let (dir, _) = left_behind(temp.path());
         cleared_with(temp.path(), Metadata::is_file);
         assert!(dir.join("command").is_file());
+    }
+
+    /// A child that this process has just started has a copy of every open file
+    /// until it runs its program (Unix). Such a copy must not keep the lock: the
+    /// next look would take the directory for one whose runner lives.
+    #[test]
+    fn a_look_leaves_no_lock_behind_in_a_copy_of_the_file() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (_, lock) = left_behind(temp.path());
+        let open = || {
+            let mut options = OpenOptions::new();
+            options.read(true).write(true).open(&lock).expect("open")
+        };
+        let file = open();
+        let copy = file.try_clone().expect("a copy");
+        while_locked(&file, || {
+            assert!(matches!(open().try_lock(), Err(TryLockError::WouldBlock)));
+        })
+        .expect("nobody holds it");
+        drop(file);
+        open().try_lock().expect("nobody holds it any more");
+        drop(copy);
     }
 
     /// A file in a run directory that cannot be removed for a while.
