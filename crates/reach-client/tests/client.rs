@@ -530,6 +530,14 @@ async fn scripted(script: Script) -> (ActiveSession, TempDir) {
 async fn served<H: Handler<Error = russh::Error> + Send + 'static>(
     server: H,
 ) -> (ActiveSession, TempDir) {
+    served_with(server, None).await
+}
+
+/// [`served`] by a host that lets the helper send only this many bytes at first.
+async fn served_with<H: Handler<Error = russh::Error> + Send + 'static>(
+    server: H,
+    window: Option<u32>,
+) -> (ActiveSession, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -541,7 +549,10 @@ async fn served<H: Handler<Error = russh::Error> + Send + 'static>(
         secret: OneTimeSecret::from_bytes([7; 32]),
     };
     let (near, far) = tokio::io::duplex(64 * 1024);
-    let config = reach_host::server_config(host);
+    let mut config = reach_host::server_config(host);
+    if let Some(window) = window {
+        Arc::get_mut(&mut config).unwrap().window_size = window;
+    }
     tokio::spawn(async move {
         if let Ok(session) = russh::server::run_stream(config, far, server).await {
             let _ = session.await;
@@ -1787,6 +1798,8 @@ type Play = Box<dyn Fn(Stage) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send
 struct Hostile {
     play: Play,
     channels: HashMap<ChannelId, mpsc::UnboundedSender<Got>>,
+    /// Whether the window is not opened again and again.
+    stingy: bool,
 }
 
 impl Hostile {
@@ -1871,6 +1884,12 @@ impl Handler for Hostile {
         Ok(())
     }
 
+    /// No more than was granted at first and once more: only a host that has set
+    /// its window aside for a test ever gets below it.
+    fn adjust_window(&mut self, _channel: ChannelId, current: u32) -> u32 {
+        if self.stingy { 1 } else { current }
+    }
+
     async fn window_adjusted(
         &mut self,
         channel: ChannelId,
@@ -1888,11 +1907,24 @@ async fn hostile<F>(play: impl Fn(Stage) -> F + Send + 'static) -> (ActiveSessio
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    served(Hostile {
+    hostile_with(None, play).await
+}
+
+/// [`hostile`] by a host that lets the helper send little: this window, which it
+/// opens at most once more.
+async fn hostile_with<F>(
+    window: Option<u32>,
+    play: impl Fn(Stage) -> F + Send + 'static,
+) -> (ActiveSession, TempDir)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let server = Hostile {
         play: Box::new(move |stage| Box::pin(play(stage))),
         channels: HashMap::new(),
-    })
-    .await
+        stingy: window.is_some(),
+    };
+    served_with(server, window).await
 }
 
 /// The stream of a pull that states `size`.
@@ -2383,6 +2415,46 @@ async fn a_slow_transfer_is_not_given_up() {
     .await;
     let target = dir.path().join("mine");
     assert_eq!(session.pull("theirs", &target, false).await, Ok(expected));
+
+    // A push whose blocks are all on their way: each acknowledgement counts.
+    let size = 3 * TRANSFER_BLOCK;
+    let pushed = push_to(size, move |mut host| async move {
+        host.read(size + 32).await;
+        for _ in 0..3 {
+            tokio::time::sleep(pause).await;
+            host.say([ACK]).await;
+        }
+        tokio::time::sleep(pause).await;
+        host.end(0).await;
+    });
+    assert_eq!(pushed.await, Ok(done(&content(size), false)));
+}
+
+/// The host takes no more bytes, but still acknowledges what it has. The time
+/// runs from the last acknowledgement.
+#[tokio::test(start_paused = true)]
+async fn an_acknowledgement_counts_while_a_block_waits_to_be_sent() {
+    let pause = TRANSFER_IDLE_LIMIT * 2 / 3;
+    let window = u32::try_from(4 * TRANSFER_BLOCK).unwrap();
+    let (session, dir) = hostile_with(Some(window), move |mut host| async move {
+        host.read(4 * TRANSFER_BLOCK).await;
+        for _ in 0..2 {
+            tokio::time::sleep(pause).await;
+            host.say([ACK]).await;
+        }
+        std::future::pending::<()>().await;
+    })
+    .await;
+    let source = dir.path().join("source");
+    std::fs::write(&source, content(16 * TRANSFER_BLOCK)).unwrap();
+    let began = Instant::now();
+    let result = session.push(&source, "theirs", false).await;
+    assert_eq!(result, Err(TransferError::Local(Failure::Stalled)));
+    let (took, least) = (began.elapsed(), pause * 2 + TRANSFER_IDLE_LIMIT);
+    assert!(
+        took >= least && took < least + Duration::from_secs(5),
+        "{took:?}, not {least:?}"
+    );
 }
 
 #[tokio::test]

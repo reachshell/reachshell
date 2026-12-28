@@ -134,6 +134,12 @@ trait Output {
     /// What it is if the host says that all went well before it has.
     const EARLY: TransferError = UNEXPECTED;
 
+    /// The acknowledgements that are still to come. Each one is something that
+    /// moved.
+    fn due(&self) -> u64 {
+        0
+    }
+
     /// Takes the next bytes, however they were cut.
     fn take(&mut self, bytes: &[u8]) -> Result<(), TransferError>;
 }
@@ -272,6 +278,10 @@ impl Acknowledged {
 }
 
 impl Output for Acknowledged {
+    fn due(&self) -> u64 {
+        self.due
+    }
+
     fn take(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
         for &byte in bytes {
             if byte == ACK {
@@ -394,6 +404,16 @@ impl<O: Output> Talk<'_, O> {
         }
     }
 
+    /// [`hear`](Self::hear), after which an acknowledgement starts the time anew.
+    async fn hear_on(&mut self, deadline: &mut Instant) -> Result<(), TransferError> {
+        let due = self.output.due();
+        self.hear(*deadline).await?;
+        if self.output.due() < due {
+            *deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
+        }
+        Ok(())
+    }
+
     /// Waits until `look` finds something in the output.
     async fn until<T>(
         &mut self,
@@ -416,9 +436,9 @@ impl<O: Output> Talk<'_, O> {
 
     /// Waits for the end.
     async fn end(&mut self) -> Result<(), TransferError> {
-        let deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
+        let mut deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
         while !self.settled() {
-            self.hear(deadline).await?;
+            self.hear_on(&mut deadline).await?;
         }
         self.outcome()
     }
@@ -443,7 +463,7 @@ impl<O: Output> Talk<'_, O> {
         sending: impl Future<Output = Result<(), russh::Error>>,
     ) -> Result<bool, TransferError> {
         let mut sending = pin!(sending);
-        let deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
+        let mut deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
         loop {
             if let Some(broken) = self.broken {
                 return Err(broken);
@@ -454,7 +474,7 @@ impl<O: Output> Talk<'_, O> {
             tokio::select! {
                 biased;
                 sent = &mut sending => return Ok(sent.is_ok()),
-                heard = self.hear(deadline) => heard?,
+                heard = self.hear_on(&mut deadline) => heard?,
             }
         }
     }
