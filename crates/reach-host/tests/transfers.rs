@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{
-    Client, PATIENCE, Reply, STALL, collect, handshake_with_window, header, run, sign_in,
+    Client, PATIENCE, Reply, STALL, code, collect, handshake_with_window, header, run, sign_in,
 };
 use reach_audit::{Record, TransferResult};
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
@@ -389,28 +389,48 @@ async fn a_file_larger_than_the_blocks_on_the_way_goes_both_ways() {
     assert!(pulled(&reply) == sent);
 }
 
+/// The whole push is on its way while the host person has not decided: the
+/// helper sends header and content as soon as it has a channel. It is that push,
+/// and not a missing one, that writes nothing: approved, the same one arrives.
 #[tokio::test]
-async fn a_push_before_approval_runs_nothing() {
-    let mut rig = Rig::new().await;
-    let mut client = rig.client().await;
-    assert!(sign_in(&mut client, rig.secret()).await);
-    assert!(matches!(
-        rig.event().await,
-        HostEvent::ApprovalRequested { .. }
-    ));
-    // As for a command: without a channel there is nothing to ask on.
-    let mut held = Box::pin(client.channel_open_session());
-    assert!(
-        timeout(Duration::from_millis(200), &mut held)
-            .await
-            .is_err()
-    );
-    rig.handle.decide(Decision::Deny).await;
-    assert!(held.await.is_err(), "the held channel was accepted");
-    let before = rig
-        .ends_with(EndReason::HostDisconnected, SpendReason::Denied)
-        .await;
-    assert!(before.is_empty(), "{before:?}");
+async fn a_push_before_approval_writes_nothing() {
+    for approved in [false, true] {
+        let mut rig = Rig::new().await;
+        let mut client = rig.client().await;
+        assert!(sign_in(&mut client, rig.secret()).await);
+        assert!(matches!(
+            rig.event().await,
+            HostEvent::ApprovalRequested { .. }
+        ));
+        let dir = directory();
+        let target = dir.path().join("file");
+        let header = push_header(1, &target, 3, false);
+        let mut pushed = Box::pin(async {
+            let mut channel = client.channel_open_session().await.ok()?;
+            channel.exec(true, header).await.ok()?;
+            channel.data(stream(b"new").as_slice()).await.ok()?;
+            channel.eof().await.ok()?;
+            Some(collect(&mut channel).await)
+        });
+        let early = timeout(Duration::from_millis(500), &mut pushed).await;
+        assert!(early.is_err(), "answered before approval: {early:?}");
+        assert_eq!(names(dir.path()), [""; 0]);
+        if approved {
+            rig.handle.decide(Decision::Pick(code())).await;
+            // The next event: nothing of the push was shown before it.
+            assert!(matches!(rig.event().await, HostEvent::SessionActive));
+            assert_eq!(pushed.await.unwrap().exit, Some(0));
+            assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        } else {
+            rig.handle.decide(Decision::Deny).await;
+            assert!(pushed.await.is_none(), "the held channel was accepted");
+            let before = rig
+                .ends_with(EndReason::HostDisconnected, SpendReason::Denied)
+                .await;
+            assert!(before.is_empty(), "{before:?}");
+            assert_eq!(names(dir.path()), [""; 0]);
+        }
+    }
 }
 
 #[tokio::test]
