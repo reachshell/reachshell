@@ -13,7 +13,9 @@ use reach_host::{
     Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
 };
 use reach_proto::ids::RelayUrl;
-use reach_proto::limits::{EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL};
+use reach_proto::limits::{
+    EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL, MAX_CONFLICTS_BEFORE_PLACE,
+};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
@@ -220,18 +222,47 @@ async fn the_host_can_be_disconnected_before_it_has_an_invite() {
 }
 
 /// A relay that could not be reached at first has not given this host a place,
-/// so a refusal that follows is as final as one at the first attempt.
+/// so a refused token is as final as at the first attempt.
 #[tokio::test(start_paused = true)]
-async fn a_refusal_after_a_failure_and_before_any_place_is_final() {
-    for error in [ConnectorError::Unauthorized, ConnectorError::Conflict] {
-        let mut rig = Rig::new().await;
-        rig.registers(Err(unavailable("down"))).await;
-        rig.unreachable(&unavailable("down")).await;
-        rig.registers(Err(error.clone())).await;
-        match rig.event().await {
-            HostEvent::RelayFailed { error: told } => assert_eq!(told, error),
-            other => panic!("{error:?}: {other:?}"),
-        }
+async fn refused_access_after_a_failure_and_before_any_place_is_final() {
+    let mut rig = Rig::new().await;
+    rig.registers(Err(unavailable("down"))).await;
+    rig.unreachable(&unavailable("down")).await;
+    rig.registers(Err(ConnectorError::Unauthorized)).await;
+    match rig.event().await {
+        HostEvent::RelayFailed { error } => assert_eq!(error, ConnectorError::Unauthorized),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An attempt whose answer was lost may have left the relay holding the place
+/// for a moment: the conflict that follows is this host's own.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_after_a_failure_and_before_any_place_is_waited_out() {
+    let mut rig = Rig::new().await;
+    rig.registers(Err(unavailable("lost"))).await;
+    rig.unreachable(&unavailable("lost")).await;
+    for _ in 0..MAX_CONFLICTS_BEFORE_PLACE {
+        rig.registers(Err(ConnectorError::Conflict)).await;
+    }
+    rig.unreachable(&ConnectorError::Conflict).await;
+    rig.registers(Ok(())).await;
+    rig.invite().await;
+}
+
+/// But not for ever: then it is someone else's, and the host ends.
+#[tokio::test(start_paused = true)]
+async fn a_conflict_that_lasts_before_any_place_is_final() {
+    let mut rig = Rig::new().await;
+    rig.registers(Err(unavailable("lost"))).await;
+    rig.unreachable(&unavailable("lost")).await;
+    for _ in 0..=MAX_CONFLICTS_BEFORE_PLACE {
+        rig.registers(Err(ConnectorError::Conflict)).await;
+    }
+    rig.unreachable(&ConnectorError::Conflict).await;
+    match rig.event().await {
+        HostEvent::RelayFailed { error } => assert_eq!(error, ConnectorError::Conflict),
+        other => panic!("{other:?}"),
     }
 }
 

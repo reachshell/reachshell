@@ -25,8 +25,9 @@ use std::time::{Duration, SystemTime};
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL, MAX_EXTRA_CONNECTIONS,
-    RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN, SESSION_ID_LEN,
+    EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL, MAX_CONFLICTS_BEFORE_PLACE,
+    MAX_EXTRA_CONNECTIONS, RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN,
+    SESSION_ID_LEN,
 };
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
@@ -394,6 +395,8 @@ impl Core {
         let mut pause = Duration::ZERO;
         // Whether the connector has answered at all.
         let mut answered = false;
+        // Conflicts before the first place.
+        let mut conflicts = 0;
         // Taken when it is shown, from which its time counts.
         let mut unshown = Some(invite);
         let mut expiry: Option<Instant> = None;
@@ -548,9 +551,13 @@ impl Core {
                         // holding this host's own pair or registration.
                         let fatal = match error {
                             ConnectorError::Unauthorized | ConnectorError::Closed => true,
-                            // Refused a place before it ever had one, however
-                            // often the relay could not be reached until then.
-                            ConnectorError::Conflict if registering => had_no_place,
+                            // Before it ever had a place, only an earlier attempt
+                            // of its own can be in the way, and not for long.
+                            ConnectorError::Conflict if registering && had_no_place => {
+                                conflicts += 1;
+                                first_answer || conflicts > MAX_CONFLICTS_BEFORE_PLACE
+                            }
+                            ConnectorError::Conflict if registering => false,
                             ConnectorError::Conflict => first_answer,
                             ConnectorError::Unavailable(_) => false,
                         };

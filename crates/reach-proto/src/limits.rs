@@ -171,6 +171,12 @@ pub const SESSION_END_TIMEOUT: Duration = Duration::from_secs(15);
 /// to refuse them. A further one is dropped.
 pub const MAX_EXTRA_CONNECTIONS: usize = 4;
 
+/// How often a host that has never had its place tries again after "another
+/// holds this session ID" that followed a failed attempt: the holder may be
+/// that attempt, whose connection the relay has not seen close. With the pauses
+/// that is about half a minute.
+pub const MAX_CONFLICTS_BEFORE_PLACE: usize = 6;
+
 /// Pause before the first new attempt after the relay could not be used.
 pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 
