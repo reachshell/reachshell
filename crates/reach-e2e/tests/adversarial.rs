@@ -487,18 +487,12 @@ async fn cut_at(rig: &mut Rig, cut: Cut) -> Vec<u32> {
     raw.command_text(theirs, process::family().as_bytes())
         .await
         .unwrap();
-    let mut said = Vec::new();
-    within("the processes", async {
-        while process::named(&said).len() < process::FAMILY {
-            match raw.message().await {
-                SshMessage::Data(_, bytes) => said.extend(bytes),
-                SshMessage::Gone => panic!("the host ended the connection"),
-                _ => {}
-            }
-        }
+    let pids = process::family_named(async || match raw.message().await {
+        SshMessage::Data(_, bytes) => Some(bytes),
+        SshMessage::Gone => None,
+        _ => Some(Vec::new()),
     })
     .await;
-    let pids = process::named(&said);
     assert!(pids.iter().all(|pid| process::alive(*pid)));
     pids
 }

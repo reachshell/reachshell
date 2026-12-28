@@ -21,7 +21,7 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::process::{self, FAMILY};
+use crate::process;
 use crate::raw_ssh::RawSsh;
 
 /// Longest a test waits for anything before it counts as hung.
@@ -300,22 +300,11 @@ impl Family {
         let session = Arc::clone(session);
         let command =
             tokio::spawn(async move { session.exec(None, process::family(), limit, out).await });
-        let mut said = Vec::new();
-        let pids = within("the processes to start", async {
-            loop {
-                match chunks.recv().await {
-                    Some(Chunk::Stdout(bytes)) => said.extend_from_slice(&bytes),
-                    Some(Chunk::Stderr(_)) => {}
-                    None => panic!(
-                        "the command ended early: {:?}",
-                        String::from_utf8_lossy(&said)
-                    ),
-                }
-                let pids = process::named(&said);
-                if pids.len() >= FAMILY {
-                    return pids;
-                }
-            }
+        let pids = process::family_named(async || {
+            Some(match chunks.recv().await? {
+                Chunk::Stdout(bytes) => bytes.to_vec(),
+                Chunk::Stderr(_) => Vec::new(),
+            })
         })
         .await;
         // So that "gone" later means something.

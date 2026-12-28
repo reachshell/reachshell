@@ -4,6 +4,9 @@
 use std::time::Duration;
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+use tokio::time::timeout;
+
+use crate::rig::PATIENCE;
 
 /// How long a killed process has to be gone.
 const GONE_WITHIN: Duration = Duration::from_secs(20);
@@ -36,14 +39,42 @@ pub fn family() -> &'static str {
 /// How many processes [`family`] names.
 pub const FAMILY: usize = 3;
 
-/// The processes named by a `pid:N` that ends its line. It need not begin it:
-/// all of [`family`] write to one output, and `ping` writes a line in pieces.
+/// The processes named by a `pid:N` that anything but a digit follows. It need
+/// not have a line for itself: all of [`family`] write to one output, and `ping`
+/// writes a line in pieces. Not told apart is a digit of `ping` right behind an
+/// ID, which would take a piece between the ID and its own newline; both are
+/// written as one.
 pub fn named(output: &[u8]) -> Vec<u32> {
     let text = String::from_utf8_lossy(output);
-    text.split_inclusive('\n')
-        .filter(|line| line.ends_with('\n'))
-        .filter_map(|line| line.trim_end().rsplit_once("pid:")?.1.parse().ok())
+    text.split("pid:")
+        .skip(1)
+        .filter_map(|rest| {
+            let end = rest.find(|c: char| !c.is_ascii_digit())?;
+            rest[..end].parse().ok()
+        })
         .collect()
+}
+
+/// Reads the output of [`family`] from `next`, piece by piece, until it has named
+/// all its processes. What it said instead is in the panic.
+pub async fn family_named(mut next: impl AsyncFnMut() -> Option<Vec<u8>>) -> Vec<u32> {
+    let mut said = Vec::new();
+    let read = timeout(PATIENCE, async {
+        while named(&said).len() < FAMILY {
+            match next().await {
+                Some(bytes) => said.extend(bytes),
+                None => return false,
+            }
+        }
+        true
+    })
+    .await;
+    let why = match read {
+        Ok(true) => return named(&said),
+        Ok(false) => "the command ended early",
+        Err(_) => "timed out: the processes to start",
+    };
+    panic!("{why}, it said {:?}", String::from_utf8_lossy(&said));
 }
 
 /// Whether the system still has a running process with this ID. One that has
@@ -90,12 +121,25 @@ mod tests {
     use super::*;
 
     /// `ping` writes to the same output and its lines in pieces, so that an ID
-    /// can come in the middle of one. Seen on Windows, as it is here.
+    /// can come in the middle of one, seen on Windows as it is here, and the rest
+    /// of a line right behind an ID.
     #[test]
     fn an_id_in_the_middle_of_a_line_of_ping_is_found() {
         let said = b"pid:5148\r\npid:9932\r\n\r\nPinging 127.0.0.1 pid:10944\r\n\
-                     with 32 bytes of data:\r\nReply from 127.0.0.1: bytes=32\r\npid:12";
+                     with 32 bytes of data:\r\nReply from pid:77 127.0.0.1: bytes=32\r\npid:12";
         // The last one may still go on.
-        assert_eq!(named(said), [5148, 9932, 10944]);
+        assert_eq!(named(said), [5148, 9932, 10944, 77]);
+    }
+
+    /// Or a failure on a machine nobody can look at has no cause.
+    #[tokio::test(start_paused = true)]
+    #[should_panic(expected = r#"timed out: the processes to start, it said "pid:1\nodd""#)]
+    async fn a_family_that_is_not_named_in_time_shows_what_was_said() {
+        let mut pieces = [b"pid:1\n".to_vec(), b"odd".to_vec()].into_iter();
+        family_named(async || match pieces.next() {
+            Some(piece) => Some(piece),
+            None => std::future::pending().await,
+        })
+        .await;
     }
 }
