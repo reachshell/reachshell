@@ -155,9 +155,16 @@ impl Incoming {
         Ok(entry.is_some())
     }
 
-    /// Content and rights reach the disk before the name does. Otherwise a crash
-    /// could leave the name on a file that is not whole, which no test can show.
-    fn sync(&self) -> Result<(), Failure> {
+    /// Waits until what was written is on the disk. [`commit`](Self::commit) does
+    /// so too; a caller that wants to give up on a slow disk calls this first,
+    /// because a commit that was given up may still give the file its name.
+    ///
+    /// # Errors
+    ///
+    /// What the operating system refuses.
+    // Content and rights reach the disk before the name does. Otherwise a crash
+    // could leave the name on a file that is not whole, which no test can show.
+    pub fn sync(&self) -> Result<(), Failure> {
         self.file.sync_all().map_err(|error| failure(&error))
     }
 

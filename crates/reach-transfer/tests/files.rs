@@ -592,6 +592,17 @@ fn read_all(outgoing: &mut Outgoing) -> Result<Vec<u8>, Failure> {
 }
 
 #[test]
+fn what_was_read_so_far_can_be_told() {
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, CONTENT).unwrap();
+    let mut outgoing = Outgoing::open(&file).unwrap();
+    assert_eq!(outgoing.so_far(), (0, sha256(b"")));
+    let read = outgoing.read(&mut [0; 5]).unwrap();
+    assert_eq!(outgoing.so_far(), (read as u64, sha256(&CONTENT[..read])));
+}
+
+#[test]
 fn a_file_is_read_whole_also_through_a_link() {
     let dir = temp();
     let content = CONTENT.repeat(5000);

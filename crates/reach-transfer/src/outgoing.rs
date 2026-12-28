@@ -83,6 +83,11 @@ impl Outgoing {
         }
     }
 
+    /// How many bytes were read so far, and their SHA-256.
+    pub fn so_far(&self) -> (u64, [u8; 32]) {
+        (self.read, self.hash.clone().finalize().into())
+    }
+
     /// The SHA-256 of what was read, which is all of the file once
     /// [`read`](Self::read) has returned [`size`](Self::size) bytes.
     pub fn finish(self) -> [u8; 32] {
