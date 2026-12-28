@@ -14,8 +14,14 @@ pub(super) struct TransferEnd<'a> {
 }
 
 /// Holds the two ends of one transfer against each other: whether an honest run
-/// can leave both, and with these sizes and hashes. The table is in the overview,
-/// "Comparing the two logs".
+/// can leave both, and with these sizes and hashes.
+///
+/// The rules follow the steps of a transfer, and are in the overview, "Comparing
+/// the two logs". The sender opens its file, then reads and sends block by block
+/// and counts a block once it has left, then sends the hash. The receiver creates
+/// its file, writes and counts block by block, and gives the file its name after
+/// the hash. The host records its end before it states it, and the helper gives a
+/// file from the host its name only after the host's success.
 pub(super) fn judge(
     direction: Direction,
     seq: u64,
@@ -30,17 +36,21 @@ pub(super) fn judge(
     let cut_short = Ok(Some(Note::CutShort { seq }));
 
     // What an honest host never writes, whatever the helper has.
-    match host.map(|end| (end.result, end.size)) {
+    let step = match host.map(|end| (end.result, end.size)) {
         // It replaces nothing when it sends a file.
         Some((Replaced, _)) if !to_host => return kind,
-        Some((Failed(reason), size)) if !host_can_fail(direction, *reason, size) => return kind,
-        _ => {}
-    }
+        Some((Failed(reason), size)) => match host_finds(direction, *reason) {
+            Step::Never => return kind,
+            Step::First if size != 0 => return kind,
+            step => step,
+        },
+        _ => Step::Any,
+    };
     let Some(helper) = helper else {
         return cut_short;
     };
-    let source = match helper.result {
-        Failed(reason) => source(direction, *reason),
+    let (mine, source) = match helper.result {
+        Failed(reason) => (*reason, source(direction, *reason)),
         // The helper has its result only after the host's success, which an honest
         // host has recorded before.
         Done | Replaced => {
@@ -65,37 +75,50 @@ pub(super) fn judge(
     } else {
         (host, helper)
     };
-    // A host that was interrupted can have sent a block that it did not count. One
-    // that failed at its own file had counted all it sent.
-    let interrupted = matches!(host.result, Failed(Failure::Mismatch | Failure::Stalled));
-    let uncounted = if to_host || interrupted { BLOCK } else { 0 };
-    // Without any content only the host's disk can have failed.
-    let nothing_sent = !to_host && !interrupted && host.size == 0;
-    let on_disk = matches!(
-        helper.result,
-        Failed(Failure::Denied | Failure::NoSpace | Failure::Io)
-    );
-    match (host.result, source) {
-        (_, Source::Nobody) | (Failed(_), Source::HelperNaming) => kind,
-        (Failed(_), Source::Host | Source::HostOrNaming) if helper.result != host.result => kind,
-        (Failed(_), _) if nothing_sent && on_disk && helper.result != host.result => kind,
-        (Failed(_), _) if !receiver.follows(sender, uncounted) => content,
-        (Failed(_), _) => cut_short,
+    let Failed(theirs) = *host.result else {
+        return match source {
+            Source::Nobody | Source::Host | Source::HelperSending => kind,
+            // Named only once the whole content is there; before that it was the
+            // host who refused.
+            Source::HelperNaming | Source::HostOrNaming if helper.size < host.size => kind,
+            // The host is done only after the hash, which the helper sends last.
+            _ if to_host && helper.content() != host.content() => content,
+            _ if to_host => Ok(Some(Note::EndUnseen { seq })),
+            _ if !receiver.follows(sender, 0) => content,
+            _ => Ok(Some(Note::NotKept { seq })),
+        };
+    };
 
-        (Done | Replaced, Source::Host | Source::HelperSending) => kind,
-        // Named only once the whole content is there; before that it was the host
-        // who refused.
-        (Done | Replaced, Source::HelperNaming | Source::HostOrNaming)
-            if helper.size < host.size =>
-        {
-            kind
-        }
-        // The host is done only after the hash, which the helper sends last.
-        (Done | Replaced, _) if to_host && helper.content() != host.content() => content,
-        (Done | Replaced, _) if to_host => Ok(Some(Note::EndUnseen { seq })),
-        (Done | Replaced, _) if !receiver.follows(sender, 0) => content,
-        (Done | Replaced, _) => Ok(Some(Note::NotKept { seq })),
+    // Both failed. A reason that only the host finds is the host's.
+    let told = mine == theirs;
+    match source {
+        Source::Nobody | Source::HelperNaming => return kind,
+        Source::Host | Source::HostOrNaming if !told => return kind,
+        _ => {}
     }
+    // The file beside the target is created before any content, and named after
+    // the hash, which the helper sends once it has counted everything.
+    if step == Step::FirstOrLast && host.size != 0 && host.size != helper.size {
+        return kind;
+    }
+    // A side that was interrupted or gave up can be anywhere. One that failed at
+    // its own file had, as the sender, counted all it sent, and as the receiver
+    // failed at a block that had been sent.
+    let lost = |reason| matches!(reason, Failure::Mismatch | Failure::Stalled);
+    // So with as much written as sent, the receiver had no block to fail at and
+    // the sender none to read: two reasons of their own files cannot meet. Only a
+    // host can still fail to create its file while the helper reads the first block.
+    let creating = to_host && host.size == 0;
+    if helper.size == host.size && !told && !lost(mine) && !lost(theirs) && !creating {
+        return kind;
+    }
+    // And only a sender that was interrupted has sent a block that it did not
+    // count, which only a receiver that was interrupted after it has counted.
+    let uncounted = if lost(mine) && lost(theirs) { BLOCK } else { 0 };
+    if !receiver.follows(sender, uncounted) {
+        return content;
+    }
+    cut_short
 }
 
 /// Where the reason of a failed transfer in the helper's log can come from. A
@@ -124,8 +147,12 @@ fn source(direction: Direction, reason: Failure) -> Source {
         (Direction::ToHost, reason) => match reason {
             // Lost or given up, also after all was sent.
             Failure::Mismatch | Failure::Stalled => Source::Helper,
-            Failure::NotFound | Failure::Denied | Failure::Io => Source::HelperSending,
-            Failure::Exists
+            // All that reading an open file gives.
+            Failure::Denied | Failure::Io => Source::HelperSending,
+            // The helper opens its file before the transfer has a number, so
+            // `not_found` is of the host's target, like the others.
+            Failure::NotFound
+            | Failure::Exists
             | Failure::NotAFile
             | Failure::IsADirectory
             | Failure::NoParent
@@ -148,21 +175,51 @@ fn source(direction: Direction, reason: Failure) -> Source {
     }
 }
 
-/// Whether an honest host can have failed for this reason after `size` bytes.
+/// At which step of a transfer an honest host can find a reason.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// At none.
+    Never,
+    /// Only before any content has moved.
+    First,
+    /// Before any content, or after all of it and the hash.
+    FirstOrLast,
+    /// At any.
+    Any,
+}
+
 /// Without "any other", like [`source`].
-fn host_can_fail(direction: Direction, reason: Failure, size: u64) -> bool {
-    let to_host = direction == Direction::ToHost;
-    match reason {
-        Failure::Denied | Failure::Mismatch | Failure::Stalled | Failure::Io => true,
-        // A file to be sent is looked at only before any of it is.
-        Failure::NotFound | Failure::NotAFile => to_host || size == 0,
-        // As is the directory that a file is to go to.
-        Failure::NoParent => to_host && size == 0,
-        Failure::Exists | Failure::IsADirectory | Failure::NoSpace => to_host,
-        // Of the file to be sent. A `push` that states more is refused before it is
-        // recorded.
-        Failure::TooLarge => !to_host && size == 0,
-        Failure::Overrun => false,
+fn host_finds(direction: Direction, reason: Failure) -> Step {
+    match (direction, reason) {
+        // Its own disk, the helper or the session, at any time.
+        (_, Failure::Denied | Failure::Mismatch | Failure::Stalled | Failure::Io) => Step::Any,
+        // An honest helper keeps to what was acknowledged.
+        (_, Failure::Overrun) => Step::Never,
+
+        // Writing has no room; so can creating the file and naming it.
+        (Direction::ToHost, Failure::NoSpace) => Step::Any,
+        // The directory is looked for once, when the file beside the target is
+        // created.
+        (Direction::ToHost, Failure::NoParent) => Step::First,
+        // What is at the target is looked at then, and when the file gets its
+        // name. Writing in between fails for no name.
+        (
+            Direction::ToHost,
+            Failure::Exists | Failure::NotFound | Failure::NotAFile | Failure::IsADirectory,
+        ) => Step::FirstOrLast,
+        // A `push` that states more is refused before it is recorded.
+        (Direction::ToHost, Failure::TooLarge) => Step::Never,
+
+        // A file to be sent is looked at when it is opened. Reading it fails for
+        // no name.
+        (Direction::FromHost, Failure::NotFound | Failure::NotAFile | Failure::TooLarge) => {
+            Step::First
+        }
+        // These are about where a file goes.
+        (
+            Direction::FromHost,
+            Failure::Exists | Failure::IsADirectory | Failure::NoParent | Failure::NoSpace,
+        ) => Step::Never,
     }
 }
 
@@ -202,9 +259,10 @@ impl<'a> TransferEnd<'a> {
         self.size > most || !before_the_host(direction, reason)
     }
 
-    /// Whether this can be what arrived of what `sender` counted. The sender may be
-    /// ahead by what it sends without an acknowledgement, which follows the write;
-    /// the receiver by `uncounted` bytes. The same size is the same content.
+    /// Whether this can be what the receiver wrote of what `sender` counted. The
+    /// sender may be ahead by what it sends without an acknowledgement, which
+    /// follows the write; the receiver by `uncounted` bytes. The same size is the
+    /// same content.
     fn follows(self, sender: Self, uncounted: u64) -> bool {
         if self.size == sender.size {
             return self.sha256 == sender.sha256;

@@ -438,7 +438,7 @@ fn a_transfer_with_another_hash_is_a_difference() {
 /// Rule a.
 #[test]
 fn a_transfer_the_host_never_had_and_the_helper_saw_fail_is_a_note() {
-    use Failure::{Denied, Io, Mismatch, NotFound, Stalled};
+    use Failure::{Denied, Io, Mismatch, Stalled};
     for failure in [Mismatch, Stalled, Io] {
         noted(
             &[transfer(FromHost), moved(Failed(failure), 0, "")],
@@ -446,7 +446,7 @@ fn a_transfer_the_host_never_had_and_the_helper_saw_fail_is_a_note() {
             REFUSED,
         );
     }
-    for failure in [Mismatch, Stalled, Io, Denied, NotFound] {
+    for failure in [Mismatch, Stalled, Io, Denied] {
         for size in [0, UNACKNOWLEDGED] {
             noted(
                 &[transfer(ToHost), moved(Failed(failure), size, "")],
@@ -473,6 +473,9 @@ fn a_transfer_that_the_host_had_begun_cannot_be_missing_from_its_log() {
             NoParent,
             NoSpace,
             NotAFile,
+            // Of a file to the host too: the helper opens its own before the
+            // transfer has a number.
+            NotFound,
             Overrun,
             TooLarge,
         ] {
@@ -480,10 +483,8 @@ fn a_transfer_that_the_host_had_begun_cannot_be_missing_from_its_log() {
             differ(&[transfer(direction), end], &[], ONLY_HELPER);
         }
     }
-    for failure in [NotFound, Denied] {
-        let end = moved(Failed(failure), 0, "");
-        differ(&[transfer(FromHost), end], &[], ONLY_HELPER);
-    }
+    let end = moved(Failed(Denied), 0, "");
+    differ(&[transfer(FromHost), end], &[], ONLY_HELPER);
     let end = moved(Failed(Mismatch), 1, "f");
     differ(&[transfer(FromHost), end], &[], ONLY_HELPER);
     let end = moved(Failed(Mismatch), UNACKNOWLEDGED + 1, "");
@@ -502,35 +503,35 @@ fn ends() -> Vec<Option<TransferResult>> {
 
 /// What two honest sides can have for one transfer. A row for each end of the
 /// helper, a column for each of the host; once for logs without any content, and
-/// once with the same content in both.
+/// once with the same content in both, which is then all that either side counted.
 ///
 /// `.` agree, `c` cut short, `u` end unseen, `k` not kept, `x` never.
 type Table = [(&'static str, &'static str, &'static str); 15];
 
 #[rustfmt::skip]
 const TO_HOST: Table = [
-    //              nothing moved       all of it moved
+    //              no content          the same content
     //              -DR ENFDLPASMOTI    -DR ENFDLPASMOTI
     ("no end      ", "ccc ccccxccccxcc", "ccc ccccxxcccxcc"),
     ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
     ("replaced    ", "xx. xxxxxxxxxxxx", "xx. xxxxxxxxxxxx"),
     ("Exists      ", "xxx cxxxxxxxxxxx", "xxx cxxxxxxxxxxx"),
-    ("NotFound    ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
+    ("NotFound    ", "xxx xcxxxxxxxxxx", "xxx xcxxxxxxxxxx"),
     ("NotAFile    ", "xxx xxcxxxxxxxxx", "xxx xxcxxxxxxxxx"),
     ("IsADirectory", "xxx xxxcxxxxxxxx", "xxx xxxcxxxxxxxx"),
     ("TooLarge    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
     ("NoParent    ", "xxx xxxxxcxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
+    ("Denied      ", "cxx ccccxccccxcc", "cxx xxxxxxcxcxcx"),
     ("NoSpace     ", "xxx xxxxxxxcxxxx", "xxx xxxxxxxcxxxx"),
     ("Mismatch    ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
     ("Stalled     ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
-    ("Io          ", "cxx ccccxccccxcc", "cxx ccccxxcccxcc"),
+    ("Io          ", "cxx ccccxccccxcc", "cxx xxxxxxxxcxcc"),
 ];
 
 #[rustfmt::skip]
 const FROM_HOST: Table = [
-    //              nothing moved       all of it moved
+    //              no content          the same content
     //              -DR ENFDLPASMOTI    -DR ENFDLPASMOTI
     ("no end      ", "ccx xccxcxcxcxcc", "ccx xxxxxxcxcxcc"),
     ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
@@ -541,12 +542,12 @@ const FROM_HOST: Table = [
     ("IsADirectory", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
     ("TooLarge    ", "xxx xxxxcxxxxxxx", "xxx xxxxxxxxxxxx"),
     ("NoParent    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "ckx xxxxxxcxcxcx", "ckx xxxxxxcxcxcc"),
-    ("NoSpace     ", "ckx xxxxxxxxcxcx", "ckx xxxxxxcxcxcc"),
+    ("Denied      ", "ckx xxxxxxcxcxcx", "ckx xxxxxxcxcxcx"),
+    ("NoSpace     ", "ckx xxxxxxxxcxcx", "ckx xxxxxxxxcxcx"),
     ("Mismatch    ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
     ("Stalled     ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
-    ("Io          ", "ckx xxxxxxxxcxcc", "ckx xxxxxxcxcxcc"),
+    ("Io          ", "ckx xxxxxxxxcxcc", "ckx xxxxxxxxcxcc"),
 ];
 
 /// The reasons are in `docs/architecture/overview.md`, "Comparing the two logs".
@@ -702,10 +703,32 @@ fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
             let found = compared(sent, received);
             assert_eq!(found.differences, [D::Content { seq: 1 }], "{direction:?}");
         }
+        // Only a receiver that was interrupted has a block that the sender did not
+        // count, and only from a sender that was interrupted while it sent it.
+        use Failure::{Denied, Io, Mismatch, Stalled};
+        for (sender, receiver) in [
+            (Mismatch, Denied),
+            (Stalled, Io),
+            (Denied, Mismatch),
+            (Io, Stalled),
+        ] {
+            let ends = |ahead| {
+                let sent = part(Failed(sender), base);
+                compared(sent, part(Failed(receiver), base + ahead))
+            };
+            assert_eq!(ends(0).notes, [CUT_SHORT], "{direction:?} {sender:?}");
+            let found = ends(BLOCK);
+            assert_eq!(
+                found.differences,
+                [D::Content { seq: 1 }],
+                "{direction:?} {sender:?} {receiver:?}"
+            );
+        }
     }
 }
 
-/// A host whose own disk failed had counted all it sent. Only one that was
+/// A host that failed at its own file had counted all it sent, and a helper that
+/// wrote all of that had no block left to fail on. Only a host that was
 /// interrupted can have sent a block that it did not count.
 #[test]
 fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
@@ -713,15 +736,79 @@ fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
     let pull = |reason, size| [transfer(FromHost), part(Failed(reason), size)];
     let content = D::Content { seq: 1 };
     for reason in [Denied, Io] {
-        for own in [NoSpace, Mismatch, Stalled] {
-            noted(&pull(own, BLOCK), &pull(reason, BLOCK), CUT_SHORT);
-            let more = pull(own, BLOCK + 1);
+        for lost in [Mismatch, Stalled] {
+            noted(&pull(lost, BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+            let more = pull(lost, BLOCK + 1);
             differ(&more, &pull(reason, BLOCK), content.clone());
         }
+        // What the host said.
+        noted(&pull(reason, BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+        for own in [Denied, NoSpace, Io] {
+            if own == reason {
+                continue;
+            }
+            // The block that it could not write was one of those sent.
+            noted(&pull(own, 0), &pull(reason, BLOCK), CUT_SHORT);
+            for size in [0, BLOCK] {
+                differ(&pull(own, size), &pull(reason, size), D::Kind { seq: 1 });
+            }
+            differ(&pull(own, 2 * BLOCK), &pull(reason, BLOCK), content.clone());
+        }
     }
-    differ(&pull(Mismatch, 1), &pull(NotFound, 0), content);
+    differ(&pull(Mismatch, 1), &pull(NotFound, 0), content.clone());
     for reason in [Mismatch, Stalled] {
-        noted(&pull(NoSpace, BLOCK), &pull(reason, 0), CUT_SHORT);
+        // The block that the host did not count is the one the helper could not
+        // write, or one it wrote before it was interrupted too.
+        for size in [0, BLOCK] {
+            noted(&pull(NoSpace, size), &pull(reason, size), CUT_SHORT);
+        }
+        noted(&pull(Mismatch, 2 * BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+        differ(&pull(NoSpace, BLOCK), &pull(reason, 0), content.clone());
+    }
+}
+
+/// A helper that could not read its file had counted all it sent and did not send
+/// the hash: a host that wrote all of that can only have been interrupted. Without
+/// any content the host may still have failed to create the file.
+#[test]
+fn a_helper_that_failed_to_read_left_the_host_nothing_to_fail_on() {
+    use Failure::{Denied, Exists, Io, Mismatch, NoSpace, Stalled};
+    let push = |reason, size| [transfer(ToHost), part(Failed(reason), size)];
+    for own in [Denied, Io] {
+        for theirs in [Denied, NoSpace, Io, Exists] {
+            if theirs == own {
+                continue;
+            }
+            noted(&push(own, 0), &push(theirs, 0), CUT_SHORT);
+            noted(&push(own, 2 * BLOCK), &push(theirs, 0), CUT_SHORT);
+            differ(&push(own, BLOCK), &push(theirs, BLOCK), D::Kind { seq: 1 });
+        }
+        // An earlier block that the host could not write.
+        noted(&push(own, 2 * BLOCK), &push(NoSpace, BLOCK), CUT_SHORT);
+        for lost in [Mismatch, Stalled] {
+            noted(&push(own, BLOCK), &push(lost, BLOCK), CUT_SHORT);
+        }
+        // What the host said.
+        noted(&push(own, BLOCK), &push(own, BLOCK), CUT_SHORT);
+    }
+}
+
+/// What is at the target a host finds when it creates the file beside it, before
+/// any content, and when it gives the file its name, after all of it and the hash.
+#[test]
+fn a_host_looks_at_the_name_only_before_and_after_the_content() {
+    use Failure::{Exists, IsADirectory, Mismatch, NotAFile, NotFound, Stalled};
+    let push = |reason, size| [transfer(ToHost), part(Failed(reason), size)];
+    for reason in [Exists, NotFound, NotAFile, IsADirectory] {
+        for helper in [reason, Mismatch, Stalled] {
+            for size in [0, 2 * BLOCK] {
+                noted(&push(helper, 2 * BLOCK), &push(reason, size), CUT_SHORT);
+            }
+            for size in [BLOCK, 3 * BLOCK] {
+                let host = push(reason, size);
+                differ(&push(helper, 2 * BLOCK), &host, D::Kind { seq: 1 });
+            }
+        }
     }
 }
 
