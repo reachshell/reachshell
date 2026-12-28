@@ -207,7 +207,8 @@ fn run_name(name: &str, is_dir: bool, is_file: bool, own: bool) -> Option<&str> 
 /// Something of an earlier host that is still there after the clean-up.
 #[derive(Debug)]
 pub struct Leftover {
-    /// The entry of the parent, or the parent if that cannot be read.
+    /// The file or run directory that could not be removed; else the entry of
+    /// the parent, or the parent if that cannot be read.
     pub path: PathBuf,
     /// What was in the way, with the error of the system if there was one.
     pub reason: String,
@@ -222,14 +223,54 @@ enum Stays {
     /// Another look would not help.
     Left(&'static str),
     /// Removing failed, which may be passing.
-    Failed(io::Error),
+    Failed(Failed),
+}
+
+impl Stays {
+    /// Names `dir` as what a failure was about, unless it names a file in it.
+    fn of(self, dir: &Path) -> Self {
+        match self {
+            Self::Failed(failed) => Self::Failed(failed.at(dir)),
+            left @ Self::Left(_) => left,
+        }
+    }
+}
+
+/// An error of the system and what it was about.
+#[derive(Debug)]
+struct Failed {
+    error: io::Error,
+    /// What could not be removed, where that is not the entry that was looked
+    /// at.
+    at: Option<PathBuf>,
+}
+
+impl Failed {
+    /// The same failure about `path`, unless it already names something.
+    fn at(self, path: &Path) -> Self {
+        Self {
+            at: self.at.or_else(|| Some(path.to_owned())),
+            ..self
+        }
+    }
+
+    /// What is reported: its path and the reason. `entry` is what was looked at.
+    fn report(self, entry: PathBuf) -> (PathBuf, String) {
+        (self.at.unwrap_or(entry), self.error.to_string())
+    }
+}
+
+impl From<io::Error> for Failed {
+    fn from(error: io::Error) -> Self {
+        Self { error, at: None }
+    }
 }
 
 const OUT_OF_TIME: &str = "the time for the clean-up was over";
 
 impl From<io::Error> for Stays {
     fn from(error: io::Error) -> Self {
-        Self::Failed(error)
+        Self::Failed(error.into())
     }
 }
 
@@ -240,7 +281,7 @@ enum Look {
     /// Stays, for this reason.
     Left(&'static str),
     /// Failed, which may be passing.
-    Again(io::Error),
+    Again(Failed),
 }
 
 /// Calls `settled` for each of `left` until it says yes, again and again and for
@@ -302,8 +343,11 @@ pub(super) fn clear_left_behind(
                     Look::Again(error) if again.len() < MAX_LEFT_COMMAND_FILES => {
                         again.push((name, allowed, error));
                     }
-                    Look::Again(error) => {
-                        first.get_or_insert_with(|| leftover(parent.join(name), error.to_string()));
+                    Look::Again(failed) => {
+                        first.get_or_insert_with(|| {
+                            let (path, reason) = failed.report(parent.join(name));
+                            leftover(path, reason)
+                        });
                     }
                     Look::Left(reason) => {
                         first.get_or_insert_with(|| leftover(parent.join(name), reason.to_owned()));
@@ -331,8 +375,11 @@ pub(super) fn clear_left_behind(
             }
         }
     });
-    if let Some((name, _, error)) = stuck.into_iter().next() {
-        first.get_or_insert_with(|| leftover(parent.join(name), error.to_string()));
+    if let Some((name, _, failed)) = stuck.into_iter().next() {
+        first.get_or_insert_with(|| {
+            let (path, reason) = failed.report(parent.join(name));
+            leftover(path, reason)
+        });
     }
     first.map_or(Ok(()), Err)
 }
@@ -353,7 +400,7 @@ fn clear_entry(
     let found = match fs::symlink_metadata(parent.join(name)) {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Look::Done,
-        Err(error) => return Look::Again(error),
+        Err(error) => return Look::Again(error.into()),
     };
     let own = owned(&found);
     let run = name
@@ -378,7 +425,7 @@ fn clear_entry(
         // without it.
         Err(_) if gone(&dir) && gone(&lock) => Look::Done,
         Err(Stays::Left(reason)) => Look::Left(reason),
-        Err(Stays::Failed(error)) => Look::Again(error),
+        Err(Stays::Failed(failed)) => Look::Again(failed),
     }
 }
 
@@ -389,7 +436,7 @@ fn at_lock(lock: io::Result<Metadata>, owned: Owned) -> Option<Look> {
     match lock {
         Ok(lock) => usable(&lock, owned).then_some(Look::Done),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => Some(Look::Again(error)),
+        Err(error) => Some(Look::Again(error.into())),
     }
 }
 
@@ -416,7 +463,7 @@ fn clear(
             let file = OpenOptions::new().read(true).write(true).open(lock)?;
             match file.try_lock() {
                 Ok(()) => {
-                    remove_dir(dir, deadline, allowed, owned)?;
+                    remove_dir(dir, deadline, allowed, owned).map_err(|stays| stays.of(dir))?;
                     Ok(fs::remove_file(lock)?)
                 }
                 Err(TryLockError::WouldBlock) => Ok(()),
@@ -480,7 +527,9 @@ fn remove_dir(
         if kind.is_dir() {
             planted = true;
         } else {
-            gone_is_fine(remove_entry(&entry.path(), kind.is_symlink()))?;
+            let path = entry.path();
+            gone_is_fine(remove_entry(&path, kind.is_symlink()))
+                .map_err(|stays| stays.of(&path))?;
             *allowed = allowed.saturating_sub(1);
         }
     }
@@ -674,7 +723,7 @@ mod tests {
                 return;
             }
             let temp = tempfile::tempdir().expect("a directory");
-            let (dir, lock) = left_behind(temp.path());
+            let (dir, _) = left_behind(temp.path());
             let _held = hold(&dir.join("command"));
             let error = fs::remove_file(dir.join("command")).expect_err("it is stuck");
             let deadline = Instant::now() + Duration::from_secs(1);
@@ -683,7 +732,7 @@ mod tests {
             THEN.set((4, Some(Box::new(wait))));
             let left = clear_left_behind(temp.path(), deadline, counted).expect_err("it stays");
             assert_eq!(left.reason, error.to_string());
-            assert_eq!(left.path, lock);
+            assert_eq!(left.path, dir.join("command"));
         }
     }
 
@@ -712,6 +761,23 @@ mod tests {
                 });
             }
             true
+        }
+
+        /// What cannot be removed is named, not the lock beside it.
+        #[test]
+        fn a_run_directory_that_cannot_be_removed_is_the_entry_reported() {
+            // Root removes from a directory whatever its mode.
+            if rustix::process::geteuid().is_root() {
+                return;
+            }
+            let temp = tempfile::tempdir().expect("a directory");
+            let (dir, _) = left_behind(temp.path());
+            let mode = |mode| fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode));
+            mode(0o500).expect("its mode");
+            let later = Instant::now() + Duration::from_millis(100);
+            let left = clear_left_behind(temp.path(), later, any_owner);
+            mode(0o700).expect("its mode");
+            assert_eq!(left.expect_err("it stays").path, dir);
         }
 
         /// A look that removes files and then fails is followed by another,
