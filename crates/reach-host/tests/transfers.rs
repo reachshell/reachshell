@@ -721,6 +721,36 @@ fn a_push_ended_while_its_content_is_saved_does_not_appear() {
     });
 }
 
+/// The search for shells is a step on the disk like any other.
+#[test]
+fn information_a_disk_that_stands_still_holds_back_is_given_up() {
+    on_one_disk_thread(async {
+        let mut rig = Rig::new().await;
+        let client = rig.session().await;
+        // The record is written on the same thread, and is let through: the
+        // second holding is queued behind it and before the search.
+        let before = hold_the_disk();
+        let mut channel = open(&client, info_header(1)).await;
+        all_handled(&client).await;
+        let _held = hold_the_disk();
+        drop(before);
+        assert!(matches!(rig.event().await, HostEvent::InfoSent { .. }));
+        all_handled(&client).await;
+        tokio::time::pause();
+        tokio::time::advance(TRANSFER_IDLE_LIMIT + Duration::from_secs(1)).await;
+        tokio::time::resume();
+        let reply = collect(&mut channel).await;
+        assert_eq!(
+            (said(&reply).as_str(), reply.exit),
+            (
+                "reachshell: the host could not run the command\n",
+                Some(125)
+            )
+        );
+        assert_eq!(reply.stdout, NOTHING);
+    });
+}
+
 /// Reads a channel to its end, however long that takes on a clock that jumps.
 async fn collect_late(channel: &mut Channel) -> Reply {
     let mut reply = Reply::default();

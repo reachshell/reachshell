@@ -63,7 +63,7 @@ A transfer in which nothing moves for 60 seconds fails: the helper gives no whol
 
 A transfer that fails is shown and logged and does not count as refused; a header that is not accepted does.
 
-**A request for information** (`{op: "info", seq}`, at most 1024 bytes) is recorded and shown, and then answered with one line of JSON on standard output (`reach_proto::transfer::HostInfo`): version, operating system, architecture, release (Unix), user name, whether the host is elevated, the default shell and the shells it finds. The exit status is 0.
+**A request for information** (`{op: "info", seq}`, at most 1024 bytes) is recorded and shown, and then answered with one line of JSON on standard output (`reach_proto::transfer::HostInfo`): version, operating system, architecture, release (Unix), user name, whether the host is elevated, the default shell and the shells it finds. The exit status is 0. The search for shells is on the disk and has the 60 seconds of a step of a transfer; after them the answer is a line that starts with `reachshell:` and exit status 125.
 
 Nothing that protects the host person waits for the helper: ending the session, killing, the audit records and the events come first, and what is still meant for the helper is sent afterwards, within a time limit.
 

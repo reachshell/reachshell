@@ -269,7 +269,7 @@ impl Permits {
 /// Runs one step on the disk. One that takes longer than the limit is given up:
 /// it ends on its own when the disk is back, and what it holds is dropped then,
 /// which removes the file beside a target.
-async fn on_disk<T: Send + 'static>(
+pub(crate) async fn on_disk<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
     match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {

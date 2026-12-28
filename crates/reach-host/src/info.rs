@@ -5,13 +5,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use reach_audit::Record;
 use reach_proto::limits::EXIT_REACHSHELL_ERROR;
-use reach_proto::transfer::{HostInfo, InfoHeader};
+use reach_proto::transfer::{Failure, HostInfo, InfoHeader};
 use tokio::sync::OwnedSemaphorePermit;
-use tokio::task::spawn_blocking;
 
 use crate::events::HostEvent;
 use crate::exec::{Commands, Fault, Refusal, Wire, reason};
 use crate::runner::{Runner, release, shells, user_name};
+use crate::transfer::on_disk;
 
 /// Looks for the shells on the disk.
 fn host_info(elevated: bool) -> HostInfo {
@@ -59,9 +59,11 @@ impl Commands {
             return self.end(wire, rest, error, true, permit).await;
         }
         let elevated = self.elevated;
-        let (piece, status) = match spawn_blocking(move || answer(elevated)).await {
-            Ok(Some(line)) => ((false, line), 0),
-            // Names, flags and a list of them can be written as JSON.
+        let answered = on_disk(move || answer(elevated).ok_or(Failure::Io)).await;
+        let (piece, status) = match answered {
+            Ok(line) => ((false, line), 0),
+            // The disk stands still: names, flags and a list of them can always
+            // be written as JSON.
             _ => (reason(Refusal::NotStarted), error),
         };
         self.end(wire, vec![piece], status, false, permit).await;
