@@ -45,6 +45,13 @@ pub fn native<T>(unix: T, powershell: T) -> T {
     if cfg!(windows) { powershell } else { unix }
 }
 
+/// Says that this system cannot do a part of a test, past the capture of the
+/// test runner, which shows nothing of a test that passes.
+pub fn skipped_in_part(why: &str) {
+    let line = format!("SKIPPED in part: {why}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
 /// The result of a future that must not take longer than [`PATIENCE`].
 pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     timeout(PATIENCE, future)

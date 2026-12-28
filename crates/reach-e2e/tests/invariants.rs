@@ -971,11 +971,7 @@ fn link(to: &Path, at: &Path) -> bool {
 fn link(to: &Path, at: &Path) -> bool {
     let made = std::os::windows::fs::symlink_file(to, at).is_ok();
     if !made {
-        // Written past the capture of the test runner, so that it shows.
-        let _ = std::io::Write::write_all(
-            &mut std::io::stderr(),
-            b"SKIPPED in part: this account cannot make a symbolic link\n",
-        );
+        reach_e2e::skipped_in_part("this account cannot make a symbolic link");
     }
     made
 }

@@ -36,7 +36,7 @@ pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
 pub use rig::{
     Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
-    native, only_log, start_relay, within,
+    native, only_log, skipped_in_part, start_relay, within,
 };
 pub use terminal::Terminal;
 pub use transfer::{content, pull_header, push_header, whole};

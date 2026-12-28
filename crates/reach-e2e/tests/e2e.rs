@@ -15,7 +15,8 @@ use reach_client::ipc::IpcError;
 use reach_client::ipc::frame::{ErrorKind, Reply, Request, State};
 use reach_client::{ExecError, Exit, TransferError, open};
 use reach_e2e::{
-    LABEL, Rig, Terminal, beside_files, content, exec, native, only_log, start_relay, within,
+    LABEL, Rig, Terminal, beside_files, content, exec, native, only_log, skipped_in_part,
+    start_relay, within,
 };
 use reach_host::{ConnectorError, EndReason, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::ids::{AccessToken, RelayUrl};
@@ -258,7 +259,7 @@ async fn an_awkward_path_names_that_file_and_is_shown_clean() {
             assert!(Path::new(&relative).is_relative());
             paths.push((relative.clone(), relative, "relative"));
         }
-        None => eprintln!("SKIPPED in part: home and temporary directory are on two drives"),
+        None => skipped_in_part("home and temporary directory are on two drives"),
     }
 
     let mut seq = 0;
