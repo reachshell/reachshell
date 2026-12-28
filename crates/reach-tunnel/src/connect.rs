@@ -200,7 +200,7 @@ where
 {
     let found = answer
         .await
-        .map_err(|_| unreachable("its name cannot be found"))?;
+        .map_err(|_| unreachable("its name cannot be found (or this computer is offline)"))?;
     Ok(found.collect())
 }
 
@@ -245,8 +245,9 @@ async fn dial(
         Connector::Plain
     };
 
-    // Looked up by itself, so that a mistyped name is told from a network that
-    // is down.
+    // Looked up by itself, so that a mistyped name is told from a relay that
+    // does not answer. Without a network the lookup fails too, and the text
+    // says so.
     let addresses = look_up(lookup_host((host, port))).await?;
     let tcp = TcpStream::connect(addresses.as_slice())
         .await
@@ -422,7 +423,9 @@ mod tests {
             Err(std::io::Error::other("no such name"));
         assert_eq!(
             super::look_up(std::future::ready(failed)).await,
-            Err(super::unreachable("its name cannot be found"))
+            Err(super::unreachable(
+                "its name cannot be found (or this computer is offline)"
+            ))
         );
     }
 }
