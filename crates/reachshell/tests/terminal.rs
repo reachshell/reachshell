@@ -11,10 +11,11 @@
 mod common;
 
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind::NotFound;
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::sync::mpsc;
@@ -574,13 +575,73 @@ fn a_session_process_whose_socket_was_replaced_ends_and_leaves_the_other_file() 
     assert_eq!(std::fs::read_to_string(socket).unwrap(), "not ours");
 }
 
+/// The variable that asks for the test that needs real root, and removes the
+/// directories of the system when it is done. CI sets it.
+const ASKED_FOR_ROOT: &str = "REQUIRE_ROOT_TESTS";
+
+/// Whether that test is to run.
+fn root_test_runs(asked: bool, root: bool) -> bool {
+    // Where the step that is meant to run it did not get root.
+    assert!(
+        root || !asked,
+        "{ASKED_FOR_ROOT} is set, and this is not root"
+    );
+    asked
+}
+
+/// Anything at all under that name, a link to nothing as well; and what cannot
+/// be looked at is not taken to be absent.
+fn is_there(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == NotFound)
+}
+
+/// Removes each of `places`, and says what of it could not be.
+fn remove_places(places: &[&Path]) -> Vec<String> {
+    places
+        .iter()
+        .filter_map(|place| match std::fs::remove_dir_all(place) {
+            Err(error) if error.kind() != NotFound => Some(format!("{}: {error}", place.display())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_root_test_runs_only_where_it_is_asked_for() {
+    assert!(!root_test_runs(false, false));
+    assert!(!root_test_runs(false, true));
+    assert!(root_test_runs(true, true));
+}
+
+#[test]
+fn a_link_to_nothing_counts_as_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+    assert!(is_there(&link));
+    assert!(is_there(dir.path()));
+    assert!(!is_there(&dir.path().join("never")));
+}
+
+#[test]
+fn what_cannot_be_removed_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    std::fs::create_dir(&made).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let never = dir.path().join("never");
+    let failed = remove_places(&[&made, &never, &file.join("below-a-file")]);
+    assert!(!is_there(&made));
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("below-a-file"), "{failed:?}");
+}
+
 /// What only real root can show: that the executable takes the places of the
 /// system, whatever the caller left in the environment. Everything else about
 /// those places is tested with a user of no privilege standing in.
 #[cfg(target_os = "linux")]
 mod root {
-    use std::path::Path;
-
     use super::*;
     use common::finish;
 
@@ -596,7 +657,7 @@ mod root {
         fn claim() -> Self {
             for place in SYSTEM {
                 assert!(
-                    !Path::new(place).exists(),
+                    !is_there(Path::new(place)),
                     "{place} is there: this test would remove it"
                 );
             }
@@ -606,9 +667,14 @@ mod root {
 
     impl Drop for SystemPlaces {
         fn drop(&mut self) {
-            for place in SYSTEM {
-                let _ = std::fs::remove_dir_all(place);
+            let failed = remove_places(&SYSTEM.map(Path::new));
+            if failed.is_empty() {
+                return;
             }
+            let said = format!("left behind: {}", failed.join("; "));
+            // A second panic would hide what the test found.
+            assert!(thread::panicking(), "{said}");
+            let _ = writeln!(std::io::stderr(), "{said}");
         }
     }
 
@@ -621,10 +687,14 @@ mod root {
 
     #[test]
     fn as_root_the_host_and_helper_take_no_place_from_the_caller() {
-        if !rustix::process::geteuid().is_root() {
-            // Where the step that is meant to run this did not get root.
-            assert!(std::env::var_os("REQUIRE_ROOT_TESTS").is_none(), "not root");
-            let _ = writeln!(std::io::stderr(), "skipped: needs root");
+        let asked = std::env::var_os(ASKED_FOR_ROOT).is_some();
+        if !root_test_runs(asked, rustix::process::geteuid().is_root()) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: it removes /var/lib/reachshell and /run/reachshell. To run it where \
+                 neither is there, as root: {ASKED_FOR_ROOT}=1 cargo test -p reachshell --test \
+                 terminal as_root_"
+            );
             return;
         }
         let _places = SystemPlaces::claim();
