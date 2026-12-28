@@ -32,8 +32,10 @@ pub use stream::Credit;
 /// The path that `named` means: itself if it is absolute, otherwise under
 /// `base`. Nothing in it is expanded, and `..` stays as it is written.
 ///
-/// On Windows a path with a drive or a root but not both (`C:file`, `\file`) is
-/// not relative to `base`, but what the system makes of it.
+/// On Windows `\file` means the root of the drive `base` is on. `C:file` is not
+/// joined to `base` and comes back as it is: the system would take it from the
+/// directory this process is in on that drive, so both [`Incoming::create`] and
+/// [`Outgoing::open`] refuse it.
 pub fn resolve(base: &Path, named: &str) -> PathBuf {
     base.join(named)
 }

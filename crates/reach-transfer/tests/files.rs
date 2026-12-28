@@ -620,3 +620,55 @@ fn a_relative_name_is_under_the_base_and_nothing_is_expanded() {
     let absolute: PathBuf = std::env::current_dir().unwrap().join("file");
     assert_eq!(resolve(&base, absolute.to_str().unwrap()), absolute);
 }
+
+/// The drive of a path, such as `C:`.
+#[cfg(windows)]
+fn drive(path: &Path) -> &str {
+    let std::path::Component::Prefix(prefix) = path.components().next().unwrap() else {
+        panic!("{} has no drive", path.display());
+    };
+    prefix.as_os_str().to_str().unwrap()
+}
+
+/// Windows only: `C:file` is a file in whatever directory this process is in on
+/// that drive, which nobody named.
+#[cfg(windows)]
+#[test]
+fn a_name_with_a_drive_and_no_root_is_refused() {
+    let base = temp();
+    // It exists, so that it is the form of the name that is refused.
+    let here = std::env::current_dir().unwrap();
+    let file = tempfile::NamedTempFile::new_in(&here).unwrap();
+    let name = file.path().file_name().unwrap().to_str().unwrap();
+    let named = format!("{}{name}", drive(&here));
+    assert_eq!(not_opened(&resolve(base.path(), &named)), Failure::NotFound);
+    for named in [named, format!("{}reachshell-new", drive(&here))] {
+        for force in [false, true] {
+            let target = resolve(base.path(), &named);
+            assert_eq!(refused(&target, force), Failure::NotFound, "{named}");
+        }
+    }
+    assert_eq!(names(base.path()), [""; 0]);
+}
+
+/// Windows only: `\file` is at the root of the drive the base is on.
+#[cfg(windows)]
+#[test]
+fn a_name_with_a_root_and_no_drive_is_on_the_drive_of_the_base() {
+    let base = temp();
+    let dir = temp();
+    let target = dir.path().join("file");
+    let named = target
+        .to_str()
+        .unwrap()
+        .strip_prefix(drive(base.path()))
+        .unwrap();
+    assert!(named.starts_with('\\'), "{named}");
+    let resolved = resolve(base.path(), named);
+    assert_eq!(resolved, target);
+    commit(arrived(&resolved, false)).unwrap();
+    assert_eq!(names(dir.path()), ["file"]);
+    let mut outgoing = Outgoing::open(&resolved).unwrap();
+    assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT);
+    assert_eq!(names(base.path()), [""; 0]);
+}

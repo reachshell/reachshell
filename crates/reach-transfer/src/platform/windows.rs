@@ -14,7 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Path, PathBuf, absolute};
+use std::path::{Component, Path, PathBuf, absolute};
 
 use reach_proto::transfer::Failure;
 use tempfile::TempPath;
@@ -38,8 +38,19 @@ pub(crate) struct Target {
     _held: File,
 }
 
+/// Refuses `C:file`. It names no directory, and Windows would take the one this
+/// process happens to be in on that drive.
+fn refuse_drive_without_root(path: &Path) -> Result<(), Failure> {
+    let has_prefix = matches!(path.components().next(), Some(Component::Prefix(_)));
+    if has_prefix && !path.has_root() {
+        return Err(Failure::NotFound);
+    }
+    Ok(())
+}
+
 impl Target {
     pub(crate) fn find(target: &Path) -> Result<Self, Failure> {
+        refuse_drive_without_root(target)?;
         split(target)?;
         // What Windows makes of the name, such as one that ends in a dot. A
         // resolved path would take it as it is written.
@@ -132,6 +143,7 @@ pub(crate) fn take_rights(_file: &File, _rights: &Rights) -> io::Result<()> {
 
 /// Opens a regular file to read.
 pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
+    refuse_drive_without_root(path)?;
     let file = OpenOptions::new()
         .read(true)
         // So that a directory is opened and can be told from a file that is not
