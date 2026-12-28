@@ -81,7 +81,7 @@ fn not_utf8(given: &Path) -> String {
 fn run(name: Option<&str>, request: Request, done: &str) -> ExitCode {
     super::block_on(async {
         match super::ask(name, request).await {
-            Ok((name, reply)) => outcome(&name, reply, done),
+            Ok((name, reply)) => outcome(&name, reply, done).await,
             Err(code) => code,
         }
     })
@@ -89,7 +89,7 @@ fn run(name: Option<&str>, request: Request, done: &str) -> ExitCode {
 
 /// Exit 0 for a file that arrived, 1 for one that did not for a stated reason,
 /// 125 for everything else.
-fn outcome(name: &str, reply: Reply, done: &str) -> ExitCode {
+async fn outcome(name: &str, reply: Reply, done: &str) -> ExitCode {
     match reply {
         Reply::Transferred {
             size,
@@ -116,14 +116,14 @@ fn outcome(name: &str, reply: Reply, done: &str) -> ExitCode {
             output::complain(format_args!("{} ({side})", reason.line()));
             ExitCode::from(EXIT_TRANSFER_FAILED)
         }
-        Reply::Error { kind, message } => output::fail(explain(name, kind, &message)),
+        Reply::Error { kind, message } => output::fail(explain(name, kind, &message).await),
         _ => output::fail("the session process gave an unexpected answer"),
     }
 }
 
-fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
+async fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
     match kind {
-        ErrorKind::NotActive => super::not_active(name, message),
+        ErrorKind::NotActive => super::not_active(name, message).await,
         ErrorKind::Refused => format!("the file was not transferred: {message}"),
         ErrorKind::Busy => format!("the transfer was not started: {message}"),
         ErrorKind::Lost => format!("{message}; check the target before trying again"),

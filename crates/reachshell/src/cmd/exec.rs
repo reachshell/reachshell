@@ -72,7 +72,7 @@ async fn execute(name: Option<&str>, request: Request) -> ExitCode {
             }
             Ok(Reply::Exit { exit }) => return status(exit),
             Ok(Reply::Error { kind, message }) => {
-                return output::fail(explain(&name, kind, &message));
+                return output::fail(explain(&name, kind, &message).await);
             }
             Ok(_) => return output::fail("the session process gave an unexpected answer"),
             Err(error) => return output::fail(error),
@@ -129,9 +129,9 @@ fn judge(exit: Exit) -> (u8, Option<String>) {
     }
 }
 
-fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
+async fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
     match kind {
-        ErrorKind::NotActive => super::not_active(name, message),
+        ErrorKind::NotActive => super::not_active(name, message).await,
         ErrorKind::Refused => format!("the command did not run: {message}"),
         ErrorKind::Busy => format!("the command was not sent: {message}"),
         ErrorKind::Lost => format!("{message}; check on the host before running it again"),

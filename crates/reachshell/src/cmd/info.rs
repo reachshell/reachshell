@@ -13,13 +13,13 @@ use crate::output;
 pub(crate) fn run(args: &InfoArgs) -> ExitCode {
     super::block_on(async {
         match super::ask(args.session.name.as_deref(), Request::Info).await {
-            Ok((name, reply)) => outcome(&name, reply, args.json),
+            Ok((name, reply)) => outcome(&name, reply, args.json).await,
             Err(code) => code,
         }
     })
 }
 
-fn outcome(name: &str, reply: Reply, json: bool) -> ExitCode {
+async fn outcome(name: &str, reply: Reply, json: bool) -> ExitCode {
     match reply {
         Reply::Info { info } => {
             if json {
@@ -34,7 +34,7 @@ fn outcome(name: &str, reply: Reply, json: bool) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Reply::Error { kind, message } => output::fail(explain(name, kind, &message)),
+        Reply::Error { kind, message } => output::fail(explain(name, kind, &message).await),
         _ => output::fail("the session process gave an unexpected answer"),
     }
 }
@@ -60,9 +60,9 @@ fn plain(info: &HostInfo) -> String {
         .join("\n")
 }
 
-fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
+async fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
     match kind {
-        ErrorKind::NotActive => super::not_active(name, message),
+        ErrorKind::NotActive => super::not_active(name, message).await,
         ErrorKind::BadRequest => format!("the session process refused the request: {message}"),
         ErrorKind::Refused | ErrorKind::Busy | ErrorKind::Lost => {
             format!("no information about the host: {message}")

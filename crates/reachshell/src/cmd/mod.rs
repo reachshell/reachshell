@@ -16,7 +16,7 @@ use std::future::Future;
 use std::process::ExitCode;
 
 use futures_util::StreamExt;
-use reach_client::ipc::frame::{ErrorKind, Reply, Request};
+use reach_client::ipc::frame::{ErrorKind, Reply, Request, State};
 use reach_client::ipc::{IpcError, LocalSockets, Replies};
 use reach_proto::limits::EXIT_REACHSHELL_ERROR;
 use reach_term::in_line;
@@ -66,11 +66,37 @@ fn block_on(work: impl Future<Output = ExitCode>) -> ExitCode {
     }
 }
 
-/// What to say when there is no active session to ask.
-fn not_active(name: &str, message: &str) -> String {
+/// What to say when the session process has no active session to ask, for the
+/// reason `message`. It gives that answer before the approval and after the end,
+/// and only before the end is there anything to wait for: so it is asked which.
+async fn not_active(name: &str, message: &str) -> String {
+    if !approval_can_come(name).await {
+        return format!("session \"{name}\" has ended: {message}; connect with a new invite");
+    }
     format!(
         "session \"{name}\" is not active: {message}; wait for approval with `reachshell wait -s \
          {name}`, or connect with a new invite"
+    )
+}
+
+/// Whether the session process `name` waits for the approval, or has it by now.
+/// One that ends does not answer for long, so no answer is a no.
+async fn approval_can_come(name: &str) -> bool {
+    let Ok(sockets) = paths::sockets() else {
+        return false;
+    };
+    let Ok(mut replies) = sockets.request(name, Request::Status).await else {
+        return false;
+    };
+    matches!(
+        replies.next().await,
+        Some(Ok(Reply::Status {
+            state: State::Pending | State::Active,
+            ..
+        } | Reply::Error {
+            kind: ErrorKind::Busy,
+            ..
+        }))
     )
 }
 

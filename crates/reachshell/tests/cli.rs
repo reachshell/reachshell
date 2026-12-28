@@ -1422,6 +1422,12 @@ fn the_new_commands_are_known_to_the_command_line_check() {
 /// request with `reply`: what a real host core would never say can be said.
 #[cfg(unix)]
 fn answering(world: &World, reply: Reply) {
+    answering_in_turn(world, vec![reply]);
+}
+
+/// The same for as many requests as there are replies.
+#[cfg(unix)]
+fn answering_in_turn(world: &World, replies: Vec<Reply>) {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::net::UnixListener;
 
@@ -1431,12 +1437,14 @@ fn answering(world: &World, reply: Reply) {
     let _ = std::fs::remove_file(run.join("fake"));
     let listener = UnixListener::bind(run.join("fake")).unwrap();
     std::thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut length = [0; 4];
-        stream.read_exact(&mut length).unwrap();
-        let mut request = vec![0; u32::from_be_bytes(length) as usize];
-        stream.read_exact(&mut request).unwrap();
-        stream.write_all(&encode(&reply).unwrap()).unwrap();
+        for reply in replies {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut length = [0; 4];
+            stream.read_exact(&mut length).unwrap();
+            let mut request = vec![0; u32::from_be_bytes(length) as usize];
+            stream.read_exact(&mut request).unwrap();
+            stream.write_all(&encode(&reply).unwrap()).unwrap();
+        }
     });
 }
 
@@ -1555,7 +1563,6 @@ fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen(
             "why",
             "why; check the target before trying again",
         ),
-        (pull, ErrorKind::NotActive, "why", "reachshell wait -s fake"),
         (
             push,
             ErrorKind::BadRequest,
@@ -1574,7 +1581,6 @@ fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen(
             "busy; try again",
             "no information about the host: busy; try again",
         ),
-        (info, ErrorKind::NotActive, "why", "reachshell wait -s fake"),
     ] {
         answering(&world, error(kind, message));
         let output = world.run(args);
@@ -1584,6 +1590,48 @@ fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen(
             "{}",
             text(&output.stderr)
         );
+    }
+}
+
+/// No approval comes any more once a session has ended, so nobody is sent to
+/// wait for one. The session process still answers for a moment then.
+#[cfg(unix)]
+#[test]
+fn a_command_that_comes_after_the_end_is_told_to_connect_and_not_to_wait() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let refused = Reply::Error {
+        kind: ErrorKind::NotActive,
+        message: "why".to_owned(),
+    };
+    let status = |state| Reply::Status {
+        state,
+        code: "123456".to_owned(),
+        host_label: String::new(),
+    };
+    let ended = "reachshell: session \"fake\" has ended: why; connect with a new invite\n";
+    let waiting = "reachshell: session \"fake\" is not active: why; wait for approval with \
+                   `reachshell wait -s fake`, or connect with a new invite\n";
+    for args in [
+        &["exec", "-s", "fake", "--", "true"][..],
+        &["push", "-s", "fake", "file", "there"],
+        &["pull", "-s", "fake", "there", "file"],
+        &["info", "-s", "fake"],
+    ] {
+        for (state, says) in [
+            (Some(State::Ended), ended),
+            // The session process is gone by the time it is asked.
+            (None, ended),
+            (Some(State::Pending), waiting),
+        ] {
+            let mut replies = vec![refused.clone()];
+            replies.extend(state.map(status));
+            answering_in_turn(&world, replies);
+            let output = world.run(args);
+            assert_eq!(output.status.code(), Some(125), "{args:?} {state:?}");
+            assert_eq!(text(&output.stderr), says, "{args:?} {state:?}");
+        }
     }
 }
 
