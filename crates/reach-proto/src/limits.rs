@@ -225,6 +225,38 @@ pub const SESSION_SOCKET_CHECK_INTERVAL: Duration = Duration::from_secs(5);
 /// close its log and answer who waits, before it exits anyway.
 pub const SESSION_STOP_LIMIT: Duration = Duration::from_secs(30);
 
+/// Largest file a transfer carries, in bytes.
+pub const MAX_TRANSFER_SIZE: u64 = 512 * 1024 * 1024;
+
+/// Longest path a transfer may name, in bytes.
+pub const MAX_TRANSFER_PATH_LEN: usize = 4096;
+
+/// Longest header of a `push` or `pull`, in bytes. A command's header and that
+/// of a request for information keep [`MAX_EXEC_HEADER_LEN`].
+pub const MAX_TRANSFER_HEADER_LEN: usize = 32 * 1024;
+
+/// Bytes of content that one acknowledgement stands for.
+pub const TRANSFER_BLOCK: usize = 64 * 1024;
+
+/// Most blocks of a transfer that are sent and not yet acknowledged.
+pub const MAX_UNACKED_BLOCKS: usize = 16;
+
+/// How long a transfer may make no progress before it fails.
+pub const TRANSFER_IDLE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Bytes of the SHA-256 that follows the content of a transfer.
+pub const TRANSFER_HASH_LEN: usize = 32;
+
+/// How long the note that a session has ended is kept.
+pub const ENDED_NOTE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Exit status of a transfer that failed.
+pub const EXIT_TRANSFER_FAILED: u8 = 1;
+
+// JSON writes a control character of a path as six bytes, and the longest path
+// has to fit its header together with the other fields.
+const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRANSFER_HEADER_LEN);
+
 // `disconnect` must not give up on a session process that is still ending in
 // order.
 const _: () = assert!(IPC_DISCONNECT_TIMEOUT.as_secs() >= SESSION_STOP_LIMIT.as_secs() + 10);

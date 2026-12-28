@@ -83,3 +83,10 @@ path = "fuzz_targets/helper_label.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "request_header"
+path = "fuzz_targets/request_header.rs"
+test = false
+doc = false
+bench = false

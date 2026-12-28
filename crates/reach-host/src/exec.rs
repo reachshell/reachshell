@@ -41,8 +41,9 @@ use reach_audit::{Exit, OutputDigest, Record};
 use reach_proto::exec::{ExecHeader, Shell};
 use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_SEND_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT,
-    HELPER_NOTICE_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN, OUTPUT_EVENT_RESERVE,
+    HELPER_NOTICE_TIMEOUT, OUTPUT_EVENT_RESERVE,
 };
+use reach_proto::transfer::{self, parse_request};
 use russh::ChannelId;
 use russh::server::{Handle, Session};
 use sha2::{Digest, Sha256};
@@ -112,23 +113,17 @@ impl Refusal {
     }
 }
 
-/// Reads the payload of an `exec` request: exactly an [`ExecHeader`] as a JSON
-/// object, with a number of 1 or more and a timeout within its range.
+/// Reads the payload of an `exec` request as the header of a command. The host
+/// does nothing else yet, so a header that asks for something else is refused
+/// like one that is not valid.
 pub(crate) fn parse_header(payload: &[u8]) -> Result<ExecHeader, Refusal> {
-    // The length first: nothing longer is looked at.
-    if payload.len() > MAX_EXEC_HEADER_LEN {
-        return Err(Refusal::BadHeader);
+    match parse_request(payload) {
+        Ok(transfer::Request::Command(header)) => Ok(header),
+        Ok(
+            transfer::Request::Push(_) | transfer::Request::Pull(_) | transfer::Request::Info(_),
+        )
+        | Err(_) => Err(Refusal::BadHeader),
     }
-    // serde would also take the fields as a JSON array.
-    if payload.first() != Some(&b'{') {
-        return Err(Refusal::BadHeader);
-    }
-    let header: ExecHeader = serde_json::from_slice(payload).map_err(|_| Refusal::BadHeader)?;
-    let longest = MAX_COMMAND_TIMEOUT.as_secs();
-    if header.seq == 0 || header.timeout_secs == 0 || u64::from(header.timeout_secs) > longest {
-        return Err(Refusal::BadHeader);
-    }
-    Ok(header)
 }
 
 /// Refuses a channel's command from inside the SSH handler: the reason, exit
@@ -626,6 +621,8 @@ fn started(seq: u64, shell: Shell, text: &str) -> Record {
 
 #[cfg(test)]
 mod tests {
+    use reach_proto::limits::MAX_EXEC_HEADER_LEN;
+
     use super::*;
 
     #[test]
@@ -676,6 +673,22 @@ mod tests {
                 Err(Refusal::BadHeader),
                 "{:?}",
                 String::from_utf8_lossy(payload)
+            );
+        }
+    }
+
+    #[test]
+    fn a_header_of_another_operation_is_not_a_command() {
+        for payload in [
+            r#"{"op":"push","seq":1,"path":"a","size":0,"force":false}"#,
+            r#"{"op":"pull","seq":1,"path":"a"}"#,
+            r#"{"op":"info","seq":1}"#,
+        ] {
+            assert!(parse_request(payload.as_bytes()).is_ok(), "{payload}");
+            assert_eq!(
+                parse_header(payload.as_bytes()),
+                Err(Refusal::BadHeader),
+                "{payload}"
             );
         }
     }

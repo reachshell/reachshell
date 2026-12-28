@@ -171,7 +171,8 @@ It bounds how long a side waits, how long a session lasts and how many bytes it 
 ```
 crates/
   reach-proto     invite codec, relay frame format, verification code,
-               shared types. Pure: no I/O, no async, no clock.
+               channel headers, shared types and limits. Pure: no I/O, no
+               async, no clock.
   reach-audit     audit-log writer and verifier.
   reach-tunnel    relay client: turns a relay WebSocket into an async byte stream.
   reach-relay     the relay, as a library.

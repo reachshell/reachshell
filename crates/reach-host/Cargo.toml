@@ -16,7 +16,6 @@ reach-audit = { workspace = true }
 reach-proto = { workspace = true }
 reach-tunnel = { workspace = true }
 russh = { workspace = true }
-serde_json = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
 thiserror = { workspace = true }
@@ -34,6 +33,7 @@ privilege = { workspace = true }
 process-wrap = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
 # `std` for the test that captures the diagnostic log.
 tracing = { workspace = true, features = ["std"] }
 reach-relay = { workspace = true }

@@ -7,3 +7,4 @@ pub mod ids;
 pub mod invite;
 pub mod limits;
 pub mod relay;
+pub mod transfer;
