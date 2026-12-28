@@ -38,8 +38,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo -E
-          REQUIRE_ROOT_TESTS: "1"
+          # Named on the command line: not every `sudo` keeps the environment.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env REQUIRE_ROOT_TESTS=1
         run: |
           trap 'rm -f as-root.log' EXIT
           cargo test -p reachshell --locked --test terminal as_root_ 2>&1 | tee as-root.log
