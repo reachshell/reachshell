@@ -292,20 +292,30 @@ async fn an_invite_that_cannot_be_handed_over_ends_the_host() {
     }
     rig.registers(Ok(())).await;
     // The host has taken it, and waits for room for the invite.
-    while rig.registrations.capacity() < rig.registrations.max_capacity() {
-        sleep(Duration::from_secs(1)).await;
-    }
+    let taken = timeout(Duration::from_secs(600), async {
+        while rig.registrations.capacity() < rig.registrations.max_capacity() {
+            sleep(Duration::from_secs(1)).await;
+        }
+    })
+    .await;
+    assert!(taken.is_ok(), "the host took no more answers");
     // Past the invite's time to be taken, within that of what follows it.
     sleep(EVENT_SEND_TIMEOUT + Duration::from_secs(1)).await;
     let mut spent = false;
-    while let Ok(Some(event)) = timeout(Duration::from_secs(60), rig.events.recv()).await {
-        assert!(!matches!(event, HostEvent::InviteReady { .. }), "{event:?}");
-        spent |= matches!(
-            event,
-            HostEvent::InviteSpent {
-                reason: SpendReason::HostClosed
-            }
-        );
-    }
-    assert!(spent, "the host went on");
+    // Until the channel closes. A host that goes on sends nothing more, or goes
+    // on sending: either way the whole has its bound.
+    let ended = timeout(Duration::from_secs(60), async {
+        while let Some(event) = rig.events.recv().await {
+            assert!(!matches!(event, HostEvent::InviteReady { .. }), "{event:?}");
+            spent |= matches!(
+                event,
+                HostEvent::InviteSpent {
+                    reason: SpendReason::HostClosed
+                }
+            );
+        }
+    })
+    .await;
+    assert!(ended.is_ok(), "the host went on");
+    assert!(spent, "the invite was not said to be spent");
 }
