@@ -13,3 +13,9 @@ exclude_globs = [
 # Many tests wait for real processes; a shared runner is slower than the run
 # that measured the baseline.
 timeout_multiplier = 3.0
+
+exclude_re = [
+    # reach-relay: the size of a read buffer. It only trades memory for system
+    # calls; no behaviour depends on it.
+    'reach-relay/src/server\.rs:\d+:\d+: replace \* with [+/]$',
+]
