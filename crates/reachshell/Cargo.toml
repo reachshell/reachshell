@@ -30,6 +30,8 @@ reach-host = { workspace = true }
 reach-proto = { workspace = true }
 reach-relay = { workspace = true }
 reach-term = { workspace = true }
+# `info --json`.
+serde_json = { workspace = true }
 terminal_size = { workspace = true }
 tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }

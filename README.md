@@ -7,7 +7,7 @@ Remote support for AI coding agents.
 TeamViewer and AnyDesk let one person help another at their computer. reachshell does the same for an AI agent: the person who needs help starts one program and hands over an invite, and the helper's agent (Claude Code, Codex or similar) can then run commands on that computer, read logs and fix things, while the person watches everything and can disconnect at any moment.
 
 > **Status: early development. No release yet, and not safe to rely on.**
-> The first milestone, the core, is built: the host in a terminal, the helper's commands, the relay, and the tests for every security promise. It has had no outside security review. Do not use this to give anyone access to a machine you care about.
+> The first milestone, the core, is built: the host in a terminal, the helper's commands, the relay, and the tests for every security promise. Of the second milestone, `push`, `pull` and `info` are there. It has had no outside security review. Do not use this to give anyone access to a machine you care about.
 
 ## How it works
 

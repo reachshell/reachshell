@@ -3,7 +3,8 @@
 //!
 //! [`run`] drives one host from its invite to its end. Everything the helper or
 //! a command wrote is untrusted and passes through the sanitiser before it is
-//! shown.
+//! shown. The sanitiser and the form of sizes are public, for what the
+//! `reachshell` executable prints on the helper's side.
 //!
 //! # A terminal that is slow or takes nothing
 //!
@@ -36,10 +37,11 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::input::Lines;
 use crate::screen::{Overfull, Taken, ToScreen, stalled, write_out};
 
+pub use sanitize::{escape_json, in_line};
 pub use tty::{
     MIN_COLUMNS, NotInteractive, TooNarrow, check_terminal, require_interactive, require_width,
 };
-pub use view::{View, render};
+pub use view::{View, readable_size, render};
 
 /// How long the terminal has to take one piece of text, at most 4 KiB.
 pub const TERMINAL_STALL_TIMEOUT: Duration = Duration::from_secs(10);

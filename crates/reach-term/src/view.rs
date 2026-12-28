@@ -203,8 +203,9 @@ fn filled(text: &str, command: u64, n: impl std::fmt::Display) -> String {
 }
 
 /// A size in the largest unit it reaches, the decimal cut off: rounded up it
-/// could read as 1024 of a unit.
-fn readable(bytes: u64) -> String {
+/// could read as 1024 of a unit. The form of every size this program shows.
+#[must_use]
+pub fn readable_size(bytes: u64) -> String {
     const KIB: u64 = 1024;
     const MIB: u64 = 1024 * KIB;
     let (unit, name) = match bytes {
@@ -387,7 +388,7 @@ impl View {
         let intro = match direction {
             Direction::ToHost => {
                 let intro = if force { TO_HOST_REPLACING } else { TO_HOST };
-                filled(intro, seq, readable(size.unwrap_or_default()))
+                filled(intro, seq, readable_size(size.unwrap_or_default()))
             }
             Direction::FromHost => filled(FROM_HOST, seq, 0),
         };
@@ -409,7 +410,7 @@ impl View {
         let direction = self.transfers.remove(&seq);
         let how = match *result {
             TransferResult::Done if direction == Some(Direction::FromHost) => {
-                filled(SENT, seq, readable(size))
+                filled(SENT, seq, readable_size(size))
             }
             TransferResult::Done => filled(WRITTEN, seq, 0),
             TransferResult::Replaced => filled(REPLACED, seq, 0),

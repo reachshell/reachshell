@@ -8,6 +8,8 @@
 //! right-to-left letters stay inside it, and a character carries at most
 //! [`MAX_MARKS`] combining marks.
 
+use std::fmt::Write;
+
 /// Widest line of a block in columns, marker included. A terminal of at least
 /// 80 columns then never wraps one by itself.
 pub(crate) const BLOCK_WIDTH: usize = 78;
@@ -111,10 +113,30 @@ impl Marks {
     }
 }
 
-/// One line of the program's own that quotes a foreign text.
-pub(crate) fn in_line(text: &str) -> String {
+/// A foreign text as it can stand in one line of the program's own.
+#[must_use]
+pub fn in_line(text: &str) -> String {
     let mut marks = Marks::default();
     text.chars().map(|c| marks.show(c)).collect()
+}
+
+/// A JSON document on one line, as a serializer writes it, with every character
+/// that is not [`printable`] written as an escape. It says the same: such a
+/// character can only be inside a string.
+#[must_use]
+pub fn escape_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if printable(c) {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
 }
 
 /// How the lines of a block start: all three are of the same width.
@@ -285,5 +307,26 @@ impl Utf8 {
         } else {
             "\u{fffd}"
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn escaped_json_says_the_same_with_nothing_that_is_not_printable() {
+        let text = "a\u{7f}\u{9b}\u{202e}\u{2028}\u{e0041} é \\ \" 王";
+        let json = json_string(text);
+        let escaped = escape_json(&json);
+        assert_eq!(
+            escaped,
+            "\"a\\u007f\\u009b\\u202e\\u2028\\udb40\\udc41 é \\\\ \\\" 王\""
+        );
+    }
+
+    /// The JSON string of `text`, which has no C0 control here.
+    fn json_string(text: &str) -> String {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     }
 }

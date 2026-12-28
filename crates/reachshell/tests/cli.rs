@@ -15,10 +15,16 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
+#[cfg(unix)]
+use reach_client::ipc::frame::{ErrorKind, Reply, encode};
 use reach_host::{EndReason, HostEvent};
+#[cfg(unix)]
+use reach_proto::exec::Shell;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
-use reach_proto::limits::MAX_IPC_CONNECTIONS;
+use reach_proto::limits::{MAX_IPC_CONNECTIONS, MAX_TRANSFER_PATH_LEN};
 use reach_proto::relay::Role;
+#[cfg(unix)]
+use reach_proto::transfer::HostInfo;
 use reach_tunnel::TunnelError;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 
@@ -912,5 +918,428 @@ fn invariant_7_no_role_writes_a_library_log() {
             "the relay wrote: {line}"
         );
         assert!(!line.contains(TOKEN) && !line.contains("Bearer"), "{line}");
+    }
+}
+
+/// `abc`, hashed.
+const ABC_HASH: &str = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+/// The text of a path inside the directory of a test.
+fn at(world: &World, name: &str) -> String {
+    world.dir.path().join(name).to_str().unwrap().to_owned()
+}
+
+/// Success: exit 0, one line on standard output and nothing beside it.
+fn said(output: &Output) -> String {
+    let stderr = text(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let stdout = text(&output.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout:?}");
+    stdout.trim_end().to_owned()
+}
+
+/// A transfer that failed: exit 1 and exactly this line.
+fn assert_failed(output: &Output, line: &str) {
+    assert_eq!(output.status.code(), Some(1), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "{}", text(&output.stdout));
+    assert_eq!(text(&output.stderr), format!("reachshell: {line}\n"));
+}
+
+#[test]
+fn push_then_pull_gives_back_the_same_bytes() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let name = world.session(&mut host);
+    let [source, there, back] = ["source", "there", "back"].map(|file| at(&world, file));
+    let content: Vec<u8> = (0..=u8::MAX).cycle().take(1536).collect();
+    std::fs::write(&source, &content).unwrap();
+
+    let sent = said(&world.run(&["push", "-s", &name, &source, &there]));
+    let start = format!("sent {source} to {there} (1.5 KiB, SHA-256 ");
+    let hash = sent.strip_prefix(&start).expect(&sent);
+    let hash = hash.strip_suffix(')').expect(&sent);
+    assert_eq!(hash.len(), 64, "{sent}");
+    assert_eq!(std::fs::read(&there).unwrap(), content);
+
+    // Without a name, the one session.
+    let received = said(&world.run(&["pull", &there, &back]));
+    assert_eq!(
+        received,
+        format!("received {there} as {back} (1.5 KiB, SHA-256 {hash})")
+    );
+    assert_eq!(std::fs::read(&back).unwrap(), content);
+}
+
+#[test]
+fn push_refuses_an_existing_remote_file_with_exit_1_and_force_replaces_it() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.session(&mut host);
+    let [source, there] = ["source", "there"].map(|file| at(&world, file));
+    std::fs::write(&source, "abc").unwrap();
+    std::fs::write(&there, "old").unwrap();
+
+    let output = world.run(&["push", &source, &there]);
+    assert_failed(&output, "a file is already there (on the host)");
+    assert_eq!(std::fs::read(&there).unwrap(), b"old");
+
+    assert_eq!(
+        said(&world.run(&["push", "--force", &source, &there])),
+        format!(
+            "sent {source} to {there} (3 B, SHA-256 {ABC_HASH}), replacing the file that was there"
+        )
+    );
+    assert_eq!(std::fs::read(&there).unwrap(), b"abc");
+}
+
+#[test]
+fn pull_refuses_an_existing_local_file_with_exit_1() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.session(&mut host);
+    let [there, here, gone] = ["there", "here", "gone"].map(|file| at(&world, file));
+    std::fs::write(&there, "abc").unwrap();
+    std::fs::write(&here, "old").unwrap();
+
+    let output = world.run(&["pull", &there, &here]);
+    assert_failed(&output, "a file is already there (on this computer)");
+    assert_eq!(std::fs::read(&here).unwrap(), b"old");
+    let output = world.run(&["pull", &gone, &at(&world, "new")]);
+    assert_failed(&output, "no such file (on the host)");
+
+    assert_eq!(
+        said(&world.run(&["pull", "--force", &there, &here])),
+        format!(
+            "received {there} as {here} (3 B, SHA-256 {ABC_HASH}), replacing the file that was there"
+        )
+    );
+    assert_eq!(std::fs::read(&here).unwrap(), b"abc");
+}
+
+#[test]
+fn a_relative_local_path_is_taken_from_the_current_directory() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.session(&mut host);
+    let work = world.dir.path().join("work");
+    std::fs::create_dir_all(work.join("sub")).unwrap();
+    std::fs::write(work.join("source"), "abc").unwrap();
+    let there = at(&world, "there");
+    let run_there = |args: &[&str]| {
+        let mut command = world.command(args);
+        command.current_dir(work.join("sub"));
+        finish(command, b"", PATIENCE)
+    };
+
+    // The line has the path as it was given.
+    let sent = said(&run_there(&["push", "../source", &there]));
+    assert!(
+        sent.starts_with(&format!("sent ../source to {there} (")),
+        "{sent}"
+    );
+    assert_eq!(std::fs::read(&there).unwrap(), b"abc");
+
+    let received = said(&run_there(&["pull", &there, "back"]));
+    assert!(
+        received.starts_with(&format!("received {there} as back (")),
+        "{received}"
+    );
+    assert_eq!(std::fs::read(work.join("sub/back")).unwrap(), b"abc");
+}
+
+#[test]
+fn info_prints_what_the_host_said_and_json_is_one_object() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let name = world.session(&mut host);
+
+    let output = world.run(&["info", "-s", &name]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let plain = text(&output.stdout);
+    let pairs: Vec<_> = plain
+        .lines()
+        .map(|line| line.split_once(": ").expect(&plain))
+        .collect();
+    let mut keys: Vec<_> = pairs.iter().map(|(key, _)| *key).collect();
+    // A system that states no release has no line for it.
+    keys.retain(|key| *key != "release");
+    assert_eq!(
+        keys,
+        [
+            "version",
+            "os",
+            "arch",
+            "user",
+            "elevated",
+            "default_shell",
+            "shells"
+        ],
+        "{plain}"
+    );
+    let value = |key: &str| pairs.iter().find(|pair| pair.0 == key).unwrap().1;
+    assert_eq!(value("os"), std::env::consts::OS);
+    assert_eq!(value("arch"), std::env::consts::ARCH);
+    assert_eq!(plain.contains("\nrelease: "), cfg!(unix), "{plain}");
+    let shells: Vec<_> = value("shells").split(", ").collect();
+    assert!(shells.contains(&value("default_shell")), "{plain}");
+
+    let json = said(&world.run(&["info", "--json"]));
+    let info: reach_proto::transfer::HostInfo = serde_json::from_str(&json).unwrap();
+    assert_eq!(info.os, std::env::consts::OS);
+    assert_eq!(info.user, value("user"));
+}
+
+#[test]
+fn push_without_a_session_exits_125() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = at(&world, "file");
+    for args in [
+        &["push", &file, "there"][..],
+        &["pull", "there", &file],
+        &["info"],
+        &["push", "-s", "gone", &file, "there"],
+    ] {
+        assert_own_failure(&world.run(args), "reachshell connect");
+    }
+}
+
+#[test]
+fn a_path_that_cannot_be_named_is_refused_before_a_session_is_asked() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = at(&world, "file");
+    let longest = "a".repeat(MAX_TRANSFER_PATH_LEN);
+    let longer = "a".repeat(MAX_TRANSFER_PATH_LEN + 1);
+    for bad in [longer.as_str(), ""] {
+        assert_own_failure(
+            &world.run(&["push", &file, bad]),
+            "the path on the host has to be 1 to 4096 bytes long",
+        );
+        assert_own_failure(
+            &world.run(&["pull", bad, &file]),
+            "the path on the host has to be 1 to 4096 bytes long",
+        );
+    }
+    // The longest one goes on to the session, of which there is none.
+    assert_own_failure(&world.run(&["push", &file, &longest]), "reachshell connect");
+    // An empty path on this computer is no argument at all.
+    assert_own_failure(&world.run(&["pull", &file, ""]), "<LOCAL>");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_that_is_not_utf8_is_refused_in_words() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let Some(world) = World::new() else {
+        return;
+    };
+    let odd = OsStr::from_bytes(b"od\xffd");
+    let run = |first: &[&str], last: &[&OsStr]| {
+        let mut command = world.command(first);
+        command.args(last);
+        finish(command, b"", PATIENCE)
+    };
+    // On this computer: the local socket carries text.
+    let output = run(&["pull", "there"], &[odd]);
+    assert_own_failure(&output, "the path on this computer is not UTF-8");
+    // On the host.
+    let output = run(&["push", "file"], &[odd]);
+    assert_own_failure(&output, "--help");
+}
+
+#[test]
+fn the_new_commands_are_known_to_the_command_line_check() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    for command in ["push", "pull", "info"] {
+        let output = world.run(&[command, "--no-such-flag"]);
+        assert_own_failure(&output, &format!("see `reachshell {command} --help`"));
+    }
+}
+
+/// A stand-in for the session process of the session `fake`, which answers one
+/// request with `reply`: what a real host core would never say can be said.
+#[cfg(unix)]
+fn answering(world: &World, reply: Reply) {
+    use std::os::unix::fs::DirBuilderExt;
+    use std::os::unix::net::UnixListener;
+
+    let run = world.dir.path().join("run");
+    let mut private = std::fs::DirBuilder::new();
+    private.recursive(true).mode(0o700).create(&run).unwrap();
+    let _ = std::fs::remove_file(run.join("fake"));
+    let listener = UnixListener::bind(run.join("fake")).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut length = [0; 4];
+        stream.read_exact(&mut length).unwrap();
+        let mut request = vec![0; u32::from_be_bytes(length) as usize];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(&encode(&reply).unwrap()).unwrap();
+    });
+}
+
+/// Every string of it tries to steer the terminal or to add a line.
+#[cfg(unix)]
+fn hostile() -> HostInfo {
+    HostInfo {
+        version: "1\u{1b}[2J\u{1b}]0;title\u{7}".to_owned(),
+        os: "linux\nelevated: false".to_owned(),
+        arch: "a\r\u{9b}31m\u{7f}".to_owned(),
+        release: Some("r\u{2028}elevated: false\u{2029}".to_owned()),
+        user: format!("\u{202e}\u{2066}\u{e0041}{}", "u".repeat(5000)),
+        elevated: true,
+        default_shell: Shell::Sh,
+        shells: vec![Shell::Sh, Shell::Bash],
+    }
+}
+
+/// Whether `c` can do anything but stand there.
+#[cfg(unix)]
+fn steers(c: char) -> bool {
+    c.is_control() || matches!(c, '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{e0000}'..)
+}
+
+#[cfg(unix)]
+#[test]
+fn what_a_hostile_host_says_of_itself_starts_no_line_and_steers_no_terminal() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let info = hostile();
+    answering(&world, Reply::Info { info: info.clone() });
+    let output = world.run(&["info", "-s", "fake"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let plain = text(&output.stdout);
+    assert!(!plain.chars().any(|c| c != '\n' && steers(c)), "{plain:?}");
+    let lines: Vec<_> = plain.lines().collect();
+    assert_eq!(lines.len(), 8, "{plain:?}");
+    assert_eq!(
+        lines
+            .iter()
+            .filter(|line| line.starts_with("elevated:"))
+            .count(),
+        1,
+        "{plain:?}"
+    );
+    assert_eq!(lines[1], "os: linux\u{fffd}elevated: false");
+    assert_eq!(lines[5], "elevated: true");
+    assert_eq!(lines[6], "default_shell: sh");
+    assert_eq!(lines[7], "shells: sh, bash");
+    assert!(lines[4].ends_with(&"u".repeat(5000)));
+
+    answering(&world, Reply::Info { info: info.clone() });
+    let output = world.run(&["info", "-s", "fake", "--json"]);
+    let json = said(&output);
+    assert_eq!(output.stdout.last(), Some(&b'\n'));
+    assert!(!json.chars().any(steers), "{json:?}");
+    // Escaped, not altered.
+    assert_eq!(serde_json::from_str::<HostInfo>(&json).unwrap(), info);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_path_with_control_characters_is_echoed_visibly() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let done = || Reply::Transferred {
+        size: 3,
+        sha256: ABC_HASH.to_owned(),
+        replaced: false,
+    };
+    let (local, remote) = ("lo\u{1b}\ncal", "re\u{202e}\rmote");
+    let (shown_local, shown_remote) = ("lo\u{fffd}\u{fffd}cal", "re\u{fffd}\u{fffd}mote");
+    answering(&world, done());
+    assert_eq!(
+        said(&world.run(&["push", "-s", "fake", local, remote])),
+        format!("sent {shown_local} to {shown_remote} (3 B, SHA-256 {ABC_HASH})")
+    );
+    answering(&world, done());
+    assert_eq!(
+        said(&world.run(&["pull", "-s", "fake", remote, local])),
+        format!("received {shown_remote} as {shown_local} (3 B, SHA-256 {ABC_HASH})")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let error = |kind, message: &str| Reply::Error {
+        kind,
+        message: message.to_owned(),
+    };
+    let push: &[&str] = &["push", "-s", "fake", "file", "there"];
+    let pull: &[&str] = &["pull", "-s", "fake", "there", "file"];
+    let info: &[&str] = &["info", "-s", "fake"];
+    for (args, kind, message, says) in [
+        (
+            push,
+            ErrorKind::Busy,
+            "busy; try again",
+            "the transfer was not started: busy; try again",
+        ),
+        (
+            pull,
+            ErrorKind::Refused,
+            "why",
+            "the file was not transferred: why",
+        ),
+        (
+            push,
+            ErrorKind::Lost,
+            "why",
+            "why; check the target before trying again",
+        ),
+        (pull, ErrorKind::NotActive, "why", "reachshell wait -s fake"),
+        (
+            push,
+            ErrorKind::BadRequest,
+            "why",
+            "refused the request: why",
+        ),
+        (
+            info,
+            ErrorKind::Refused,
+            "unreadable",
+            "no information about the host: unreadable",
+        ),
+        (
+            info,
+            ErrorKind::Busy,
+            "busy; try again",
+            "no information about the host: busy; try again",
+        ),
+        (info, ErrorKind::NotActive, "why", "reachshell wait -s fake"),
+    ] {
+        answering(&world, error(kind, message));
+        let output = world.run(args);
+        assert_own_failure(&output, says);
+        assert!(
+            !text(&output.stderr).contains("command"),
+            "{}",
+            text(&output.stderr)
+        );
     }
 }

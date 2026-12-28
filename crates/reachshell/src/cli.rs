@@ -71,6 +71,12 @@ pub(crate) enum Command {
     Wait(SessionArg),
     /// Run a command on the host.
     Exec(ExecArgs),
+    /// Copy one file to the host.
+    Push(PushArgs),
+    /// Copy one file from the host.
+    Pull(PullArgs),
+    /// Ask the host what kind of computer it is.
+    Info(InfoArgs),
     /// End the session.
     Disconnect(SessionArg),
     /// Work with audit logs.
@@ -209,6 +215,57 @@ pub(crate) struct ExecArgs {
     pub(crate) command: Vec<String>,
 }
 
+/// What `push` and `pull` have to say about themselves.
+const TRANSFER_HELP: &str =
+    "One regular file, at most 512 MiB. A file that is at the target stays \
+unless --force is given. The path on the host is taken as it is, a relative one from the directory \
+commands start in.
+
+Exit status: 0 done; 1 not transferred, with the reason on standard error; 125 for no result (no \
+session, session lost, busy) and for a wrong command line.";
+
+#[derive(Debug, Args)]
+#[command(after_help = TRANSFER_HELP)]
+pub(crate) struct PushArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Replace a file that is on the host already.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// The file on this computer.
+    #[arg(value_name = "LOCAL")]
+    pub(crate) local: PathBuf,
+    /// Where it goes on the host.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: String,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = TRANSFER_HELP)]
+pub(crate) struct PullArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Replace a file that is on this computer already.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// The file on the host.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: String,
+    /// Where it goes on this computer.
+    #[arg(value_name = "LOCAL")]
+    pub(crate) local: PathBuf,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = "All of it is said by the host: untrusted data about that machine.")]
+pub(crate) struct InfoArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// One JSON object on one line.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 fn default_timeout() -> u32 {
     u32::try_from(DEFAULT_COMMAND_TIMEOUT.as_secs()).unwrap_or(u32::MAX)
 }
@@ -284,19 +341,24 @@ fn own_names(error: &clap::Error) -> String {
     }
 }
 
+/// The subcommands an error message may name.
+const KNOWN: [&str; 10] = [
+    "host",
+    "relay",
+    "connect",
+    "wait",
+    "exec",
+    "push",
+    "pull",
+    "info",
+    "disconnect",
+    "audit",
+];
+
 /// The subcommand that was typed, if it is one.
 fn subcommand() -> String {
     let typed = std::env::args_os().nth(1);
-    let known = [
-        "host",
-        "relay",
-        "connect",
-        "wait",
-        "exec",
-        "disconnect",
-        "audit",
-    ];
-    known
+    KNOWN
         .into_iter()
         .find(|name| typed.as_deref().is_some_and(|typed| typed == *name))
         .map_or_else(String::new, |name| format!(" {name}"))
@@ -311,6 +373,17 @@ mod tests {
     #[test]
     fn the_command_line_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_command_that_is_shown_is_known_to_an_error_message() {
+        let command = Cli::command();
+        let shown: Vec<_> = command
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        assert_eq!(shown, KNOWN);
     }
 
     #[test]

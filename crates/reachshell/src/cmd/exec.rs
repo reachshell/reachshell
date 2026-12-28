@@ -137,10 +137,7 @@ fn judge(exit: Exit) -> (u8, Option<String>) {
 
 fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
     match kind {
-        ErrorKind::NotActive => format!(
-            "session \"{name}\" is not active: {message}; wait for approval with `reachshell wait \
-             -s {name}`, or connect with a new invite"
-        ),
+        ErrorKind::NotActive => super::not_active(name, message),
         ErrorKind::Refused => format!("the command did not run: {message}"),
         ErrorKind::Busy => format!("the command was not sent: {message}"),
         ErrorKind::Lost => format!("{message}; check on the host before running it again"),

@@ -1412,6 +1412,7 @@ dependencies = [
  "reach-term",
  "reach-tunnel",
  "rustix",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "terminal_size",
