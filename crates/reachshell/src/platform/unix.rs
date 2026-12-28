@@ -72,9 +72,16 @@ pub(crate) fn spawn_detached(
     })
 }
 
-/// Where the system lists the open descriptors of a process. The second is for
-/// a Linux without `/dev/fd`, as some minimal containers are.
-const DESCRIPTOR_LISTINGS: [&str; 2] = ["/dev/fd", "/proc/self/fd"];
+/// Where the system lists the open descriptors of a process, asked in this
+/// order. What a listing that is believed names is taken to be all there is:
+/// that the kernel's is complete is assumed, and cannot be checked from here.
+/// On Linux `/dev/fd` is a link to that one which whoever set the system up
+/// made, and it may be a plain directory instead: it comes second.
+const DESCRIPTOR_LISTINGS: &[&str] = if cfg!(target_os = "linux") {
+    &["/proc/self/fd", "/dev/fd"]
+} else {
+    &["/dev/fd"]
+};
 
 /// Marks every descriptor above the three standard ones to be closed in a new
 /// program. What this program opens is marked already; what its caller handed
@@ -84,7 +91,7 @@ const DESCRIPTOR_LISTINGS: [&str; 2] = ["/dev/fd", "/proc/self/fd"];
 /// would not do: no limit says how high an open descriptor can be, since a
 /// caller may have lowered both after opening it.
 fn close_others_on_exec() -> io::Result<()> {
-    mark_others(&DESCRIPTOR_LISTINGS, mark)
+    mark_others(DESCRIPTOR_LISTINGS, mark)
 }
 
 /// The descriptors that `listing` names, if it is a live one: reading it takes a
@@ -243,13 +250,25 @@ mod tests {
         assert!(said.contains("cannot be listed"), "{said}");
     }
 
+    /// On Linux `/dev/fd` is a link somebody made, and may be a plain directory
+    /// that happens to name the right number: the kernel's own comes first.
+    #[test]
+    fn the_listing_of_the_kernel_is_asked_first() {
+        let expected: &[&str] = if cfg!(target_os = "linux") {
+            &["/proc/self/fd", "/dev/fd"]
+        } else {
+            &["/dev/fd"]
+        };
+        assert_eq!(DESCRIPTOR_LISTINGS, expected);
+    }
+
     #[test]
     fn a_missing_or_partial_listing_leads_on_to_the_next() {
         let file = inherited();
         let partial = no_listing();
         let partial = partial.path().to_str().expect("its path");
-        let [first, second] = DESCRIPTOR_LISTINGS;
-        let listings = ["/nonexistent/descriptors", partial, first, second];
+        let mut listings = vec!["/nonexistent/descriptors", partial];
+        listings.extend_from_slice(DESCRIPTOR_LISTINGS);
         let numbers = would_mark(&listings).expect("listed");
         assert!(numbers.contains(&file.as_raw_fd()), "{numbers:?}");
         assert!(numbers.iter().all(|&number| number > 2), "{numbers:?}");
