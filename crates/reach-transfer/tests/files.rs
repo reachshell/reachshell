@@ -677,6 +677,13 @@ fn a_file_that_shrinks_while_read_is_a_mismatch() {
     assert_eq!(read_all(&mut outgoing), Err(Failure::Mismatch));
 }
 
+/// Such a file says that it is empty. To send it so would be a wrong success.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_without_a_true_size_is_not_opened() {
+    assert_eq!(not_opened(Path::new("/proc/version")), Failure::Mismatch);
+}
+
 #[test]
 fn a_file_that_grows_while_read_is_a_mismatch() {
     let dir = temp();

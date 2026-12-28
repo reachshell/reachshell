@@ -25,7 +25,9 @@ impl Outgoing {
     /// # Errors
     ///
     /// [`Failure::NotAFile`] for anything else, [`Failure::TooLarge`] over
-    /// [`MAX_TRANSFER_SIZE`], and what the operating system refuses.
+    /// [`MAX_TRANSFER_SIZE`], [`Failure::Mismatch`] for a file that says it is
+    /// empty and is not (as those under `/proc` do), and what the operating
+    /// system refuses.
     pub fn open(path: &Path) -> Result<Self, Failure> {
         // The open file is asked, never the path: that could name another by now.
         let file = platform::open_regular(path)?;
@@ -33,12 +35,18 @@ impl Outgoing {
         if size > MAX_TRANSFER_SIZE {
             return Err(Failure::TooLarge);
         }
-        Ok(Self {
+        let mut outgoing = Self {
             file,
             size,
             read: 0,
             hash: Sha256::new(),
-        })
+        };
+        // A sender has nothing to read then, and the read that reaches the size
+        // is what notices content after it.
+        if size == 0 {
+            outgoing.read(&mut [0])?;
+        }
+        Ok(outgoing)
     }
 
     /// The size the file had when it was opened, which is what is sent.

@@ -11,6 +11,7 @@ mod common;
 #[path = "common/rig.rs"]
 mod rig;
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -827,6 +828,41 @@ async fn a_receiver_that_says_anything_but_acknowledged_is_failed() {
         let ended = shown(&mut rig, seq).await.1;
         assert_eq!(ended.result, TransferResult::Failed(Failure::Mismatch));
     }
+}
+
+#[tokio::test]
+async fn a_pull_of_a_file_that_grows_fails() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let dir = directory();
+    let source = dir.path().join("source");
+    // One block more than may be on the way, so that the host has to wait.
+    let content = content(17 * TRANSFER_BLOCK);
+    std::fs::write(&source, &content).unwrap();
+    let mut channel = open(&client, pull_header(1, &source)).await;
+    let mut reply = Reply::default();
+    let sent = 8 + 16 * TRANSFER_BLOCK;
+    until(&mut channel, &mut reply, |reply| reply.stdout.len() == sent).await;
+    let mut file = std::fs::File::options().append(true).open(&source).unwrap();
+    file.write_all(b"more").unwrap();
+    channel.data(&[ACK; 16][..]).await.unwrap();
+    until(&mut channel, &mut reply, |reply| reply.closed).await;
+    assert_failed(&reply, Failure::Mismatch);
+    let ended = shown(&mut rig, 1).await.1;
+    assert_eq!(ended.result, TransferResult::Failed(Failure::Mismatch));
+}
+
+/// A file that says it is empty and is not arrives neither empty nor at all.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_pull_of_a_file_without_a_true_size_fails() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let reply = pull(&client, 1, Path::new("/proc/version")).await;
+    assert_failed(&reply, Failure::Mismatch);
+    assert_eq!(reply.stdout, NOTHING);
+    let ended = shown(&mut rig, 1).await.1;
+    assert_eq!(ended, failed(Failure::Mismatch, NOTHING));
 }
 
 /// The rule for a helper that takes nothing at all holds for transfers too, and
