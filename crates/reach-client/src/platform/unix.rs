@@ -314,9 +314,32 @@ mod tests {
         (listener, watch, began)
     }
 
+    /// Waits for the watch to report the socket lost, and not for ever.
+    async fn lost(watch: JoinHandle<()>) {
+        tokio::time::timeout(60 * SECOND, watch)
+            .await
+            .expect("the socket is reported lost")
+            .unwrap();
+    }
+
+    /// Root can search every directory, so the tests that take that away show
+    /// nothing as root. They say that they were not run.
+    fn runs_as_root(test: &str) -> bool {
+        let root = rustix::process::geteuid().is_root();
+        if root {
+            use std::io::Write as _;
+            // Straight to the stream: what `eprintln!` writes is not shown for
+            // a test that passes.
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped {test}: root can search any directory"
+            );
+        }
+        root
+    }
+
     /// A directory that cannot be searched: what is in it cannot be looked at,
-    /// which says nothing about whether it is there. (Not so for root, who
-    /// does not run these tests.)
+    /// which says nothing about whether it is there.
     fn searchable(dir: &Path, yes: bool) {
         let mode = if yes { 0o700 } else { 0o000 };
         fs::set_permissions(dir, fs::Permissions::from_mode(mode)).unwrap();
@@ -335,6 +358,9 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn one_look_that_fails_does_not_lose_the_socket() {
+        if runs_as_root("one_look_that_fails_does_not_lose_the_socket") {
+            return;
+        }
         let (_dir, parent) = scratch();
         let (_listener, watch, _) = watched(&parent).await;
         sleep(SECOND).await;
@@ -355,11 +381,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_socket_that_stays_out_of_sight_is_lost_at_the_second_look() {
+        if runs_as_root("a_socket_that_stays_out_of_sight_is_lost_at_the_second_look") {
+            return;
+        }
         let (_dir, parent) = scratch();
         let (_listener, watch, began) = watched(&parent).await;
         sleep(SECOND).await;
         searchable(&parent, false);
-        watch.await.unwrap();
+        lost(watch).await;
         assert_eq!(began.elapsed(), 2 * SESSION_SOCKET_CHECK_INTERVAL);
         searchable(&parent, true);
     }
@@ -375,7 +404,7 @@ mod tests {
             if replaced {
                 fs::write(&socket, b"").unwrap();
             }
-            watch.await.unwrap();
+            lost(watch).await;
             assert_eq!(began.elapsed(), SESSION_SOCKET_CHECK_INTERVAL, "{replaced}");
         }
     }
