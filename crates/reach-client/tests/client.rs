@@ -538,6 +538,21 @@ async fn served_with<H: Handler<Error = russh::Error> + Send + 'static>(
     server: H,
     window: Option<u32>,
 ) -> (ActiveSession, TempDir) {
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    served_over(server, near, far, |config| {
+        config.window_size = window.unwrap_or(config.window_size);
+    })
+    .await
+}
+
+/// [`served`] over a connection that is there already, by a host set up as
+/// `change` leaves it.
+async fn served_over<H: Handler<Error = russh::Error> + Send + 'static>(
+    server: H,
+    near: DuplexStream,
+    far: DuplexStream,
+    change: impl FnOnce(&mut russh::server::Config),
+) -> (ActiveSession, TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -548,11 +563,8 @@ async fn served_with<H: Handler<Error = russh::Error> + Send + 'static>(
         host_key: fingerprint,
         secret: OneTimeSecret::from_bytes([7; 32]),
     };
-    let (near, far) = tokio::io::duplex(64 * 1024);
     let mut config = reach_host::server_config(host);
-    if let Some(window) = window {
-        Arc::get_mut(&mut config).unwrap().window_size = window;
-    }
+    change(Arc::get_mut(&mut config).unwrap());
     tokio::spawn(async move {
         if let Ok(session) = russh::server::run_stream(config, far, server).await {
             let _ = session.await;
@@ -1810,6 +1822,18 @@ struct Hostile {
     channels: HashMap<ChannelId, mpsc::UnboundedSender<Got>>,
     /// Whether the window is not opened again and again.
     stingy: bool,
+    blocking: Option<Blocking>,
+}
+
+/// Stops the connection at the moment `a_header_that_does_not_leave_is_lost`
+/// needs.
+struct Blocking {
+    /// Channels opened and windows adjusted so far.
+    opened: usize,
+    adjusted: usize,
+    /// Whether what the host sends, and what the helper sends, goes through.
+    from_host: watch::Sender<bool>,
+    to_host: watch::Sender<bool>,
 }
 
 impl Hostile {
@@ -1844,6 +1868,13 @@ impl Handler for Hostile {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(blocking) = &mut self.blocking {
+            blocking.opened += 1;
+            // After those of the approval and the first transfer.
+            if blocking.opened == 3 {
+                blocking.to_host.send_replace(false);
+            }
+        }
         reply.accept().await;
         Ok(())
     }
@@ -1898,6 +1929,15 @@ impl Handler for Hostile {
     /// No more than was granted at first and once more: only a host that has set
     /// its window aside for a test ever gets below it.
     fn adjust_window(&mut self, _channel: ChannelId, current: u32) -> u32 {
+        if let Some(blocking) = &mut self.blocking {
+            blocking.adjusted += 1;
+            // The first one only gives back what was used, the second opens the
+            // window wide. It is not sent yet.
+            if blocking.adjusted == 2 {
+                blocking.from_host.send_replace(false);
+            }
+            return 1024 * 1024;
+        }
         if self.stingy { 1 } else { current }
     }
 
@@ -1934,6 +1974,7 @@ where
         play: Box::new(move |stage| Box::pin(play(stage))),
         channels: HashMap::new(),
         stingy: window.is_some(),
+        blocking: None,
     };
     served_with(server, window).await
 }
@@ -2641,6 +2682,108 @@ fn a_disk_that_stands_still_ends_a_pull() {
         // The write that was given up has removed its file: it came first.
         assert_eq!(names(&here), [""; 0]);
     });
+}
+
+/// The channel of the second transfer opens, but the first has filled the
+/// connection, and the queue in front of it, before the header is sent. The host
+/// never hears of the transfer, so nothing is waited for.
+#[tokio::test(start_paused = true)]
+async fn a_header_that_does_not_leave_is_lost() {
+    // Little fits in between, so that a few packets fill it.
+    let (near, helper_end) = tokio::io::duplex(1024);
+    let (host_end, far) = tokio::io::duplex(64 * 1024);
+    let (from_host_open, mut from_host_opened) = watch::channel(true);
+    let (to_host_open, mut to_host_opened) = watch::channel(true);
+    let (held, mut is_held) = watch::channel(0);
+    let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
+    let (mut from_host, mut to_host) = tokio::io::split(host_end);
+    tokio::spawn(async move {
+        let mut buffer = [0; 1024];
+        while let Ok(read @ 1..) = from_helper.read(&mut buffer).await {
+            if to_host_opened.wait_for(|&open| open).await.is_err()
+                || to_host.write_all(&buffer[..read]).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    tokio::spawn(async move {
+        let (mut waiting, mut buffer) = (Vec::new(), [0; 1024]);
+        loop {
+            tokio::select! {
+                biased;
+                read = from_host.read(&mut buffer) => match read {
+                    Ok(read @ 1..) => {
+                        waiting.extend_from_slice(&buffer[..read]);
+                        held.send_replace(waiting.len());
+                    }
+                    _ => break,
+                },
+                () = async { drop(from_host_opened.wait_for(|&open| open).await) },
+                    if !waiting.is_empty() =>
+                {
+                    // In one piece: the helper has read all of it before it sends.
+                    to_helper.write_all(&waiting).await.unwrap();
+                    waiting.clear();
+                    held.send_replace(0);
+                }
+            }
+        }
+    });
+    let server = Hostile {
+        play: Box::new(|mut host| {
+            Box::pin(async move {
+                host.accept().await;
+                std::future::pending::<()>().await;
+            })
+        }),
+        channels: HashMap::new(),
+        stingy: false,
+        blocking: Some(Blocking {
+            opened: 0,
+            adjusted: 0,
+            from_host: from_host_open.clone(),
+            to_host: to_host_open,
+        }),
+    };
+    let (session, dir) = served_over(server, near, far, |config| {
+        // The smallest that is ever opened again.
+        config.window_size = 2;
+        config.maximum_packet_size = 1024;
+    })
+    .await;
+    let session = Arc::new(session);
+    let source = dir.path().join("source");
+    std::fs::write(&source, content(TRANSFER_BLOCK)).unwrap();
+    let push = || {
+        let (session, source) = (session.clone(), source.clone());
+        tokio::spawn(async move { session.push(&source, "theirs", false).await })
+    };
+
+    let first = push();
+    let window = timeout(FOREVER, async {
+        let mut open = from_host_open.subscribe();
+        open.wait_for(|&open| !open).await.unwrap();
+        *is_held.wait_for(|&held| held > 0).await.unwrap()
+    });
+    let window = window.await.expect("the window is opened");
+    let second = push();
+    timeout(FOREVER, is_held.wait_for(|&held| held > window))
+        .await
+        .expect("the channel is accepted")
+        .unwrap();
+    let began = Instant::now();
+    from_host_open.send_replace(true);
+    let result = timeout(FOREVER, second).await.expect("an end").unwrap();
+    assert_eq!(result, Err(TransferError::Lost));
+    let took = began.elapsed();
+    assert!(
+        took >= Duration::from_secs(10) && took < Duration::from_secs(15),
+        "{took:?}"
+    );
+    let last = finished(2, TransferResult::Failed(Failure::Mismatch), b"");
+    assert_eq!(helper_records(&dir).last(), Some(&last));
+    first.abort();
 }
 
 /// The connection waits for a reader who does not read, and notices nothing.

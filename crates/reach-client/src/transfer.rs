@@ -396,7 +396,7 @@ impl<O: Output> Talk<'_, O> {
                 self.apply(message);
                 Ok(())
             }
-            // No test needs this: a cut connection has always reported its end so
+            // Not tested, no test fails without this: a cut connection has always reported its end so
             // far, since every reader it could be stuck behind lets go (tried with
             // a command whose output nobody takes). It is here so that the end
             // does not depend on that.

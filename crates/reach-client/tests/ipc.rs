@@ -125,6 +125,18 @@ impl Rig {
         name: &str,
     ) -> (Result<VerificationCode, DaemonError>, JoinHandle<ExitCode>) {
         let (near, far) = tokio::io::duplex(64 * 1024);
+        self.start_over(sockets, name, near, far).await
+    }
+
+    /// [`start`](Self::start) over a connection whose ends are `near`, for the
+    /// session process, and `far`, for the host.
+    async fn start_over(
+        &self,
+        sockets: &LocalSockets,
+        name: &str,
+        near: DuplexStream,
+        far: DuplexStream,
+    ) -> (Result<VerificationCode, DaemonError>, JoinHandle<ExitCode>) {
         let connector = self.connector.clone();
         let dial = async move {
             connector.send(far).await.unwrap();
@@ -168,7 +180,11 @@ impl Rig {
     /// An approved session process that serves `sockets`.
     async fn active_on(&mut self, sockets: &LocalSockets, name: &str) -> JoinHandle<ExitCode> {
         let (code, daemon) = self.start(sockets, name).await;
-        let code = code.expect("a code");
+        self.approve(sockets, name, code.expect("a code")).await;
+        daemon
+    }
+
+    async fn approve(&mut self, sockets: &LocalSockets, name: &str, code: VerificationCode) {
         assert!(matches!(
             next(&mut self.events).await,
             HostEvent::ApprovalRequested { .. }
@@ -182,7 +198,6 @@ impl Rig {
             next(&mut self.events).await,
             HostEvent::SessionActive
         ));
-        daemon
     }
 
     /// Reads host events until one command has finished.
@@ -1275,6 +1290,70 @@ async fn an_audit_log_that_cannot_be_written_ends_the_session() {
     }
     ended(daemon).await;
     none_listed(&sockets).await;
+}
+
+/// The session is over from the moment its log fails, not only once the host has
+/// taken the goodbye, which here it does not. On Windows the log cannot be
+/// removed while it is open.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_without_its_log_is_over_before_the_host_hears_of_it() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::sync::watch;
+
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    // Less than any packet fits in between, so nothing leaves the session process
+    // that is not taken.
+    let (near, helper_end) = tokio::io::duplex(16);
+    let (host_end, far) = tokio::io::duplex(64 * 1024);
+    let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
+    let (mut from_host, mut to_host) = tokio::io::split(host_end);
+    let (taking, mut is_taking) = watch::channel(true);
+    tokio::spawn(async move { tokio::io::copy(&mut from_host, &mut to_helper).await });
+    tokio::spawn(async move {
+        let mut buffer = [0; 16];
+        while let Ok(read @ 1..) = from_helper.read(&mut buffer).await {
+            if is_taking.wait_for(|&taking| taking).await.is_err()
+                || to_host.write_all(&buffer[..read]).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    let (code, daemon) = rig.start_over(&sockets, "one", near, far).await;
+    rig.approve(&sockets, "one", code.expect("a code")).await;
+
+    let go = rig.dir.path().join("go");
+    let command = format!(
+        "echo up; while [ ! -e '{}' ]; do sleep 0.05; done",
+        go.display()
+    );
+    let mut replies = sockets.request("one", exec(&command)).await.unwrap();
+    let up = timeout(PATIENCE, replies.next()).await.unwrap();
+    assert!(matches!(up, Some(Ok(Reply::Out { .. }))), "{up:?}");
+    for entry in std::fs::read_dir(rig.dir.path().join("helper")).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+    taking.send_replace(false);
+    std::fs::write(&go, "").unwrap();
+    // Its end cannot be recorded.
+    let last = timeout(PATIENCE, replies.next()).await.unwrap();
+    let Some(Ok(Reply::Error { message, .. })) = last else {
+        panic!("{last:?}");
+    };
+    assert!(message.contains("audit log"), "{message}");
+
+    assert_eq!(
+        all(&sockets, "one", Request::Wait).await,
+        vec![Reply::Error {
+            kind: ErrorKind::Lost,
+            message: "the audit log could not be written".to_owned(),
+        }]
+    );
+    assert!(!daemon.is_finished(), "the goodbye is still on its way");
+    taking.send_replace(true);
+    ended(daemon).await;
 }
 
 #[tokio::test]
