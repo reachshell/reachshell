@@ -252,7 +252,7 @@ where
                         let work = async move {
                             match session.info().await {
                                 Ok(info) => Reply::Info { info },
-                                Err(error) => failed(kind(error), &error.to_string()),
+                                Err(error) => no_info(error),
                             }
                         };
                         outlive(work).await
@@ -349,6 +349,17 @@ fn kind(error: ExecError) -> ErrorKind {
         // Without its record the outcome is of no use to the caller.
         ExecError::Lost | ExecError::AuditLog => ErrorKind::Lost,
     }
+}
+
+/// What to answer when the host said nothing about itself.
+fn no_info(error: ExecError) -> Reply {
+    // These two are worded for a command.
+    let message = match error {
+        ExecError::Refused => "the host did not take the question".to_owned(),
+        ExecError::Lost => "the connection to the host was lost".to_owned(),
+        ExecError::NotActive | ExecError::AuditLog | ExecError::BadAnswer => error.to_string(),
+    };
+    failed(kind(error), &message)
 }
 
 /// Sends one reply. A client that does not take it in time is given up.
@@ -498,6 +509,40 @@ mod tests {
         assert!(message.contains(&MAX_COMMAND_LEN.to_string()), "{message}");
         drop(client);
         task.await.unwrap();
+    }
+
+    /// [`ExecError`] words its errors for a command, and `info` runs none.
+    #[test]
+    fn what_is_said_of_a_question_about_the_host_speaks_of_no_command() {
+        for (error, kind, says) in [
+            (
+                ExecError::Refused,
+                ErrorKind::Refused,
+                "the host did not take the question",
+            ),
+            (
+                ExecError::Lost,
+                ErrorKind::Lost,
+                "the connection to the host was lost",
+            ),
+            (
+                ExecError::AuditLog,
+                ErrorKind::Lost,
+                "the audit log cannot be written",
+            ),
+            (
+                ExecError::BadAnswer,
+                ErrorKind::Refused,
+                "the host's answer could not be understood",
+            ),
+            (
+                ExecError::NotActive,
+                ErrorKind::NotActive,
+                "no session is active",
+            ),
+        ] {
+            assert_eq!(no_info(error), failed(kind, says));
+        }
     }
 
     /// The reply is not thrown away under a client that has yet to read it.

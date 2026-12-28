@@ -25,7 +25,8 @@ use reach_proto::code::VerificationCode;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    MAX_COMMAND_LEN, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
+    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE,
+    MAX_TRANSFER_PATH_LEN,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use tempfile::TempDir;
@@ -1378,5 +1379,36 @@ async fn disconnect_gets_through_when_every_other_place_is_taken() {
     let replies = all(&sockets, "one", Request::Disconnect).await;
     assert_eq!(replies, vec![Reply::Done]);
     drop(waiting);
+    ended(daemon).await;
+}
+
+/// Why the session process has no answer about the host.
+fn info_failure(replies: &[Reply]) -> (ErrorKind, &str) {
+    let [Reply::Error { kind, message }] = replies else {
+        panic!("{replies:?}");
+    };
+    (*kind, message)
+}
+
+/// `info` asks no command, so what it says of its failure speaks of none. Here
+/// the host has no place left for it.
+#[tokio::test]
+async fn a_refused_question_about_the_host_is_not_worded_as_a_command() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let mut running = Vec::new();
+    for _ in 0..MAX_CONCURRENT_COMMANDS {
+        let mut replies = sockets.request("one", exec(slow())).await.unwrap();
+        let up = timeout(PATIENCE, replies.next()).await.unwrap();
+        assert!(matches!(up, Some(Ok(Reply::Out { .. }))), "{up:?}");
+        running.push(replies);
+    }
+    let replies = all(&sockets, "one", Request::Info).await;
+    assert_eq!(
+        info_failure(&replies),
+        (ErrorKind::Refused, "the host did not take the question")
+    );
+    all(&sockets, "one", Request::Disconnect).await;
     ended(daemon).await;
 }
