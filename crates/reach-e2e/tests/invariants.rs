@@ -598,6 +598,22 @@ async fn invariant_7_no_secret_in_any_log() {
     )
     .await;
     assert_eq!(said.ended, Ok(Exit::Code(0)));
+    // Files both ways, and one that is not there. Their paths and content have the
+    // marker that the diagnostic log must not have.
+    let place = |name: &str| rig.dir.path().join(name);
+    let (local, there) = (place("marker-in-local-path"), place("marker-in-path"));
+    std::fs::write(&local, "marker-in-content").unwrap();
+    let on_host = there.to_str().unwrap();
+    let sent = within("the push", session.push(&local, on_host, false)).await;
+    assert_eq!(sent.unwrap().size, 17);
+    let back = place("marker-in-fetched-path");
+    let fetched = within("the pull", session.pull(on_host, &back, false)).await;
+    assert_eq!(fetched.unwrap().size, 17);
+    let (missing, nothing) = (place("marker-in-missing-path"), place("nothing"));
+    let failed = session.pull(missing.to_str().unwrap(), &nothing, false);
+    let failed = within("the pull", failed).await.unwrap_err();
+    assert_eq!(failed, TransferError::Remote(Failure::NotFound));
+    described(&mut errors, failed);
     let refused = exec(&session, "a\0b", LIMIT).await;
     errors.push(format!("{refused:?}"));
     errors.push(String::from_utf8_lossy(&refused.stderr).into_owned());
@@ -674,6 +690,16 @@ async fn invariant_7_no_secret_in_any_log() {
             "{wanted:?} was not captured"
         );
     }
+    // The transfers are in it, by number and kind of failure.
+    for wanted in ["transfer seq=2", "transfer failed seq=4 failure=NotFound"] {
+        let wanted: Vec<_> = wanted.split(' ').collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.is_ours() && wanted.iter().all(|word| line.text.contains(word))),
+            "{wanted:?} was not captured"
+        );
+    }
     for library in ["russh", "tungstenite"] {
         assert!(
             lines
@@ -713,6 +739,8 @@ async fn invariant_7_no_secret_in_any_log() {
     for log in &audit {
         assert!(log.contains(&verification.to_string()), "{log}");
         assert!(log.contains("marker-in-output"), "{log}");
+        assert!(log.contains("marker-in-path"), "{log}");
+        assert!(!log.contains("marker-in-content"), "{log}");
         for secret in never.iter().chain([&token]) {
             assert!(
                 !secret.found_in(log),

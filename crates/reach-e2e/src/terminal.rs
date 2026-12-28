@@ -93,6 +93,11 @@ impl Terminal {
         .await;
     }
 
+    /// Everything on the screen so far.
+    pub fn text(&self) -> String {
+        String::from_utf8_lossy(&self.text.lock().unwrap()).into_owned()
+    }
+
     /// Waits for the front end to return, with the host closed.
     pub async fn finished(&mut self) -> io::Result<()> {
         let result = within("the front end to return", &mut self.front_end)

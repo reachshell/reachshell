@@ -26,8 +26,8 @@ use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
     HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
-    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_UNACKED_BLOCKS, TRANSFER_BLOCK,
+    TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
@@ -798,45 +798,51 @@ async fn eight_transfers_at_once_and_the_ninth_is_refused() {
     rig.spent().await;
 
     // The true helper is told that the transfer was not accepted; it is in
-    // neither log and leaves nothing behind.
+    // neither log and leaves nothing behind. Commands hold the places here, since
+    // they can be made to wait for the test: a transfer of the true helper goes
+    // on by itself.
     let mut rig = Rig::start().await;
     let session = Arc::new(rig.session().await);
-    // None of eight can end before the ninth is answered: a file takes hundreds
-    // of round trips on the connection, and the ninth takes one.
-    let large = dir.path().join("large");
-    std::fs::File::create(&large)
-        .unwrap()
-        .set_len(MAX_TRANSFER_SIZE)
-        .unwrap();
-    let fetched = tempfile::tempdir().unwrap();
-    let mut running = Vec::new();
-    for n in 1..=EIGHT {
-        let (session, large) = (Arc::clone(&session), large.clone());
-        let to = fetched.path().join(n.to_string());
-        running.push(tokio::spawn(async move {
-            session.pull(large.to_str().unwrap(), &to, false).await
-        }));
-        let begun = |event: &HostEvent| matches!(event, HostEvent::TransferStarted { .. });
-        while !begun(&rig.event().await) {}
-    }
-    let ninth = fetched.path().join("ninth");
-    let refused = session.pull(source.to_str().unwrap(), &ninth, false);
-    assert_eq!(
-        within("the refusal", refused).await,
-        Err(TransferError::Refused)
+    let go_on = dir.path().join("go on");
+    let waits = native(
+        format!("while [ ! -e '{}' ]; do sleep 0.1; done", go_on.display()),
+        format!(
+            "while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 100 }}",
+            go_on.display()
+        ),
     );
-    assert!(running.iter().all(|pull| !pull.is_finished()));
-    assert_eq!(beside_files(fetched.path()).len(), MAX_CONCURRENT_COMMANDS);
-    within("disconnect", session.disconnect()).await;
-    for pull in running {
-        assert_eq!(pull.await.unwrap(), Err(TransferError::Lost));
+    let mut running = Vec::new();
+    for _ in 1..=EIGHT {
+        let (session, waits) = (Arc::clone(&session), waits.clone());
+        running.push(tokio::spawn(async move {
+            exec(&session, &waits, Duration::from_secs(300)).await
+        }));
+        while !matches!(rig.event().await, HostEvent::CommandStarted { .. }) {}
     }
+    let arrived = tempfile::tempdir().unwrap();
+    let (from, fetched) = (source.to_str().unwrap(), arrived.path().join("fetched"));
+    let pushed = arrived.path().join("pushed");
+    let push = session.push(&source, pushed.to_str().unwrap(), false);
+    let refused = Err(TransferError::Refused);
+    assert_eq!(within("the refusal of a push", push).await, refused);
+    let pull = session.pull(from, &fetched, false);
+    assert_eq!(within("the refusal of a pull", pull).await, refused);
+    assert_eq!(std::fs::read_dir(arrived.path()).unwrap().count(), 0);
+    // It took nothing from the others, and there is room again after them.
+    std::fs::write(&go_on, "").unwrap();
+    for command in running {
+        assert_eq!(command.await.unwrap().ended, Ok(Exit::Code(0)));
+    }
+    let pull = session.pull(from, &fetched, false);
+    within("the pull", pull).await.unwrap();
+    assert!(std::fs::read(&fetched).unwrap() == sent);
+    within("disconnect", session.disconnect()).await;
     rig.spent().await;
-    assert_eq!(std::fs::read_dir(fetched.path()).unwrap().count(), 0);
     let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
     let started = |(_, record): &&(u64, Record)| matches!(record, Record::TransferStarted { .. });
-    assert_eq!(helper.records.iter().filter(started).count(), 8);
-    assert_eq!(compare(&helper, &host).unwrap().differences, []);
+    assert_eq!(helper.records.iter().filter(started).count(), 1);
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!((found.differences, found.notes), (vec![], vec![]));
 }
 
 /// The clock of the test, which nothing but [`Clock::advance`] moves: tokio

@@ -7,13 +7,16 @@
     clippy::indexing_slicing
 )]
 
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reach_audit::{Note, Record, compare};
 use reach_client::ipc::IpcError;
 use reach_client::ipc::frame::{ErrorKind, Reply, Request, State};
 use reach_client::{ExecError, Exit, TransferError, open};
-use reach_e2e::{LABEL, Rig, beside_files, content, exec, native, only_log, start_relay, within};
+use reach_e2e::{
+    LABEL, Rig, Terminal, beside_files, content, exec, native, only_log, start_relay, within,
+};
 use reach_host::{ConnectorError, EndReason, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::limits::TRANSFER_BLOCK;
@@ -178,6 +181,157 @@ async fn a_file_goes_to_the_host_and_comes_back_the_same() {
     assert_eq!(shown, wanted);
     let found = compare(&only_log(&rig.helper_logs()), &only_log(&rig.host_logs())).unwrap();
     assert_eq!((found.differences, found.notes), (vec![], vec![]));
+}
+
+/// `dir` as a path relative to where commands start, which is the home
+/// directory. Nothing if they are on two drives.
+fn from_home(dir: &Path) -> Option<PathBuf> {
+    let home = std::env::home_dir().unwrap().canonicalize().unwrap();
+    let dir = dir.canonicalize().unwrap();
+    let (mut home, mut dir) = (home.components(), dir.components());
+    if cfg!(windows) && home.next() != dir.next() {
+        return None;
+    }
+    assert_eq!(home.next(), dir.next(), "the root");
+    Some(home.map(|_| "..").collect::<PathBuf>().join(dir))
+}
+
+/// The path of transfer `seq` as the host person sees it: the text of its block,
+/// with the lines the program broke put together again.
+fn path_on_screen(screen: &str, seq: u64) -> String {
+    let (_, from) = screen.split_once(&format!("Transfer {seq}, ")).unwrap();
+    let mut path = String::new();
+    for line in from.lines().skip(1) {
+        let Some((marker, text)) = line
+            .split_at_checked(2)
+            .filter(|(m, _)| *m == "> " || *m == ">+")
+        else {
+            break;
+        };
+        if marker == "> " && !path.is_empty() {
+            path.push('\n');
+        }
+        path.extend(text.chars().filter(|c| !"\u{2068}\u{2069}".contains(*c)));
+    }
+    path
+}
+
+/// A path reaches the file system of the host exactly as the helper named it,
+/// whatever a terminal makes of it, and what the host person sees leaves a sign
+/// for what cannot be shown.
+#[tokio::test]
+async fn an_awkward_path_names_that_file_and_is_shown_clean() {
+    let (mut terminal, session) = Terminal::session(Rig::start().await).await;
+    let dir = tempfile::tempdir().unwrap();
+    let there = dir.path().join("there");
+    std::fs::create_dir(&there).unwrap();
+    let local = dir.path().join("local");
+    std::fs::write(&local, b"content").unwrap();
+    let absolute = |name: &str| there.join(name).to_str().unwrap().to_owned();
+
+    // The name, and how it looks. Windows allows no control character in one.
+    let mut names = vec![(
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc",
+        "\u{5e9}\u{5dc}\u{5d5}\u{5dd} abc",
+    )];
+    let control = [
+        ("a\tb", "a\u{fffd}b"),
+        ("a\nb", "a\u{fffd}\nb"),
+        ("a\u{1b}[2Jb", "a\u{fffd}[2Jb"),
+    ];
+    if cfg!(unix) {
+        names.extend(control);
+    }
+    let mut paths: Vec<_> = names
+        .iter()
+        .map(|&(name, look)| (absolute(name), absolute(look), name))
+        .collect();
+    if cfg!(windows) {
+        // A drive and backslashes, as a person there writes it.
+        let written = absolute("back slash").replace('/', "\\");
+        assert_eq!(&written[1..3], ":\\");
+        paths.push((written.clone(), written, "back slash"));
+    }
+    match from_home(&there) {
+        Some(relative) => {
+            let relative = relative.join("relative").to_str().unwrap().to_owned();
+            assert!(Path::new(&relative).is_relative());
+            paths.push((relative.clone(), relative, "relative"));
+        }
+        None => eprintln!("SKIPPED in part: home and temporary directory are on two drives"),
+    }
+
+    let mut seq = 0;
+    let mut wanted = Vec::new();
+    for (path, look, name) in &paths {
+        let sent = within("the push", session.push(&local, path, false)).await;
+        assert!(sent.is_ok(), "{path:?}: {sent:?}");
+        wanted.push((*name).to_owned());
+        wanted.sort();
+        // Exactly that name, and no other.
+        let mut found: Vec<_> = std::fs::read_dir(&there)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        found.sort();
+        assert_eq!(found, wanted);
+        // Another content, so that it is this file that comes back.
+        std::fs::write(there.join(name), name).unwrap();
+        let back = dir.path().join("back");
+        let fetched = within("the pull", session.pull(path, &back, true)).await;
+        assert!(fetched.is_ok(), "{path:?}: {fetched:?}");
+        assert_eq!(std::fs::read(&back).unwrap(), name.as_bytes());
+
+        for (end, direction) in [("written", "to"), ("sent", "from")] {
+            seq += 1;
+            terminal
+                .shows(&format!("Transfer {seq}, {direction} this computer"))
+                .await;
+            terminal
+                .shows(&format!("(transfer {seq} finished: {end}"))
+                .await;
+            assert_eq!(&path_on_screen(&terminal.text(), seq), look);
+        }
+    }
+    let screen = terminal.text();
+    assert!(!screen.contains(['\t', '\u{1b}']), "{screen:?}");
+
+    // Paths that name no file: refused with the reason that is documented.
+    let directory = there.to_str().unwrap().to_owned();
+    let mut refused = vec![(directory, Failure::IsADirectory, Failure::NotAFile)];
+    if cfg!(windows) {
+        for (name, _) in control {
+            refused.push((absolute(name), Failure::Io, Failure::Io));
+        }
+    }
+    // Two pushes and a pull of each.
+    let last = seq + 3 * refused.len() as u64;
+    for (path, push, pull) in refused {
+        for force in [false, true] {
+            let sent = within("the push", session.push(&local, &path, force)).await;
+            assert_eq!(sent, Err(TransferError::Remote(push)), "{path:?}");
+        }
+        let nothing = dir.path().join("nothing");
+        let fetched = within("the pull", session.pull(&path, &nothing, false)).await;
+        assert_eq!(fetched, Err(TransferError::Remote(pull)), "{path:?}");
+        assert!(!nothing.exists());
+    }
+    assert_eq!(std::fs::read_dir(&there).unwrap().count(), paths.len());
+
+    within("disconnect", session.disconnect()).await;
+    terminal.finished().await.unwrap();
+    let logs = |side| only_log(&terminal.dir.path().join(side));
+    let (helper, host) = (logs("helper"), logs("host"));
+    // The log has the path as it was sent.
+    for (path, ..) in &paths {
+        let has = |(_, record): &(u64, Record)| matches!(record, Record::TransferStarted { path: logged, .. } if logged == path);
+        assert_eq!(host.records.iter().filter(|record| has(record)).count(), 2);
+    }
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!(found.differences, []);
+    // A note for each that both sides have as failed, and for no other.
+    let refused: Vec<_> = (seq + 1..=last).map(|seq| Note::CutShort { seq }).collect();
+    assert_eq!(found.notes, refused);
 }
 
 /// What `info` and `sessions` ask, from the local socket to the host core. The
