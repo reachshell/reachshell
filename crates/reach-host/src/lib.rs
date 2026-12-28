@@ -43,7 +43,7 @@ pub use platform::{
     SystemDirectories, prepare_chosen_directory, prepare_system_directory, system_directories,
 };
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
-pub use runner::{Chunk, CommandSpec, RunError, Runner, is_elevated};
+pub use runner::{Chunk, CommandSpec, Leftover, RunError, Runner, is_elevated};
 pub use ssh::server_config;
 
 /// Parsers of what a helper sends, for their fuzz targets.

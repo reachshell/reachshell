@@ -200,18 +200,32 @@ fn run_name(name: &str, is_dir: bool, is_file: bool, own: bool) -> Option<&str> 
     (named && kind && own).then_some(run)
 }
 
+/// Something of an earlier host that is still there after the clean-up.
+#[derive(Debug)]
+pub struct Leftover {
+    /// The entry of the parent, or the parent if that cannot be read.
+    pub path: PathBuf,
+    /// What was in the way, with the error of the system if there was one.
+    pub reason: String,
+    /// How long the clean-up had gone on when it was given up.
+    pub after: Duration,
+}
+
 /// Why a run directory, or its lock, is still there.
+#[derive(Debug)]
 enum Stays {
     /// It holds more than a run directory ever does, or there was no time left.
     /// Another look would not help.
-    Left,
+    Left(&'static str),
     /// Removing failed, which may be passing.
-    Failed,
+    Failed(io::Error),
 }
 
+const OUT_OF_TIME: &str = "the time for the clean-up was over";
+
 impl From<io::Error> for Stays {
-    fn from(_: io::Error) -> Self {
-        Self::Failed
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
     }
 }
 
@@ -219,16 +233,20 @@ impl From<io::Error> for Stays {
 enum Look {
     /// Gone, or not to be cleared away.
     Done,
-    /// Stays.
-    Left,
+    /// Stays, for this reason.
+    Left(&'static str),
     /// Failed, which may be passing.
-    Again,
+    Again(io::Error),
 }
 
 /// Calls `settled` for each of `left` until it says yes, at most
-/// [`CLEAR_ATTEMPTS`] times and for none past `deadline`. False if something
-/// never did.
-fn settle<T>(mut left: Vec<T>, deadline: Instant, mut settled: impl FnMut(&mut T) -> bool) -> bool {
+/// [`CLEAR_ATTEMPTS`] times and for none past `deadline`. Returns those it never
+/// did for.
+fn settle<T>(
+    mut left: Vec<T>,
+    deadline: Instant,
+    mut settled: impl FnMut(&mut T) -> bool,
+) -> Vec<T> {
     for attempt in 0..CLEAR_ATTEMPTS {
         if left.is_empty() {
             break;
@@ -241,25 +259,34 @@ fn settle<T>(mut left: Vec<T>, deadline: Instant, mut settled: impl FnMut(&mut T
             break;
         }
     }
-    left.is_empty()
+    left
 }
 
-/// Removes every left-behind run directory in `parent`. False if something that
-/// should have gone is still there.
+/// Removes every left-behind run directory in `parent`. The error is the first
+/// thing found that should have gone and is still there.
 ///
 /// Another host may be removing its own directory at the same moment, which a
 /// system can answer with an error instead of "not found" (Windows does so for
 /// a file that is still open somewhere). Such an entry is looked at again.
-pub(super) fn clear_left_behind(parent: &Path, deadline: Instant, owned: Owned) -> bool {
-    let Ok(entries) = fs::read_dir(parent) else {
-        return false;
+pub(super) fn clear_left_behind(
+    parent: &Path,
+    deadline: Instant,
+    owned: Owned,
+) -> Result<(), Leftover> {
+    let begun = Instant::now();
+    let leftover = |path: PathBuf, reason: String| Leftover {
+        path,
+        reason,
+        after: begun.elapsed(),
     };
-    let mut all = true;
+    let entries =
+        fs::read_dir(parent).map_err(|error| leftover(parent.to_owned(), format!("{error:?}")))?;
+    let mut first = None;
     let mut again = Vec::new();
     // One at a time: a command may have planted any number of entries.
     for entry in entries {
         if Instant::now() >= deadline {
-            return false;
+            return Err(leftover(parent.to_owned(), OUT_OF_TIME.to_owned()));
         }
         match entry {
             Ok(entry) => {
@@ -272,26 +299,42 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant, owned: Owned) 
                     // being collected in memory. No test: past the bound the
                     // entry counts as not cleared, as it would after failing
                     // again, so nothing observable differs but the memory.
-                    Look::Again if again.len() < MAX_LEFT_COMMAND_FILES => {
-                        again.push((name, allowed));
+                    Look::Again(error) if again.len() < MAX_LEFT_COMMAND_FILES => {
+                        again.push((name, allowed, error));
                     }
-                    Look::Left | Look::Again => all = false,
+                    Look::Again(error) => {
+                        first.get_or_insert_with(|| {
+                            leftover(parent.join(name), format!("{error:?}"))
+                        });
+                    }
+                    Look::Left(reason) => {
+                        first.get_or_insert_with(|| leftover(parent.join(name), reason.to_owned()));
+                    }
                 }
             }
-            Err(error) => all &= error.kind() == io::ErrorKind::NotFound,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => {
+                first.get_or_insert_with(|| leftover(parent.to_owned(), format!("{error:?}")));
+            }
         }
     }
-    let settled = settle(again, deadline, |(name, allowed)| {
+    let stuck = settle(again, deadline, |(name, allowed, last)| {
         match clear_entry(parent, name, deadline, allowed, owned) {
             Look::Done => true,
-            Look::Left => {
-                all = false;
+            Look::Left(reason) => {
+                first.get_or_insert_with(|| leftover(parent.join(name), reason.to_owned()));
                 true
             }
-            Look::Again => false,
+            Look::Again(error) => {
+                *last = error;
+                false
+            }
         }
     });
-    settled && all
+    if let Some((name, _, error)) = stuck.into_iter().next() {
+        first.get_or_insert_with(|| leftover(parent.join(name), format!("{error:?}")));
+    }
+    first.map_or(Ok(()), Err)
 }
 
 /// Removes what the entry `name` of `parent` belongs to, if it is this user's to
@@ -310,7 +353,7 @@ fn clear_entry(
     let found = match fs::symlink_metadata(parent.join(name)) {
         Ok(found) => found,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Look::Done,
-        Err(_) => return Look::Again,
+        Err(error) => return Look::Again(error),
     };
     let own = owned(&found);
     let run = name
@@ -334,8 +377,8 @@ fn clear_entry(
         // tests that start many runners at once; on Unix they stay green
         // without it.
         Err(_) if gone(&dir) && gone(&lock) => Look::Done,
-        Err(Stays::Left) => Look::Left,
-        Err(Stays::Failed) => Look::Again,
+        Err(Stays::Left(reason)) => Look::Left(reason),
+        Err(Stays::Failed(error)) => Look::Again(error),
     }
 }
 
@@ -346,7 +389,7 @@ fn at_lock(lock: io::Result<Metadata>, owned: Owned) -> Option<Look> {
     match lock {
         Ok(lock) => usable(&lock, owned).then_some(Look::Done),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(_) => Some(Look::Again),
+        Err(error) => Some(Look::Again(error)),
     }
 }
 
@@ -421,8 +464,11 @@ fn remove_dir(
     }
     let mut planted = false;
     for entry in fs::read_dir(dir)? {
-        if *allowed == 0 || Instant::now() >= deadline {
-            return Err(Stays::Left);
+        if *allowed == 0 {
+            return Err(Stays::Left("it holds more files than a run directory"));
+        }
+        if Instant::now() >= deadline {
+            return Err(Stays::Left(OUT_OF_TIME));
         }
         *allowed -= 1;
         let entry = entry?;
@@ -434,7 +480,7 @@ fn remove_dir(
         }
     }
     if planted {
-        return Err(Stays::Left);
+        return Err(Stays::Left("it holds a directory"));
     }
     gone_is_fine(fs::remove_dir(dir))
 }
@@ -449,25 +495,28 @@ mod tests {
     fn what_fails_only_while_another_host_removes_it_does_not_count() {
         let later = Instant::now() + Duration::from_secs(60);
         let mut calls = Vec::new();
-        assert!(settle(vec!["passing", "going"], later, |&mut item| {
+        let left = settle(vec!["passing", "going"], later, |&mut item| {
             calls.push(item);
             item == "passing" || calls.len() > 3
-        }));
+        });
+        assert!(left.is_empty());
         // What is settled is not looked at again.
         assert_eq!(calls, ["passing", "going", "going", "going"]);
 
         let mut looked = 0;
-        assert!(!settle(vec!["stuck"], later, |_| {
+        let left = settle(vec!["stuck"], later, |_| {
             looked += 1;
             false
-        }));
+        });
+        assert!(!left.is_empty());
         assert_eq!(looked, CLEAR_ATTEMPTS);
 
         looked = 0;
-        assert!(!settle(vec!["stuck"], Instant::now(), |_| {
+        let left = settle(vec!["stuck"], Instant::now(), |_| {
             looked += 1;
             false
-        }));
+        });
+        assert!(!left.is_empty());
         assert_eq!(looked, 0, "no time to look at all");
     }
 
@@ -486,7 +535,7 @@ mod tests {
     }
 
     fn cleared_with(parent: &Path, owned: Owned) -> bool {
-        clear_left_behind(parent, Instant::now() + Duration::from_secs(60), owned)
+        clear_left_behind(parent, Instant::now() + Duration::from_secs(60), owned).is_ok()
     }
 
     /// Another user's entry is not this user's to clear away, and no failure.
@@ -575,7 +624,7 @@ mod tests {
     #[test]
     fn a_directory_whose_lock_cannot_be_looked_up_is_left_to_a_later_look() {
         let failed = Err(io::ErrorKind::PermissionDenied.into());
-        assert!(matches!(at_lock(failed, any_owner), Some(Look::Again)));
+        assert!(matches!(at_lock(failed, any_owner), Some(Look::Again(_))));
         let none = Err(io::ErrorKind::NotFound.into());
         assert!(at_lock(none, any_owner).is_none());
         let temp = tempfile::tempdir().expect("a directory");
@@ -589,18 +638,20 @@ mod tests {
     #[test]
     fn no_entry_is_looked_at_again_once_the_time_is_up() {
         let mut looked = Vec::new();
-        assert!(!settle(vec!["one", "two"], Instant::now(), |item| {
+        let left = settle(vec!["one", "two"], Instant::now(), |item| {
             looked.push(*item);
             true
-        }));
+        });
+        assert!(!left.is_empty());
         assert_eq!(looked, Vec::<&str>::new());
 
         let soon = Instant::now() + Duration::from_millis(50);
-        assert!(!settle(vec!["one", "two"], soon, |item| {
+        let left = settle(vec!["one", "two"], soon, |item| {
             looked.push(*item);
             thread::sleep(Duration::from_millis(100));
             true
-        }));
+        });
+        assert!(!left.is_empty());
         assert_eq!(looked, ["one"]);
     }
 
@@ -617,7 +668,7 @@ mod tests {
         for _ in 0..2 {
             assert!(matches!(
                 remove_dir(temp.path(), later, &mut allowed, any_owner),
-                Err(Stays::Left)
+                Err(Stays::Left(_))
             ));
             assert_eq!(left(), 2);
         }
@@ -631,7 +682,7 @@ mod tests {
         fs::write(&file, "").expect("a file");
         assert!(matches!(
             remove_dir(temp.path(), Instant::now(), &mut 8, any_owner),
-            Err(Stays::Left)
+            Err(Stays::Left(_))
         ));
         assert!(file.is_file());
     }
@@ -641,7 +692,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("a directory");
         let lock = parent.path().join("run-AbCd0123efgh4567.lock");
         fs::write(&lock, "").expect("a lock file");
-        assert!(!clear_left_behind(parent.path(), Instant::now(), any_owner));
+        assert!(clear_left_behind(parent.path(), Instant::now(), any_owner).is_err());
         assert!(lock.exists());
     }
 

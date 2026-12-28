@@ -219,6 +219,15 @@ fn a_clean_up_that_fails_does_not_stop_the_start() {
     fs::create_dir(lock_of(&dir)).unwrap();
     let runner = Runner::in_directory(&parent.path).unwrap();
     assert_eq!(runner.not_cleared(), Some(parent.path.as_path()));
+    let left = runner.leftover().unwrap();
+    assert!(
+        [dir.clone(), lock_of(&dir)].contains(&left.path),
+        "{left:?}"
+    );
+    assert!(
+        left.reason.contains("the lock is not a file of this user"),
+        "{left:?}"
+    );
     assert!(dir.join("command-abc.sh").is_file());
     drop(runner);
     // The next start tries again.
@@ -280,6 +289,9 @@ fn a_directory_with_too_many_files_is_left_and_said_so() {
     let dir = left_behind_with(&parent.path, planted);
     let runner = Runner::in_directory(&parent.path).unwrap();
     assert_eq!(runner.not_cleared(), Some(parent.path.as_path()));
+    let left = runner.leftover().unwrap();
+    assert_eq!(left.path, lock_of(&dir));
+    assert_eq!(left.reason, "it holds more files than a run directory");
     assert_eq!(entries(&dir).len(), planted - MAX_LEFT_COMMAND_FILES);
     assert!(lock_of(&dir).is_file());
 }
@@ -339,6 +351,7 @@ fn runners_that_start_together_all_start() {
             scope.spawn(|| {
                 for _ in 0..300 {
                     let runner = Runner::in_directory(&parent.path).unwrap();
+                    assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
                     assert_eq!(runner.not_cleared(), None);
                 }
             });

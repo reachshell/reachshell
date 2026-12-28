@@ -51,6 +51,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use platform::{Group as _, OperatingSystem as _, Os, Process, Spawned as _};
+pub use run_dir::Leftover;
 use run_dir::RunDir;
 
 /// Most bytes of output in one [`Chunk`].
@@ -167,6 +168,8 @@ pub struct Runner {
     /// The parent of the run directories, if something left behind in it could
     /// not be removed.
     not_cleared: Option<PathBuf>,
+    /// See [`Runner::leftover`].
+    leftover: Option<Leftover>,
     /// See [`Runner::cannot_lock`].
     cannot_lock: bool,
 }
@@ -207,13 +210,30 @@ impl Runner {
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();
         let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
-        let cleared =
-            !cannot_lock && run_dir::clear_left_behind(parent, deadline, Os::owned_by_user);
+        let leftover = if cannot_lock {
+            None
+        } else {
+            run_dir::clear_left_behind(parent, deadline, Os::owned_by_user).err()
+        };
+        if let Some(Leftover {
+            path,
+            reason,
+            after,
+        }) = &leftover
+        {
+            tracing::warn!(
+                ?path,
+                reason,
+                ?after,
+                "command files of an earlier host stay"
+            );
+        }
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),
             scripts,
-            not_cleared: (!cleared).then(|| parent.to_owned()),
+            not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
+            leftover,
             cannot_lock,
         })
     }
@@ -222,6 +242,12 @@ impl Runner {
     /// removed, if anywhere.
     pub fn not_cleared(&self) -> Option<&Path> {
         self.not_cleared.as_deref()
+    }
+
+    /// What is left there, the first of it, and why. None also if nothing was
+    /// looked at, because the file system cannot lock.
+    pub fn leftover(&self) -> Option<&Leftover> {
+        self.leftover.as_ref()
     }
 
     /// Whether the file system of the command files cannot lock files, so that
