@@ -24,39 +24,67 @@ pub enum Direction {
     FromHost,
 }
 
-/// Why a transfer failed. The set is closed: the other side learns one of
-/// these lines and never a path or a text of the operating system.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Failure {
+/// Declares [`Failure`] with each variant's line, so that no variant can be
+/// missing from the list that [`Failure::from_line`] reads.
+macro_rules! failures {
+    ($($(#[$doc:meta])+ $name:ident => $line:literal,)+) => {
+        /// Why a transfer failed. The set is closed: the other side learns one of
+        /// these lines and never a path or a text of the operating system.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum Failure {
+            $($(#[$doc])+ $name,)+
+        }
+
+        impl Failure {
+            const ALL: &[Self] = &[$(Self::$name),+];
+
+            /// The line that says this to the other side, without a line end.
+            pub fn line(self) -> &'static str {
+                match self {
+                    $(Self::$name => $line,)+
+                }
+            }
+
+            /// The failure that [`line`](Self::line) writes as exactly this.
+            pub fn from_line(line: &str) -> Option<Self> {
+                Self::ALL.iter().copied().find(|failure| failure.line() == line)
+            }
+        }
+    };
+}
+
+failures! {
     /// Something is at the target and replacing was not asked for.
-    Exists,
+    Exists => "a file is already there",
     /// There is nothing at the path.
-    NotFound,
+    NotFound => "no such file",
     /// What is at the path is no regular file.
-    NotAFile,
+    NotAFile => "not a regular file",
     /// A directory is where the file should go.
-    IsADirectory,
+    IsADirectory => "a directory is there",
     /// The file is over [`MAX_TRANSFER_SIZE`].
-    TooLarge,
+    TooLarge => "the file is larger than 512 MiB",
     /// The directory the file should go into does not exist.
-    NoParent,
+    NoParent => "the directory above does not exist",
     /// The operating system does not allow it.
-    Denied,
+    Denied => "no permission",
     /// The disk is full.
-    NoSpace,
+    NoSpace => "no space left",
     /// Size or hash of what arrived is not what was said.
-    Mismatch,
+    Mismatch => "the content is not what was announced",
     /// More was sent than may be on the way.
-    Overrun,
+    Overrun => "more was sent than was acknowledged",
     /// Nothing moved for too long.
-    Stalled,
+    Stalled => "nothing moved for 60 seconds",
     /// Any other failure to read or write.
-    Io,
+    Io => "the file could not be read or written",
 }
 
 /// The header of a `push`: one file to the host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Like the other headers of this module it has no `Deserialize`:
+/// [`parse_request`] is the only reader, and it checks every range.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PushHeader {
     /// Number of the transfer within its session.
     pub seq: u64,
@@ -69,8 +97,7 @@ pub struct PushHeader {
 }
 
 /// The header of a `pull`: one file from the host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct PullHeader {
     /// Number of the transfer within its session.
     pub seq: u64,
@@ -79,8 +106,7 @@ pub struct PullHeader {
 }
 
 /// The header of a request for information about the host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct InfoHeader {
     /// Number of the request within its session.
     pub seq: u64,
@@ -151,46 +177,6 @@ pub struct HostInfo {
     pub default_shell: Shell,
     /// The shells a command can name.
     pub shells: Vec<Shell>,
-}
-
-impl Failure {
-    const ALL: [Self; 12] = [
-        Self::Exists,
-        Self::NotFound,
-        Self::NotAFile,
-        Self::IsADirectory,
-        Self::TooLarge,
-        Self::NoParent,
-        Self::Denied,
-        Self::NoSpace,
-        Self::Mismatch,
-        Self::Overrun,
-        Self::Stalled,
-        Self::Io,
-    ];
-
-    /// The line that says this to the other side, without a line end.
-    pub fn line(self) -> &'static str {
-        match self {
-            Self::Exists => "a file is already there",
-            Self::NotFound => "no such file",
-            Self::NotAFile => "not a regular file",
-            Self::IsADirectory => "a directory is there",
-            Self::TooLarge => "the file is larger than 512 MiB",
-            Self::NoParent => "the directory above does not exist",
-            Self::Denied => "no permission",
-            Self::NoSpace => "no space left",
-            Self::Mismatch => "the content is not what was announced",
-            Self::Overrun => "more was sent than was acknowledged",
-            Self::Stalled => "nothing moved for 60 seconds",
-            Self::Io => "the file could not be read or written",
-        }
-    }
-
-    /// The failure that [`line`](Self::line) writes as exactly this.
-    pub fn from_line(line: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|failure| failure.line() == line)
-    }
 }
 
 const PUSH: &str = "push";
@@ -366,11 +352,12 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::limits::TRANSFER_IDLE_LIMIT;
 
     const COMMAND: &str = r#"{"seq":1,"shell":"bash","timeout_secs":5}"#;
-    const PUSH: &str = r#"{"op":"push","seq":2,"path":"a b/c","size":3,"force":true}"#;
-    const PULL: &str = r#"{"op":"pull","seq":3,"path":"C:\\x"}"#;
-    const INFO: &str = r#"{"op":"info","seq":4}"#;
+    const PUSH_HEADER: &str = r#"{"op":"push","seq":2,"path":"a b/c","size":3,"force":true}"#;
+    const PULL_HEADER: &str = r#"{"op":"pull","seq":3,"path":"C:\\x"}"#;
+    const INFO_HEADER: &str = r#"{"op":"info","seq":4}"#;
 
     fn parse(text: &str) -> Result<Request, HeaderError> {
         parse_request(text.as_bytes())
@@ -422,7 +409,7 @@ mod tests {
     #[test]
     fn each_op_parses_to_its_request() {
         assert_eq!(
-            parse(PUSH),
+            parse(PUSH_HEADER),
             Ok(Request::Push(PushHeader {
                 seq: 2,
                 path: "a b/c".into(),
@@ -431,13 +418,13 @@ mod tests {
             }))
         );
         assert_eq!(
-            parse(PULL),
+            parse(PULL_HEADER),
             Ok(Request::Pull(PullHeader {
                 seq: 3,
                 path: r"C:\x".into(),
             }))
         );
-        assert_eq!(parse(INFO), Ok(Request::Info(InfoHeader { seq: 4 })));
+        assert_eq!(parse(INFO_HEADER), Ok(Request::Info(InfoHeader { seq: 4 })));
     }
 
     #[test]
@@ -459,7 +446,7 @@ mod tests {
 
     #[test]
     fn an_unknown_field_is_refused_for_every_op() {
-        for good in [COMMAND, PUSH, PULL, INFO] {
+        for good in [COMMAND, PUSH_HEADER, PULL_HEADER, INFO_HEADER] {
             let text = good.replacen('{', r#"{"cwd":"/","#, 1);
             assert_eq!(parse(&text), Err(HeaderError::Malformed), "{text}");
         }
@@ -492,8 +479,8 @@ mod tests {
 
     #[test]
     fn only_one_json_object_is_read() {
-        let trailing = format!("{INFO} x");
-        let led = format!(" {INFO}");
+        let trailing = format!("{INFO_HEADER} x");
+        let led = format!(" {INFO_HEADER}");
         for payload in [
             &b""[..],
             b"id",
@@ -516,7 +503,7 @@ mod tests {
 
     #[test]
     fn a_command_header_keeps_its_limit_of_1024() {
-        for good in [COMMAND, INFO] {
+        for good in [COMMAND, INFO_HEADER] {
             assert!(parse(&padded(good, MAX_EXEC_HEADER_LEN)).is_ok(), "{good}");
             assert_eq!(
                 parse(&padded(good, MAX_EXEC_HEADER_LEN + 1)),
@@ -536,7 +523,7 @@ mod tests {
 
     #[test]
     fn a_path_header_may_be_long_but_not_longer_than_32_kib() {
-        for good in [PUSH, PULL] {
+        for good in [PUSH_HEADER, PULL_HEADER] {
             assert!(parse(&padded(good, MAX_EXEC_HEADER_LEN + 1)).is_ok());
             assert!(parse(&padded(good, MAX_TRANSFER_HEADER_LEN)).is_ok());
             assert_eq!(
@@ -589,7 +576,7 @@ mod tests {
 
     #[test]
     fn seq_zero_is_refused() {
-        for good in [COMMAND, PUSH, PULL, INFO] {
+        for good in [COMMAND, PUSH_HEADER, PULL_HEADER, INFO_HEADER] {
             let start = good.find(r#""seq":"#).unwrap() + r#""seq":"#.len();
             let text = format!("{}0{}", &good[..start], &good[start + 1..]);
             assert_eq!(parse(&text), Err(HeaderError::BadSeq), "{text}");
@@ -624,6 +611,18 @@ mod tests {
             assert_eq!(failure.line(), line);
             assert_eq!(Failure::from_line(line), Some(failure));
         }
+        // The limits the lines name are the ones that hold.
+        let mib = MAX_TRANSFER_SIZE / (1024 * 1024);
+        assert_eq!(
+            Failure::TooLarge.line(),
+            format!("the file is larger than {mib} MiB")
+        );
+        let seconds = TRANSFER_IDLE_LIMIT.as_secs();
+        assert_eq!(
+            Failure::Stalled.line(),
+            format!("nothing moved for {seconds} seconds")
+        );
+        assert_eq!(lines.map(|(failure, _)| failure), Failure::ALL);
         for other in ["", "no such file\n", "No such file", "no such file."] {
             assert_eq!(Failure::from_line(other), None, "{other:?}");
         }
