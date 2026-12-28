@@ -55,6 +55,10 @@ const CLEAR_PAUSE: Duration = Duration::from_millis(10);
 /// How a file is locked without waiting.
 pub(super) type TryLock = fn(&File) -> Result<(), TryLockError>;
 
+/// The question whether an entry is this user's. A parameter, so that a test
+/// can have entries of another user, which only root can make.
+pub(super) type Owned = fn(&Metadata) -> bool;
+
 /// Removed on drop, as far as the system allows.
 pub(super) struct RunDir {
     path: PathBuf,
@@ -98,7 +102,8 @@ impl Drop for RunDir {
         // Its own commands can plant in it too.
         let removed = {
             let mut allowed = MAX_LEFT_COMMAND_FILES;
-            remove_dir(&self.path, Instant::now() + CLEAN_UP_LIMIT, &mut allowed)
+            let until = Instant::now() + CLEAN_UP_LIMIT;
+            remove_dir(&self.path, until, &mut allowed, Os::owned_by_user)
         }
         .and_then(|()| match &self.lock {
             Some((_, lock_path)) => fs::remove_file(lock_path).map_err(Stays::from),
@@ -245,7 +250,7 @@ fn settle<T>(mut left: Vec<T>, deadline: Instant, mut settled: impl FnMut(&mut T
 /// Another host may be removing its own directory at the same moment, which a
 /// system can answer with an error instead of "not found" (Windows does so for
 /// a file that is still open somewhere). Such an entry is looked at again.
-pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
+pub(super) fn clear_left_behind(parent: &Path, deadline: Instant, owned: Owned) -> bool {
     let Ok(entries) = fs::read_dir(parent) else {
         return false;
     };
@@ -261,7 +266,7 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
                 let name = entry.file_name();
                 // What one directory may still have looked at in this start.
                 let mut allowed = MAX_LEFT_COMMAND_FILES;
-                match clear_entry(parent, &name, deadline, &mut allowed) {
+                match clear_entry(parent, &name, deadline, &mut allowed, owned) {
                     Look::Done => {}
                     // The bound keeps a parent full of failing entries from
                     // being collected in memory. No test: past the bound the
@@ -277,7 +282,7 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
         }
     }
     let settled = settle(again, deadline, |(name, allowed)| {
-        match clear_entry(parent, name, deadline, allowed) {
+        match clear_entry(parent, name, deadline, allowed, owned) {
             Look::Done => true,
             Look::Left => {
                 all = false;
@@ -291,7 +296,13 @@ pub(super) fn clear_left_behind(parent: &Path, deadline: Instant) -> bool {
 
 /// Removes what the entry `name` of `parent` belongs to, if it is this user's to
 /// clear away and nobody holds it.
-fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant, allowed: &mut usize) -> Look {
+fn clear_entry(
+    parent: &Path,
+    name: &OsStr,
+    deadline: Instant,
+    allowed: &mut usize,
+    owned: Owned,
+) -> Look {
     let gone = |path: &Path| {
         fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
@@ -301,7 +312,7 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant, allowed: &mut usi
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Look::Done,
         Err(_) => return Look::Again,
     };
-    let own = Os::owned_by_user(&found);
+    let own = owned(&found);
     let run = name
         .to_str()
         .and_then(|name| run_name(name, found.is_dir(), found.is_file(), own));
@@ -311,10 +322,10 @@ fn clear_entry(parent: &Path, name: &OsStr, deadline: Instant, allowed: &mut usi
     let dir = parent.join(run);
     let lock = parent.join(format!("{run}{LOCK_SUFFIX}"));
     // A directory with a lock is seen to where the lock is listed: once.
-    if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| usable(&lock)) {
+    if found.is_dir() && fs::symlink_metadata(&lock).is_ok_and(|lock| usable(&lock, owned)) {
         return Look::Done;
     }
-    match clear(&dir, &lock, deadline, allowed) {
+    match clear(&dir, &lock, deadline, allowed, owned) {
         Ok(()) => Look::Done,
         // Another host may have removed it meanwhile. No test hits this every
         // time: it takes a removal between two of the calls above. Tried: the
@@ -332,20 +343,24 @@ fn is_usable_lock(is_file: bool, own: bool) -> bool {
     is_file && own
 }
 
-fn usable(lock: &Metadata) -> bool {
-    is_usable_lock(lock.is_file(), Os::owned_by_user(lock))
+fn usable(lock: &Metadata, owned: Owned) -> bool {
+    is_usable_lock(lock.is_file(), owned(lock))
 }
 
 /// Removes one run directory and its lock unless a living runner holds it.
-fn clear(dir: &Path, lock: &Path, deadline: Instant, allowed: &mut usize) -> Result<(), Stays> {
+fn clear(
+    dir: &Path,
+    lock: &Path,
+    deadline: Instant,
+    allowed: &mut usize,
+    owned: Owned,
+) -> Result<(), Stays> {
     match fs::symlink_metadata(lock) {
-        // No test can make another user's file here without root: the decision
-        // is tested by itself.
-        Ok(found) if usable(&found) => {
+        Ok(found) if usable(&found, owned) => {
             let file = OpenOptions::new().read(true).write(true).open(lock)?;
             match file.try_lock() {
                 Ok(()) => {
-                    remove_dir(dir, deadline, allowed)?;
+                    remove_dir(dir, deadline, allowed, owned)?;
                     Ok(fs::remove_file(lock)?)
                 }
                 Err(TryLockError::WouldBlock) => Ok(()),
@@ -354,7 +369,9 @@ fn clear(dir: &Path, lock: &Path, deadline: Instant, allowed: &mut usize) -> Res
         }
         Ok(_) => Err(io::Error::other("the lock is not a file of this user").into()),
         // The lock is made first and removed last: nobody has this one.
-        Err(error) if error.kind() == io::ErrorKind::NotFound => remove_dir(dir, deadline, allowed),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            remove_dir(dir, deadline, allowed, owned)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -374,13 +391,18 @@ fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
 /// Removes a run directory with the files in it, looking at no more of its
 /// entries than `allowed` says, which counts down. Follows no link, neither at `dir` nor
 /// inside, and goes into no directory; what is not this user's directory stays.
-fn remove_dir(dir: &Path, deadline: Instant, allowed: &mut usize) -> Result<(), Stays> {
+fn remove_dir(
+    dir: &Path,
+    deadline: Instant,
+    allowed: &mut usize,
+    owned: Owned,
+) -> Result<(), Stays> {
     let gone_is_fine = |removed: io::Result<()>| match removed {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
         _ => Ok(()),
     };
     match fs::symlink_metadata(dir) {
-        Ok(found) if found.is_dir() && Os::owned_by_user(&found) => {}
+        Ok(found) if found.is_dir() && owned(&found) => {}
         Ok(_) => return Ok(()),
         Err(error) => return gone_is_fine(Err(error)),
     }
@@ -436,6 +458,53 @@ mod tests {
         assert_eq!(looked, 0, "no time to look at all");
     }
 
+    fn any_owner(_: &Metadata) -> bool {
+        true
+    }
+
+    /// A left-behind run directory with a file in it, and its lock.
+    fn left_behind(parent: &Path) -> (PathBuf, PathBuf) {
+        let dir = parent.join(format!("{PREFIX}{}", "a".repeat(RANDOM_LEN)));
+        fs::create_dir(&dir).expect("a directory");
+        fs::write(dir.join("command"), "").expect("a file");
+        let lock = parent.join(format!("{PREFIX}{}{LOCK_SUFFIX}", "a".repeat(RANDOM_LEN)));
+        fs::write(&lock, "").expect("a lock");
+        (dir, lock)
+    }
+
+    fn cleared_with(parent: &Path, owned: Owned) -> bool {
+        clear_left_behind(parent, Instant::now() + Duration::from_secs(60), owned)
+    }
+
+    /// Another user's entry is not this user's to clear away, and no failure.
+    #[test]
+    fn an_entry_of_another_user_is_passed_over() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (dir, lock) = left_behind(temp.path());
+        fs::remove_dir_all(&dir).expect("removed");
+        assert!(cleared_with(temp.path(), |_| false));
+        assert!(lock.is_file());
+    }
+
+    /// Nothing is removed under a lock that another user made.
+    #[test]
+    fn a_lock_of_another_user_is_not_taken() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (dir, lock) = left_behind(temp.path());
+        assert!(!cleared_with(temp.path(), Metadata::is_dir));
+        assert!(dir.join("command").is_file() && lock.is_file());
+    }
+
+    /// The lock is this user's and the directory under its name is not: the
+    /// directory stays as it is.
+    #[test]
+    fn a_directory_of_another_user_is_not_emptied() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (dir, _) = left_behind(temp.path());
+        cleared_with(temp.path(), Metadata::is_file);
+        assert!(dir.join("command").is_file());
+    }
+
     /// The time is looked at before every entry, in the first pass as in the
     /// others.
     #[test]
@@ -468,7 +537,7 @@ mod tests {
         let mut allowed = 3;
         for _ in 0..2 {
             assert!(matches!(
-                remove_dir(temp.path(), later, &mut allowed),
+                remove_dir(temp.path(), later, &mut allowed, any_owner),
                 Err(Stays::Left)
             ));
             assert_eq!(left(), 2);
@@ -482,7 +551,7 @@ mod tests {
         let file = temp.path().join("file");
         fs::write(&file, "").expect("a file");
         assert!(matches!(
-            remove_dir(temp.path(), Instant::now(), &mut 8),
+            remove_dir(temp.path(), Instant::now(), &mut 8, any_owner),
             Err(Stays::Left)
         ));
         assert!(file.is_file());
@@ -493,7 +562,7 @@ mod tests {
         let parent = tempfile::tempdir().expect("a directory");
         let lock = parent.path().join("run-AbCd0123efgh4567.lock");
         fs::write(&lock, "").expect("a lock file");
-        assert!(!clear_left_behind(parent.path(), Instant::now()));
+        assert!(!clear_left_behind(parent.path(), Instant::now(), any_owner));
         assert!(lock.exists());
     }
 

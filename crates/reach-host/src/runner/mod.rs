@@ -183,7 +183,8 @@ impl Runner {
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();
         let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
-        let cleared = !cannot_lock && run_dir::clear_left_behind(parent, deadline);
+        let cleared =
+            !cannot_lock && run_dir::clear_left_behind(parent, deadline, Os::owned_by_user);
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),
