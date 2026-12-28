@@ -36,12 +36,13 @@ pub fn family() -> &'static str {
 /// How many processes [`family`] names.
 pub const FAMILY: usize = 3;
 
-/// The processes named in complete `pid:N` lines.
+/// The processes named by a `pid:N` that ends its line. It need not begin it:
+/// all of [`family`] write to one output, and `ping` writes a line in pieces.
 pub fn named(output: &[u8]) -> Vec<u32> {
     let text = String::from_utf8_lossy(output);
     text.split_inclusive('\n')
         .filter(|line| line.ends_with('\n'))
-        .filter_map(|line| line.trim().strip_prefix("pid:")?.parse().ok())
+        .filter_map(|line| line.trim_end().rsplit_once("pid:")?.1.parse().ok())
         .collect()
 }
 
@@ -81,5 +82,20 @@ pub async fn assert_gone(pids: &[u32]) {
         // Lets the runtime reap, without depending on its clock.
         tokio::task::yield_now().await;
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `ping` writes to the same output and its lines in pieces, so that an ID
+    /// can come in the middle of one. Seen on Windows, as it is here.
+    #[test]
+    fn an_id_in_the_middle_of_a_line_of_ping_is_found() {
+        let said = b"pid:5148\r\npid:9932\r\n\r\nPinging 127.0.0.1 pid:10944\r\n\
+                     with 32 bytes of data:\r\nReply from 127.0.0.1: bytes=32\r\npid:12";
+        // The last one may still go on.
+        assert_eq!(named(said), [5148, 9932, 10944]);
     }
 }
