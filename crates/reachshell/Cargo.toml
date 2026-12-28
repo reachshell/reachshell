@@ -36,9 +36,11 @@ tracing = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# The number of the stop signal, which tokio has no name for, and the flag that
-# keeps a descriptor from a child.
-rustix = { workspace = true }
+# The number of the stop signal, which tokio has no name for, and the listing of
+# the open descriptors.
+rustix = { workspace = true, features = ["fs"] }
+# The flag that keeps a descriptor from a child, set by number.
+libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 # A child that inherits the handles it is given and no others.

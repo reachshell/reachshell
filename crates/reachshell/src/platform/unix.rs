@@ -1,10 +1,10 @@
 use std::ffi::OsString;
 use std::io;
-use std::os::fd::{BorrowedFd, RawFd};
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
-use rustix::io::{Errno, FdFlags};
+use rustix::fs::{Dir, Mode, OFlags};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
@@ -76,61 +76,61 @@ pub(crate) fn spawn_detached(
 /// a Linux without `/dev/fd`, as some minimal containers are.
 const DESCRIPTOR_LISTINGS: [&str; 2] = ["/dev/fd", "/proc/self/fd"];
 
-/// Without a listing every number is tried, but not more than this many.
-const MOST_DESCRIPTORS_TRIED: u64 = 1 << 20;
-
 /// Marks every descriptor above the three standard ones to be closed in a new
 /// program. What this program opens is marked already; what its caller handed
 /// down is not, such as a second copy of the pipe that reads its output.
 ///
-/// If they can neither be listed nor tried one by one, this fails, and nothing
-/// is started.
+/// Without a listing this fails, and nothing is started. Trying each number
+/// would not do: no limit says how high an open descriptor can be, since a
+/// caller may have lowered both after opening it.
 fn close_others_on_exec() -> io::Result<()> {
-    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
-    mark_others(&DESCRIPTOR_LISTINGS, limit)
+    mark_others(&DESCRIPTOR_LISTINGS, mark)
 }
 
-/// The descriptors above 2 that `listing` names. Reading it takes a descriptor
-/// above 2 itself, so a listing without one is not telling the truth.
+/// The descriptors that `listing` names, if it is a live one: reading it takes a
+/// descriptor, which a true listing names among the others. A directory that
+/// only holds some numbers does not know that one.
 fn listed(listing: &str) -> Option<Vec<RawFd>> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let directory = rustix::fs::open(listing, flags, Mode::empty()).ok()?;
+    let own = directory.as_raw_fd();
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(listing).ok()? {
-        let name = entry.ok()?.file_name();
-        match name.to_str().and_then(|name| name.parse::<RawFd>().ok()) {
-            Some(number) if number > 2 => found.push(number),
-            _ => {}
-        }
+    for entry in Dir::new(directory).ok()? {
+        let entry = entry.ok()?;
+        let number = entry.file_name().to_str().ok();
+        found.extend(number.and_then(|name| name.parse::<RawFd>().ok()));
     }
-    (!found.is_empty()).then_some(found)
+    found.contains(&own).then_some(found)
 }
 
-fn mark_others(listings: &[&str], limit: Option<u64>) -> io::Result<()> {
-    if let Some(found) = listings.iter().find_map(|listing| listed(listing)) {
-        return found.into_iter().try_for_each(mark);
-    }
-    let limit = limit
-        .filter(|&limit| limit <= MOST_DESCRIPTORS_TRIED)
-        .and_then(|limit| RawFd::try_from(limit).ok())
-        .ok_or_else(|| {
-            io::Error::other(
-                "the open files cannot be listed (/dev/fd, /proc/self/fd), and their limit is \
-                 too high to try each: what the caller holds open cannot be kept from the \
-                 session process",
-            )
-        })?;
-    (3..limit).try_for_each(mark)
+fn mark_others(listings: &[&str], mark: impl FnMut(RawFd) -> io::Result<()>) -> io::Result<()> {
+    let found = listings.iter().find_map(|listing| listed(listing));
+    let found = found.ok_or_else(|| {
+        io::Error::other(
+            "the open files cannot be listed (/dev/fd, /proc/self/fd): what the caller holds \
+             open cannot be kept from the session process",
+        )
+    })?;
+    found
+        .into_iter()
+        .filter(|&number| number > 2)
+        .try_for_each(mark)
 }
 
+/// Sets close-on-exec on whatever is open under `number`, if anything is.
 #[allow(unsafe_code)]
 fn mark(number: RawFd) -> io::Result<()> {
-    // SAFETY: `number` is above 2 and not -1, and this module closes nothing.
-    // It is borrowed for the one call below, which only sets a flag; where
-    // nothing is open under the number, or no longer, the call answers `EBADF`
-    // and touches no memory.
-    let descriptor = unsafe { BorrowedFd::borrow_raw(number) };
-    match rustix::io::fcntl_setfd(descriptor, FdFlags::CLOEXEC) {
-        Ok(()) | Err(Errno::BADF) => Ok(()),
-        Err(error) => Err(error.into()),
+    // SAFETY: `fcntl` with `F_SETFD` takes integers only and touches no memory
+    // of this program. It asks nothing of `number`: where nothing is open under
+    // it, or no longer, it answers `EBADF`. Close-on-exec is the only flag there
+    // is to set, so none is taken away.
+    if unsafe { libc::fcntl(number, libc::F_SETFD, libc::FD_CLOEXEC) } != -1 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::EBADF) => Ok(()),
+        _ => Err(error),
     }
 }
 
@@ -198,7 +198,7 @@ impl Signals {
 
 #[cfg(test)]
 mod tests {
-    use std::os::fd::AsRawFd;
+    use rustix::io::FdFlags;
 
     use super::*;
 
@@ -215,32 +215,58 @@ mod tests {
         flags.contains(FdFlags::CLOEXEC)
     }
 
-    #[test]
-    fn the_next_listing_is_used_where_one_is_missing() {
-        let file = inherited();
-        let listings = ["/nonexistent/descriptors", "/dev/fd"];
-        mark_others(&listings, None).expect("marked");
-        assert!(closed_on_exec(&file));
+    /// What `mark_others` would mark, with nothing changed: the tests run in one
+    /// process, where one that marks for real would do the work of another.
+    fn would_mark(listings: &[&str]) -> io::Result<Vec<RawFd>> {
+        let mut numbers = Vec::new();
+        mark_others(listings, |number| {
+            numbers.push(number);
+            Ok(())
+        })?;
+        Ok(numbers)
+    }
+
+    /// A directory that holds a number and is no listing of anything.
+    fn no_listing() -> tempfile::TempDir {
+        let directory = tempfile::tempdir().expect("a directory");
+        std::fs::write(directory.path().join("2147483000"), "").expect("an entry");
+        directory
     }
 
     #[test]
-    fn without_a_listing_each_number_is_tried() {
-        let file = inherited();
-        let above = u64::try_from(file.as_raw_fd()).expect("a number") + 1;
-        // The second says nothing of any descriptor, so it is not believed.
-        let empty = tempfile::tempdir().expect("a directory");
-        let empty = empty.path().to_str().expect("its path");
-        mark_others(&["/nonexistent/descriptors", empty], Some(above)).expect("marked");
-        assert!(closed_on_exec(&file));
+    fn a_listing_that_lacks_its_own_descriptor_is_not_believed() {
+        let partial = no_listing();
+        let partial = partial.path().to_str().expect("its path");
+        let said = would_mark(&["/nonexistent/descriptors", partial])
+            .expect_err("no listing")
+            .to_string();
+        assert!(said.contains("cannot be listed"), "{said}");
     }
 
     #[test]
-    fn without_a_listing_or_a_limit_it_fails() {
-        for limit in [None, Some(MOST_DESCRIPTORS_TRIED + 1), Some(u64::MAX)] {
-            let said = mark_others(&["/nonexistent/descriptors"], limit)
-                .expect_err("no way")
-                .to_string();
-            assert!(said.contains("cannot be listed"), "{said}");
-        }
+    fn a_missing_or_partial_listing_leads_on_to_the_next() {
+        let file = inherited();
+        let partial = no_listing();
+        let partial = partial.path().to_str().expect("its path");
+        let [first, second] = DESCRIPTOR_LISTINGS;
+        let listings = ["/nonexistent/descriptors", partial, first, second];
+        let numbers = would_mark(&listings).expect("listed");
+        assert!(numbers.contains(&file.as_raw_fd()), "{numbers:?}");
+        assert!(numbers.iter().all(|&number| number > 2), "{numbers:?}");
+    }
+
+    /// The only test that changes flags for real, so that no other can do what
+    /// it is meant to see done.
+    #[test]
+    fn a_descriptor_handed_down_is_marked_and_a_number_without_one_passed_over() {
+        let file = inherited();
+        mark(file.as_raw_fd()).expect("marked");
+        assert!(closed_on_exec(&file));
+        // No descriptor can be open there.
+        mark(RawFd::MAX).expect("nothing to mark");
+
+        let file = inherited();
+        close_others_on_exec().expect("marked");
+        assert!(closed_on_exec(&file));
     }
 }
