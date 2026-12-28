@@ -14,6 +14,10 @@ use crate::limits::{
 /// The byte a receiver sends for one block of content that is on disk.
 pub const ACK: u8 = 0x06;
 
+/// The line the host writes to the output of a push, before its exit status 0,
+/// when the file replaced one that was there. Without a line end here.
+pub const REPLACED_LINE: &str = "replaced";
+
 /// Which way a transfer goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

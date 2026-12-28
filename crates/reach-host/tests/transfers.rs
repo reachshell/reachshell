@@ -25,7 +25,8 @@ use reach_proto::limits::{
     MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{
-    ACK, Direction, Failure, HostInfo, InfoHeader, PullHeader, PushHeader, Request, encode_request,
+    ACK, Direction, Failure, HostInfo, InfoHeader, PullHeader, PushHeader, REPLACED_LINE, Request,
+    encode_request,
 };
 use rig::{Rig, longest_text, sha, tasks_come_to};
 use russh::client::Msg;
@@ -448,6 +449,8 @@ async fn an_existing_file_is_replaced_only_if_asked() {
 
     let reply = push(&client, push_header(2, &target, 3, true), &stream(b"new")).await;
     assert_eq!((said(&reply).as_str(), reply.exit), ("", Some(0)));
+    let result = [&[ACK], REPLACED_LINE.as_bytes(), b"\n"].concat();
+    assert_eq!(reply.stdout, result, "the acknowledgement, then the line");
     assert_eq!(std::fs::read(&target).unwrap(), b"new");
     let (started, ended) = shown(&mut rig, 2).await;
     assert!(started.force);
@@ -457,6 +460,20 @@ async fn an_existing_file_is_replaced_only_if_asked() {
     let (started, ended) = recorded(&records, 2);
     assert!(started.force);
     assert_eq!(ended.result, TransferResult::Replaced);
+}
+
+/// Allowed to replace is not replaced.
+#[tokio::test]
+async fn a_push_that_replaced_nothing_does_not_say_so() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let dir = directory();
+    let target = dir.path().join("file");
+    let reply = push(&client, push_header(1, &target, 3, true), &stream(b"new")).await;
+    assert_eq!((said(&reply).as_str(), reply.exit), ("", Some(0)));
+    assert_eq!(reply.stdout, [ACK]);
+    let ended = shown(&mut rig, 1).await.1;
+    assert_eq!(ended, finished(TransferResult::Done, b"new"));
 }
 
 /// What is known before any content is said at once, shown and logged like any

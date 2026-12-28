@@ -34,7 +34,7 @@ use reach_proto::limits::{
     EXIT_REACHSHELL_ERROR, EXIT_TRANSFER_FAILED, TRANSFER_BLOCK, TRANSFER_HASH_LEN,
     TRANSFER_IDLE_LIMIT,
 };
-use reach_proto::transfer::{ACK, Direction, Failure, PullHeader, PushHeader};
+use reach_proto::transfer::{ACK, Direction, Failure, PullHeader, PushHeader, REPLACED_LINE};
 use reach_transfer::{Credit, Incoming, Outgoing, resolve};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
@@ -370,6 +370,10 @@ impl Commands {
             }
         };
         let (result, rest, status) = match ended {
+            Ok(TransferResult::Replaced) => {
+                let line = Bytes::from(format!("{REPLACED_LINE}\n"));
+                (TransferResult::Replaced, vec![(false, line)], 0)
+            }
             Ok(result) => (result, Vec::new(), 0),
             Err(failure) => {
                 tracing::info!(seq, ?failure, "transfer failed");
