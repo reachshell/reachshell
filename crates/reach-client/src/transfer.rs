@@ -87,11 +87,13 @@ pub enum TransferError {
     /// a transfer is not begun.
     #[error("the audit log cannot be written")]
     AuditLog,
-    /// What this side found, about its own file or about what the host sent.
+    /// What this side found, about its own file or about what the host sent. A
+    /// host that broke the rules is a [`Failure::Mismatch`]. After
+    /// [`Failure::Stalled`] a file to the host may have arrived all the same.
     #[error("{}", .0.line())]
     Local(Failure),
-    /// What the host stated, or [`Failure::Io`] for an ending that no honest
-    /// host has.
+    /// What the host stated, or [`Failure::Io`] if it failed for a reason that is
+    /// none of the closed set.
     #[error("on the host: {}", .0.line())]
     Remote(Failure),
 }
@@ -103,13 +105,14 @@ impl From<ExecError> for TransferError {
             ExecError::Lost => Self::Lost,
             ExecError::Refused => Self::Refused,
             ExecError::AuditLog => Self::AuditLog,
-            ExecError::BadAnswer => UNEXPECTED,
+            ExecError::BadAnswer => BROKEN,
         }
     }
 }
 
-/// An ending that no honest host has.
-const UNEXPECTED: TransferError = TransferError::Remote(Failure::Io);
+/// The host broke the rules of a transfer. That is found here, not stated by the
+/// host, and says nothing about its disk.
+const BROKEN: TransferError = TransferError::Local(Failure::Mismatch);
 
 /// Whether `path` can name a file on the host at all.
 pub(crate) fn is_remote_path(path: &str) -> bool {
@@ -131,9 +134,6 @@ async fn on_disk<T: Send + 'static>(
 
 /// What the host's standard output means on one kind of channel.
 trait Output {
-    /// What it is if the host says that all went well before it has.
-    const EARLY: TransferError = UNEXPECTED;
-
     /// The acknowledgements that are still to come. Each one is something that
     /// moved.
     fn due(&self) -> u64 {
@@ -229,9 +229,6 @@ impl Arriving {
 }
 
 impl Output for Arriving {
-    // Less content than was stated, or no whole hash.
-    const EARLY: TransferError = TransferError::Local(Failure::Mismatch);
-
     fn take(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
         self.keep(bytes).map_err(TransferError::Local)
     }
@@ -267,12 +264,12 @@ impl Acknowledged {
     /// is in place.
     fn replaced(&self) -> Result<bool, TransferError> {
         if self.due > 0 {
-            return Err(UNEXPECTED);
+            return Err(BROKEN);
         }
         match self.line.strip_suffix(b"\n") {
             Some(line) if line == REPLACED_LINE.as_bytes() => Ok(true),
             None if self.line.is_empty() => Ok(false),
-            _ => Err(UNEXPECTED),
+            _ => Err(BROKEN),
         }
     }
 }
@@ -290,7 +287,7 @@ impl Output for Acknowledged {
             } else if self.due > 0 {
                 return Err(TransferError::Local(Failure::Mismatch));
             } else if self.line.len() > REPLACED_LINE.len() {
-                return Err(UNEXPECTED);
+                return Err(BROKEN);
             } else {
                 self.line.push(byte);
             }
@@ -305,7 +302,7 @@ struct Answer(Vec<u8>);
 impl Output for Answer {
     fn take(&mut self, bytes: &[u8]) -> Result<(), TransferError> {
         if bytes.len() > MAX_INFO_ANSWER.saturating_sub(self.0.len()) {
-            return Err(UNEXPECTED);
+            return Err(BROKEN);
         }
         self.0.extend_from_slice(bytes);
         Ok(())
@@ -342,7 +339,7 @@ impl<O: Output> Talk<'_, O> {
             }
             Some(ChannelMsg::ExtendedData { data, ext: STDERR }) if self.broken.is_none() => {
                 if data.len() > MAX_ERROR_LINE.saturating_sub(self.error.len()) {
-                    self.broken = Some(UNEXPECTED);
+                    self.broken = Some(BROKEN);
                 } else {
                     self.error.extend_from_slice(&data);
                 }
@@ -383,9 +380,9 @@ impl<O: Output> Talk<'_, O> {
                 std::str::from_utf8(&self.error)
                     .ok()
                     .and_then(|said| Failure::from_line(said.strip_suffix('\n')?))
-                    .map_or(UNEXPECTED, TransferError::Remote)
+                    .map_or(TransferError::Remote(Failure::Io), TransferError::Remote)
             }
-            Some(_) => UNEXPECTED,
+            Some(_) => BROKEN,
         })
     }
 
@@ -431,7 +428,7 @@ impl<O: Output> Talk<'_, O> {
                 return Ok(found);
             }
             if self.settled() {
-                return Err(self.outcome().err().unwrap_or(O::EARLY));
+                return Err(self.outcome().err().unwrap_or(BROKEN));
             }
             self.hear(deadline).await?;
         }
@@ -443,7 +440,7 @@ impl<O: Output> Talk<'_, O> {
         let deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
         while !self.accepted {
             if self.settled() {
-                return Err(self.outcome().err().unwrap_or(O::EARLY));
+                return Err(self.outcome().err().unwrap_or(BROKEN));
             }
             self.hear(deadline).await?;
         }
@@ -504,7 +501,7 @@ impl<O: Output> Talk<'_, O> {
             return Ok(());
         }
         // The host's success before it has everything is none.
-        Err(self.end().await.err().unwrap_or(O::EARLY))
+        Err(self.end().await.err().unwrap_or(BROKEN))
     }
 }
 
