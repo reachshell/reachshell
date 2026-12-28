@@ -288,7 +288,11 @@ pub(crate) async fn launch<C: Connector>(
 /// there, so that a host whose sessions could not be recorded shows no invite.
 fn prepare_audit_dir(directory: &std::path::Path) -> std::io::Result<()> {
     reach_audit::prepare_directory(directory)?;
-    // A new file under a random name, removed again: no log is touched.
+    // A new file under a random name, removed again: no log is touched. It is made
+    // by path, so not surely in the directory that was looked at. Whoever could
+    // swap that in between gains an empty file, closed to others, in another of
+    // this user's directories for a moment. The log itself is made inside a
+    // directory that is held open and looked at then (`reach_audit::AuditWriter`).
     tempfile::Builder::new()
         .prefix(".probe-")
         .tempfile_in(directory)?

@@ -263,7 +263,12 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
     let at = directory.to_owned();
     tokio::task::spawn_blocking(move || {
         reach_audit::prepare_directory(&at)?;
-        // A new file under a random name, removed again: no log is touched.
+        // A new file under a random name, removed again: no log is touched. It is
+        // made by path, so not surely in the directory that was looked at. Whoever
+        // could swap that in between gains a file of zeros, closed to others, in
+        // another of this user's directories for a moment. The log itself is made
+        // inside a directory that is held open and looked at then
+        // (`reach_audit::AuditWriter`).
         let mut probe = tempfile::Builder::new()
             .prefix(".probe-")
             .tempfile_in(&at)?;

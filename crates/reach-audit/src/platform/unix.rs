@@ -20,6 +20,11 @@ fn effective_user() -> u32 {
 /// Opens a directory of `user` that nobody else can write in, and no link to
 /// one. Others may be able to read it. The error says what is wrong with it.
 ///
+/// `refusal` in the Unix module of `reach-host` says the same of the directories
+/// of a host, about a link, a type and an owner in the same words: change both.
+/// Its words for the mode are others, because most of those directories have to
+/// be closed to others altogether.
+///
 /// `directory` has no separator at its end: with one, a link would be followed.
 fn open_directory(directory: &Path, user: u32) -> io::Result<OwnedFd> {
     // The system refuses a link and what is no directory.
@@ -37,7 +42,7 @@ fn open_directory(directory: &Path, user: u32) -> io::Result<OwnedFd> {
     // The sticky bit helps nothing: anyone may still make a file there.
     if mode.intersects(Mode::WGRP | Mode::WOTH) {
         return Err(io::Error::other(format!(
-            "others have access to it (mode {:o})",
+            "others can write in it (mode {:o})",
             mode.as_raw_mode() & 0o777
         )));
     }
@@ -140,8 +145,7 @@ mod tests {
             mode(&directory, open);
             let shown = format!("(mode {:o})", open & 0o777);
             let said = refused(&directory);
-            assert!(said.contains("others have access"), "{said}");
-            assert!(said.contains(&shown), "{said}");
+            assert_eq!(said, format!("others can write in it {shown}"));
         }
     }
 

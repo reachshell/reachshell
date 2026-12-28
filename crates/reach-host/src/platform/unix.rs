@@ -48,6 +48,10 @@ pub fn system_directories() -> Option<SystemDirectories> {
 
 /// Why a directory, as `lstat` describes it, is not one of `euid`'s own that
 /// others have no more access to than `open` allows.
+///
+/// `open_directory` in the Unix module of `reach-audit` says the same of the
+/// directory of the audit logs, about a link, a type and an owner in the same
+/// words: change both.
 fn refusal(
     is_link: bool,
     is_dir: bool,

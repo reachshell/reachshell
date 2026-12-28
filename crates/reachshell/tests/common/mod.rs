@@ -272,10 +272,10 @@ pub enum Unfit {
 pub const UNFIT: [(Unfit, &str); 5] = [
     (Unfit::Link, "it is a link"),
     (Unfit::File, "it is not a directory"),
-    (Unfit::Open(0o720), "others have access to it (mode 720)"),
-    (Unfit::Open(0o702), "others have access to it (mode 702)"),
+    (Unfit::Open(0o720), "others can write in it (mode 720)"),
+    (Unfit::Open(0o702), "others can write in it (mode 702)"),
     // Only the owner of a file may remove it there; anyone may still make one.
-    (Unfit::Open(0o1777), "others have access to it (mode 777)"),
+    (Unfit::Open(0o1777), "others can write in it (mode 777)"),
 ];
 
 #[cfg(unix)]
