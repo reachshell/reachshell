@@ -27,8 +27,10 @@ pub(crate) enum Entry {
     File(Rights),
     /// A directory. On Windows also a link or junction to one.
     Directory,
-    /// Anything else, such as a link.
-    Other,
+    /// A link, wherever it leads.
+    Link,
+    /// Anything else: a device, a pipe or a socket.
+    Special,
 }
 
 /// How the file beside a target is named. Nobody can know the name before, and

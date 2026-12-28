@@ -104,8 +104,10 @@ impl Target {
                 Entry::Directory
             } else if metadata.is_file() {
                 Entry::File(())
+            } else if metadata.is_symlink() {
+                Entry::Link
             } else {
-                Entry::Other
+                Entry::Special
             },
         ))
     }

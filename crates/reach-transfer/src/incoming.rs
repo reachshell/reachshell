@@ -27,8 +27,9 @@ pub struct Incoming {
 }
 
 impl Incoming {
-    /// Creates the file beside `target`. What is at the target is replaced only
-    /// with `force`, and a directory never is.
+    /// Creates the file beside `target`. Only with `force` is something at the
+    /// target replaced, and only a regular file or a link: never a directory, a
+    /// device, a pipe or a socket.
     ///
     /// The directory above the target is found once, here. Whatever happens to
     /// the path afterwards, the file arrives in that directory.
@@ -37,7 +38,7 @@ impl Incoming {
     ///
     /// What can be refused now, before any content is sent:
     /// [`Failure::NoParent`], [`Failure::IsADirectory`], [`Failure::Exists`]
-    /// without `force`, and what the operating system refuses.
+    /// without `force`, [`Failure::NotAFile`] with it, and what the operating system refuses.
     pub fn create(target: &Path, force: bool) -> Result<Self, Failure> {
         let target = Target::find(target)?;
         // A courtesy to the sender: `commit` is what holds against anything that
@@ -45,6 +46,7 @@ impl Incoming {
         match target.entry().map_err(|error| failure(&error))? {
             Some(Entry::Directory) => return Err(Failure::IsADirectory),
             Some(_) if !force => return Err(Failure::Exists),
+            Some(Entry::Special) => return Err(Failure::NotAFile),
             _ => {}
         }
         let (beside, file) = target.create_beside().map_err(|error| failure(&error))?;
@@ -94,6 +96,7 @@ impl Incoming {
     ///
     /// [`Failure::Mismatch`] for another size or hash, [`Failure::Exists`] if
     /// something is at the target and `force` was not given,
+    /// [`Failure::NotAFile`] if it was and that cannot be replaced,
     /// [`Failure::IsADirectory`], and what the operating system refuses. The
     /// target is as it was then, and the file beside it is removed.
     pub fn commit(mut self, size: u64, sha256: &[u8; 32]) -> Result<bool, Failure> {
@@ -126,11 +129,11 @@ impl Incoming {
         Err(failure)
     }
 
-    /// Renames onto whatever is there. What appears or changes between the look
-    /// and the rename is replaced too, which `force` asked for; only the answer
-    /// and the permission bits are then those of a moment before. A directory is
-    /// refused by the rename itself as well; the look before it says so by its
-    /// name on Windows, which only answers that it is not allowed.
+    /// Renames onto a regular file, a link or nothing. What appears or changes
+    /// between the look and the rename is replaced too; the answer and the rights
+    /// are then those of a moment before. Only a directory is refused by the
+    /// rename itself as well; the look before it says so by its name on Windows,
+    /// which only answers that it is not allowed.
     fn replace(&mut self) -> Result<bool, Failure> {
         let entry = self
             .beside
@@ -142,7 +145,8 @@ impl Incoming {
             Some(Entry::File(rights)) => {
                 platform::take_rights(&self.file, rights).map_err(|error| failure(&error))?;
             }
-            Some(Entry::Other) | None => {}
+            Some(Entry::Special) => return Err(Failure::NotAFile),
+            Some(Entry::Link) | None => {}
         }
         self.sync()?;
         self.beside

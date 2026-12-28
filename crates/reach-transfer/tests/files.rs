@@ -300,6 +300,55 @@ fn force_replaces_a_link_to_a_directory_and_not_the_directory() {
     assert_eq!(names(&pointee), [""; 0]);
 }
 
+/// Makes a special file. The first value has to live as long as the file is used.
+#[cfg(unix)]
+type Special = fn(&Path) -> Option<std::os::unix::net::UnixListener>;
+
+#[cfg(unix)]
+const SPECIAL: [Special; 2] = [
+    |at| {
+        let made = std::process::Command::new("mkfifo").arg(at).status();
+        assert!(made.unwrap().success());
+        None
+    },
+    |at| Some(std::os::unix::net::UnixListener::bind(at).unwrap()),
+];
+
+/// Unix only: Windows has no such files in a directory.
+#[cfg(unix)]
+#[test]
+fn a_pipe_or_socket_is_never_replaced() {
+    use std::os::unix::fs::FileTypeExt;
+
+    for make in SPECIAL {
+        let is_there = |path: &Path| {
+            let kind = fs::symlink_metadata(path).unwrap().file_type();
+            assert!(kind.is_fifo() || kind.is_socket(), "it was replaced");
+        };
+        let dir = temp();
+        let target = dir.path().join("before");
+        let _listener = make(&target);
+        assert_eq!(refused(&target, true), Failure::NotAFile);
+        assert_eq!(refused(&target, false), Failure::Exists);
+        is_there(&target);
+
+        let target = dir.path().join("during");
+        let incoming = arrived(&target, true);
+        let _listener = make(&target);
+        assert_eq!(commit(incoming), Err(Failure::NotAFile));
+        is_there(&target);
+        assert_eq!(names(dir.path()), ["before", "during"]);
+    }
+}
+
+/// Unix only, as above. The null device is there on every system, and nobody but
+/// root could replace it if this failed.
+#[cfg(unix)]
+#[test]
+fn a_device_is_never_replaced() {
+    assert_eq!(refused(Path::new("/dev/null"), true), Failure::NotAFile);
+}
+
 #[test]
 fn a_directory_is_never_replaced() {
     let dir = temp();

@@ -3,6 +3,9 @@
 //!
 //! Not guaranteed: anything against somebody who may write in that directory.
 //! They can replace the file beside the target as they can the target itself.
+//! And a device, pipe or socket that appears at the target in the moment between
+//! the last look at it and a rename with `force` is replaced: no rename spares
+//! only those.
 
 use std::ffi::OsString;
 use std::fs::File;
@@ -56,7 +59,8 @@ impl Target {
             FileType::RegularFile => Entry::File(
                 Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO),
             ),
-            _ => Entry::Other,
+            FileType::Symlink => Entry::Link,
+            _ => Entry::Special,
         }))
     }
 
