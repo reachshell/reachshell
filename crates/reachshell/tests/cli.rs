@@ -831,6 +831,8 @@ fn connect_without_a_host_says_so() {
     let invite = host.invite.clone();
     world.runtime.block_on(host.handle.disconnect());
     host.until(|event| matches!(event, HostEvent::InviteSpent { .. }).then_some(()));
+    // Until then the helper would be paired with the host that is closing.
+    world.until_the_relay_holds_nothing();
     let since = Instant::now();
     let output = world.run_with(&["connect", "-"], invite.as_bytes());
     assert_own_failure(&output, "no host is waiting");

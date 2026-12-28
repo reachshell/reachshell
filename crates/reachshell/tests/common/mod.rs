@@ -6,12 +6,12 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reach_host::{Decision, Host, HostConfig, HostEvent, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
-use reach_relay::{OpenAdmission, Relay, RelayLimits};
+use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -57,6 +57,7 @@ pub fn text(bytes: &[u8]) -> String {
 pub struct World {
     pub runtime: Runtime,
     pub relay: String,
+    relay_core: RelayCore,
     pub dir: TempDir,
     sessions: Arc<Mutex<Vec<String>>>,
 }
@@ -92,7 +93,7 @@ impl World {
             .enable_all()
             .build()
             .unwrap();
-        let relay = runtime.block_on(async {
+        let (relay, relay_core) = runtime.block_on(async {
             let relay = Relay::bind(
                 "127.0.0.1:0".parse().unwrap(),
                 Arc::new(OpenAdmission),
@@ -101,14 +102,26 @@ impl World {
             .await
             .unwrap();
             let url = format!("ws://{}", relay.local_addr());
+            let core = relay.core();
             tokio::spawn(relay.run(std::future::pending()));
-            url
+            (url, core)
         });
         Self {
             runtime,
             relay,
+            relay_core,
             dir: tempfile::tempdir().unwrap(),
             sessions: Arc::default(),
+        }
+    }
+
+    /// Waits until the world's relay holds no session. A host that has ended
+    /// has closed its connection, which the relay learns a moment later.
+    pub fn until_the_relay_holds_nothing(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.relay_core.usage().slots > 0 {
+            assert!(Instant::now() < deadline, "the relay still holds a session");
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
