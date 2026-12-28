@@ -13,9 +13,9 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 | Unit | Pure logic: invite codec, frame format, verification code, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
 | Property | Round-trips and invariants over generated input (`proptest`): `decode(encode(x)) == x`, decoders reject or accept but never panic, a log with any record altered fails verification | beside the code | every push |
 | Component | One crate against in-memory fakes: host core over a duplex stream, relay with fake sockets, session process over in-memory IPC | `crates/*/tests/` | every push |
-| End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
+| End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes, files both ways, both audit logs compared | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
 | Security invariants | One named test per invariant in the [threat model](../architecture/threat-model.md) | `crates/reach-e2e/tests/invariants.rs` | every push, all three OS |
-| Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step | `crates/reach-e2e/tests/adversarial.rs` | every push |
+| Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step and at given bytes of a transfer, a link that is slow, every place taken, content that looks like the protocol | `crates/reach-e2e/tests/adversarial.rs` | every push |
 | Fuzz | Every parser of this workspace that reads bytes from outside: invite, relay path and headers, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
 | GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` (milestone 3) | every push |
@@ -35,7 +35,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 
 ## End-to-end harness
 
-`reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay or swallow bytes (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`), a capture of every diagnostic line, and checks that processes are gone. The product crates have nothing built in for any of it.
+`reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay, swallow or hold back bytes, or drop the connection after a given number of them (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`, and `RawSession` with an approved session), a host that answers each request as the test says (`with_hostile_host`), a capture of every diagnostic line, a look at everything in a directory before and after, and checks that processes are gone. The capture is one for the whole test process; a test that moves much data and does not look at it leaves itself out (`logs::leave_out`), because another test searches all of it. The product crates have nothing built in for any of it.
 
 They do have a few entry points that are public only for tests and fuzz targets, all `#[doc(hidden)]`:
 

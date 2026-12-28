@@ -63,7 +63,7 @@ The set of processes the commands of one session started, which ending the sessi
 _Avoid_: process tree, sandbox
 
 **Transfer**:
-One file copied to or from the host.
+One file copied to or from the host, written whole or not at all.
 _Avoid_: upload, download, copy
 
 **Live view**:
