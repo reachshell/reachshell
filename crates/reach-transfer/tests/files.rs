@@ -254,6 +254,37 @@ fn force_replaces_a_file_and_keeps_its_permission_bits_but_not_setuid() {
     assert_eq!(mode(&target), 0o757);
 }
 
+/// Unix only: Windows has no group of this kind.
+#[cfg(unix)]
+#[test]
+fn force_keeps_the_group_of_the_replaced_file() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
+
+    let dir = temp();
+    let target = dir.path().join("file");
+    fs::write(&target, BEFORE).unwrap();
+    let usual = fs::metadata(&target).unwrap().gid();
+    // Another group of this account's, which it may give to a file.
+    let other = rustix::process::getgroups()
+        .unwrap()
+        .into_iter()
+        .map(|group| group.as_raw())
+        .find(|group| *group != usual && chown(&target, None, Some(*group)).is_ok());
+    let Some(other) = other else {
+        // Written past the capture of the test runner, so that it shows.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: this account has no second group"
+        );
+        return;
+    };
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o660)).unwrap();
+    assert_eq!(commit(arrived(&target, true)), Ok(true));
+    let metadata = fs::metadata(&target).unwrap();
+    assert_eq!(metadata.gid(), other);
+    assert_eq!(metadata.mode() & 0o7777, 0o660);
+}
+
 #[test]
 fn force_replaces_a_link_and_leaves_what_it_pointed_to() {
     let dir = temp();

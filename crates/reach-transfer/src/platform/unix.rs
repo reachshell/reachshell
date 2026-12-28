@@ -15,16 +15,20 @@ use std::path::Path;
 
 use reach_proto::transfer::Failure;
 use rustix::fs::{
-    AtFlags, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, linkat, open, openat, renameat,
-    renameat_with, statat, unlinkat,
+    AtFlags, FileType, Gid, Mode, OFlags, RenameFlags, fchmod, fchown, fstat, linkat, open, openat,
+    renameat, renameat_with, statat, unlinkat,
 };
 use rustix::io::Errno;
 
 use super::{Entry, beside_name, split};
 use crate::failure;
 
-/// The lower nine permission bits.
-pub(crate) type Rights = Mode;
+/// The lower nine permission bits, and the group that three of them are for.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rights {
+    mode: Mode,
+    group: Gid,
+}
 
 /// The directory above a target, held open, and the name in it.
 #[derive(Debug)]
@@ -56,9 +60,10 @@ impl Target {
         Ok(Some(match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => Entry::Directory,
             // Never setuid, setgid or sticky: the content is another one.
-            FileType::RegularFile => Entry::File(
-                Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO),
-            ),
+            FileType::RegularFile => Entry::File(Rights {
+                mode: Mode::from_raw_mode(stat.st_mode) & (Mode::RWXU | Mode::RWXG | Mode::RWXO),
+                group: Gid::from_raw(stat.st_gid),
+            }),
             FileType::Symlink => Entry::Link,
             _ => Entry::Special,
         }))
@@ -154,9 +159,16 @@ impl Drop for Beside {
     }
 }
 
-/// Gives an open file these rights.
+/// Gives an open file these rights. The owner stays who this process is.
+///
+/// A process may give a file only to a group it is in, unless it is root. If it
+/// may not, the group's bits go: they were not meant for the group the file has.
 pub(crate) fn take_rights(file: &File, rights: &Rights) -> io::Result<()> {
-    Ok(fchmod(file, *rights)?)
+    let mode = match fchown(file, None, Some(rights.group)) {
+        Ok(()) => rights.mode,
+        Err(_) => rights.mode - Mode::RWXG,
+    };
+    Ok(fchmod(file, mode)?)
 }
 
 /// Opens a regular file to read.
@@ -185,6 +197,31 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+
+    #[test]
+    fn a_group_that_cannot_be_given_leaves_no_bits_for_another() {
+        use std::os::unix::fs::MetadataExt;
+
+        if rustix::process::geteuid().is_root() {
+            // Written past the capture of the test runner, so that it shows.
+            let _ = io::Write::write_all(
+                &mut io::stderr(),
+                b"SKIPPED: root may give a file any group\n",
+            );
+            return;
+        }
+        let file = tempfile::tempfile().unwrap();
+        let before = file.metadata().unwrap().gid();
+        // A number no account is given.
+        let rights = Rights {
+            mode: Mode::from_raw_mode(0o664),
+            group: Gid::from_raw(3_999_999),
+        };
+        take_rights(&file, &rights).unwrap();
+        let after = file.metadata().unwrap();
+        assert_eq!(after.gid(), before);
+        assert_eq!(after.mode() & 0o7777, 0o604);
+    }
 
     #[test]
     fn a_planted_name_is_not_opened() {
