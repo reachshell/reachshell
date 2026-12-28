@@ -24,6 +24,7 @@
 "ended"
 "not_active"
 "refused"
+"busy"
 "lost"
 "bad_request"
 "timed_out"

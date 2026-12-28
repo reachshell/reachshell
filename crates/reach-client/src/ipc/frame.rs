@@ -148,6 +148,9 @@ pub enum ErrorKind {
     /// not run, or the host's answer about itself is none. The session, if there
     /// is one, goes on.
     Refused,
+    /// The session process serves as many requests as it can. Nothing was asked
+    /// of the host, and the request can be sent again later.
+    Busy,
     /// The connection to the host was lost; the outcome is unknown.
     Lost,
     /// The request could not be understood.

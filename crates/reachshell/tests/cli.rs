@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
 use reach_host::{EndReason, HostEvent};
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
+use reach_proto::limits::MAX_IPC_CONNECTIONS;
 use reach_proto::relay::Role;
 use reach_tunnel::TunnelError;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
@@ -229,6 +230,36 @@ fn wait_then_exec_returns_remote_exit_code() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout).trim_end(), "hello");
     assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+}
+
+/// Busy says nothing about the host person, who has not decided yet.
+#[test]
+fn a_busy_session_process_is_not_a_refusal() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let connected = world.connect(&host, &["--name", "one"]);
+    assert_eq!(connected.name, "one");
+    // One more than there are places for; the others end with the session.
+    let (done, ended) = mpsc::channel();
+    for _ in 0..MAX_IPC_CONNECTIONS {
+        let mut command = world.command(&["wait", "-s", "one"]);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = spawn(&mut command);
+        let done = done.clone();
+        std::thread::spawn(move || done.send(child.wait_with_output()));
+    }
+    let output = ended.recv_timeout(PATIENCE).unwrap().unwrap();
+    assert_own_failure(&output, "busy");
+    let said = text(&output.stderr);
+    assert!(said.contains("try again"), "{said}");
+    assert!(!said.contains("approve"), "{said}");
+    let output = world.run(&["exec", "-s", "one", "--", "true"]);
+    assert_own_failure(&output, "busy");
 }
 
 #[test]

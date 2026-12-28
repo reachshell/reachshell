@@ -142,6 +142,7 @@ fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
              -s {name}`, or connect with a new invite"
         ),
         ErrorKind::Refused => format!("the command did not run: {message}"),
+        ErrorKind::Busy => format!("the command was not sent: {message}"),
         ErrorKind::Lost => format!("{message}; check on the host before running it again"),
         ErrorKind::BadRequest => format!("the session process refused the request: {message}"),
     }

@@ -383,6 +383,27 @@ fn frames_round_trip() {
 }
 
 #[test]
+fn each_kind_of_error_has_its_own_word() {
+    for (kind, word) in [
+        (ErrorKind::NotActive, "not_active"),
+        (ErrorKind::Refused, "refused"),
+        (ErrorKind::Busy, "busy"),
+        (ErrorKind::Lost, "lost"),
+        (ErrorKind::BadRequest, "bad_request"),
+    ] {
+        let json = format!(r#"{{"ev":"error","kind":"{word}","message":"why"}}"#);
+        let reply = Reply::Error {
+            kind,
+            message: "why".to_owned(),
+        };
+        assert_eq!(encode(&reply).unwrap(), framed(&json));
+        assert_eq!(decode_reply(&framed(&json)).unwrap(), reply);
+    }
+    let unknown = r#"{"ev":"error","kind":"tired","message":"why"}"#;
+    assert!(decode_reply(&framed(unknown)).is_err());
+}
+
+#[test]
 fn replies_to_transfers_and_questions_round_trip() {
     let info = r#"{"version":"1","os":"linux","arch":"x","release":null,"user":"anna","elevated":false,"default_shell":"sh","shells":["sh"]}"#;
     let info: HostInfo = serde_json::from_str(info).unwrap();
@@ -1270,7 +1291,7 @@ async fn disconnect_gets_through_when_every_other_place_is_taken() {
     let turned_away = timeout(PATIENCE, waiting.next()).await.expect("a reply");
     match turned_away.unwrap().unwrap() {
         Reply::Error { kind, message } => {
-            assert_eq!(kind, ErrorKind::Refused);
+            assert_eq!(kind, ErrorKind::Busy);
             assert!(message.contains("too many requests"), "{message}");
         }
         other => panic!("{other:?}"),

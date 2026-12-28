@@ -41,7 +41,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// keep the helper from ending them.
 const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
 
-const BUSY: &str = "too many requests are running on this session; try again when one has ended";
+const BUSY: &str =
+    "the session process is busy: too many requests are running; try again when one has ended";
 const LOCAL_NOT_ABSOLUTE: &str = "the path on this computer has to be absolute";
 const BAD_REMOTE: &str = "the path on the host has to be 1 to 4096 bytes long, without a NUL";
 
@@ -144,10 +145,7 @@ where
         _ => match shared.others.clone().try_acquire_owned() {
             Ok(place) => Some(place),
             Err(_) => {
-                if send(&mut to, &failed(ErrorKind::Refused, BUSY))
-                    .await
-                    .is_ok()
-                {
+                if send(&mut to, &failed(ErrorKind::Busy, BUSY)).await.is_ok() {
                     until_gone(&mut from).await;
                 }
                 return;
