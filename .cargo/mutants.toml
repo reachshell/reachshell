@@ -18,4 +18,11 @@ exclude_re = [
     # reach-relay: the size of a read buffer. It only trades memory for system
     # calls; no behaviour depends on it.
     'reach-relay/src/server\.rs:\d+:\d+: replace \* with [+/]$',
+    # reach-tunnel: the size of a read buffer, as above.
+    'reach-tunnel/src/connect\.rs:\d+:\d+: replace \* with [+/]$',
+    # reach-tunnel: the two Debug bodies name the type and nothing else. They
+    # are there so that a containing value can be printed; an empty one reveals
+    # as little.
+    'std::fmt::Debug for Registered>::fmt',
+    'fmt::Debug for TunnelStream>::fmt',
 ]
