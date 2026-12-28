@@ -573,3 +573,145 @@ fn a_session_process_whose_socket_was_replaced_ends_and_leaves_the_other_file() 
     assert_ends(&mut host, pid);
     assert_eq!(std::fs::read_to_string(socket).unwrap(), "not ours");
 }
+
+/// What only real root can show: that the executable takes the places of the
+/// system, whatever the caller left in the environment. Everything else about
+/// those places is tested with a user of no privilege standing in.
+#[cfg(target_os = "linux")]
+mod root {
+    use std::path::Path;
+
+    use super::*;
+    use common::finish;
+
+    /// Stands for the person who called `sudo`.
+    const PERSON: u32 = 65534;
+
+    const SYSTEM: [&str; 2] = ["/var/lib/reachshell", "/run/reachshell"];
+
+    /// The directories of the system for the test, removed after it.
+    struct SystemPlaces;
+
+    impl SystemPlaces {
+        fn claim() -> Self {
+            for place in SYSTEM {
+                assert!(
+                    !Path::new(place).exists(),
+                    "{place} is there: this test would remove it"
+                );
+            }
+            Self
+        }
+    }
+
+    impl Drop for SystemPlaces {
+        fn drop(&mut self) {
+            for place in SYSTEM {
+                let _ = std::fs::remove_dir_all(place);
+            }
+        }
+    }
+
+    fn entries(directory: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn as_root_the_host_and_helper_take_no_place_from_the_caller() {
+        if !rustix::process::geteuid().is_root() {
+            // Where the step that is meant to run this did not get root.
+            assert!(std::env::var_os("REQUIRE_ROOT_TESTS").is_none(), "not root");
+            let _ = writeln!(std::io::stderr(), "skipped: needs root");
+            return;
+        }
+        let _places = SystemPlaces::claim();
+        let world = World::open();
+        // Not under /tmp, which anyone can write in.
+        let home = tempfile::tempdir_in("/var/lib").unwrap();
+        std::os::unix::fs::chown(home.path(), Some(PERSON), Some(PERSON)).unwrap();
+        // What `sudo -E` keeps, all of it pointing into that home.
+        let kept: Vec<(&str, String)> = [
+            ("HOME", ""),
+            ("XDG_RUNTIME_DIR", "runtime"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("REACHSHELL_RUNTIME_DIR", "run"),
+            ("REACHSHELL_DEVICE_KEY", "key/device_key"),
+            ("REACHSHELL_AUDIT_DIR", "audit"),
+        ]
+        .into_iter()
+        .map(|(name, below)| (name, home.path().join(below).display().to_string()))
+        .collect();
+        let env: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let helper = |args: &[&str], input: &[u8]| {
+            let mut command = world.command(args);
+            command.envs(env.iter().copied());
+            let output = finish(command, input, PATIENCE);
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+            output
+        };
+
+        let args = ["host", "--no-gui", "--relay", &world.relay];
+        let mut terminal = Terminal::start_with(&world, &args, 200, &env);
+        let invite = terminal.invite();
+        let screen = text(&terminal.shown);
+        for said in [
+            "does not read REACHSHELL_RUNTIME_DIR, REACHSHELL_DEVICE_KEY, REACHSHELL_AUDIT_DIR",
+            "The audit log of this host is kept in /var/lib/reachshell/audit.",
+        ] {
+            assert!(screen.contains(said), "{screen}");
+        }
+        let output = helper(&["connect", "-"], invite.as_bytes());
+        assert!(text(&output.stderr).contains("does not read REACHSHELL_"));
+        let connected = Connected::read(&text(&output.stdout));
+        world.remember(&connected.name);
+        terminal.until("Type the six-digit code");
+        let keyboard = terminal.keyboard.as_mut().unwrap();
+        writeln!(keyboard, "{}", connected.code).unwrap();
+        terminal.until("Session active.");
+        helper(&["wait"], b"");
+        helper(&["exec", "--", "true"], b"");
+
+        let [state, run] = SYSTEM.map(Path::new);
+        assert!(state.join("keys/device_key").is_file());
+        // The host's log and the helper's.
+        assert_eq!(entries(&state.join("audit")).len(), 2);
+        let lock = format!("{}.lock", connected.name);
+        assert!(run.join("sessions").join(lock).is_file());
+        assert!(!entries(&run.join("command_files")).is_empty());
+
+        helper(&["disconnect"], b"");
+        assert_eq!(terminal.end().code(), Some(0));
+        assert_eq!(entries(home.path()), Vec::<PathBuf>::new());
+
+        // A place named on the command line has to be root's all the way.
+        for (named, refused) in [
+            (home.path().join("logs"), "belongs to user 65534"),
+            (world.dir.path().join("logs"), "/tmp: others have access"),
+        ] {
+            let mut terminal = Terminal::start_with(
+                &world,
+                &[
+                    "host",
+                    "--no-gui",
+                    "--relay",
+                    &world.relay,
+                    "--audit-dir",
+                    named.to_str().unwrap(),
+                ],
+                200,
+                &env,
+            );
+            assert_eq!(terminal.end().code(), Some(2));
+            let screen = text(&terminal.shown);
+            assert!(screen.contains(refused), "{screen}");
+            assert!(!named.exists());
+        }
+    }
+}
