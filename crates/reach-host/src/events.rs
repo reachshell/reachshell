@@ -28,6 +28,11 @@ pub enum HostEvent {
     LeftoversRemain {
         /// The directory they are in.
         directory: PathBuf,
+        /// The first entry of it that stays, or the directory itself. A command
+        /// can have chosen the name.
+        entry: PathBuf,
+        /// What was in the way: a fixed text, or one of the operating system.
+        reason: String,
     },
     /// The file system of the command files cannot lock files, so that what
     /// earlier hosts left is not cleared away. Sent instead of
@@ -357,9 +362,15 @@ impl std::fmt::Debug for HostEvent {
                 .field("sha256", sha256)
                 .finish(),
             Self::InfoSent { seq } => f.debug_struct("InfoSent").field("seq", seq).finish(),
-            Self::LeftoversRemain { directory } => f
+            Self::LeftoversRemain {
+                directory,
+                entry,
+                reason,
+            } => f
                 .debug_struct("LeftoversRemain")
                 .field("directory", directory)
+                .field("entry", entry)
+                .field("reason", reason)
                 .finish(),
             Self::CleanUpUnavailable { directory } => f
                 .debug_struct("CleanUpUnavailable")

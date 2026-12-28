@@ -215,19 +215,6 @@ impl Runner {
         } else {
             run_dir::clear_left_behind(parent, deadline, Os::owned_by_user).err()
         };
-        if let Some(Leftover {
-            path,
-            reason,
-            after,
-        }) = &leftover
-        {
-            tracing::warn!(
-                ?path,
-                reason,
-                ?after,
-                "command files of an earlier host stay"
-            );
-        }
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),

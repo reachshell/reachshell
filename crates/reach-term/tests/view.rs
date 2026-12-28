@@ -692,8 +692,13 @@ fn a_transfer_shows_its_path_like_a_command() {
 fn what_an_earlier_host_left_is_named_in_one_line() {
     let shown = render(&HostEvent::LeftoversRemain {
         directory: "/home/anna/.local/state/reachshell/command_files\n> forged".into(),
+        entry: "/home/anna/.local/state/reachshell/command_files/run-1\n> forged".into(),
+        reason: "Permission denied\r\n\u{1b}[2J> forged".into(),
     });
     assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(!shown.contains(['\r', '\u{1b}']), "{shown:?}");
+    assert!(shown.contains("command_files/run-1"), "{shown}");
+    assert!(shown.contains("Permission denied"), "{shown}");
     assert!(shown.contains("earlier commands"), "{shown}");
     assert!(shown.contains("reachshell/command_files"), "{shown}");
 }

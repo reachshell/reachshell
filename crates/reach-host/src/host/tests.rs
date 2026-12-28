@@ -423,10 +423,17 @@ async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
         .await
         .unwrap();
     let first = events.recv().await;
-    assert!(
-        matches!(&first, Some(HostEvent::LeftoversRemain { directory }) if *directory == parent),
-        "{first:?}"
-    );
+    let Some(HostEvent::LeftoversRemain {
+        directory,
+        entry,
+        reason,
+    }) = &first
+    else {
+        panic!("{first:?}");
+    };
+    assert_eq!(*directory, parent);
+    assert_eq!(*entry, parent.join("run-aaaaaaaaaaaaaaaa"));
+    assert_eq!(reason, "it holds a directory");
     assert!(matches!(
         events.recv().await,
         Some(HostEvent::InviteReady { .. })

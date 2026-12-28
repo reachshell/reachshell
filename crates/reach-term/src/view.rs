@@ -113,8 +113,8 @@ pub(crate) const TOO_MUCH: &str =
 
 const NO_CLEAN_UP: &str = "Files of earlier commands are not cleared away from {directory}: \
 the file system cannot lock files.";
-const LEFTOVERS_REMAIN: &str =
-    "Some files of earlier commands could not be removed; they are in {directory}.";
+const LEFTOVERS_REMAIN: &str = "Some files of earlier commands could not be removed; they are in {directory}. \
+The first is {entry}: {reason}";
 
 const RELAY_CONNECTING: &str =
     "Connecting to the relay {relay}. The invite is shown once it is reached.";
@@ -305,12 +305,16 @@ impl View {
                 let directory = in_line(&directory.display().to_string());
                 line(&mut out, &NO_CLEAN_UP.replace("{directory}", &directory));
             }
-            HostEvent::LeftoversRemain { directory } => {
-                let directory = in_line(&directory.display().to_string());
-                line(
-                    &mut out,
-                    &LEFTOVERS_REMAIN.replace("{directory}", &directory),
-                );
+            HostEvent::LeftoversRemain {
+                directory,
+                entry,
+                reason,
+            } => {
+                let text = LEFTOVERS_REMAIN
+                    .replace("{directory}", &in_line(&directory.display().to_string()))
+                    .replace("{entry}", &in_line(&entry.display().to_string()))
+                    .replace("{reason}", &in_line(reason));
+                line(&mut out, &text);
             }
             HostEvent::RelayFailed { error } => relay_failed(&mut out, error),
             HostEvent::SessionEnded { reason } => {
