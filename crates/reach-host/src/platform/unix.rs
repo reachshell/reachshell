@@ -225,21 +225,27 @@ mod tests {
     fn a_chosen_directory_is_one_that_only_its_owner_can_write_and_no_link() {
         let temp = tempfile::tempdir().expect("a directory");
         let chosen = temp.path().join("logs");
-        own_directory(&chosen, me(), 0o055).expect("made");
+        prepare_chosen_directory(&chosen).expect("made");
         // Others may read it: that is the choice of whoever named it.
         mode(&chosen, 0o755);
-        own_directory(&chosen, me(), 0o055).expect("readable by others");
+        prepare_chosen_directory(&chosen).expect("readable by others");
+        for writable in [0o720, 0o702] {
+            mode(&chosen, writable);
+            let said = prepare_chosen_directory(&chosen)
+                .expect_err("writable by others")
+                .to_string();
+            assert!(
+                said.contains("logs") && said.contains("others have access"),
+                "{said}"
+            );
+        }
+        mode(&chosen, 0o700);
         let refused = |directory: &Path, euid, says: &str| {
             let said = own_directory(directory, euid, 0o055)
                 .expect_err(says)
                 .to_string();
             assert!(said.contains("logs") && said.contains(says), "{said}");
         };
-        for writable in [0o720, 0o702] {
-            mode(&chosen, writable);
-            refused(&chosen, me(), "others have access");
-        }
-        mode(&chosen, 0o700);
         refused(&chosen, me() + 1, "belongs to user");
         let link = temp.path().join("logs-by-link");
         std::os::unix::fs::symlink(&chosen, &link).expect("a link");
