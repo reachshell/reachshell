@@ -581,21 +581,6 @@ async fn a_broken_connection_stays_an_error() {
     }
 }
 
-/// What the person at the host can act on is told apart, in fixed words.
-#[tokio::test]
-async fn a_name_that_cannot_be_found_is_said_to_be_that() {
-    // `.invalid` is reserved never to be found, with or without a network.
-    let url = RelayUrl::parse("wss://relay.invalid").unwrap();
-    let token = AccessToken::parse("never-shown-to-a-stranger").unwrap();
-    let error = soon(connect(&url, Some(&token), &sid(1), Role::Host))
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error,
-        TunnelError::Unreachable("its name cannot be found".to_owned())
-    );
-}
-
 /// A web server, or a proxy whose relay is down, answers with a status.
 #[tokio::test]
 async fn a_server_that_is_no_relay_is_said_to_be_that() {

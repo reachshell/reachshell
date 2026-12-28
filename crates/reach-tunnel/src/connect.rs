@@ -191,6 +191,19 @@ fn unpaired(message: Option<Result<Message, Error>>) -> Result<(), TunnelError> 
     })
 }
 
+/// The addresses the resolver answers with.
+async fn look_up<A>(
+    answer: impl Future<Output = std::io::Result<A>>,
+) -> Result<Vec<SocketAddr>, TunnelError>
+where
+    A: Iterator<Item = SocketAddr>,
+{
+    let found = answer
+        .await
+        .map_err(|_| unreachable("its name cannot be found"))?;
+    Ok(found.collect())
+}
+
 /// TCP, TLS for `wss://`, and the WebSocket handshake.
 async fn dial(
     relay: &RelayUrl,
@@ -234,10 +247,7 @@ async fn dial(
 
     // Looked up by itself, so that a mistyped name is told from a network that
     // is down.
-    let addresses: Vec<SocketAddr> = lookup_host((host, port))
-        .await
-        .map_err(|_| unreachable("its name cannot be found"))?
-        .collect();
+    let addresses = look_up(lookup_host((host, port))).await?;
     let tcp = TcpStream::connect(addresses.as_slice())
         .await
         .map_err(|error| io_failure("could not connect", &error))?;
@@ -402,5 +412,17 @@ mod tests {
         };
         assert!(SockRef::from(tcp).keepalive().unwrap());
         drop(relay);
+    }
+
+    /// With an answer of the test's own: what a real resolver says depends on
+    /// the machine and its network.
+    #[tokio::test]
+    async fn a_name_that_cannot_be_found_is_said_to_be_that() {
+        let failed: std::io::Result<std::vec::IntoIter<SocketAddr>> =
+            Err(std::io::Error::other("no such name"));
+        assert_eq!(
+            super::look_up(std::future::ready(failed)).await,
+            Err(super::unreachable("its name cannot be found"))
+        );
     }
 }
