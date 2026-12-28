@@ -250,6 +250,9 @@ pub const TRANSFER_HASH_LEN: usize = 32;
 /// How long the note that a session has ended is kept.
 pub const ENDED_NOTE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// Longest file of the note of an ended session that is read.
+pub const MAX_ENDED_NOTE_LEN: usize = 4096;
+
 /// Exit status of a transfer that failed.
 pub const EXIT_TRANSFER_FAILED: u8 = 1;
 

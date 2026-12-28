@@ -1,5 +1,5 @@
 use std::ffi::c_void;
-use std::fs::{Metadata, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
@@ -44,6 +44,21 @@ pub(crate) fn open_to_others(_file: &Metadata) -> bool {
     false
 }
 
+/// Opens a regular file to read, and no link to one. Who can have written it
+/// is not checked: that is what the access list of its directory says, as for
+/// the device key.
+pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
 pub(crate) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok()
 }
@@ -57,6 +72,8 @@ pub(crate) fn machine_name() -> Option<String> {
 pub(crate) struct Place {
     /// Tells the pipes of one test from the user's and from other tests'.
     tag: String,
+    /// Where the notes of ended sessions are kept; pipes are in no directory.
+    notes: Option<PathBuf>,
 }
 
 const PIPES: &str = r"\\.\pipe\";
@@ -66,6 +83,8 @@ const PIPES: &str = r"\\.\pipe\";
 const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 /// `FILE_FLAG_OVERLAPPED`, which asynchronous use of the handle needs.
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened as itself.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 /// Pause while every instance of a pipe is taken, and the first one after a
@@ -253,7 +272,10 @@ fn create_pipe(pipe: &str, sid: &str) -> Result<PipeListener, IpcError> {
 
 impl Place {
     pub(crate) fn user() -> Result<Self, IpcError> {
-        Ok(Self { tag: String::new() })
+        Ok(Self {
+            tag: String::new(),
+            notes: None,
+        })
     }
 
     pub(crate) fn at(dir: &Path) -> Self {
@@ -261,11 +283,31 @@ impl Place {
         dir.hash(&mut hasher);
         Self {
             tag: format!(".{:016x}", hasher.finish()),
+            notes: Some(dir.join("sessions")),
         }
     }
 
     pub(crate) fn prepare(&self) -> Result<PathBuf, IpcError> {
         Ok(PathBuf::from(PIPES))
+    }
+
+    /// The directory of the notes of ended sessions, created if need be; a
+    /// link is not one.
+    pub(crate) fn note_dir(&self) -> Result<PathBuf, IpcError> {
+        let directory = self
+            .notes
+            .clone()
+            .ok_or_else(|| io::Error::other("there is no directory for the notes"))?;
+        create_private_dir(&directory)?;
+        if std::fs::symlink_metadata(&directory)?.is_dir() {
+            Ok(directory)
+        } else {
+            Err(IpcError::UnsafeDirectory)
+        }
+    }
+
+    pub(crate) fn keep_notes_in(&mut self, directory: &Path) {
+        self.notes = Some(directory.to_owned());
     }
 
     fn prefix(&self, sid: &str) -> String {

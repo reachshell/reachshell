@@ -153,6 +153,8 @@ impl LocalSockets {
                 return fail;
             }
         };
+        // What the last session of this name left says nothing of this one.
+        self.take_note(&args.name);
         let bound = listener.bound();
         let mut told_to_stop = std::pin::pin!(async {
             tokio::select! {
@@ -207,16 +209,23 @@ impl LocalSockets {
                     let active = Arc::new(active);
                     phase.send_replace(Phase::Active(active.clone()));
                     active.closed().await;
-                    active.log_failed().then(Phase::not_recorded)
+                    if active.log_failed() {
+                        Phase::not_recorded()
+                    } else if active.host_ended() {
+                        Phase::host_ended()
+                    } else {
+                        Phase::lost()
+                    }
                 }
-                Err(error) => Some(Phase::not_approved(&error)),
+                Err(error) => Phase::not_approved(&error),
             }
         };
-        let ended = tokio::select! {
-            ended = session => ended,
+        // Why it is over, and whether the helper has yet to hear of it.
+        let (ended, unasked) = tokio::select! {
+            ended = session => (ended, true),
             // Ends the wait for approval, and with it the connection.
-            _ = stopped.recv() => Some(Phase::disconnected()),
-            () = &mut told_to_stop => Some(Phase::disconnected()),
+            _ = stopped.recv() => (Phase::disconnected(), false),
+            () = &mut told_to_stop => (Phase::stopped(), true),
         };
         let closing = async {
             let active = match &*phase.borrow() {
@@ -224,7 +233,14 @@ impl LocalSockets {
                 _ => None,
             };
             // Before the goodbye, so that whoever asks meanwhile is told why.
-            phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
+            phase.send_replace(ended.clone());
+            // Before the name is given up, so that whoever finds no session
+            // finds the note, and before the goodbye, which may take long. No
+            // test sees the order: the moment between the two is too short.
+            if unasked && let Phase::Ended(kind, why) = &ended {
+                // Nobody is left to tell if it cannot be written.
+                let _ = self.leave_note(&args.name, *kind, why);
+            }
             if let Some(active) = &active {
                 // Also after the host has ended it: this closes the log.
                 active.disconnect().await;

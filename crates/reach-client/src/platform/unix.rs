@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reach_proto::limits::SESSION_SOCKET_CHECK_INTERVAL;
+use rustix::fs::OFlags;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::sleep;
 
@@ -34,6 +35,28 @@ pub(crate) fn user_name() -> Option<String> {
 pub(crate) fn machine_name() -> Option<String> {
     let name = rustix::system::uname();
     name.nodename().to_str().ok().map(str::to_owned)
+}
+
+/// Opens a file to read that only this user can have written: a regular one,
+/// their own and closed to others, and no link to one.
+pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
+    // Without blocking: opening a pipe would wait for a writer.
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)?;
+    // Of the file that is open, so that it cannot be swapped in between.
+    if written_only_by(&file.metadata()?, rustix::process::geteuid().as_raw()) {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// Whether it is a regular file that only `user`, or root, can have written.
+fn written_only_by(found: &Metadata, user: u32) -> bool {
+    found.is_file() && found.uid() == user && !open_to_others(found)
 }
 
 /// The directory of the local sockets.
@@ -87,6 +110,15 @@ impl Place {
             Err(checked) => Err(created.map_or_else(IpcError::from, |()| checked)),
         }
     }
+
+    /// The directory of the notes of ended sessions: that of the sockets.
+    pub(crate) fn note_dir(&self) -> Result<PathBuf, IpcError> {
+        self.prepare()
+    }
+
+    /// Nothing: the notes are with the sockets.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn keep_notes_in(&mut self, _directory: &Path) {}
 
     pub(crate) fn endpoint(&self, name: &str) -> Result<String, IpcError> {
         Ok(self.0.join(name).display().to_string())
@@ -354,6 +386,23 @@ mod tests {
         let parent = dir.path().join("p");
         create_private_dir(&parent).unwrap();
         (dir, parent)
+    }
+
+    /// Another user cannot be had in a test, so the check is asked for one.
+    #[test]
+    fn only_a_private_regular_file_of_the_user_is_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let found = fs::metadata(&path).unwrap();
+        let user = found.uid();
+        assert!(written_only_by(&found, user));
+        assert!(!written_only_by(&found, user.wrapping_add(1)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(!written_only_by(&fs::metadata(&path).unwrap(), user));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!written_only_by(&fs::metadata(dir.path()).unwrap(), user));
     }
 
     #[tokio::test(start_paused = true)]

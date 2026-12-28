@@ -90,3 +90,10 @@ path = "fuzz_targets/request_header.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "ended_note"
+path = "fuzz_targets/ended_note.rs"
+test = false
+doc = false
+bench = false

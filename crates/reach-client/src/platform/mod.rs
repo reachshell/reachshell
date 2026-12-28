@@ -4,7 +4,7 @@
 mod unix;
 #[cfg(unix)]
 pub(crate) use unix::{
-    Listener, Place, create_private_dir, machine_name, open_to_others, user_name,
+    Listener, Place, create_private_dir, machine_name, open_own_file, open_to_others, user_name,
 };
 
 /// The Administrators group, which owns what an elevated process creates if
@@ -27,7 +27,7 @@ fn pipe_owner_is_trusted(owner: &str, user: &str, elevated: bool) -> bool {
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    Listener, Place, create_private_dir, machine_name, open_to_others, user_name,
+    Listener, Place, create_private_dir, machine_name, open_own_file, open_to_others, user_name,
 };
 
 #[cfg(test)]

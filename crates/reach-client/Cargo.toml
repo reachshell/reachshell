@@ -39,8 +39,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# `system` for the machine's name.
-rustix = { workspace = true, features = ["system"] }
+# `system` for the machine's name, `fs` for opening a file without following a
+# link.
+rustix = { workspace = true, features = ["fs", "system"] }
 
 [target.'cfg(windows)'.dependencies]
 # Named pipes with a security descriptor, and who a process runs as.

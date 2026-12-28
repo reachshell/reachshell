@@ -48,6 +48,10 @@ _Avoid_: connection, call, tunnel
 A host that permanently trusts one device key and needs no approval per session. Not part of v1.
 _Avoid_: unattended host, managed device, trusted device
 
+**Note**:
+What a session process leaves on the helper's computer when its session ends without a disconnect: which session, and why. It is shown once.
+_Avoid_: marker, tombstone, status file
+
 ### During a session
 
 **Command**:

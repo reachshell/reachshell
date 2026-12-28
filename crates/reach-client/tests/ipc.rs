@@ -9,7 +9,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use data_encoding::BASE64;
 use futures_util::StreamExt;
@@ -25,8 +25,8 @@ use reach_proto::code::VerificationCode;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE,
-    MAX_TRANSFER_PATH_LEN,
+    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN, MAX_IPC_CONNECTIONS,
+    MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use tempfile::TempDir;
@@ -765,6 +765,11 @@ async fn a_shutdown_ends_an_active_session_on_the_host() {
     while !matches!(next(&mut rig.events).await, HostEvent::SessionEnded { .. }) {}
     ended(daemon).await;
     none_listed(&sockets).await;
+    assert_note(
+        &sockets,
+        ErrorKind::NotActive,
+        "the session process was told to stop",
+    );
 }
 
 #[tokio::test]
@@ -1291,6 +1296,11 @@ async fn an_audit_log_that_cannot_be_written_ends_the_session() {
     }
     ended(daemon).await;
     none_listed(&sockets).await;
+    assert_note(
+        &sockets,
+        ErrorKind::Lost,
+        "the audit log could not be written",
+    );
 }
 
 /// The session is over from the moment its log fails, not only once the host has
@@ -1411,4 +1421,318 @@ async fn a_refused_question_about_the_host_is_not_worded_as_a_command() {
     );
     all(&sockets, "one", Request::Disconnect).await;
     ended(daemon).await;
+}
+
+// The note a session process leaves when it ends for another reason than
+// `disconnect`.
+
+/// The file of the note of `name`, in the directory of `LocalSockets::at(run)`.
+fn note_file(run: &Path, name: &str) -> PathBuf {
+    let directory = if cfg!(windows) {
+        run.join("sessions")
+    } else {
+        run.to_owned()
+    };
+    directory.join(format!("{name}.ended"))
+}
+
+/// Writes `content` as the note of `name`, its owner's only.
+fn plant(sockets: &LocalSockets, run: &Path, name: &str, content: &str) {
+    // The directory, private as it has to be.
+    sockets
+        .leave_note(name, ErrorKind::Lost, "to be replaced")
+        .unwrap();
+    std::fs::write(note_file(run, name), content).unwrap();
+}
+
+/// The one note a session that ended this way leaves: the fixed line of the
+/// reason and nothing else.
+fn assert_note(sockets: &LocalSockets, kind: ErrorKind, message: &str) {
+    assert_eq!(
+        sockets.notes(),
+        vec![("one".to_owned(), kind, message.to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_leaves_a_note_that_is_taken_once() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    rig.handle.decide(Decision::Deny).await;
+    ended(daemon).await;
+    let refused = (
+        ErrorKind::Refused,
+        "the host did not approve the session".to_owned(),
+    );
+    assert_note(&sockets, refused.0, &refused.1);
+    assert_eq!(sockets.take_note("one"), Some(refused));
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(sockets.notes().is_empty());
+}
+
+#[tokio::test]
+async fn a_session_the_host_ended_leaves_a_note_that_says_so() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    rig.handle.disconnect().await;
+    ended(daemon).await;
+    assert_note(&sockets, ErrorKind::NotActive, "the host ended the session");
+}
+
+#[tokio::test]
+async fn a_lost_session_leaves_a_note_that_says_so() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (near, helper_end) = tokio::io::duplex(64 * 1024);
+    let (host_end, far) = tokio::io::duplex(64 * 1024);
+    let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
+    let (mut from_host, mut to_host) = tokio::io::split(host_end);
+    let network = [
+        tokio::spawn(async move { tokio::io::copy(&mut from_helper, &mut to_host).await }),
+        tokio::spawn(async move { tokio::io::copy(&mut from_host, &mut to_helper).await }),
+    ];
+    let (code, daemon) = rig.start_over(&sockets, "one", near, far).await;
+    rig.approve(&sockets, "one", code.expect("a code")).await;
+    for direction in network {
+        direction.abort();
+    }
+    ended(daemon).await;
+    assert_note(
+        &sockets,
+        ErrorKind::Lost,
+        "the connection to the host was lost",
+    );
+}
+
+#[tokio::test]
+async fn disconnect_leaves_no_note() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    // Before approval and after it.
+    let (_, daemon) = rig.pending("one").await;
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+    assert!(sockets.notes().is_empty(), "{:?}", sockets.notes());
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+    assert!(sockets.notes().is_empty(), "{:?}", sockets.notes());
+}
+
+/// A new session of the name makes the note of the last one stale.
+#[tokio::test]
+async fn a_session_that_takes_a_name_removes_its_note() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    sockets
+        .leave_note("one", ErrorKind::Lost, "the last one")
+        .unwrap();
+    let (_, daemon) = rig.pending("one").await;
+    assert!(sockets.notes().is_empty(), "{:?}", sockets.notes());
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+#[test]
+fn a_note_is_written_over_the_last_one_and_old_ones_are_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(sockets.notes().is_empty());
+    sockets.leave_note("two", ErrorKind::Lost, "first").unwrap();
+    sockets
+        .leave_note("two", ErrorKind::Refused, "second")
+        .unwrap();
+    sockets
+        .leave_note("one", ErrorKind::NotActive, "third")
+        .unwrap();
+    assert_eq!(
+        sockets.notes(),
+        vec![
+            ("one".to_owned(), ErrorKind::NotActive, "third".to_owned()),
+            ("two".to_owned(), ErrorKind::Refused, "second".to_owned()),
+        ]
+    );
+    let day = Duration::from_secs(24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(note_file(&run, "two"))
+        .unwrap()
+        .set_modified(SystemTime::now() - day - Duration::from_secs(60))
+        .unwrap();
+    sockets.clear_old_notes(day);
+    assert_eq!(sockets.notes().len(), 1);
+    assert!(!note_file(&run, "two").exists());
+    assert!(note_file(&run, "one").exists());
+}
+
+/// It would name a file outside the directory.
+#[test]
+fn a_note_of_a_name_that_is_none_is_neither_written_nor_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+    let content = std::fs::read(note_file(&run, "one")).unwrap();
+    let outside = note_file(&run, "../outside");
+    std::fs::write(&outside, &content).unwrap();
+    assert!(
+        sockets
+            .leave_note("../escape", ErrorKind::Lost, "x")
+            .is_err()
+    );
+    assert!(!note_file(&run, "../escape").exists());
+    assert_eq!(sockets.take_note("../outside"), None);
+    assert!(outside.exists());
+    // Nor is a file whose name is that of no session one of the listed.
+    let odd = note_file(&run, "Not a name");
+    std::fs::write(&odd, &content).unwrap();
+    assert_eq!(sockets.notes().len(), 1);
+    sockets.clear_old_notes(Duration::ZERO);
+    assert!(odd.exists());
+}
+
+#[test]
+fn a_note_that_is_no_note_is_removed_and_counts_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    let good = r#"{"kind":"lost","message":"why"}"#;
+    let long = format!(
+        r#"{{"kind":"lost","message":"{}"}}"#,
+        "a".repeat(MAX_ENDED_NOTE_LEN)
+    );
+    for bad in [
+        "",
+        "why",
+        r#"{"kind":"lost"}"#,
+        r#"{"kind":"gone","message":"why"}"#,
+        r#"{"kind":"lost","message":"why","more":1}"#,
+        &format!("{good}{good}"),
+        &long,
+        // One byte too many, though what is read of it first is whole.
+        &format!("{good:<width$}", width = MAX_ENDED_NOTE_LEN + 1),
+    ] {
+        plant(&sockets, &run, "one", bad);
+        assert_eq!(sockets.take_note("one"), None, "{bad}");
+        assert!(!note_file(&run, "one").exists(), "{bad}");
+        plant(&sockets, &run, "one", bad);
+        assert!(sockets.notes().is_empty(), "{bad}");
+        assert!(!note_file(&run, "one").exists(), "{bad}");
+    }
+    // The longest that is read.
+    let filled = format!("{good:<MAX_ENDED_NOTE_LEN$}");
+    plant(&sockets, &run, "one", &filled);
+    assert_eq!(
+        sockets.take_note("one"),
+        Some((ErrorKind::Lost, "why".to_owned()))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_note_is_readable_by_its_owner_only() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+    let file = note_file(&run, "one");
+    let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(&file), 0o600);
+    assert_eq!(mode(&run), 0o700);
+    // One that others can reach was not written by this program.
+    for open in [0o640, 0o604, 0o620] {
+        sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(open)).unwrap();
+        assert_eq!(sockets.take_note("one"), None, "{open:o}");
+        assert!(!file.exists(), "{open:o}");
+    }
+}
+
+/// Neither reading nor writing goes through a link at the name of a note, and a
+/// pipe there holds nobody up.
+#[cfg(unix)]
+#[test]
+fn a_link_or_a_pipe_in_place_of_a_note_is_not_followed() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    let elsewhere = dir.path().join("elsewhere");
+    let note = r#"{"kind":"lost","message":"why"}"#;
+    std::fs::write(&elsewhere, note).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = note_file(&run, "one");
+    sockets.runtime_dir().unwrap();
+
+    symlink(&elsewhere, &file).unwrap();
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(std::fs::symlink_metadata(&file).is_err(), "the link stays");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), note);
+
+    symlink(&elsewhere, &file).unwrap();
+    sockets.leave_note("one", ErrorKind::Refused, "x").unwrap();
+    assert!(std::fs::symlink_metadata(&file).unwrap().is_file());
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), note);
+    sockets.take_note("one").unwrap();
+
+    let made = std::process::Command::new("mkfifo")
+        .args(["-m", "600"])
+        .arg(&file)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (done, taken) = std::sync::mpsc::channel();
+    let asking = sockets.clone();
+    std::thread::spawn(move || done.send(asking.take_note("one")));
+    assert_eq!(taken.recv_timeout(PATIENCE).expect("an answer"), None);
+}
+
+/// A directory that others can write to says nothing about how a session ended.
+#[cfg(unix)]
+#[test]
+fn notes_in_a_directory_that_is_not_private_are_left_alone() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+    std::fs::set_permissions(&run, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(sockets.notes().is_empty());
+    sockets.clear_old_notes(Duration::ZERO);
+    assert!(sockets.leave_note("two", ErrorKind::Lost, "x").is_err());
+    assert!(note_file(&run, "one").exists());
+    assert!(!note_file(&run, "two").exists());
+}
+
+/// Of several that ask at once, one gets the note: the one that removed it.
+/// Here nobody can.
+#[cfg(unix)]
+#[test]
+fn a_note_that_cannot_be_removed_is_not_told() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
+    let writable = |mode| {
+        std::fs::set_permissions(&run, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(0o500);
+    // Root can remove it all the same, so this shows nothing as root.
+    if std::fs::File::create(run.join("probe")).is_err() {
+        assert_eq!(sockets.take_note("one"), None);
+    }
+    writable(0o700);
 }

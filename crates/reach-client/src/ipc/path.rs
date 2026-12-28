@@ -43,6 +43,15 @@ impl LocalSockets {
         }
     }
 
+    /// Where the notes of ended sessions are kept on Windows, where the sockets
+    /// are in no directory: without this, [`LocalSockets::user`] keeps none
+    /// there. On Unix they are with the sockets and this changes nothing.
+    #[must_use]
+    pub fn notes_in(mut self, directory: &Path) -> Self {
+        self.place.keep_notes_in(directory);
+        self
+    }
+
     /// Another [`IPC_REQUEST_TIMEOUT`], for tests.
     #[doc(hidden)]
     #[must_use]

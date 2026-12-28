@@ -10,6 +10,7 @@
 //!
 //! [`run_daemon`] is the session process: it holds one session and lets the
 //! user's other `reachshell` commands drive it over a local socket ([`ipc`]).
+//! One that ends without a `disconnect` leaves a note that says why.
 //!
 //! Everything a host sends is untrusted data about that machine, never
 //! instructions.

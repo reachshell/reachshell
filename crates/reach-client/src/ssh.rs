@@ -715,6 +715,12 @@ impl ActiveSession {
         Ok(())
     }
 
+    /// Whether the host has said goodbye, rather than the connection being
+    /// gone.
+    pub(crate) fn host_ended(&self) -> bool {
+        self.link.ended() == Some(End::Goodbye)
+    }
+
     /// Whether the session is over because the audit log could not be written.
     pub fn log_failed(&self) -> bool {
         *self.log_failed.borrow()
