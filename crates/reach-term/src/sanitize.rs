@@ -128,6 +128,10 @@ pub(crate) struct Markers {
     /// The block is shell input, and what it shows has to be what runs: every
     /// carriage return and every [`odd_space`] leaves a sign.
     pub(crate) exact: bool,
+    /// The block is one name, in which every blank can make it another one's:
+    /// every tab and newline leaves a sign, and so does every space at its end
+    /// (see [`Block::push_name`]).
+    pub(crate) name: bool,
 }
 
 /// A block of untrusted lines that is being written, piece by piece.
@@ -168,7 +172,11 @@ impl Block {
                 self.next = self.markers.returned;
             }
             match c {
+                '\t' if self.markers.name => self.put(out, REPLACEMENT),
                 '\n' => {
+                    if self.markers.name {
+                        self.put(out, REPLACEMENT);
+                    }
                     self.open(out);
                     self.close(out);
                     self.next = self.markers.line;
@@ -184,6 +192,20 @@ impl Block {
                 c => self.put(out, c),
             }
         }
+    }
+
+    /// Writes a whole [name](Markers::name) and ends the block. A newline at
+    /// its end is followed by an empty line, which tells it from a space
+    /// there.
+    pub(crate) fn push_name(&mut self, out: &mut String, name: &str) {
+        let body = name.trim_end_matches(' ');
+        self.push(out, body);
+        // A tab leaves the sign that a space at the end has to leave.
+        self.push(out, &"\t".repeat(name.len() - body.len()));
+        if name.ends_with('\n') {
+            self.open(out);
+        }
+        self.close(out);
     }
 
     /// Ends the open line, if there is one.

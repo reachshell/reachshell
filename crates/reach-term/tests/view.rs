@@ -686,7 +686,7 @@ fn a_transfer_shows_its_path_like_a_command() {
         assert_eq!(intro, format!("Transfer 4, {way}{announced}"));
         assert_eq!(intro.contains("replac"), force);
         assert!(
-            path.starts_with("> /a\u{fffd}b\u{fffd}\n> (transfer"),
+            path.starts_with("> /a\u{fffd}b\u{fffd}\u{fffd}\n> (transfer"),
             "{path}"
         );
         assert!(path.lines().all(|line| line.starts_with('>')), "{path}");
@@ -847,16 +847,17 @@ fn a_size_is_said_in_the_unit_that_fits() {
     }
 }
 
-/// The path is exactly as visible as a command text of the same characters.
+/// The path is exactly as visible as a command text of the same characters,
+/// but for tabs, newlines and spaces at its end.
 #[test]
 fn a_path_with_controls_bidi_and_odd_spaces_is_shown_like_command_text() {
     let mut hostile = vec![
-        "a\x1b[2Jb\rc\x07\u{9b}\x7f\u{202e}\td".to_owned(),
-        "a\r\nb".to_owned(),
+        "a\x1b[2Jb\rc\x07\u{9b}\x7f\u{202e}d".to_owned(),
+        "a\rb".to_owned(),
         "/x\r".to_owned(),
-        "a\r\r\n".to_owned(),
-        "x\nSession ended.\n\n(transfer 4 failed: no space left)".to_owned(),
-        "אבג > x\n\ny".to_owned(),
+        "a\r\r".to_owned(),
+        "x  Session ended. (transfer 4 failed: no space left)".to_owned(),
+        "אבג > x".to_owned(),
         "e\u{301}\u{301}\u{301}\u{301}".to_owned(),
     ];
     hostile.extend(ODD_SPACES.map(|space| format!("/rm{space}x")));
@@ -925,4 +926,42 @@ fn a_hostile_name_of_a_file_that_stays_is_harmless() {
     assert_eq!(shown.lines().count(), 1, "{shown:?}");
     assert!(harmless(&shown), "{shown:?}");
     assert!(shown.contains("a\u{fffd}[2J\u{fffd}b"), "{shown:?}");
+}
+
+/// Each of these is the name of another file, so no two may look the same.
+#[test]
+fn paths_that_differ_only_in_blanks_are_shown_differently() {
+    let cases = [
+        ("/a", "> /a\n"),
+        ("/a\n", "> /a\u{fffd}\n> \n"),
+        ("/a ", "> /a\u{fffd}\n"),
+        ("/a  ", "> /a\u{fffd}\u{fffd}\n"),
+        ("/a\tb", "> /a\u{fffd}b\n"),
+        ("/a    b", "> /a    b\n"),
+        ("/a\nb", "> /a\u{fffd}\n> b\n"),
+        ("/a\n\n", "> /a\u{fffd}\n> \u{fffd}\n> \n"),
+        ("/a\r\n", "> /a\u{fffd}\u{fffd}\n> \n"),
+        ("/a\n ", "> /a\u{fffd}\n> \u{fffd}\n"),
+        ("/a\r ", "> /a\u{fffd}\n>^\u{fffd}\n"),
+        (
+            "/a\n(transfer 4 failed)",
+            "> /a\u{fffd}\n> (transfer 4 failed)\n",
+        ),
+    ];
+    let mut seen = Vec::new();
+    for (path, lines) in cases {
+        let shown = plain(&render(&transfer(path)));
+        let (_, block) = shown.split_once('\n').unwrap();
+        assert_eq!(block, lines, "{path:?}");
+        assert!(!seen.contains(&shown), "{path:?}: {shown:?}");
+        seen.push(shown);
+    }
+    // The mark at the end of a full line is wrapped like any character.
+    let full = plain(&render(&transfer(&format!("/{} ", "a".repeat(75)))));
+    assert!(full.ends_with("a\n>+\u{fffd}\n"), "{full:?}");
+    // What a command's text shows stays as it was.
+    assert_eq!(
+        plain(&render(&command("a\tb \n"))),
+        "Command 1 (sh):\n> a    b \n"
+    );
 }

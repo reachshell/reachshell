@@ -69,7 +69,7 @@ reachshell pull [-s NAME] [--force] <remote> <local>
 
 ### What the host person sees
 
-A transfer is shown like a command, in the same sanitised block form, with the path in place of the command text (odd spaces, carriage returns and bidi text handled exactly as in command text):
+A transfer is shown like a command, in the same sanitised block form, with the path in place of the command text (odd spaces, carriage returns and bidi text handled exactly as in command text). A path is one name, so unlike in command text every tab, every newline (the line still breaks after it, also at the end) and every space at the end of the path is shown as a replacement sign:
 
 ```
 Transfer 4, to this computer (2.1 MiB):

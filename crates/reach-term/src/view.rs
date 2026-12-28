@@ -33,18 +33,26 @@ const COMMAND_MARKERS: Markers = Markers {
     wrapped: ">+",
     returned: ">^",
     exact: true,
+    name: false,
+};
+/// A path is shown like a command's text, and as one name.
+const PATH_MARKERS: Markers = Markers {
+    name: true,
+    ..COMMAND_MARKERS
 };
 const STDOUT_MARKERS: Markers = Markers {
     line: "    ",
     wrapped: "   +",
     returned: "   ^",
     exact: false,
+    name: false,
 };
 const STDERR_MARKERS: Markers = Markers {
     line: "  ! ",
     wrapped: "  !+",
     returned: "  !^",
     exact: false,
+    name: false,
 };
 
 const WARNING: &str = "Only continue if you know the person helping you and asked for this help \
@@ -366,7 +374,7 @@ impl View {
     }
 
     /// The path is the helper's, so it is shown under the rules of a command's
-    /// text.
+    /// text, and with every blank that could pass for none or for another.
     fn transfer_started(
         &mut self,
         out: &mut String,
@@ -384,9 +392,7 @@ impl View {
             Direction::FromHost => filled(FROM_HOST, seq, 0),
         };
         line(out, &intro);
-        let mut block = Block::new(&COMMAND_MARKERS);
-        block.push(out, path);
-        block.close(out);
+        Block::new(&PATH_MARKERS).push_name(out, path);
         self.transfers.insert(seq, direction);
         // Output that follows says again whose it is.
         self.last = None;
