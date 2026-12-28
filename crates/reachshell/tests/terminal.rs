@@ -179,7 +179,9 @@ fn host_with(world: &World, columns: u16, env: &[(&str, &str)]) -> Terminal {
 
 #[test]
 fn host_in_a_narrow_terminal_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host(&world, 79);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("80 columns");
@@ -189,7 +191,9 @@ fn host_in_a_narrow_terminal_refuses() {
 
 #[test]
 fn host_without_a_usable_relay_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = Terminal::start(&world, &["host", "--no-gui"], 80);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("REACHSHELL_RELAY");
@@ -203,13 +207,10 @@ fn host_without_a_usable_relay_refuses() {
 /// long. The host still ends when it is told to.
 #[test]
 fn a_signal_ends_a_host_that_is_still_clearing_away() {
-    // As root the files are elsewhere, whatever the environment says.
-    if rustix::process::geteuid().is_root() {
-        eprintln!("skipped: run as root");
-        return;
-    }
     const PLANTED: usize = 60_000;
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let parent = world.dir.path().join("reachshell/command_files");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -246,7 +247,9 @@ fn a_signal_ends_a_host_that_is_still_clearing_away() {
 /// A host at a relay that nothing listens for.
 #[test]
 fn host_without_a_reachable_relay_says_so_and_shows_no_invite() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     // A port that was free a moment ago.
     let port = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -269,7 +272,9 @@ fn host_without_a_reachable_relay_says_so_and_shows_no_invite() {
 
 #[test]
 fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let url = world.runtime.block_on(async {
         let token = AccessToken::parse("the-right-token").unwrap();
         let relay = Relay::bind(
@@ -297,7 +302,9 @@ fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
 /// Assertions that something is not on the screen need all of the screen.
 #[test]
 fn what_ends_has_all_it_wrote() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let whole = world.run(&["--help"]).stdout;
     let lag = Duration::from_millis(200);
     let mut terminal = Terminal::start_lagging(&world, &["--help"], 200, &[], lag);
@@ -342,7 +349,9 @@ fn approved_session(world: &World, terminal: &mut Terminal) {
 /// A host on a terminal with a session and a command that is still running;
 /// `end` must end the host, the command and the audit log.
 fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host(&world, 80);
     approved_session(&world, &mut terminal);
     let marker = world.dir.path().join("pid");
@@ -418,7 +427,9 @@ fn invariant_6_the_stop_signal_ends_the_host_and_its_commands() {
 /// Both outputs of the program are the terminal.
 #[test]
 fn invariant_7_the_host_writes_no_diagnostic_log() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host_with(&world, 80, &[("RUST_LOG", "trace")]);
     approved_session(&world, &mut terminal);
     let ran = world.run(&["exec", "--", "echo", "done"]);
@@ -464,7 +475,9 @@ fn daemon(name: &str) -> Pid {
 
 #[test]
 fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let pid = daemon(&name);
@@ -491,7 +504,9 @@ fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
 /// The person set the token in the environment, as the help recommends.
 #[test]
 fn the_relay_token_of_the_host_reaches_no_command() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let env = [
         ("REACHSHELL_RELAY_TOKEN", "sekret-relay-token"),
         ("REACHSHELL_TEST_MARKER", "the-rest-is-inherited"),
@@ -527,7 +542,9 @@ fn assert_ends(host: &mut common::Hosted, pid: Pid) {
 
 #[test]
 fn a_session_process_without_its_socket_ends_on_sigterm() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(socket).unwrap();
     kill_process(pid, Signal::TERM).unwrap();
@@ -537,7 +554,9 @@ fn a_session_process_without_its_socket_ends_on_sigterm() {
 /// Nobody can reach it any more, so it must not stay.
 #[test]
 fn a_session_process_whose_socket_is_gone_ends_by_itself() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(socket).unwrap();
     assert_ends(&mut host, pid);
@@ -545,7 +564,9 @@ fn a_session_process_whose_socket_is_gone_ends_by_itself() {
 
 #[test]
 fn a_session_process_whose_socket_was_replaced_ends_and_leaves_the_other_file() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(&socket).unwrap();
     std::fs::write(&socket, "not ours").unwrap();

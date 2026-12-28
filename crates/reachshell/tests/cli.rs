@@ -38,7 +38,10 @@ fn assert_own_failure(output: &Output, says: &str) {
 
 #[test]
 fn host_without_no_gui_explains_and_exits_2() {
-    let output = World::new().run(&["host", "--relay", "wss://relay.example"]);
+    let Some(world) = World::new() else {
+        return;
+    };
+    let output = world.run(&["host", "--relay", "wss://relay.example"]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr).trim_end(),
@@ -49,7 +52,9 @@ fn host_without_no_gui_explains_and_exits_2() {
 
 #[test]
 fn invariant_5_host_no_gui_with_piped_stdio_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run(&["host", "--no-gui", "--relay", &world.relay]);
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stderr).contains("must run in a terminal window"));
@@ -63,7 +68,9 @@ fn invariant_5_host_no_gui_with_piped_stdio_refuses() {
 
 #[test]
 fn connect_prints_code_and_returns_while_pending() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     // Both outputs are read to their end: a session process that kept either
     // open would be seen here.
@@ -110,7 +117,9 @@ fn connect_through_a_shell(world: &World, name: &str) -> Command {
 /// to wait for the session to end.
 #[test]
 fn the_session_process_keeps_nothing_of_its_caller_open() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.remember("kept");
 
@@ -133,7 +142,9 @@ fn the_session_process_keeps_nothing_of_its_caller_open() {
 
 #[test]
 fn connect_with_damaged_invite_exits_125_with_message() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let damaged = &host.invite[..host.invite.len() - 4];
     let output = world.run_with(&["connect", "-"], damaged.as_bytes());
@@ -149,7 +160,9 @@ fn connect_with_damaged_invite_exits_125_with_message() {
 /// An invite that the shell has split must not come back in an error message.
 #[test]
 fn usage_errors_are_one_line_with_125_and_quote_no_value() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     for args in [
         &["connect", "RS1first", "SECONDHALF"][..],
         &["connect", "RS1first", "--SECONDHALF"],
@@ -170,7 +183,9 @@ fn usage_errors_are_one_line_with_125_and_quote_no_value() {
 
 #[test]
 fn help_says_where_secrets_show_and_what_exit_codes_mean() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let help = |args: &[&str]| {
         let mut command = world.command(args);
         command.env("REACHSHELL_RELAY_TOKEN", "sekret-token-value");
@@ -202,7 +217,9 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
 
 #[test]
 fn wait_then_exec_returns_remote_exit_code() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let output = world.run(&["exec", "-s", &name, "--", "exit", "7"]);
@@ -216,7 +233,9 @@ fn wait_then_exec_returns_remote_exit_code() {
 
 #[test]
 fn several_sessions_have_to_be_named() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut first = world.host();
     let mut second = world.host();
     let one = world.connect(&first, &["--name", "one"]);
@@ -236,7 +255,9 @@ fn several_sessions_have_to_be_named() {
 
 #[test]
 fn exec_stdin_script_with_awkward_quoting() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -257,7 +278,9 @@ fn exec_stdin_script_with_awkward_quoting() {
 
 #[test]
 fn exec_stdin_refuses_text_it_cannot_send_as_it_is() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run_with(&["exec", "--stdin"], b"echo \xff\n");
     assert_own_failure(&output, "UTF-8");
     let long = vec![b'a'; reach_proto::limits::MAX_COMMAND_LEN + 1];
@@ -267,7 +290,9 @@ fn exec_stdin_refuses_text_it_cannot_send_as_it_is() {
 
 #[test]
 fn exec_keeps_stdout_and_stderr_apart() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -282,7 +307,9 @@ fn exec_keeps_stdout_and_stderr_apart() {
 
 #[test]
 fn exec_passes_bytes_through_unchanged() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -296,7 +323,9 @@ fn exec_passes_bytes_through_unchanged() {
 
 #[test]
 fn exec_timeout_exits_124() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let output = world.run(&["exec", "--timeout", "2", "--", "sleep", "30"]);
@@ -306,7 +335,9 @@ fn exec_timeout_exits_124() {
 
 #[test]
 fn exec_whose_output_is_not_read_exits_125_quietly() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system("head -c 3000000 /dev/zero", "'x' * 3000000");
@@ -326,7 +357,9 @@ fn exec_whose_output_is_not_read_exits_125_quietly() {
 
 #[test]
 fn exec_without_session_exits_125_and_says_how_to_connect() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run(&["exec", "--", "true"]);
     assert_own_failure(&output, "reachshell connect");
     assert_own_failure(&world.run(&["wait"]), "reachshell connect");
@@ -339,7 +372,9 @@ fn exec_without_session_exits_125_and_says_how_to_connect() {
 
 #[test]
 fn disconnect_ends_session_and_host_reports_it() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let output = world.run(&["disconnect", "-s", &name]);
@@ -442,7 +477,9 @@ fn job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Command
 #[test]
 fn the_session_process_outlives_a_job_that_permits_leaving() {
     const BREAKAWAY_OK: u32 = 0x0800;
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let connected = connect_in_a_job(&world, &host, "left", BREAKAWAY_OK);
     host.approve(&world.runtime, &connected.code);
@@ -457,7 +494,9 @@ fn the_session_process_outlives_a_job_that_permits_leaving() {
 #[cfg(windows)]
 #[test]
 fn the_session_process_ends_with_a_job_that_forbids_leaving() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let release = world.dir.path().join("release-the-job");
     let mut shell = job(&world, &host, "kept-in", 0);
@@ -485,7 +524,9 @@ fn the_session_process_ends_with_a_job_that_forbids_leaving() {
 
 #[test]
 fn invite_never_appears_in_daemon_arguments() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let connected = world.connect(&host, &[]);
     let mut system = System::new().unwrap();
@@ -499,7 +540,9 @@ fn invite_never_appears_in_daemon_arguments() {
 
 #[test]
 fn the_relay_token_is_not_in_the_session_process() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let mut command = world.command(&["connect", "-"]);
     command.env("REACHSHELL_RELAY_TOKEN", "sekret-relay-token");
@@ -518,7 +561,9 @@ fn the_relay_token_is_not_in_the_session_process() {
 /// so, naming the directory, and leaves nothing behind.
 #[test]
 fn connect_refuses_an_audit_directory_it_cannot_use() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let in_the_way = world.dir.path().join("not-a-directory");
     std::fs::write(&in_the_way, "").unwrap();
@@ -541,7 +586,9 @@ fn connect_refuses_an_audit_directory_it_cannot_use() {
 
 #[test]
 fn an_empty_command_is_refused() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     for args in [
         &["exec", "--stdin"][..],
         &["exec", "--"],
@@ -555,7 +602,9 @@ fn an_empty_command_is_refused() {
 
 #[test]
 fn audit_verify_accepts_good_and_rejects_altered_log() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     world.run(&["exec", "--", "echo", "audited"]);
@@ -619,7 +668,9 @@ impl Drop for Guarded {
 
 #[test]
 fn a_guarded_relay_does_not_outlive_the_test() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut relay = Guarded(spawn(&mut command));
@@ -632,7 +683,9 @@ fn a_guarded_relay_does_not_outlive_the_test() {
 
 #[test]
 fn relay_token_can_come_from_environment() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command
         .env("REACHSHELL_RELAY_TOKEN", "from-the-environment")
@@ -658,7 +711,9 @@ fn relay_token_can_come_from_environment() {
 /// An empty variable must not quietly open the relay to everyone.
 #[test]
 fn relay_refuses_an_empty_token() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command.env("REACHSHELL_RELAY_TOKEN", "");
     let output = finish(command, b"", PATIENCE);
@@ -667,7 +722,9 @@ fn relay_refuses_an_empty_token() {
 
 #[test]
 fn connect_without_a_host_says_so() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let invite = host.invite.clone();
     world.runtime.block_on(host.handle.disconnect());
@@ -695,7 +752,9 @@ fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
 #[test]
 fn invariant_7_no_role_writes_a_library_log() {
     const TOKEN: &str = "sekret-access-token";
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let verbose = |args: &[&str]| {
         let mut command = world.command(args);
         command.env("RUST_LOG", "trace");

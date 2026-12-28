@@ -103,8 +103,8 @@ pub(crate) struct HostArgs {
     /// Where the audit logs are written [default: REACHSHELL_AUDIT_DIR, or
     /// reachshell/audit in the per-user state directory]. A host run by root
     /// keeps them in /var/lib/reachshell/audit (macOS: /var/db/...) unless
-    /// named here, in a directory only root can write; it does not read the
-    /// variable.
+    /// named here; it does not read the variable. A directory named to root has
+    /// to be root's, with everything above it.
     #[arg(long, value_name = "DIR")]
     pub(crate) audit_dir: Option<PathBuf>,
 }

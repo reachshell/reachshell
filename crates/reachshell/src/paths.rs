@@ -1,13 +1,14 @@
 //! Where `reachshell` keeps its files. Each place can be set by an environment
 //! variable; without it, it is the user's usual one.
 //!
-//! For root on Unix there is no usual one: under `sudo`, `HOME` may still be the
-//! caller's, and root would leave directories of its own in it. Root's files are
-//! in directories of the system, and a place it is told to use has to be its
-//! alone.
+//! For root on Unix there is no usual one, and no variable: under `sudo`,
+//! `HOME` and these variables may still be the caller's, and root would leave
+//! directories of its own where that person says. Root's files are in
+//! directories of the system. The one place it can be told is the host's
+//! `--audit-dir`, which has to be root's alone all the way down.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use reach_client::ipc::{IpcError, LocalSockets};
 use reach_host::{
@@ -62,11 +63,30 @@ fn host_audit_source(
 /// A place of a helper, which has no flags for them. `system` is the directory
 /// of the system for it, if this process is root's.
 fn helper_source(system: Option<&str>, env: Option<PathBuf>) -> Source {
-    match (env, system) {
-        (Some(chosen), _) => Source::Chosen(chosen),
-        (None, Some(system)) => Source::System(system.into()),
+    match (system, env) {
+        (Some(system), _) => Source::System(system.into()),
+        (None, Some(chosen)) => Source::Chosen(chosen),
         (None, None) => Source::User,
     }
+}
+
+fn ignored_note(root: bool, set: &[&str]) -> Option<String> {
+    (root && !set.is_empty()).then(|| {
+        let named = set.join(", ");
+        format!(
+            "run as root, this program does not read {named}: it uses directories of the system"
+        )
+    })
+}
+
+/// What to say once about variables that are set and not read.
+pub(crate) fn not_read() -> Option<String> {
+    let variables = [RUNTIME_DIR, DEVICE_KEY, AUDIT_DIR];
+    let named: Vec<_> = variables
+        .into_iter()
+        .filter(|name| set(name).is_some())
+        .collect();
+    ignored_note(system_directories().is_some(), &named)
 }
 
 /// What root is told to use has to be its alone. Others are not checked here.
@@ -92,11 +112,7 @@ pub(crate) fn sockets() -> Result<LocalSockets, IpcError> {
 pub(crate) fn device_key() -> io::Result<PathBuf> {
     let system = system_directories().map(|system| system.state);
     match helper_source(system, set(DEVICE_KEY)) {
-        Source::Chosen(path) => {
-            let directory = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-            chosen(directory.unwrap_or(Path::new(".")).to_owned())?;
-            Ok(path)
-        }
+        Source::Chosen(path) => Ok(path),
         Source::System(state) => Ok(prepare_system_directory(&state, "keys")?.join("device_key")),
         Source::User => platform::config_dir()
             .map(|dir| dir.join("reachshell").join("device_key"))
@@ -167,18 +183,33 @@ mod tests {
         assert_eq!(host_audit_source(None, None, None), Source::User);
     }
 
-    /// A helper has no flags: what is named to reachshell itself counts for root
-    /// too, and the home does not.
+    /// A helper has no flags for its places, and `sudo -E` keeps the caller's
+    /// variables: root takes none of them.
     #[test]
-    fn roots_helper_takes_only_what_is_named_to_reachshell() {
+    fn roots_helper_takes_no_place_from_the_environment() {
+        for env in [None, dir("/home/anna/key")] {
+            assert_eq!(
+                helper_source(Some(SYSTEM.state), env),
+                Source::System(PathBuf::from("/system/state"))
+            );
+        }
         assert_eq!(
-            helper_source(Some(SYSTEM.state), None),
-            Source::System(PathBuf::from("/system/state"))
-        );
-        assert_eq!(
-            helper_source(Some(SYSTEM.state), dir("/srv/key")),
+            helper_source(None, dir("/srv/key")),
             Source::Chosen(PathBuf::from("/srv/key"))
         );
         assert_eq!(helper_source(None, None), Source::User);
+    }
+
+    #[test]
+    fn root_says_which_variables_it_does_not_read() {
+        assert_eq!(ignored_note(false, &["REACHSHELL_AUDIT_DIR"]), None);
+        assert_eq!(ignored_note(true, &[]), None);
+        let said =
+            ignored_note(true, &["REACHSHELL_AUDIT_DIR", "REACHSHELL_DEVICE_KEY"]).expect("a note");
+        assert!(
+            said.contains("REACHSHELL_AUDIT_DIR, REACHSHELL_DEVICE_KEY"),
+            "{said}"
+        );
+        assert!(!said.contains('\n'));
     }
 }
