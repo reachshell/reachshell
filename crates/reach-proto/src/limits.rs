@@ -173,8 +173,10 @@ pub const MAX_EXTRA_CONNECTIONS: usize = 4;
 
 /// How often a host that has never had its place tries again after "another
 /// holds this session ID" that followed a failed attempt: the holder may be
-/// that attempt, whose connection the relay has not seen close. With the pauses
-/// that is about half a minute.
+/// that attempt, whose connection the relay has not seen close. The pauses go
+/// on growing from where the earlier failures left them, so from the first such
+/// answer until the host gives up it is one to three minutes, and what the
+/// answers take, at most [`CONNECT_TIMEOUT`] each.
 pub const MAX_CONFLICTS_BEFORE_PLACE: usize = 6;
 
 /// Pause before the first new attempt after the relay could not be used.
