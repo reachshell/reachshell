@@ -578,3 +578,39 @@ fn an_open_log_can_be_read_but_not_removed_renamed_or_written() {
     drop(writer);
     std::fs::remove_file(&path).unwrap();
 }
+
+/// A command of the host's user can empty the log or add to it in place; the
+/// name and the file stay the same. Windows lets nobody else write to it.
+#[cfg(unix)]
+#[test]
+fn a_log_changed_in_place_takes_no_further_record() {
+    use std::io::Write;
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("emptied");
+    let mut writer = AuditWriter::create(&path).unwrap();
+    writer.append(1, &opened()).unwrap();
+    fs::write(&path, "").unwrap();
+    assert!(matches!(
+        writer.append(2, &started(1)),
+        Err(AuditError::Io(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), b"", "nothing more is written");
+
+    let path = dir.path().join("appended");
+    let mut writer = AuditWriter::create(&path).unwrap();
+    writer.append(1, &opened()).unwrap();
+    let mut other = fs::OpenOptions::new().append(true).open(&path).unwrap();
+    other.write_all(b"forged\n").unwrap();
+    let before = fs::read(&path).unwrap();
+    assert!(matches!(
+        writer.append(2, &started(1)),
+        Err(AuditError::Io(_))
+    ));
+    assert_eq!(fs::read(&path).unwrap(), before);
+
+    let path = dir.path().join("untouched");
+    let mut writer = AuditWriter::create(&path).unwrap();
+    for record in records() {
+        writer.append(1, &record).unwrap();
+    }
+}

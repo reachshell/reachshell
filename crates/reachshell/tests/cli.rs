@@ -10,11 +10,11 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::process::{Child, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use common::{PATIENCE, World, finish, first_line, spawn, text};
+use common::{BINARY, Connected, PATIENCE, World, finish, first_line, spawn, text};
 use reach_host::{EndReason, HostEvent};
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::relay::Role;
@@ -38,7 +38,10 @@ fn assert_own_failure(output: &Output, says: &str) {
 
 #[test]
 fn host_without_no_gui_explains_and_exits_2() {
-    let output = World::new().run(&["host", "--relay", "wss://relay.example"]);
+    let Some(world) = World::new() else {
+        return;
+    };
+    let output = world.run(&["host", "--relay", "wss://relay.example"]);
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr).trim_end(),
@@ -49,7 +52,9 @@ fn host_without_no_gui_explains_and_exits_2() {
 
 #[test]
 fn invariant_5_host_no_gui_with_piped_stdio_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run(&["host", "--no-gui", "--relay", &world.relay]);
     assert_eq!(output.status.code(), Some(2));
     assert!(text(&output.stderr).contains("must run in a terminal window"));
@@ -63,7 +68,9 @@ fn invariant_5_host_no_gui_with_piped_stdio_refuses() {
 
 #[test]
 fn connect_prints_code_and_returns_while_pending() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     // Both outputs are read to their end: a session process that kept either
     // open would be seen here.
@@ -83,9 +90,61 @@ fn connect_prints_code_and_returns_while_pending() {
     host.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
 }
 
+/// `connect` as a shell runs it that holds more copies of its output than the
+/// three standard streams, as a login over SSH and many harnesses do.
+fn connect_through_a_shell(world: &World, name: &str) -> Command {
+    let direct = world.command(&[]);
+    let mut shell = if cfg!(windows) {
+        Command::new("cmd")
+    } else {
+        Command::new("sh")
+    };
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => shell.env(variable, value),
+            None => shell.env_remove(variable),
+        };
+    }
+    let script = format!("\"{BINARY}\" connect - --name {name} 3>&1 4>&2");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::raw_arg(&mut shell, format!("/S /C \"{script}\""));
+    #[cfg(not(windows))]
+    shell.args(["-c", &script]);
+    shell
+}
+
+/// Whoever reads the output of the caller of `connect` to its end must not have
+/// to wait for the session to end.
+#[test]
+fn the_session_process_keeps_nothing_of_its_caller_open() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.remember("kept");
+
+    // Reads both streams to their end, within the patience of a test.
+    let output = finish(
+        connect_through_a_shell(&world, "kept"),
+        host.invite.as_bytes(),
+        PATIENCE,
+    );
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = Connected::read(&text(&output.stdout));
+
+    host.approve(&world.runtime, &connected.code);
+    let waited = world.run(&["wait", "-s", "kept"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+    let ran = world.run(&["exec", "-s", "kept", "--", "echo alive"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+    assert_eq!(text(&ran.stdout).trim_end(), "alive");
+}
+
 #[test]
 fn connect_with_damaged_invite_exits_125_with_message() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let damaged = &host.invite[..host.invite.len() - 4];
     let output = world.run_with(&["connect", "-"], damaged.as_bytes());
@@ -101,7 +160,9 @@ fn connect_with_damaged_invite_exits_125_with_message() {
 /// An invite that the shell has split must not come back in an error message.
 #[test]
 fn usage_errors_are_one_line_with_125_and_quote_no_value() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     for args in [
         &["connect", "RS1first", "SECONDHALF"][..],
         &["connect", "RS1first", "--SECONDHALF"],
@@ -122,7 +183,9 @@ fn usage_errors_are_one_line_with_125_and_quote_no_value() {
 
 #[test]
 fn help_says_where_secrets_show_and_what_exit_codes_mean() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let help = |args: &[&str]| {
         let mut command = world.command(args);
         command.env("REACHSHELL_RELAY_TOKEN", "sekret-token-value");
@@ -154,7 +217,9 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
 
 #[test]
 fn wait_then_exec_returns_remote_exit_code() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let output = world.run(&["exec", "-s", &name, "--", "exit", "7"]);
@@ -168,7 +233,9 @@ fn wait_then_exec_returns_remote_exit_code() {
 
 #[test]
 fn several_sessions_have_to_be_named() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut first = world.host();
     let mut second = world.host();
     let one = world.connect(&first, &["--name", "one"]);
@@ -188,7 +255,9 @@ fn several_sessions_have_to_be_named() {
 
 #[test]
 fn exec_stdin_script_with_awkward_quoting() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -209,7 +278,9 @@ fn exec_stdin_script_with_awkward_quoting() {
 
 #[test]
 fn exec_stdin_refuses_text_it_cannot_send_as_it_is() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run_with(&["exec", "--stdin"], b"echo \xff\n");
     assert_own_failure(&output, "UTF-8");
     let long = vec![b'a'; reach_proto::limits::MAX_COMMAND_LEN + 1];
@@ -219,7 +290,9 @@ fn exec_stdin_refuses_text_it_cannot_send_as_it_is() {
 
 #[test]
 fn exec_keeps_stdout_and_stderr_apart() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -234,7 +307,9 @@ fn exec_keeps_stdout_and_stderr_apart() {
 
 #[test]
 fn exec_passes_bytes_through_unchanged() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system(
@@ -248,7 +323,9 @@ fn exec_passes_bytes_through_unchanged() {
 
 #[test]
 fn exec_timeout_exits_124() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let output = world.run(&["exec", "--timeout", "2", "--", "sleep", "30"]);
@@ -258,7 +335,9 @@ fn exec_timeout_exits_124() {
 
 #[test]
 fn exec_whose_output_is_not_read_exits_125_quietly() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     world.session(&mut host);
     let script = per_system("head -c 3000000 /dev/zero", "'x' * 3000000");
@@ -278,7 +357,9 @@ fn exec_whose_output_is_not_read_exits_125_quietly() {
 
 #[test]
 fn exec_without_session_exits_125_and_says_how_to_connect() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let output = world.run(&["exec", "--", "true"]);
     assert_own_failure(&output, "reachshell connect");
     assert_own_failure(&world.run(&["wait"]), "reachshell connect");
@@ -291,7 +372,9 @@ fn exec_without_session_exits_125_and_says_how_to_connect() {
 
 #[test]
 fn disconnect_ends_session_and_host_reports_it() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let output = world.run(&["disconnect", "-s", &name]);
@@ -307,8 +390,8 @@ fn disconnect_ends_session_and_host_reports_it() {
     );
 }
 
-/// The session process of `name`, with its arguments and environment.
-fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Process {
+/// Every session process of `name`, with its arguments and environment.
+fn session_processes<'a>(system: &'a mut System, name: &str) -> Vec<&'a sysinfo::Process> {
     system.refresh_processes_specifics(
         ProcessesToUpdate::All,
         true,
@@ -317,7 +400,7 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
             .with_environ(UpdateKind::Always),
     );
     let name = format!("--name={}", name);
-    let daemons: Vec<_> = system
+    system
         .processes()
         .values()
         // Linux lists threads too, each with the arguments of its process.
@@ -326,7 +409,12 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
             let args = process.cmd();
             args.iter().any(|arg| arg == "session-daemon") && args.iter().any(|arg| *arg == *name)
         })
-        .collect();
+        .collect()
+}
+
+/// The session process of `name`.
+fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Process {
+    let daemons = session_processes(system, name);
     assert_eq!(daemons.len(), 1, "the session process runs");
     assert!(
         daemons[0].environ().iter().any(|value| value
@@ -337,9 +425,108 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
     daemons[0]
 }
 
+/// `connect` run in a real job that ends when its caller does, with these limits
+/// beside that.
+#[cfg(windows)]
+fn connect_in_a_job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Connected {
+    // PowerShell compiles the calls it needs first.
+    let output = finish(job(world, host, name, limits), b"", PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    Connected::read(&text(&output.stdout))
+}
+
+/// The script that runs `connect` in a job with these limits.
+#[cfg(windows)]
+fn job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Command {
+    const KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    let direct = world.command(&[]);
+    let mut shell = Command::new("powershell");
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => shell.env(variable, value),
+            None => shell.env_remove(variable),
+        };
+    }
+    shell
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+        ])
+        .arg(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/common/in_a_job.ps1"
+        ))
+        .args([
+            "-Exe",
+            BINARY,
+            "-Invite",
+            &host.invite,
+            "-Name",
+            name,
+            "-Limits",
+        ])
+        .arg((KILL_ON_JOB_CLOSE | limits).to_string());
+    world.remember(name);
+    shell
+}
+
+#[cfg(windows)]
+#[test]
+fn the_session_process_outlives_a_job_that_permits_leaving() {
+    const BREAKAWAY_OK: u32 = 0x0800;
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let connected = connect_in_a_job(&world, &host, "left", BREAKAWAY_OK);
+    host.approve(&world.runtime, &connected.code);
+    let waited = world.run(&["wait", "-s", "left"]);
+    assert_eq!(waited.status.code(), Some(0), "{}", text(&waited.stderr));
+    let ran = world.run(&["exec", "-s", "left", "--", "echo alive"]);
+    assert_eq!(ran.status.code(), Some(0), "{}", text(&ran.stderr));
+}
+
+/// As in a command that a reachshell host runs: the job keeps what is in it.
+/// `connect` still works, and the session ends with the job.
+#[cfg(windows)]
+#[test]
+fn the_session_process_ends_with_a_job_that_forbids_leaving() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let release = world.dir.path().join("release-the-job");
+    let mut shell = job(&world, &host, "kept-in", 0);
+    shell.arg("-Release").arg(&release);
+    let running = std::thread::spawn(move || finish(shell, b"", PATIENCE));
+    let mut system = System::new().unwrap();
+    let by = Instant::now() + PATIENCE;
+    // The search has to find the process while the job lives: one that finds
+    // nothing would be satisfied at once below.
+    while session_processes(&mut system, "kept-in").len() != 1 {
+        assert!(!running.is_finished(), "connect ended unseen");
+        assert!(Instant::now() < by, "no session process was found");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(&release, "").unwrap();
+    let output = running.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    Connected::read(&text(&output.stdout));
+    let by = Instant::now() + PATIENCE;
+    while !session_processes(&mut system, "kept-in").is_empty() {
+        assert!(Instant::now() < by, "the session process outlived its job");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 #[test]
 fn invite_never_appears_in_daemon_arguments() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let connected = world.connect(&host, &[]);
     let mut system = System::new().unwrap();
@@ -353,7 +540,9 @@ fn invite_never_appears_in_daemon_arguments() {
 
 #[test]
 fn the_relay_token_is_not_in_the_session_process() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let host = world.host();
     let mut command = world.command(&["connect", "-"]);
     command.env("REACHSHELL_RELAY_TOKEN", "sekret-relay-token");
@@ -368,9 +557,103 @@ fn the_relay_token_is_not_in_the_session_process() {
     }
 }
 
+/// No socket and no lock of a session: the directory of the sockets is empty or
+/// was never made. One that cannot be read proves neither.
+fn nothing_claimed(world: &World) {
+    let left: Vec<_> = match std::fs::read_dir(world.dir.path().join("run")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().file_name()).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("the directory of the sockets cannot be read: {error}"),
+    };
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The directory of the logs is there and takes no new file: it has to be
+/// written in to be found out.
+#[cfg(unix)]
+#[test]
+fn connect_refuses_an_audit_directory_it_cannot_write_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let closed = world.dir.path().join("closed-logs");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut command = world.command(&["connect", "-", "--name", "unrecorded"]);
+    command.env("REACHSHELL_AUDIT_DIR", &closed);
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+    assert!(text(&output.stderr).contains("closed-logs"));
+    nothing_claimed(&world);
+}
+
+/// A full disk or a used-up quota lets an empty file be made and takes nothing
+/// into it. A limit on the size of files stands in for them.
+#[cfg(unix)]
+#[test]
+fn connect_refuses_an_audit_directory_that_takes_no_bytes() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    // Once, so that the device key is there: nothing else is written before.
+    let first = world.connect(&host, &["--name", "first"]);
+    let ended = world.run(&["disconnect", "-s", &first.name]);
+    assert_eq!(ended.status.code(), Some(0), "{}", text(&ended.stderr));
+    let host = world.host();
+    let direct = world.command(&[]);
+    let mut limited = Command::new("sh");
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => limited.env(variable, value),
+            None => limited.env_remove(variable),
+        };
+    }
+    // The signal of the limit is ignored, so that writing fails instead.
+    limited.args([
+        "-c",
+        "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\"",
+        BINARY,
+        "connect",
+        "-",
+        "--name",
+        "unrecorded",
+    ]);
+    world.remember("unrecorded");
+    let output = finish(limited, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+}
+
+/// A session whose commands could not be recorded is not started: `connect` says
+/// so, naming the directory, and leaves nothing behind.
+#[test]
+fn connect_refuses_an_audit_directory_it_cannot_use() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let in_the_way = world.dir.path().join("not-a-directory");
+    std::fs::write(&in_the_way, "").unwrap();
+    let mut command = world.command(&["connect", "-", "--name", "unrecorded"]);
+    command.env("REACHSHELL_AUDIT_DIR", &in_the_way);
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+    let said = text(&output.stderr);
+    assert!(said.contains("not-a-directory"), "{said}");
+    nothing_claimed(&world);
+    // The invite was not used up.
+    let connected = world.connect(&host, &["--name", "unrecorded"]);
+    assert_eq!(connected.name, "unrecorded");
+}
+
 #[test]
 fn an_empty_command_is_refused() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     for args in [
         &["exec", "--stdin"][..],
         &["exec", "--"],
@@ -384,7 +667,9 @@ fn an_empty_command_is_refused() {
 
 #[test]
 fn audit_verify_accepts_good_and_rejects_altered_log() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     world.run(&["exec", "--", "echo", "audited"]);
@@ -448,7 +733,9 @@ impl Drop for Guarded {
 
 #[test]
 fn a_guarded_relay_does_not_outlive_the_test() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command.stdout(Stdio::piped()).stderr(Stdio::null());
     let mut relay = Guarded(spawn(&mut command));
@@ -461,7 +748,9 @@ fn a_guarded_relay_does_not_outlive_the_test() {
 
 #[test]
 fn relay_token_can_come_from_environment() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command
         .env("REACHSHELL_RELAY_TOKEN", "from-the-environment")
@@ -487,7 +776,9 @@ fn relay_token_can_come_from_environment() {
 /// An empty variable must not quietly open the relay to everyone.
 #[test]
 fn relay_refuses_an_empty_token() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
     command.env("REACHSHELL_RELAY_TOKEN", "");
     let output = finish(command, b"", PATIENCE);
@@ -496,7 +787,9 @@ fn relay_refuses_an_empty_token() {
 
 #[test]
 fn connect_without_a_host_says_so() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let invite = host.invite.clone();
     world.runtime.block_on(host.handle.disconnect());
@@ -524,7 +817,9 @@ fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
 #[test]
 fn invariant_7_no_role_writes_a_library_log() {
     const TOKEN: &str = "sekret-access-token";
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let verbose = |args: &[&str]| {
         let mut command = world.command(args);
         command.env("RUST_LOG", "trace");

@@ -92,8 +92,15 @@ async fn run_with(runner: &Runner, spec: CommandSpec) -> Output {
     }
 }
 
+/// A runner whose files are in a directory of the test's own, not in the user's.
+fn runner() -> Runner {
+    static PARENT: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let parent = PARENT.get_or_init(|| tempfile::tempdir().unwrap());
+    Runner::in_directory(&parent.path().join("command_files")).unwrap()
+}
+
 async fn run(shell: Shell, text: impl Into<String>) -> Output {
-    run_with(&Runner::new().unwrap(), spec(shell, text, PATIENCE)).await
+    run_with(&runner(), spec(shell, text, PATIENCE)).await
 }
 
 fn pids(stdout: &[u8]) -> Vec<u32> {
@@ -228,7 +235,7 @@ async fn captures_stdout_stderr_and_exit_code() {
 async fn the_default_shell_runs_a_command() {
     let shell = Runner::default_shell();
     assert!(shells().contains(&shell), "{shell}");
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let mut spec = spec(shell, script_text(shell), PATIENCE);
     spec.shell = None;
     assert_eq!(run_with(&runner, spec).await.exit.unwrap(), Exit::Code(3));
@@ -321,7 +328,7 @@ async fn large_output_is_streamed_with_bounded_memory() {
     } else {
         format!("head -c {TOTAL} /dev/zero\ntouch '{}'\n", marker.display())
     };
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let (out, mut chunks) = mpsc::channel(CAPACITY);
     let consume = async {
         // Nothing is taken until the channel is full, and for a while after. A
@@ -366,7 +373,7 @@ async fn timeout_kills_and_reports() {
          [Console]::Out.WriteLine(\"pid:$($c.Id)\")\nStart-Sleep 60\n",
     );
     let began = Instant::now();
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let output = run_with(&runner, spec(NATIVE, text, SHORT_TIMEOUT)).await;
     assert_eq!(output.exit.as_ref().unwrap(), &Exit::TimedOut);
     assert!(began.elapsed() < SHORT_TIMEOUT + Duration::from_secs(20));
@@ -382,7 +389,7 @@ async fn a_timeout_covers_a_consumer_that_takes_nothing() {
         "while :; do echo yes; done\n",
         "while ($true) { [Console]::Out.WriteLine('yes') }\n",
     );
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let (out, _chunks) = mpsc::channel(1);
     let exit = tokio::time::timeout(PATIENCE, runner.run(spec(NATIVE, text, SHORT_TIMEOUT), out))
         .await
@@ -392,7 +399,7 @@ async fn a_timeout_covers_a_consumer_that_takes_nothing() {
 
 #[tokio::test]
 async fn grandchildren_die_with_the_group() {
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let (task, mut chunks) = start(&runner, family());
     let found = reported(&mut chunks, 3).await;
     runner.kill_all();
@@ -407,7 +414,7 @@ async fn process_ignoring_termination_is_killed() {
         "[Console]::Out.WriteLine(\"pid:$PID\")\n\
          while ($true) { try { Start-Sleep 60 } catch {} }\n",
     );
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let (task, mut chunks) = start(&runner, text);
     let found = reported(&mut chunks, native("2", "1").parse().unwrap()).await;
     runner.kill_all();
@@ -418,7 +425,7 @@ async fn process_ignoring_termination_is_killed() {
 /// Security invariant 6: when the runner goes, everything it started goes.
 #[tokio::test]
 async fn invariant_6_drop_kills_everything() {
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let text = format!(
         "{}{}",
         native(
@@ -465,7 +472,7 @@ async fn invariant_6_drop_kills_everything() {
 
 #[tokio::test]
 async fn dropping_the_run_future_kills_the_command() {
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let text = format!(
         "{}{}",
         native(
@@ -504,7 +511,7 @@ async fn dropping_the_run_future_kills_the_command() {
 
 #[tokio::test]
 async fn a_consumer_that_goes_away_ends_the_command() {
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     // Silent after the report: the loss is noticed without any output.
     let (task, mut chunks) = start(&runner, family());
     let found = reported(&mut chunks, 3).await;
@@ -544,7 +551,7 @@ async fn two_commands_run_concurrently() {
             format!("touch '{mine}'\nwhile [ ! -e '{theirs}' ]; do sleep 0.05; done\n")
         }
     };
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let (first, second) = tokio::join!(
         run_with(&runner, spec(NATIVE, meet("a", "b"), PATIENCE)),
         run_with(&runner, spec(NATIVE, meet("b", "a"), PATIENCE)),
@@ -555,7 +562,7 @@ async fn two_commands_run_concurrently() {
 
 #[tokio::test]
 async fn a_timeout_ends_only_its_own_command() {
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let (task, mut chunks) = start(&runner, family());
     let found = reported(&mut chunks, 3).await;
     let sleep = native("sleep 60\n", "Start-Sleep 60\n");
@@ -569,7 +576,7 @@ async fn a_timeout_ends_only_its_own_command() {
 
 #[tokio::test]
 async fn kill_all_is_idempotent_and_closes_the_runner() {
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let other = Arc::clone(&runner);
     std::thread::spawn(move || other.kill_all()).join().unwrap();
     runner.kill_all();
@@ -635,7 +642,7 @@ async fn temp_file_is_removed_and_was_owner_only() {
         "echo \"path:$0\"; ls -ld \"$0\" \"$(dirname \"$0\")\"\n",
         "[Console]::Out.WriteLine(\"path:$PSCommandPath\")\n",
     );
-    let runner = Runner::new().unwrap();
+    let runner = runner();
     let output = run_with(&runner, spec(NATIVE, text, PATIENCE)).await;
     assert_eq!(output.exit.as_ref().unwrap(), &Exit::Code(0));
     let path = script_path(&output);
@@ -643,9 +650,9 @@ async fn temp_file_is_removed_and_was_owner_only() {
     assert!(!path.exists(), "the file is removed when the command ends");
     let dir = path.parent().unwrap().to_owned();
     assert!(dir.is_dir());
-    if cfg!(windows) {
-        assert_in_the_profile(&dir);
-    } else {
+    // Where Windows puts it is checked with the real place, in
+    // `command_files_stay_in_the_profile_when_temp_is_redirected`.
+    if !cfg!(windows) {
         let listed = output.text();
         let mode_of = |wanted: &Path| {
             listed
@@ -703,7 +710,7 @@ async fn a_killed_host_program_takes_its_commands_with_it() {
 
     const CHILD: &str = "REACHSHELL_TEST_HOST_PROGRAM";
     if std::env::var_os(CHILD).is_some() {
-        let runner = Arc::new(Runner::new().unwrap());
+        let runner = Arc::new(runner());
         let (_task, mut chunks) = start(&runner, family());
         for pid in reported(&mut chunks, 3).await {
             println!("found {pid}");
@@ -749,6 +756,7 @@ async fn elevation_is_what_the_system_says() {
 
 /// Windows: the directory of the command files lies under the user's local
 /// application data, whose access list the threat model relies on.
+#[cfg(windows)]
 fn assert_in_the_profile(dir: &Path) {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
     let base = local.join("reachshell").join("run").canonicalize().unwrap();
@@ -763,7 +771,7 @@ async fn kill_all_ends_a_run_whose_consumer_takes_nothing() {
         "while :; do echo yes; done\n",
         "while ($true) { [Console]::Out.WriteLine('yes') }\n",
     );
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     let (out, chunks) = mpsc::channel(1);
     let spec = spec(NATIVE, text, PATIENCE);
     let task = tokio::spawn({
@@ -799,7 +807,7 @@ async fn a_command_that_exited_before_kill_all_reports_its_own_exit() {
     } else {
         format!("echo $$ > '{written}'\necho out\necho err >&2\nexit 3\n")
     };
-    let runner = Arc::new(Runner::new().unwrap());
+    let runner = Arc::new(runner());
     // Holds one of the two pieces of output, so the run cannot finish.
     let (out, chunks) = mpsc::channel(1);
     let spec = spec(NATIVE, text, PATIENCE);
@@ -939,6 +947,7 @@ async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT";
     if let Ok(case) = std::env::var(CHILD) {
         if case == "temp" {
+            // The real place, under the `LOCALAPPDATA` the test gave this run.
             let runner = Runner::new().unwrap();
             let text = "[Console]::Out.WriteLine(\"path:$PSCommandPath\")\n";
             let output = run_with(&runner, spec(NATIVE, text, PATIENCE)).await;
@@ -949,11 +958,13 @@ async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
             assert!(!dir.canonicalize().unwrap().starts_with(temp));
         } else {
             // No fallback to another directory.
-            assert!(matches!(Runner::new(), Err(RunError::Io(_))));
+            assert!(matches!(Runner::new(), Err(RunError::CommandFiles(_))));
         }
         return;
     }
     let other = tempfile::tempdir().unwrap();
+    // Not the user's own: one of the test's, inside the profile as that is.
+    let local = tempfile::tempdir_in(std::env::var_os("USERPROFILE").unwrap()).unwrap();
     let again = |case: &str, variables: &[&str]| {
         let mut command = std::process::Command::new(std::env::current_exe().unwrap());
         command
@@ -964,6 +975,9 @@ async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
             .env(CHILD, case);
         for variable in variables {
             command.env(variable, other.path());
+        }
+        if case == "temp" {
+            command.env("LOCALAPPDATA", local.path());
         }
         let child = command.output().unwrap();
         let said = String::from_utf8_lossy(&child.stdout);

@@ -19,8 +19,8 @@ use reach_client::ipc::LocalSockets;
 use reach_client::ipc::frame::{Reply, Request, State};
 use reach_client::{ConnectError, DaemonArgs, ExecError, Exit, open};
 use reach_e2e::{
-    AuthReply, Direction, Family, LABEL, Leg, Mitm, RawSsh, Rig, SshMessage, Wire, exec, native,
-    process, within,
+    AuthReply, Direction, Family, LABEL, Leg, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Wire, exec,
+    native, process, within,
 };
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -573,13 +573,14 @@ async fn network_loss_mid_command() {
     let (release, held) = std::sync::mpsc::channel::<()>();
     let clock_held = tokio::task::spawn_blocking(move || held.recv());
     let lost = Instant::now();
-    let (mut host_ended, mut helper_ended) = (None, None);
-    while host_ended.is_none() || helper_ended.is_none() {
-        assert!(
-            lost.elapsed() < Duration::from_secs(600),
-            "host {host_ended:?}, helper {helper_ended:?}"
-        );
-        // Lets sockets and processes be heard; not a wait for them.
+    // The helper notices when its session is over; the result of the command
+    // follows once it is on disk.
+    let over = Arc::clone(&session);
+    let mut over = tokio::spawn(async move { over.closed().await });
+    let (mut host_ended, mut helper_noticed, mut helper_ended) = (None, None, None);
+    // Since when the clock stands still at the bound, in real time.
+    let mut stopped = None;
+    while host_ended.is_none() || helper_noticed.is_none() || helper_ended.is_none() {
         for _ in 0..20 {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_micros(200));
@@ -589,10 +590,32 @@ async fn network_loss_mid_command() {
                 host_ended = Some((reason, lost.elapsed()));
             }
         }
-        if helper_ended.is_none() && family.command.is_finished() {
-            helper_ended = Some(((&mut family.command).await.unwrap(), lost.elapsed()));
+        if helper_noticed.is_none() && over.is_finished() {
+            // A task that panicked has noticed nothing.
+            (&mut over).await.unwrap();
+            helper_noticed = Some(lost.elapsed());
         }
-        tokio::time::advance(Duration::from_millis(250)).await;
+        if helper_ended.is_none() && family.command.is_finished() {
+            helper_ended = Some((&mut family.command).await.unwrap());
+        }
+        // The virtual clock measures the timers of the product, all of which
+        // have to fire within the bound. It does not measure the machine: what
+        // is left to do once they have fired, such as making the last audit
+        // records durable, takes real time, and a clock that went on would
+        // count that time many times over. So the clock stops at the bound.
+        let step = Duration::from_millis(250);
+        if lost.elapsed() + step <= LOSS_NOTICED_WITHIN {
+            tokio::time::advance(step).await;
+        } else {
+            let since = stopped.get_or_insert_with(std::time::Instant::now);
+            assert!(
+                since.elapsed() < PATIENCE,
+                "not done within {LOSS_NOTICED_WITHIN:?}: host {}, helper {}, command {}",
+                host_ended.is_some(),
+                helper_noticed.is_some(),
+                helper_ended.is_some()
+            );
+        }
     }
     drop(release);
     assert!(clock_held.await.unwrap().is_err());
@@ -602,12 +625,14 @@ async fn network_loss_mid_command() {
     // late notice.
     process::assert_gone(&family.pids).await;
     let (reason, host_after) = host_ended.unwrap();
-    let (ended, helper_after) = helper_ended.unwrap();
+    let helper_after = helper_noticed.unwrap();
     eprintln!("noticed after: host {host_after:?}, helper {helper_after:?}");
     assert_eq!(reason, EndReason::ConnectionLost);
-    assert_eq!(ended, Err(ExecError::Lost));
+    assert_eq!(helper_ended.unwrap(), Err(ExecError::Lost));
+    // That both noticed within the bound is checked above: the clock does not
+    // go past it, so a side that needs longer is never heard from, and the loop
+    // fails.
     for after in [host_after, helper_after] {
-        assert!(after <= LOSS_NOTICED_WITHIN, "noticed only after {after:?}");
         // Nothing may give a connection up that is merely quiet for a while.
         assert!(after >= KEEPALIVE_INTERVAL * 2, "given up after {after:?}");
     }

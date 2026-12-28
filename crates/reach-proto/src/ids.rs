@@ -253,6 +253,14 @@ impl RelayUrl {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Host and, if given, port: what a person is told about where the relay
+    /// is. Nothing of the path.
+    pub fn authority(&self) -> &str {
+        let rest = self.0.split_once("://").map_or("", |(_, rest)| rest);
+        rest.split_once('/')
+            .map_or(rest, |(authority, _)| authority)
+    }
 }
 
 /// Validates `host[:port]` and says whether the host is this computer.
@@ -315,6 +323,17 @@ fn is_dns_name(host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_authority_of_a_relay_address_is_host_and_port() {
+        for (url, authority) in [
+            ("wss://relay.example", "relay.example"),
+            ("wss://relay.example:444/some/path", "relay.example:444"),
+            ("ws://[::1]:80/x", "[::1]:80"),
+        ] {
+            assert_eq!(RelayUrl::parse(url).unwrap().authority(), authority);
+        }
+    }
     use crate::limits::{MAX_ACCESS_TOKEN_LEN, MAX_RELAY_URL_LEN, SECRET_LEN};
     use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 

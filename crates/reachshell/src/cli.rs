@@ -13,7 +13,7 @@ use reach_proto::exec::Shell;
 use reach_proto::limits::{DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT};
 use zeroize::Zeroizing;
 
-use crate::{output, paths};
+use crate::output;
 
 pub(crate) use reach_proto::relay::TOKEN_VARIABLE as RELAY_TOKEN;
 
@@ -100,9 +100,12 @@ pub(crate) struct HostArgs {
         value_parser = Secret::parse
     )]
     pub(crate) relay_token: Option<Secret>,
-    /// Where the audit logs are written [default: reachshell/audit in the
-    /// per-user state directory].
-    #[arg(long, value_name = "DIR", env = paths::AUDIT_DIR)]
+    /// Where the audit logs are written [default: REACHSHELL_AUDIT_DIR, or
+    /// reachshell/audit in the per-user state directory]. A host run by root
+    /// keeps them in /var/lib/reachshell/audit (macOS: /private/var/db/...) unless
+    /// named here; it does not read the variable. A directory named to root has
+    /// to be root's, with everything above it.
+    #[arg(long, value_name = "DIR")]
     pub(crate) audit_dir: Option<PathBuf>,
 }
 

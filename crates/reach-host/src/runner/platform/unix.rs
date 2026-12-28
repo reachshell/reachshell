@@ -1,8 +1,9 @@
 //! Unix: every command leads a new session, and so a process group, which is
 //! killed with `SIGKILL`. A new session has no controlling terminal.
 
+use std::fs::{DirBuilder, Metadata};
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -11,14 +12,35 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
-use tempfile::TempDir;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::signal::unix::SignalKind;
 
 use super::super::shell;
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
+use crate::platform::{
+    SystemDirectories, prepare_system_directory, private_directory, system_directories,
+};
 
 pub(in super::super) struct Os;
+
+/// The directory of the system in which root keeps its command files: they are
+/// needed only while it runs, and on Linux that one is in memory, so that no
+/// command text outlasts a restart.
+fn root_base(system: SystemDirectories) -> &'static str {
+    system.run
+}
+
+/// The `reachshell` directory in which a process of `euid` keeps its command
+/// files, from the runtime and the home directory the environment names.
+fn base_for(runtime: Option<PathBuf>, home: Option<PathBuf>) -> io::Result<PathBuf> {
+    let base = match runtime {
+        Some(runtime) => runtime,
+        None => home
+            .ok_or_else(|| io::Error::other("there is no home directory"))?
+            .join(".local/state"),
+    };
+    Ok(base.join("reachshell"))
+}
 
 impl OperatingSystem for Os {
     fn default_shell() -> Shell {
@@ -44,12 +66,37 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
-    fn private_dir() -> io::Result<TempDir> {
+    fn default_parent() -> io::Result<PathBuf> {
+        if let Some(system) = system_directories() {
+            return prepare_system_directory(Path::new(root_base(system)), "command_files");
+        }
         // Absolute, because the shell starts in another directory.
-        tempfile::Builder::new()
-            .prefix("reachshell-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir_in(std::path::absolute(std::env::temp_dir())?)
+        let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
+        // Checked too: what is a link here leads wherever it likes.
+        let own = base_for(
+            absolute(std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)),
+            absolute(std::env::home_dir()),
+        )?;
+        Self::prepare_parent(&own)?;
+        Ok(own.join("command_files"))
+    }
+
+    fn prepare_parent(parent: &Path) -> io::Result<()> {
+        private_directory(parent)
+    }
+
+    fn create_run_dir(path: &Path) -> io::Result<()> {
+        DirBuilder::new().mode(0o700).create(path)
+    }
+
+    fn owned_by_user(entry: &Metadata) -> bool {
+        entry.uid() == rustix::process::geteuid().as_raw()
+    }
+
+    fn has_no_locks(_error: &io::Error) -> bool {
+        // The standard library calls every such answer of `flock` unsupported,
+        // on macOS too.
+        false
     }
 
     fn is_elevated() -> bool {
@@ -130,5 +177,34 @@ impl Spawned for Process {
     fn exit_of(status: ExitStatus) -> Exit {
         // A shell that a signal ended has no code.
         status.code().map_or(Exit::Killed, Exit::Code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_keeps_them_where_nothing_outlasts_a_restart() {
+        let system = SystemDirectories {
+            state: "/kept",
+            run: "/while-running",
+        };
+        assert_eq!(root_base(system), "/while-running");
+    }
+
+    #[test]
+    fn a_person_keeps_them_in_the_runtime_or_the_state_directory() {
+        let runtime = base_for(Some("/run/user/1000".into()), Some("/home/anna".into()));
+        assert_eq!(
+            runtime.expect("a place"),
+            Path::new("/run/user/1000/reachshell")
+        );
+        let without = base_for(None, Some("/home/anna".into()));
+        assert_eq!(
+            without.expect("a place"),
+            Path::new("/home/anna/.local/state/reachshell")
+        );
+        assert!(base_for(None, None).is_err());
     }
 }

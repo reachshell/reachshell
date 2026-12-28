@@ -15,6 +15,8 @@ pub struct AuditWriter {
     /// Where the file was created, and has to stay.
     path: PathBuf,
     last_hash: [u8; 32],
+    /// How long the file is if nobody else has touched it.
+    written: u64,
     /// Set when a write failed: the end of the file is then unknown.
     failed: bool,
 }
@@ -38,6 +40,7 @@ impl AuditWriter {
             file,
             path: path.to_owned(),
             last_hash: [0; 32],
+            written: 0,
             failed: false,
         })
     }
@@ -46,7 +49,9 @@ impl AuditWriter {
     ///
     /// A record whose line would exceed [`MAX_LINE_LEN`] is refused and nothing
     /// is written. On Unix so is a record for a log whose path no longer names
-    /// the file this writer created, because it was removed or replaced. After
+    /// the file this writer created, because it was removed or replaced. On
+    /// every system so is one for a file that is not as long as what this
+    /// writer has written, because it was cut or added to in place. After
     /// that, as after a failed write, every later call fails, so that no record
     /// is ever chained onto a damaged end or written where nobody will look.
     pub fn append(&mut self, time_unix_ms: u64, record: &Record) -> Result<[u8; 32], AuditError> {
@@ -66,7 +71,9 @@ impl AuditWriter {
             )
             .into());
         }
-        if let Err(error) = platform::still_named(&self.file, &self.path) {
+        if let Err(error) =
+            platform::still_named(&self.file, &self.path).and_then(|()| self.untouched())
+        {
             self.failed = true;
             return Err(error.into());
         }
@@ -81,14 +88,47 @@ impl AuditWriter {
             self.failed = true;
             return Err(error.into());
         }
+        self.written = self.written.saturating_add(line.len() as u64);
         self.last_hash = hash;
         Ok(hash)
+    }
+
+    /// Fails unless the file is as long as what was written to it.
+    fn untouched(&self) -> io::Result<()> {
+        if self.file.metadata()?.len() == self.written {
+            Ok(())
+        } else {
+            Err(io::Error::other(
+                "the audit log was changed by something else",
+            ))
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// On every system, through the writer's own handle: on Windows nobody else
+    /// gets one that writes.
+    #[test]
+    fn no_append_to_a_log_of_another_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = Record::SessionClosed { reason: "r".into() };
+        for (name, change) in [("shorter", -1_i64), ("longer", 1)] {
+            let path = dir.path().join(name);
+            let mut writer = AuditWriter::create(&path).unwrap();
+            writer.append(1, &record).unwrap();
+            writer.append(2, &record).unwrap();
+            let length = std::fs::metadata(&path).unwrap().len();
+            let changed = length.checked_add_signed(change).unwrap();
+            writer.file.set_len(changed).unwrap();
+            assert!(writer.append(3, &record).is_err(), "{name}");
+            // Nor once the length fits again.
+            writer.file.set_len(length).unwrap();
+            assert!(writer.append(4, &record).is_err(), "{name}");
+        }
+    }
 
     #[test]
     fn no_append_after_a_failed_write() {

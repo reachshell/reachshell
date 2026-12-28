@@ -13,7 +13,6 @@ use process_wrap::tokio::{
 };
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
-use tempfile::TempDir;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
 use super::super::shell;
@@ -73,15 +72,31 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
-    fn private_dir() -> io::Result<TempDir> {
+    fn default_parent() -> io::Result<PathBuf> {
         // Not the temporary directory: `TMP` may point to one that every user
-        // can write to. The new directory inherits the access list of the
+        // can write to. What is made here inherits the access list of the
         // profile, by default the user, SYSTEM and Administrators. An elevated
         // administrator still has that account's own profile.
-        let base = command_files_base(|name| std::env::var_os(name))?;
-        tempfile::Builder::new()
-            .prefix("reachshell-")
-            .tempdir_in(base)
+        command_files_base(|name| std::env::var_os(name))
+    }
+
+    fn prepare_parent(parent: &Path) -> io::Result<()> {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| io::Error::other(format!("{}: {error}", parent.display())))
+    }
+
+    fn create_run_dir(path: &Path) -> io::Result<()> {
+        std::fs::create_dir(path)
+    }
+
+    fn owned_by_user(_entry: &std::fs::Metadata) -> bool {
+        true
+    }
+
+    fn has_no_locks(error: &io::Error) -> bool {
+        // `ERROR_INVALID_FUNCTION`: what a driver without byte-range locks
+        // answers.
+        error.raw_os_error() == Some(1)
     }
 
     fn is_elevated() -> bool {
@@ -136,9 +151,10 @@ fn command_files_base(variable: impl Fn(&str) -> Option<OsString>) -> io::Result
         if resolved != profile && resolved.starts_with(&profile) {
             Ok(())
         } else {
-            Err(io::Error::other(
-                "the local application data directory is not inside the user's profile",
-            ))
+            Err(io::Error::other(format!(
+                "{}: it is not inside the user's profile",
+                path.display()
+            )))
         }
     };
     // Before anything is created there.

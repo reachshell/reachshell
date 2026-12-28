@@ -56,11 +56,14 @@ struct Rig {
     connector: mpsc::Sender<DuplexStream>,
     invite: Zeroizing<String>,
     audit: tempfile::TempDir,
+    /// Not in `audit`, which holds the logs and nothing else.
+    _command_files: tempfile::TempDir,
 }
 
 impl Rig {
     async fn new(audit_records: Option<usize>) -> Self {
         let audit = tempfile::tempdir().unwrap();
+        let command_files = tempfile::tempdir().unwrap();
         let (connector, streams) = mpsc::channel(4);
         let ticks = Arc::new(AtomicU64::new(0));
         let options = Options {
@@ -80,6 +83,7 @@ impl Rig {
             relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
             access_token: Some(AccessToken::parse(TOKEN).unwrap()),
             audit_dir: audit.path().to_owned(),
+            command_files: Some(command_files.path().join("command_files")),
         };
         let (handle, mut events) = launch(config, Streams(streams), identity, options)
             .await
@@ -93,6 +97,7 @@ impl Rig {
             connector,
             invite,
             audit,
+            _command_files: command_files,
         }
     }
 
@@ -351,4 +356,42 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
     for secret in forbidden {
         assert!(!log.contains(&secret), "{secret:?} is in the log:\n{log}");
     }
+}
+
+/// What an earlier host left and cannot be removed is said once, before the
+/// invite, and the host starts all the same.
+#[tokio::test]
+async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().join("command_files");
+    // A directory in a run directory is left as it is, by every account.
+    let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("planted");
+    // Private from the start, as the host insists on Unix.
+    drop(crate::Runner::in_directory(&parent).unwrap());
+    std::fs::create_dir_all(&stuck).unwrap();
+
+    let (_connector, streams) = mpsc::channel(1);
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: temp.path().join("logs"),
+        command_files: Some(parent.clone()),
+    };
+    let identity = Identity {
+        session_id: SessionId::from_bytes([0x0c; 16]),
+        secret: Zeroizing::new(SECRET),
+        host_key_seed: Zeroizing::new(HOST_KEY),
+    };
+    let (_handle, mut events) = launch(config, Streams(streams), identity, Options::default())
+        .await
+        .unwrap();
+    let first = events.recv().await;
+    assert!(
+        matches!(&first, Some(HostEvent::LeftoversRemain { directory }) if *directory == parent),
+        "{first:?}"
+    );
+    assert!(matches!(
+        events.recv().await,
+        Some(HostEvent::InviteReady { .. })
+    ));
 }

@@ -11,16 +11,21 @@
 mod common;
 
 use std::fs::{File, OpenOptions};
+use std::io::ErrorKind::NotFound;
 use std::io::{Read, Write};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Connected, PATIENCE, World, spawn, text};
+use reach_proto::ids::AccessToken;
 use reach_proto::invite::Invite;
+use reach_relay::{Relay, RelayLimits, TokenAdmission};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
@@ -40,6 +45,17 @@ impl Terminal {
     }
 
     fn start_with(world: &World, args: &[&str], columns: u16, env: &[(&str, &str)]) -> Self {
+        Self::start_lagging(world, args, columns, env, Duration::ZERO)
+    }
+
+    /// `lag` holds each piece of output back, as a busy machine may.
+    fn start_lagging(
+        world: &World,
+        args: &[&str],
+        columns: u16,
+        env: &[(&str, &str)],
+        lag: Duration,
+    ) -> Self {
         let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).unwrap();
         rustix::io::fcntl_setfd(&master, rustix::io::FdFlags::CLOEXEC).unwrap();
         grantpt(&master).unwrap();
@@ -76,6 +92,7 @@ impl Terminal {
         thread::spawn(move || {
             let mut piece = [0; 1024];
             while let Ok(length @ 1..) = reading.read(&mut piece) {
+                thread::sleep(lag);
                 if read.send(piece[..length].to_vec()).is_err() {
                     break;
                 }
@@ -114,18 +131,31 @@ impl Terminal {
         kill_process(pid, signal).unwrap();
     }
 
+    /// Waits for the program to end and takes all it wrote, up to the end of
+    /// the terminal's output.
     fn end(&mut self) -> ExitStatus {
         let by = Instant::now() + PATIENCE;
-        loop {
+        let status = loop {
             // Taking the output lets a program that writes go on.
             while let Ok(piece) = self.output.try_recv() {
                 self.shown.extend(piece);
             }
             if let Some(status) = self.program.try_wait().unwrap() {
-                return status;
+                break status;
             }
             assert!(Instant::now() < by, "the program did not end");
             thread::sleep(Duration::from_millis(20));
+        };
+        loop {
+            let left = by.saturating_duration_since(Instant::now());
+            match self.output.recv_timeout(left) {
+                Ok(piece) => self.shown.extend(piece),
+                // The reader has seen the end and is gone.
+                Err(mpsc::RecvTimeoutError::Disconnected) => return status,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("something still holds the terminal: {}", text(&self.shown))
+                }
+            }
         }
     }
 }
@@ -150,7 +180,9 @@ fn host_with(world: &World, columns: u16, env: &[(&str, &str)]) -> Terminal {
 
 #[test]
 fn host_in_a_narrow_terminal_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host(&world, 79);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("80 columns");
@@ -160,7 +192,9 @@ fn host_in_a_narrow_terminal_refuses() {
 
 #[test]
 fn host_without_a_usable_relay_refuses() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = Terminal::start(&world, &["host", "--no-gui"], 80);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("REACHSHELL_RELAY");
@@ -168,6 +202,121 @@ fn host_without_a_usable_relay_refuses() {
     let mut terminal = Terminal::start(&world, &args, 80);
     assert_eq!(terminal.end().code(), Some(2));
     terminal.until("only allowed for this computer");
+}
+
+/// What an earlier command planted can make the clean-up at the start take
+/// long. The host still ends when it is told to.
+#[test]
+fn a_signal_ends_a_host_that_is_still_clearing_away() {
+    const PLANTED: usize = 60_000;
+    let Some(world) = World::new() else {
+        return;
+    };
+    let parent = world.dir.path().join("reachshell/command_files");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&parent)
+        .unwrap();
+    for n in 0..PLANTED {
+        std::fs::File::create(parent.join(format!("run-{n:016}.lock"))).unwrap();
+    }
+    // Only what was planted: the host adds entries of its own, which would
+    // change a count of all of them before anything is cleared away.
+    let left = || {
+        std::fs::read_dir(&parent)
+            .unwrap()
+            .filter(|entry| {
+                let name = entry.as_ref().unwrap().file_name();
+                name.to_string_lossy().starts_with("run-00000000000")
+            })
+            .count()
+    };
+
+    let mut terminal = host(&world, 80);
+    let by = Instant::now() + PATIENCE;
+    while left() == PLANTED {
+        assert!(Instant::now() < by, "nothing was cleared away");
+        thread::sleep(Duration::from_millis(5));
+    }
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    assert!(left() > 0, "the signal waited for the clean-up to finish");
+    assert!(!text(&terminal.shown).contains("Connecting"));
+}
+
+/// A host at a relay that nothing listens for.
+#[test]
+fn host_without_a_reachable_relay_says_so_and_shows_no_invite() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    // A port that was free a moment ago.
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let url = format!("ws://127.0.0.1:{port}");
+    let began = Instant::now();
+    let mut terminal = Terminal::start(&world, &["host", "--no-gui", "--relay", &url], 80);
+    terminal.until(&format!("Connecting to the relay 127.0.0.1:{port}"));
+    terminal.until("could not connect");
+    assert!(began.elapsed() < Duration::from_secs(20));
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    let screen = text(&terminal.shown);
+    assert!(!screen.contains("It works once"), "{screen}");
+    assert!(!screen.contains("rs1."), "{screen}");
+    assert_eq!(screen.matches("could not connect").count(), 1, "{screen}");
+}
+
+#[test]
+fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let url = world.runtime.block_on(async {
+        let token = AccessToken::parse("the-right-token").unwrap();
+        let relay = Relay::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            Arc::new(TokenAdmission(token)),
+            RelayLimits::default(),
+        )
+        .await
+        .unwrap();
+        let url = format!("ws://{}", relay.local_addr());
+        tokio::spawn(relay.run(std::future::pending()));
+        url
+    });
+    let args = ["host", "--no-gui", "--relay", &url];
+    let env = [("REACHSHELL_RELAY_TOKEN", "a-wrong-token")];
+    let mut terminal = Terminal::start_with(&world, &args, 80, &env);
+    terminal.until("the access token is missing or wrong");
+    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    let screen = text(&terminal.shown);
+    assert!(!screen.contains("It works once"), "{screen}");
+    assert!(!screen.contains("rs1."), "{screen}");
+    assert!(!screen.contains("a-wrong-token"), "{screen}");
+}
+
+/// Assertions that something is not on the screen need all of the screen.
+#[test]
+fn what_ends_has_all_it_wrote() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let whole = world.run(&["--help"]).stdout;
+    let lag = Duration::from_millis(200);
+    let mut terminal = Terminal::start_lagging(&world, &["--help"], 200, &[], lag);
+    assert_eq!(terminal.end().code(), Some(0));
+    let last = text(&whole);
+    let last = last.trim_end().lines().last().unwrap();
+    assert!(
+        text(&terminal.shown).contains(last),
+        "{}",
+        text(&terminal.shown)
+    );
 }
 
 /// A process that is running, as long as it is not yet reaped.
@@ -201,7 +350,9 @@ fn approved_session(world: &World, terminal: &mut Terminal) {
 /// A host on a terminal with a session and a command that is still running;
 /// `end` must end the host, the command and the audit log.
 fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host(&world, 80);
     approved_session(&world, &mut terminal);
     let marker = world.dir.path().join("pid");
@@ -277,7 +428,9 @@ fn invariant_6_the_stop_signal_ends_the_host_and_its_commands() {
 /// Both outputs of the program are the terminal.
 #[test]
 fn invariant_7_the_host_writes_no_diagnostic_log() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut terminal = host_with(&world, 80, &[("RUST_LOG", "trace")]);
     approved_session(&world, &mut terminal);
     let ran = world.run(&["exec", "--", "echo", "done"]);
@@ -323,7 +476,9 @@ fn daemon(name: &str) -> Pid {
 
 #[test]
 fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let mut host = world.host();
     let name = world.session(&mut host);
     let pid = daemon(&name);
@@ -350,7 +505,9 @@ fn a_session_process_outlives_a_hangup_and_ends_in_order_on_sigterm() {
 /// The person set the token in the environment, as the help recommends.
 #[test]
 fn the_relay_token_of_the_host_reaches_no_command() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let env = [
         ("REACHSHELL_RELAY_TOKEN", "sekret-relay-token"),
         ("REACHSHELL_TEST_MARKER", "the-rest-is-inherited"),
@@ -386,7 +543,9 @@ fn assert_ends(host: &mut common::Hosted, pid: Pid) {
 
 #[test]
 fn a_session_process_without_its_socket_ends_on_sigterm() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(socket).unwrap();
     kill_process(pid, Signal::TERM).unwrap();
@@ -396,7 +555,9 @@ fn a_session_process_without_its_socket_ends_on_sigterm() {
 /// Nobody can reach it any more, so it must not stay.
 #[test]
 fn a_session_process_whose_socket_is_gone_ends_by_itself() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(socket).unwrap();
     assert_ends(&mut host, pid);
@@ -404,10 +565,225 @@ fn a_session_process_whose_socket_is_gone_ends_by_itself() {
 
 #[test]
 fn a_session_process_whose_socket_was_replaced_ends_and_leaves_the_other_file() {
-    let world = World::new();
+    let Some(world) = World::new() else {
+        return;
+    };
     let (mut host, pid, socket) = session_process(&world);
     std::fs::remove_file(&socket).unwrap();
     std::fs::write(&socket, "not ours").unwrap();
     assert_ends(&mut host, pid);
     assert_eq!(std::fs::read_to_string(socket).unwrap(), "not ours");
+}
+
+/// The variable that asks for the test that needs real root, and removes the
+/// directories of the system when it is done. CI sets it.
+const ASKED_FOR_ROOT: &str = "REQUIRE_ROOT_TESTS";
+
+/// Whether that test is to run.
+fn root_test_runs(asked: bool, root: bool) -> bool {
+    // Where the step that is meant to run it did not get root.
+    assert!(
+        root || !asked,
+        "{ASKED_FOR_ROOT} is set, and this is not root"
+    );
+    asked
+}
+
+/// Anything at all under that name, a link to nothing as well; and what cannot
+/// be looked at is not taken to be absent.
+fn is_there(path: &Path) -> bool {
+    !matches!(std::fs::symlink_metadata(path), Err(error) if error.kind() == NotFound)
+}
+
+/// Removes each of `places`, and says what of it could not be.
+fn remove_places(places: &[&Path]) -> Vec<String> {
+    places
+        .iter()
+        .filter_map(|place| match std::fs::remove_dir_all(place) {
+            Err(error) if error.kind() != NotFound => Some(format!("{}: {error}", place.display())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn the_root_test_runs_only_where_it_is_asked_for() {
+    assert!(!root_test_runs(false, false));
+    assert!(!root_test_runs(false, true));
+    assert!(root_test_runs(true, true));
+}
+
+#[test]
+fn a_link_to_nothing_counts_as_there() {
+    let dir = tempfile::tempdir().unwrap();
+    let link = dir.path().join("link");
+    std::os::unix::fs::symlink(dir.path().join("gone"), &link).unwrap();
+    assert!(is_there(&link));
+    assert!(is_there(dir.path()));
+    assert!(!is_there(&dir.path().join("never")));
+}
+
+#[test]
+fn what_cannot_be_removed_is_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = dir.path().join("made");
+    std::fs::create_dir(&made).unwrap();
+    let file = dir.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let never = dir.path().join("never");
+    let failed = remove_places(&[&made, &never, &file.join("below-a-file")]);
+    assert!(!is_there(&made));
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert!(failed[0].contains("below-a-file"), "{failed:?}");
+}
+
+/// What only real root can show: that the executable takes the places of the
+/// system, whatever the caller left in the environment. Everything else about
+/// those places is tested with a user of no privilege standing in.
+#[cfg(target_os = "linux")]
+mod root {
+    use super::*;
+    use common::finish;
+
+    /// Stands for the person who called `sudo`.
+    const PERSON: u32 = 65534;
+
+    const SYSTEM: [&str; 2] = ["/var/lib/reachshell", "/run/reachshell"];
+
+    /// The directories of the system for the test, removed after it.
+    struct SystemPlaces;
+
+    impl SystemPlaces {
+        fn claim() -> Self {
+            for place in SYSTEM {
+                assert!(
+                    !is_there(Path::new(place)),
+                    "{place} is there: this test would remove it"
+                );
+            }
+            Self
+        }
+    }
+
+    impl Drop for SystemPlaces {
+        fn drop(&mut self) {
+            let failed = remove_places(&SYSTEM.map(Path::new));
+            if failed.is_empty() {
+                return;
+            }
+            let said = format!("left behind: {}", failed.join("; "));
+            // A second panic would hide what the test found.
+            assert!(thread::panicking(), "{said}");
+            let _ = writeln!(std::io::stderr(), "{said}");
+        }
+    }
+
+    fn entries(directory: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(directory)
+            .unwrap_or_else(|error| panic!("{}: {error}", directory.display()))
+            .map(|entry| entry.unwrap().path())
+            .collect()
+    }
+
+    #[test]
+    fn as_root_the_host_and_helper_take_no_place_from_the_caller() {
+        let asked = std::env::var_os(ASKED_FOR_ROOT).is_some();
+        if !root_test_runs(asked, rustix::process::geteuid().is_root()) {
+            let _ = writeln!(
+                std::io::stderr(),
+                "skipped: it removes /var/lib/reachshell and /run/reachshell. To run it where \
+                 neither is there, as root: {ASKED_FOR_ROOT}=1 cargo test -p reachshell --test \
+                 terminal as_root_"
+            );
+            return;
+        }
+        let _places = SystemPlaces::claim();
+        let world = World::open();
+        // Not under /tmp, which anyone can write in.
+        let home = tempfile::tempdir_in("/var/lib").unwrap();
+        std::os::unix::fs::chown(home.path(), Some(PERSON), Some(PERSON)).unwrap();
+        // What `sudo -E` keeps, all of it pointing into that home.
+        let kept: Vec<(&str, String)> = [
+            ("HOME", ""),
+            ("XDG_RUNTIME_DIR", "runtime"),
+            ("XDG_STATE_HOME", "state"),
+            ("XDG_CONFIG_HOME", "config"),
+            ("REACHSHELL_RUNTIME_DIR", "run"),
+            ("REACHSHELL_DEVICE_KEY", "key/device_key"),
+            ("REACHSHELL_AUDIT_DIR", "audit"),
+        ]
+        .into_iter()
+        .map(|(name, below)| (name, home.path().join(below).display().to_string()))
+        .collect();
+        let env: Vec<(&str, &str)> = kept
+            .iter()
+            .map(|(name, value)| (*name, value.as_str()))
+            .collect();
+        let helper = |args: &[&str], input: &[u8]| {
+            let mut command = world.command(args);
+            command.envs(env.iter().copied());
+            let output = finish(command, input, PATIENCE);
+            assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+            output
+        };
+
+        let args = ["host", "--no-gui", "--relay", &world.relay];
+        let mut terminal = Terminal::start_with(&world, &args, 200, &env);
+        let invite = terminal.invite();
+        let screen = text(&terminal.shown);
+        for said in [
+            "does not read REACHSHELL_RUNTIME_DIR, REACHSHELL_DEVICE_KEY, REACHSHELL_AUDIT_DIR",
+            "The audit log of this host is kept in /var/lib/reachshell/audit.",
+        ] {
+            assert!(screen.contains(said), "{screen}");
+        }
+        let output = helper(&["connect", "-"], invite.as_bytes());
+        assert!(text(&output.stderr).contains("does not read REACHSHELL_"));
+        let connected = Connected::read(&text(&output.stdout));
+        world.remember(&connected.name);
+        terminal.until("Type the six-digit code");
+        let keyboard = terminal.keyboard.as_mut().unwrap();
+        writeln!(keyboard, "{}", connected.code).unwrap();
+        terminal.until("Session active.");
+        helper(&["wait"], b"");
+        helper(&["exec", "--", "true"], b"");
+
+        let [state, run] = SYSTEM.map(Path::new);
+        assert!(state.join("keys/device_key").is_file());
+        // The host's log and the helper's.
+        assert_eq!(entries(&state.join("audit")).len(), 2);
+        let lock = format!("{}.lock", connected.name);
+        assert!(run.join("sessions").join(lock).is_file());
+        assert!(!entries(&run.join("command_files")).is_empty());
+
+        helper(&["disconnect"], b"");
+        assert_eq!(terminal.end().code(), Some(0));
+        assert_eq!(entries(home.path()), Vec::<PathBuf>::new());
+
+        // A place named on the command line has to be root's all the way.
+        for (named, refused) in [
+            (home.path().join("logs"), "belongs to user 65534"),
+            (world.dir.path().join("logs"), "/tmp: others have access"),
+        ] {
+            let mut terminal = Terminal::start_with(
+                &world,
+                &[
+                    "host",
+                    "--no-gui",
+                    "--relay",
+                    &world.relay,
+                    "--audit-dir",
+                    named.to_str().unwrap(),
+                ],
+                200,
+                &env,
+            );
+            assert_eq!(terminal.end().code(), Some(2));
+            let screen = text(&terminal.shown);
+            assert!(screen.contains(refused), "{screen}");
+            assert!(!named.exists());
+        }
+        // For the step that asks: a test that skipped itself counts as passed.
+        let _ = writeln!(std::io::stderr(), "as root: checked");
+    }
 }

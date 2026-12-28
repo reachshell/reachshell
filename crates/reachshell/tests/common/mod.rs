@@ -61,8 +61,32 @@ pub struct World {
     sessions: Arc<Mutex<Vec<String>>>,
 }
 
+/// The variables that name a place are not read by root, so the tests that
+/// give the binary places of their own cannot run as root. They say so.
+fn root_reads_no_places() -> bool {
+    #[cfg(unix)]
+    let root = rustix::process::geteuid().is_root();
+    #[cfg(windows)]
+    let root = false;
+    if root {
+        // Straight to the stream, so that it shows for a test that passes.
+        let _ = writeln!(
+            std::io::stderr(),
+            "skipped {}: reachshell takes no places from the environment as root",
+            thread::current().name().unwrap_or("a test")
+        );
+    }
+    root
+}
+
 impl World {
-    pub fn new() -> Self {
+    /// Nothing for root: see [`root_reads_no_places`].
+    pub fn new() -> Option<Self> {
+        (!root_reads_no_places()).then(Self::open)
+    }
+
+    /// The same without that look, for the tests of what root does.
+    pub fn open() -> Self {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -107,6 +131,8 @@ impl World {
                 self.dir.path().join("key/device_key"),
             )
             .env("REACHSHELL_AUDIT_DIR", self.helper_logs())
+            // Where a host keeps the files of its commands on Unix.
+            .env("XDG_RUNTIME_DIR", self.dir.path())
             .env_remove("REACHSHELL_RELAY")
             .env_remove("REACHSHELL_RELAY_TOKEN");
         command
@@ -130,6 +156,7 @@ impl World {
             relay: RelayUrl::parse(relay).unwrap(),
             access_token: token.map(|token| AccessToken::parse(token).unwrap()),
             audit_dir: self.host_logs(),
+            command_files: Some(self.dir.path().join("command_files")),
         };
         let (handle, mut events) = self.runtime.block_on(Host::start(config)).unwrap();
         let (seen, events_seen) = mpsc::channel();

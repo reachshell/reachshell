@@ -60,10 +60,17 @@ struct Streams {
     streams: mpsc::Receiver<Result<DuplexStream, ConnectorError>>,
     /// Set when the host lets go of the connector.
     dropped: Arc<AtomicBool>,
+    /// How long the relay takes to give the host its place.
+    place_after: Duration,
 }
 
 impl Connector for Streams {
     type Stream = DuplexStream;
+
+    async fn register(&mut self) -> Result<(), ConnectorError> {
+        sleep(self.place_after).await;
+        Ok(())
+    }
 
     async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
         self.streams
@@ -92,24 +99,31 @@ async fn config(audit: PathBuf) -> HostConfig {
     HostConfig {
         relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
         access_token: None,
+        command_files: Some(audit.with_file_name("command_files")),
         audit_dir: audit,
     }
 }
 
 impl Rig {
     async fn new() -> Self {
+        Self::with_a_place_after(Duration::ZERO).await
+    }
+
+    async fn with_a_place_after(place_after: Duration) -> Self {
         let audit = tempfile::tempdir().unwrap();
         let (connector, streams) = mpsc::channel(16);
         let dropped = Arc::new(AtomicBool::new(false));
         let streams = Streams {
             streams,
             dropped: dropped.clone(),
+            place_after,
         };
         let (handle, mut events) =
             Host::start_with(config(audit.path().join("logs")).await, streams)
                 .await
                 .unwrap();
-        let invite = match next(&mut events).await {
+        let first = timeout(place_after + PATIENCE, events.recv()).await;
+        let invite = match first.expect("in time").expect("an event") {
             HostEvent::InviteReady { invite, expires_in } => {
                 assert_eq!(expires_in, INVITE_TTL);
                 Invite::decode(&invite).unwrap()
@@ -704,6 +718,25 @@ async fn second_connection_during_session_is_refused() {
     for error in [ConnectorError::Conflict, ConnectorError::Unauthorized] {
         rig.connector.send(Err(error)).await.unwrap();
     }
+    // Only once the host has taken them is anything shown by what follows. It
+    // handles each before this task runs again.
+    timeout(PATIENCE, async {
+        while rig.connector.capacity() < rig.connector.max_capacity() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // What the first command left in the queue aside, nothing says so.
+    while let Ok(event) = rig.events.try_recv() {
+        assert!(
+            !matches!(
+                event,
+                HostEvent::RelayFailed { .. } | HostEvent::InviteSpent { .. }
+            ),
+            "{event:?}"
+        );
+    }
     assert_eq!(run(&session, &header(2, 60), b"exit 0").await.exit, Some(0));
 }
 
@@ -981,6 +1014,7 @@ async fn a_host_that_cannot_write_its_audit_folder_does_not_start() {
     let streams = Streams {
         streams,
         dropped: Arc::default(),
+        place_after: Duration::ZERO,
     };
     let started = Host::start_with(config(logs).await, streams).await;
     assert!(matches!(started, Err(reach_host::HostError::AuditDir(_))));
@@ -1239,14 +1273,43 @@ async fn a_slow_link_gets_all_of_a_command() {
 async fn output_leaves_the_last_places_to_what_happens() {
     let mut rig = Rig::new().await;
     let client = rig.session().await;
-    // Many pieces of two bytes each, far below the byte budget.
-    let text = native(
-        "i=0; while [ $i -lt 1500 ]; do echo x; i=$((i+1)); sleep 0.002; done",
-        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); 1..1500 | ForEach-Object { $o.Write($b,0,2); $o.Flush(); Start-Sleep -Milliseconds 2 }",
+    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
+    // Pieces of two bytes, far below the byte budget, until the helper has had
+    // more of them than there are places. How many writes a read of the host
+    // takes together is up to the system, so the command is not told a number:
+    // it writes until the test has seen enough, and its time does not hang on
+    // how long a sleep or the start of a process takes. The empty loop keeps
+    // the pieces small.
+    let enough = places + 50;
+    let stop = rig.audit.path().join("enough");
+    let stop_at = stop.display();
+    let unix = format!(
+        "while [ ! -e '{stop_at}' ]; do echo x; j=0; while [ $j -lt 100 ]; do j=$((j+1)); done; done"
     );
-    let reply = run(&client, &header(1, 600), text.as_bytes()).await;
+    let powershell = format!(
+        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); \
+         while (-not [IO.File]::Exists('{stop_at}')) {{ $o.Write($b,0,2); $o.Flush(); \
+         for ($j = 0; $j -lt 100; $j++) {{ }} }}"
+    );
+    let text = native(&unix, &powershell);
+    let mut channel = start(&client, &header(1, 600), text.as_bytes()).await;
+    let (mut reply, mut pieces) = (Reply::default(), 0);
+    timeout(PATIENCE, async {
+        while let Some(message) = channel.wait().await {
+            if matches!(message, ChannelMsg::Data { .. }) {
+                pieces += 1;
+                if pieces == enough {
+                    std::fs::write(&stop, "").unwrap();
+                }
+            }
+            reply.take(message);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{pieces} pieces of {enough} in time"));
     assert_eq!(reply.exit, Some(0));
-    assert_eq!(reply.stdout.len(), 3000);
+    assert!(pieces >= enough, "{pieces}");
+    let written = reply.stdout.len();
     let mut ran = 1;
     for seq in 2..100 {
         let Ok(mut channel) = client.channel_open_session().await else {
@@ -1262,7 +1325,6 @@ async fn output_leaves_the_last_places_to_what_happens() {
     }
     let events = drain(&mut rig).await;
     assert_eq!(ended_as(&events), Some(EndReason::HostClosed));
-    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
     let shown: Vec<usize> = events
         .iter()
         .filter_map(|event| match event {
@@ -1280,7 +1342,9 @@ async fn output_leaves_the_last_places_to_what_happens() {
         } => Some(*output_skipped),
         _ => None,
     });
-    assert_eq!(skipped, Some((3000 - shown.iter().sum::<usize>()) as u64));
+    let left_out = written - shown.iter().sum::<usize>();
+    assert!(left_out > 0);
+    assert_eq!(skipped, Some(left_out as u64));
     let announced = events
         .iter()
         .filter(|event| matches!(event, HostEvent::CommandStarted { .. }))
@@ -1385,6 +1449,16 @@ async fn a_relay_that_refuses_access_ends_the_host() {
         ));
         rig.closed().await;
     }
+}
+
+/// The invite's own clock, which decides whether a helper is let in, starts
+/// when it is shown, however long the relay took until then.
+#[tokio::test(start_paused = true)]
+async fn an_invite_shown_late_still_lets_its_helper_in() {
+    let mut rig = Rig::with_a_place_after(INVITE_TTL * 2).await;
+    // The handshake waits for work that the paused clock does not see.
+    tokio::time::resume();
+    rig.session().await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -1753,6 +1827,27 @@ async fn a_log_removed_mid_session_ends_the_session_and_its_commands() {
     assert_gone(pid).await;
 }
 
+/// Emptied in place, the file is still the same one under its name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_emptied_mid_session_ends_the_session_and_its_commands() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (_running, pid) = stall(&client, &header(1, 600)).await;
+    std::fs::write(rig.log_path(), "").unwrap();
+    let _next = start(&client, &header(2, 60), b"exit 0").await;
+    let events = rig
+        .ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
+        .await;
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, HostEvent::CommandStarted { seq: 2, .. })),
+        "a command ran without its record: {events:?}"
+    );
+    assert_gone(pid).await;
+}
+
 /// With nothing more to record, the end of the session still finds it out, and
 /// says so instead of claiming an end in order.
 #[cfg(unix)]
@@ -1785,6 +1880,10 @@ async fn a_session_through_the_relay() {
     let mut config = config(audit.path().join("logs")).await;
     config.relay = url.clone();
     let (handle, mut events) = Host::start(config).await.unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        HostEvent::RelayConnecting { .. }
+    ));
     let invite = match next(&mut events).await {
         HostEvent::InviteReady { invite, .. } => Invite::decode(&invite).unwrap(),
         other => panic!("{other:?}"),

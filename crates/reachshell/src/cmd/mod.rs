@@ -20,6 +20,14 @@ use crate::cli::{AuditCommand, Command};
 use crate::{output, paths};
 
 pub(crate) fn run(command: Command) -> ExitCode {
+    // Said by the commands a person or an agent runs, which have places.
+    let has_places = !matches!(
+        command,
+        Command::Relay(_) | Command::Audit(_) | Command::SessionDaemon(_)
+    );
+    if has_places && let Some(note) = paths::not_read() {
+        output::complain(note);
+    }
     match command {
         Command::Host(args) => host::run(args),
         Command::Relay(args) => relay::run(args),

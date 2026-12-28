@@ -171,6 +171,14 @@ pub const SESSION_END_TIMEOUT: Duration = Duration::from_secs(15);
 /// to refuse them. A further one is dropped.
 pub const MAX_EXTRA_CONNECTIONS: usize = 4;
 
+/// How often a host that has never had its place tries again after "another
+/// holds this session ID" that followed a failed attempt: the holder may be
+/// that attempt, whose connection the relay has not seen close. The pauses go
+/// on growing from where the earlier failures left them, so from the first such
+/// answer until the host gives up it is one to three minutes, and what the
+/// answers take, at most [`CONNECT_TIMEOUT`] each.
+pub const MAX_CONFLICTS_BEFORE_PLACE: usize = 6;
+
 /// Pause before the first new attempt after the relay could not be used.
 pub const RECONNECT_BACKOFF_INITIAL: Duration = Duration::from_millis(500);
 
@@ -194,6 +202,15 @@ pub const COMMAND_END_GRACE: Duration = Duration::from_secs(30);
 /// be silent before the helper gives the command up. Longer than the host waits
 /// for a helper that takes nothing ([`HELPER_SEND_TIMEOUT`]).
 pub const COMMAND_SILENCE_LIMIT: Duration = Duration::from_secs(60);
+
+/// Most files a starting host removes from one run directory that an earlier
+/// host left. A run directory holds one file for each command that was running,
+/// so anything beyond this was put there, and is left and reported.
+pub const MAX_LEFT_COMMAND_FILES: usize = 64;
+
+/// The longest a starting host spends on clearing away what earlier hosts left.
+/// What is left then is reported.
+pub const CLEAN_UP_LIMIT: Duration = Duration::from_secs(2);
 
 /// Exit code reported for a command that was stopped by its timeout.
 pub const EXIT_TIMED_OUT: u8 = 124;

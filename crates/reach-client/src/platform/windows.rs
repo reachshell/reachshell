@@ -21,9 +21,7 @@ use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::sleep;
 use widestring::{U16CStr, U16CString};
-use windows_sys::Win32::Foundation::{
-    ERROR_SUCCESS, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, LocalFree, SetHandleInformation,
-};
+use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -38,29 +36,6 @@ use crate::ipc::{IpcError, validate_name};
 /// user's profile.
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
-}
-
-/// For a program that is about to start a child which outlives it: keeps its
-/// standard input, output and error from being inherited by the way.
-///
-/// Windows hands a child every inheritable handle of its parent, not only the
-/// three it is given. Whoever captures the output of the parent would wait for
-/// the end of it for as long as the child lives. Children started afterwards
-/// can still be given these streams: the standard library duplicates them.
-pub fn keep_standard_handles_private() {
-    let streams = [
-        std::io::stdin().as_raw_handle(),
-        std::io::stdout().as_raw_handle(),
-        std::io::stderr().as_raw_handle(),
-    ];
-    for handle in streams {
-        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-            // SAFETY: the handle is this process's own standard stream, which
-            // stays open. The call changes one flag of it and passes no memory.
-            // A failure (a console pseudo handle) leaves it as it was.
-            unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
-        }
-    }
 }
 
 /// Not checked on Windows: access comes from the list the file inherits from

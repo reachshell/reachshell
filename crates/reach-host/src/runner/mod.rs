@@ -13,6 +13,12 @@
 //!
 //! What this cannot reach is listed in the threat model, threat 12.
 //!
+//! # Command files
+//!
+//! Each runner keeps them in a run directory of its own, which it removes when
+//! it goes. A host that is stopped hard leaves it behind, and the next runner
+//! of the same user removes it when it starts; see `run_dir`.
+//!
 //! # What a command gets
 //!
 //! The text is written to a new file that only the host's user can read, and
@@ -23,9 +29,11 @@
 //! support session is about that person's machine as they have set it up.
 
 mod platform;
+mod run_dir;
 mod shell;
 
 use std::collections::HashMap;
+use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -34,15 +42,16 @@ use std::time::Duration;
 use bytes::Bytes;
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
-use reach_proto::limits::MAX_COMMAND_LEN;
+use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
 use reach_proto::relay::TOKEN_VARIABLE;
-use tempfile::{TempDir, TempPath};
+use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use platform::{Group as _, OperatingSystem as _, Os, Process, Spawned as _};
+use run_dir::RunDir;
 
 /// Most bytes of output in one [`Chunk`].
 const CHUNK_LEN: usize = 32 * 1024;
@@ -103,6 +112,10 @@ pub enum RunError {
     /// A temporary file, or following the running command, failed.
     #[error("running the command failed")]
     Io(#[source] io::Error),
+    /// There is no directory for the command files that can be used. Says
+    /// which, and why.
+    #[error("the directory for command files cannot be used: {0}")]
+    CommandFiles(#[source] io::Error),
 }
 
 /// Whether the host program runs with elevated privileges: as root, or with an
@@ -125,19 +138,72 @@ pub struct Runner {
     /// True once [`Runner::kill_all`] was called. Set and checked for new
     /// commands only under the lock of `groups`.
     closed: watch::Sender<bool>,
-    /// Holds the files of the running commands; see
-    /// [`platform::OperatingSystem::private_dir`].
-    scripts: TempDir,
+    /// Holds the files of the running commands.
+    scripts: RunDir,
+    /// The parent of the run directories, if something left behind in it could
+    /// not be removed.
+    not_cleared: Option<PathBuf>,
+    /// See [`Runner::cannot_lock`].
+    cannot_lock: bool,
 }
 
 impl Runner {
-    /// A runner with its own directory for command files.
+    /// A runner with its own directory for command files, after removing those
+    /// that hosts of this user left behind.
+    ///
+    /// The directories are in `reachshell/command_files`, under
+    /// `$XDG_RUNTIME_DIR` or, without it, `~/.local/state` on Unix, and in
+    /// `%LOCALAPPDATA%\reachshell\run` on Windows.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::CommandFiles`] if there is no directory that only this user
+    /// can use.
+    /// Failing to remove what was left behind is no error; see
+    /// [`Runner::not_cleared`].
     pub fn new() -> Result<Self, RunError> {
+        Self::in_directory(&Os::default_parent().map_err(RunError::CommandFiles)?)
+    }
+
+    /// [`Runner::new`] with another parent of the run directories, for tests.
+    /// It has to be as private as the usual one.
+    #[doc(hidden)]
+    pub fn in_directory(parent: &Path) -> Result<Self, RunError> {
+        Self::open(parent, File::try_lock)
+    }
+
+    /// [`Runner::in_directory`] with the call that locks a file.
+    fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
+        Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
+        let scripts = RunDir::create(parent, try_lock).map_err(|error| {
+            let named = format!("{}: {error}", parent.display());
+            RunError::CommandFiles(io::Error::other(named))
+        })?;
+        // Before this runner can run anything. Without locks there is no
+        // telling what is left behind, and nothing is removed.
+        let cannot_lock = !scripts.is_locked();
+        let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
+        let cleared =
+            !cannot_lock && run_dir::clear_left_behind(parent, deadline, Os::owned_by_user);
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),
-            scripts: Os::private_dir().map_err(RunError::Io)?,
+            scripts,
+            not_cleared: (!cleared).then(|| parent.to_owned()),
+            cannot_lock,
         })
+    }
+
+    /// Where something is left of an earlier host that should have been
+    /// removed, if anywhere.
+    pub fn not_cleared(&self) -> Option<&Path> {
+        self.not_cleared.as_deref()
+    }
+
+    /// Whether the file system of the command files cannot lock files, so that
+    /// nothing is cleared away.
+    pub fn cannot_lock(&self) -> bool {
+        self.cannot_lock
     }
 
     /// The shell of commands that name none: on Windows `pwsh` if it is on the
@@ -312,8 +378,8 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        // The directory is then removed by dropping it: one attempt, so that
-        // no thread of the caller is blocked.
+        // The run directory is removed when it is dropped, after this: one
+        // attempt, so that no thread of the caller is blocked.
         self.kill_all();
     }
 }
@@ -355,8 +421,8 @@ impl Script {
     /// open, as Windows may.
     ///
     /// Dropping the file instead tries once. What that leaves goes with the
-    /// directory when the runner is dropped; if that fails too, it stays in the
-    /// directory named by [`platform::OperatingSystem::private_dir`].
+    /// run directory when the runner is dropped; if that fails too, the next
+    /// runner removes it.
     async fn remove(self) {
         for _ in 0..REMOVE_ATTEMPTS {
             match std::fs::remove_file(&self.path) {

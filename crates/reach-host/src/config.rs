@@ -19,6 +19,11 @@ pub struct HostConfig {
     /// missing. On Windows choose a directory inside the user's profile: what
     /// keeps others out there is the access list it inherits.
     pub audit_dir: PathBuf,
+    /// The parent of the directories in which the text of commands is written,
+    /// or `None` for the usual one of this user (see
+    /// [`Runner::new`](crate::Runner::new)). It has to be as private as that
+    /// one. Tests name one of their own, so that they leave the user's alone.
+    pub command_files: Option<PathBuf>,
 }
 
 /// The hybrid post-quantum key exchange and nothing else (ADR 0005).

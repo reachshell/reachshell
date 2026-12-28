@@ -617,3 +617,63 @@ fn a_mark_does_not_start_a_piece_of_the_label() {
         assert!(!shown.contains("\u{2068}\u{301}"), "{before}: {shown}");
     }
 }
+
+#[test]
+fn what_an_earlier_host_left_is_named_in_one_line() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/home/anna/.local/state/reachshell/command_files\n> forged".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(shown.contains("earlier commands"), "{shown}");
+    assert!(shown.contains("reachshell/command_files"), "{shown}");
+}
+
+#[test]
+fn a_file_system_without_locks_is_named_in_one_line() {
+    let shown = render(&HostEvent::CleanUpUnavailable {
+        directory: "/mnt/share/command_files\n> forged".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(shown.contains("cannot lock files"), "{shown}");
+    assert!(shown.contains("command_files"), "{shown}");
+}
+
+#[test]
+fn the_state_of_the_relay_is_said_in_one_line_each() {
+    let connecting = render(&HostEvent::RelayConnecting {
+        relay: "relay.example:444".to_owned(),
+    });
+    assert_eq!(
+        connecting,
+        "Connecting to the relay relay.example:444. The invite is shown once it is reached.\n"
+    );
+    let unreachable = render(&HostEvent::RelayUnreachable {
+        error: ConnectorError::Unavailable("no\x1b[2Jroute".to_owned()),
+    });
+    assert_eq!(unreachable.lines().count(), 1, "{unreachable:?}");
+    assert!(unreachable.contains("Still trying"), "{unreachable}");
+    assert!(unreachable.contains("Ctrl-C"), "{unreachable}");
+    assert!(harmless(&unreachable), "{unreachable:?}");
+    assert_eq!(
+        render(&HostEvent::RelayRestored),
+        "Connected to the relay again.\n"
+    );
+}
+
+/// "The invite is no longer valid" would puzzle somebody who never saw one.
+#[test]
+fn nothing_is_said_of_an_invite_that_was_never_shown() {
+    let spent = HostEvent::InviteSpent {
+        reason: SpendReason::HostClosed,
+    };
+    let mut view = View::default();
+    let _ = view.render(&HostEvent::RelayConnecting {
+        relay: "relay.example".to_owned(),
+    });
+    assert_eq!(view.render(&spent), "");
+    let _ = view.render(&HostEvent::InviteReady {
+        invite: Zeroizing::new("reach1-abcdef".to_owned()),
+        expires_in: Duration::from_secs(900),
+    });
+    assert!(view.render(&spent).contains("no longer valid"));
+}
