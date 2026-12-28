@@ -108,71 +108,91 @@ fn other_names_and_files_are_left_alone() {
     assert!(file.is_file());
 }
 
+type Link = fn(&Path, &Path) -> bool;
+
 #[cfg(unix)]
 fn link(target: &Path, at: &Path) -> bool {
     std::os::unix::fs::symlink(target, at).unwrap();
     true
 }
 
-/// Windows lets only some accounts make symbolic links, but any account a
-/// junction, which leads to a directory the same way. Where neither can be made,
-/// the test says that it did not run.
+/// Windows lets only some accounts make symbolic links. Where this one may not,
+/// the test says that it did not run that case.
 #[cfg(windows)]
 fn link(target: &Path, at: &Path) -> bool {
     use std::io::Write;
 
     let made = if target.is_dir() {
-        std::os::windows::fs::symlink_dir(target, at).is_ok()
-            || std::process::Command::new("cmd")
-                .args(["/C", "mklink", "/J"])
-                .args([at, target])
-                .output()
-                .is_ok_and(|output| output.status.success())
+        std::os::windows::fs::symlink_dir(target, at)
     } else {
-        std::os::windows::fs::symlink_file(target, at).is_ok()
+        std::os::windows::fs::symlink_file(target, at)
     };
-    if !made {
+    if made.is_err() {
         // Written past the capture of the test runner, so that it shows.
         let _ = writeln!(
             std::io::stderr(),
-            "SKIPPED in part: this account cannot make a link to {}",
+            "SKIPPED in part: this account cannot make a symbolic link to {}",
             target.display()
         );
     }
-    made
+    made.is_ok()
+}
+
+/// A junction leads to a directory the same way, and any account may make one.
+#[cfg(windows)]
+fn junction(target: &Path, at: &Path) -> bool {
+    let output = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([at, target])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    true
+}
+
+/// Every kind of link to a directory that the system has: each is its own case.
+fn directory_links() -> Vec<Link> {
+    #[cfg(windows)]
+    return vec![link as Link, junction as Link];
+    #[cfg(unix)]
+    return vec![link as Link];
 }
 
 #[test]
 fn a_link_named_like_a_run_directory_is_not_followed() {
-    let parent = parent();
-    let outside = tempfile::tempdir().unwrap();
-    let target = left_behind(outside.path(), NAME);
-    let at = parent.path.join(NAME);
-    if !link(&target, &at) {
-        return;
+    for link in directory_links() {
+        let parent = parent();
+        let outside = tempfile::tempdir().unwrap();
+        let target = left_behind(outside.path(), NAME);
+        let at = parent.path.join(NAME);
+        if !link(&target, &at) {
+            continue;
+        }
+        let _runner = Runner::in_directory(&parent.path).unwrap();
+        assert!(target.join("command-abc.sh").is_file());
+        assert!(lock_of(&target).is_file());
+        assert!(fs::symlink_metadata(&at).is_ok());
     }
-    let _runner = Runner::in_directory(&parent.path).unwrap();
-    assert!(target.join("command-abc.sh").is_file());
-    assert!(lock_of(&target).is_file());
-    assert!(fs::symlink_metadata(&at).is_ok());
 }
 
 #[test]
 fn links_inside_a_left_behind_directory_are_removed_not_followed() {
-    let parent = parent();
-    let outside = tempfile::tempdir().unwrap();
-    let file = outside.path().join("file");
-    fs::write(&file, "keep").unwrap();
-    let dir = left_behind(&parent.path, NAME);
-    // Each on its own: the second can be made where the first cannot.
-    let to_a_file = link(&file, &dir.join("to-a-file"));
-    let to_a_directory = link(outside.path(), &dir.join("to-a-directory"));
-    if !to_a_file && !to_a_directory {
-        return;
+    for directory_link in directory_links() {
+        let parent = parent();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file");
+        fs::write(&file, "keep").unwrap();
+        let dir = left_behind(&parent.path, NAME);
+        // Each on its own: the second can be made where the first cannot.
+        let to_a_file = link(&file, &dir.join("to-a-file"));
+        let to_a_directory = directory_link(outside.path(), &dir.join("to-a-directory"));
+        if !to_a_file && !to_a_directory {
+            continue;
+        }
+        let runner = Runner::in_directory(&parent.path).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
+        assert!(!dir.exists(), "{:?}", runner.not_cleared());
     }
-    let runner = Runner::in_directory(&parent.path).unwrap();
-    assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
-    assert!(!dir.exists(), "{:?}", runner.not_cleared());
 }
 
 /// A host stopped between making the lock and the directory, or between
@@ -421,19 +441,21 @@ async fn runners_that_live_keep_what_they_have_while_others_clear_away() {
 /// its place. Removing it at the end must not go where the link leads.
 #[test]
 fn a_run_directory_replaced_by_a_link_is_not_followed_at_the_end() {
-    let parent = parent();
-    let outside = tempfile::tempdir().unwrap();
-    let file = outside.path().join("file");
-    fs::write(&file, "keep").unwrap();
-    let runner = Runner::in_directory(&parent.path).unwrap();
-    let dir = entries(&parent.path)
-        .into_iter()
-        .find(|path| path.is_dir())
-        .unwrap();
-    fs::rename(&dir, outside.path().join("moved")).unwrap();
-    if !link(outside.path(), &dir) {
-        return;
+    for link in directory_links() {
+        let parent = parent();
+        let outside = tempfile::tempdir().unwrap();
+        let file = outside.path().join("file");
+        fs::write(&file, "keep").unwrap();
+        let runner = Runner::in_directory(&parent.path).unwrap();
+        let dir = entries(&parent.path)
+            .into_iter()
+            .find(|path| path.is_dir())
+            .unwrap();
+        fs::rename(&dir, outside.path().join("moved")).unwrap();
+        if !link(outside.path(), &dir) {
+            continue;
+        }
+        drop(runner);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
     }
-    drop(runner);
-    assert_eq!(fs::read_to_string(&file).unwrap(), "keep");
 }
