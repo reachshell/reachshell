@@ -236,17 +236,23 @@ impl LocalSockets {
     }
 }
 
-/// Creates the directory of the audit logs and shows that a file can be written
-/// there. The error names the directory and the reason.
+/// Creates the directory of the audit logs and shows that a file there takes
+/// bytes: an empty one can be made where the disk is full or a quota used up.
+/// The error names the directory and the reason.
 async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+
     let at = directory.to_owned();
     tokio::task::spawn_blocking(move || {
         platform::create_private_dir(&at)?;
         // A new file under a random name, removed again: no log is touched.
-        tempfile::Builder::new()
+        let mut probe = tempfile::Builder::new()
             .prefix(".probe-")
-            .tempfile_in(&at)?
-            .close()
+            .tempfile_in(&at)?;
+        probe.write_all(&[0; 512])?;
+        // Some file systems say only now that there is no room.
+        probe.as_file().sync_all()?;
+        probe.close()
     })
     .await
     .map_err(std::io::Error::other)

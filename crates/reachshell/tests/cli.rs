@@ -557,6 +557,76 @@ fn the_relay_token_is_not_in_the_session_process() {
     }
 }
 
+/// No socket and no lock of a session: the directory of the sockets is empty or
+/// was never made. One that cannot be read proves neither.
+fn nothing_claimed(world: &World) {
+    let left: Vec<_> = match std::fs::read_dir(world.dir.path().join("run")) {
+        Ok(entries) => entries.map(|entry| entry.unwrap().file_name()).collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => panic!("the directory of the sockets cannot be read: {error}"),
+    };
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The directory of the logs is there and takes no new file: it has to be
+/// written in to be found out.
+#[cfg(unix)]
+#[test]
+fn connect_refuses_an_audit_directory_it_cannot_write_in() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let closed = world.dir.path().join("closed-logs");
+    std::fs::create_dir(&closed).unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let mut command = world.command(&["connect", "-", "--name", "unrecorded"]);
+    command.env("REACHSHELL_AUDIT_DIR", &closed);
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+    assert!(text(&output.stderr).contains("closed-logs"));
+    nothing_claimed(&world);
+}
+
+/// A full disk or a used-up quota lets an empty file be made and takes nothing
+/// into it. A limit on the size of files stands in for them.
+#[cfg(unix)]
+#[test]
+fn connect_refuses_an_audit_directory_that_takes_no_bytes() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    // Once, so that the device key is there: nothing else is written before.
+    let first = world.connect(&host, &["--name", "first"]);
+    let ended = world.run(&["disconnect", "-s", &first.name]);
+    assert_eq!(ended.status.code(), Some(0), "{}", text(&ended.stderr));
+    let host = world.host();
+    let direct = world.command(&[]);
+    let mut limited = Command::new("sh");
+    for (variable, value) in direct.get_envs() {
+        match value {
+            Some(value) => limited.env(variable, value),
+            None => limited.env_remove(variable),
+        };
+    }
+    // The signal of the limit is ignored, so that writing fails instead.
+    limited.args([
+        "-c",
+        "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\"",
+        BINARY,
+        "connect",
+        "-",
+        "--name",
+        "unrecorded",
+    ]);
+    world.remember("unrecorded");
+    let output = finish(limited, host.invite.as_bytes(), PATIENCE);
+    assert_own_failure(&output, "audit log");
+}
+
 /// A session whose commands could not be recorded is not started: `connect` says
 /// so, naming the directory, and leaves nothing behind.
 #[test]
@@ -573,12 +643,7 @@ fn connect_refuses_an_audit_directory_it_cannot_use() {
     assert_own_failure(&output, "audit log");
     let said = text(&output.stderr);
     assert!(said.contains("not-a-directory"), "{said}");
-    let left: Vec<_> = std::fs::read_dir(world.dir.path().join("run"))
-        .into_iter()
-        .flatten()
-        .map(|entry| entry.unwrap().file_name())
-        .collect();
-    assert!(left.is_empty(), "{left:?}");
+    nothing_claimed(&world);
     // The invite was not used up.
     let connected = world.connect(&host, &["--name", "unrecorded"]);
     assert_eq!(connected.name, "unrecorded");
