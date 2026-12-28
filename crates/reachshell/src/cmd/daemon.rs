@@ -71,7 +71,9 @@ fn prepare(args: cli::DaemonArgs) -> Result<Prepared, String> {
     let args = DaemonArgs {
         name: args.name,
         label: args.label,
-        audit_dir: paths::audit_dir().map_err(|error| error.to_string())?,
+        // As root the directory is checked here already.
+        audit_dir: paths::audit_dir()
+            .map_err(|error| format!("the folder for the audit log cannot be used: {error}"))?,
     };
     Ok((args, invite, key, sockets))
 }
