@@ -72,30 +72,66 @@ pub(crate) fn spawn_detached(
     })
 }
 
+/// Where the system lists the open descriptors of a process. The second is for
+/// a Linux without `/dev/fd`, as some minimal containers are.
+const DESCRIPTOR_LISTINGS: [&str; 2] = ["/dev/fd", "/proc/self/fd"];
+
+/// Without a listing every number is tried, but not more than this many.
+const MOST_DESCRIPTORS_TRIED: u64 = 1 << 20;
+
 /// Marks every descriptor above the three standard ones to be closed in a new
 /// program. What this program opens is marked already; what its caller handed
 /// down is not, such as a second copy of the pipe that reads its output.
-#[allow(unsafe_code)]
+///
+/// If they can neither be listed nor tried one by one, this fails, and nothing
+/// is started.
 fn close_others_on_exec() -> io::Result<()> {
-    for entry in std::fs::read_dir("/dev/fd")? {
-        let name = entry?.file_name();
-        let Some(number) = name.to_str().and_then(|name| name.parse::<RawFd>().ok()) else {
-            continue;
-        };
-        if number <= 2 {
-            continue;
-        }
-        // SAFETY: the descriptor was just listed as open, and this function
-        // closes none. It is borrowed for the one call below, which only sets a
-        // flag; should another thread close it meanwhile, the call answers
-        // `EBADF` and touches no memory.
-        let descriptor = unsafe { BorrowedFd::borrow_raw(number) };
-        match rustix::io::fcntl_setfd(descriptor, FdFlags::CLOEXEC) {
-            Ok(()) | Err(Errno::BADF) => {}
-            Err(error) => return Err(error.into()),
+    let limit = rustix::process::getrlimit(rustix::process::Resource::Nofile).current;
+    mark_others(&DESCRIPTOR_LISTINGS, limit)
+}
+
+/// The descriptors above 2 that `listing` names. Reading it takes a descriptor
+/// above 2 itself, so a listing without one is not telling the truth.
+fn listed(listing: &str) -> Option<Vec<RawFd>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(listing).ok()? {
+        let name = entry.ok()?.file_name();
+        match name.to_str().and_then(|name| name.parse::<RawFd>().ok()) {
+            Some(number) if number > 2 => found.push(number),
+            _ => {}
         }
     }
-    Ok(())
+    (!found.is_empty()).then_some(found)
+}
+
+fn mark_others(listings: &[&str], limit: Option<u64>) -> io::Result<()> {
+    if let Some(found) = listings.iter().find_map(|listing| listed(listing)) {
+        return found.into_iter().try_for_each(mark);
+    }
+    let limit = limit
+        .filter(|&limit| limit <= MOST_DESCRIPTORS_TRIED)
+        .and_then(|limit| RawFd::try_from(limit).ok())
+        .ok_or_else(|| {
+            io::Error::other(
+                "the open files cannot be listed (/dev/fd, /proc/self/fd), and their limit is \
+                 too high to try each: what the caller holds open cannot be kept from the \
+                 session process",
+            )
+        })?;
+    (3..limit).try_for_each(mark)
+}
+
+#[allow(unsafe_code)]
+fn mark(number: RawFd) -> io::Result<()> {
+    // SAFETY: `number` is above 2 and not -1, and this module closes nothing.
+    // It is borrowed for the one call below, which only sets a flag; where
+    // nothing is open under the number, or no longer, the call answers `EBADF`
+    // and touches no memory.
+    let descriptor = unsafe { BorrowedFd::borrow_raw(number) };
+    match rustix::io::fcntl_setfd(descriptor, FdFlags::CLOEXEC) {
+        Ok(()) | Err(Errno::BADF) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 /// The signals that end a host or a session process. Once registered, none of
@@ -157,5 +193,54 @@ impl Signals {
             }
         })
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::fd::AsRawFd;
+
+    use super::*;
+
+    /// A descriptor that a new program would inherit, as a caller hands one
+    /// down.
+    fn inherited() -> std::fs::File {
+        let file = tempfile::tempfile().expect("a file");
+        rustix::io::fcntl_setfd(&file, FdFlags::empty()).expect("its flags");
+        file
+    }
+
+    fn closed_on_exec(file: &std::fs::File) -> bool {
+        let flags = rustix::io::fcntl_getfd(file).expect("its flags");
+        flags.contains(FdFlags::CLOEXEC)
+    }
+
+    #[test]
+    fn the_next_listing_is_used_where_one_is_missing() {
+        let file = inherited();
+        let listings = ["/nonexistent/descriptors", "/dev/fd"];
+        mark_others(&listings, None).expect("marked");
+        assert!(closed_on_exec(&file));
+    }
+
+    #[test]
+    fn without_a_listing_each_number_is_tried() {
+        let file = inherited();
+        let above = u64::try_from(file.as_raw_fd()).expect("a number") + 1;
+        // The second says nothing of any descriptor, so it is not believed.
+        let empty = tempfile::tempdir().expect("a directory");
+        let empty = empty.path().to_str().expect("its path");
+        mark_others(&["/nonexistent/descriptors", empty], Some(above)).expect("marked");
+        assert!(closed_on_exec(&file));
+    }
+
+    #[test]
+    fn without_a_listing_or_a_limit_it_fails() {
+        for limit in [None, Some(MOST_DESCRIPTORS_TRIED + 1), Some(u64::MAX)] {
+            let said = mark_others(&["/nonexistent/descriptors"], limit)
+                .expect_err("no way")
+                .to_string();
+            assert!(said.contains("cannot be listed"), "{said}");
+        }
     }
 }
