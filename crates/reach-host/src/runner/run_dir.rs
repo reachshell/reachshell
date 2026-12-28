@@ -531,11 +531,12 @@ mod tests {
         }
 
         /// Says yes, and adds files to the directory each time it is asked about
-        /// one: more than one directory's allowance.
+        /// one. It is asked twice in a look, so a look finds fewer files than
+        /// the allowance, and two find more.
         fn top_up(found: &Metadata) -> bool {
             if found.is_dir() {
                 TOPPED.with_borrow_mut(|(dir, added)| {
-                    for _ in 0..2 * MAX_LEFT_COMMAND_FILES {
+                    for _ in 0..MAX_LEFT_COMMAND_FILES / 3 {
                         fs::write(dir.join(format!("{added}")), "").expect("a file");
                         *added += 1;
                     }
