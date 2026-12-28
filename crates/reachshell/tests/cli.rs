@@ -394,6 +394,15 @@ fn session_process<'a>(system: &'a mut System, name: &str) -> &'a sysinfo::Proce
 /// beside that.
 #[cfg(windows)]
 fn connect_in_a_job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Connected {
+    // PowerShell compiles the calls it needs first.
+    let output = finish(job(world, host, name, limits), b"", PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    Connected::read(&text(&output.stdout))
+}
+
+/// The script that runs `connect` in a job with these limits.
+#[cfg(windows)]
+fn job(world: &World, host: &common::Hosted, name: &str, limits: u32) -> Command {
     const KILL_ON_JOB_CLOSE: u32 = 0x2000;
     let direct = world.command(&[]);
     let mut shell = Command::new("powershell");
@@ -426,10 +435,7 @@ fn connect_in_a_job(world: &World, host: &common::Hosted, name: &str, limits: u3
         ])
         .arg((KILL_ON_JOB_CLOSE | limits).to_string());
     world.remember(name);
-    // PowerShell compiles the calls it needs first.
-    let output = finish(shell, b"", PATIENCE);
-    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
-    Connected::read(&text(&output.stdout))
+    shell
 }
 
 #[cfg(windows)]
@@ -453,8 +459,23 @@ fn the_session_process_outlives_a_job_that_permits_leaving() {
 fn the_session_process_ends_with_a_job_that_forbids_leaving() {
     let world = World::new();
     let host = world.host();
-    connect_in_a_job(&world, &host, "kept-in", 0);
+    let release = world.dir.path().join("release-the-job");
+    let mut shell = job(&world, &host, "kept-in", 0);
+    shell.arg("-Release").arg(&release);
+    let running = std::thread::spawn(move || finish(shell, b"", PATIENCE));
     let mut system = System::new().unwrap();
+    let by = Instant::now() + PATIENCE;
+    // The search has to find the process while the job lives: one that finds
+    // nothing would be satisfied at once below.
+    while session_processes(&mut system, "kept-in").len() != 1 {
+        assert!(!running.is_finished(), "connect ended unseen");
+        assert!(Instant::now() < by, "no session process was found");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    std::fs::write(&release, "").unwrap();
+    let output = running.join().unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    Connected::read(&text(&output.stdout));
     let by = Instant::now() + PATIENCE;
     while !session_processes(&mut system, "kept-in").is_empty() {
         assert!(Instant::now() < by, "the session process outlived its job");
