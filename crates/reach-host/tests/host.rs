@@ -479,8 +479,8 @@ async fn audit_log_verifies_and_has_expected_records() {
             helper_label,
             verification_code,
             relay,
+            elevated,
             version,
-            ..
         } => {
             assert_eq!(*side, Side::Host);
             assert_eq!(*session_id, session);
@@ -489,6 +489,8 @@ async fn audit_log_verifies_and_has_expected_records() {
             assert_eq!(helper_label, USER);
             assert_eq!(verification_code, common::CODE);
             assert_eq!(relay, "ws://127.0.0.1:1");
+            // The host knows its own rights, unlike the helper.
+            assert_eq!(*elevated, Some(reach_host::is_elevated()));
             assert!(!version.is_empty());
         }
         other => panic!("{other:?}"),

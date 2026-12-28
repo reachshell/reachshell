@@ -498,7 +498,7 @@ impl PendingSession {
             verification_code: code.to_string(),
             relay: opened.relay,
             // The host does not tell; its log has it.
-            elevated: false,
+            elevated: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await

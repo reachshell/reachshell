@@ -178,7 +178,7 @@ impl Setup {
             helper_label: label.to_owned(),
             verification_code: code.to_string(),
             relay: self.relay.clone(),
-            elevated,
+            elevated: Some(elevated),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await?;

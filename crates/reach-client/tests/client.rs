@@ -786,6 +786,17 @@ async fn approved_resolves_after_pick_and_refused_after_deny() {
     assert!(matches!(failed, ConnectError::Refused), "{failed:?}");
 }
 
+/// The host does not tell the helper, so the helper's log says that it does not
+/// know.
+#[tokio::test]
+async fn the_helper_does_not_claim_to_know_elevation() {
+    let mut rig = Rig::new().await;
+    rig.active().await.disconnect().await;
+    let written = records(&rig.helper_dir(), "-helper.jsonl");
+    let opened = serde_json::to_string(written.first().unwrap()).unwrap();
+    assert!(opened.contains(r#""elevated":null"#), "{opened}");
+}
+
 #[tokio::test]
 async fn approved_is_lost_when_the_host_vanishes_without_a_word() {
     let rig = Rig::new().await;

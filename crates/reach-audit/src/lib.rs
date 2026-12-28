@@ -14,7 +14,7 @@ mod stamp;
 mod verify;
 mod writer;
 
-pub use record::{Exit, OutputDigest, Record, Side};
+pub use record::{Exit, OutputDigest, Record, Side, TransferResult};
 pub use stamp::utc_stamp;
 #[doc(hidden)]
 pub use verify::verify_reader;

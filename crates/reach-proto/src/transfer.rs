@@ -30,7 +30,9 @@ macro_rules! failures {
     ($($(#[$doc:meta])+ $name:ident => $line:literal,)+) => {
         /// Why a transfer failed. The set is closed: the other side learns one of
         /// these lines and never a path or a text of the operating system.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        /// Audit logs name it in `snake_case`.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[serde(rename_all = "snake_case")]
         pub enum Failure {
             $($(#[$doc])+ $name,)+
         }
@@ -625,6 +627,29 @@ mod tests {
         assert_eq!(lines.map(|(failure, _)| failure), Failure::ALL);
         for other in ["", "no such file\n", "No such file", "no such file."] {
             assert_eq!(Failure::from_line(other), None, "{other:?}");
+        }
+    }
+
+    #[test]
+    fn every_failure_has_a_name_in_a_record() {
+        let names = [
+            (Failure::Exists, "\"exists\""),
+            (Failure::NotFound, "\"not_found\""),
+            (Failure::NotAFile, "\"not_a_file\""),
+            (Failure::IsADirectory, "\"is_a_directory\""),
+            (Failure::TooLarge, "\"too_large\""),
+            (Failure::NoParent, "\"no_parent\""),
+            (Failure::Denied, "\"denied\""),
+            (Failure::NoSpace, "\"no_space\""),
+            (Failure::Mismatch, "\"mismatch\""),
+            (Failure::Overrun, "\"overrun\""),
+            (Failure::Stalled, "\"stalled\""),
+            (Failure::Io, "\"io\""),
+        ];
+        assert_eq!(names.map(|(failure, _)| failure), Failure::ALL);
+        for (failure, name) in names {
+            assert_eq!(serde_json::to_string(&failure).unwrap(), name);
+            assert_eq!(serde_json::from_str::<Failure>(name).unwrap(), failure);
         }
     }
 
