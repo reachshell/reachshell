@@ -280,7 +280,7 @@ pub(super) fn clear_left_behind(
         after: begun.elapsed(),
     };
     let entries =
-        fs::read_dir(parent).map_err(|error| leftover(parent.to_owned(), format!("{error:?}")))?;
+        fs::read_dir(parent).map_err(|error| leftover(parent.to_owned(), error.to_string()))?;
     let mut first = None;
     let mut again = Vec::new();
     // One at a time: a command may have planted any number of entries.
@@ -291,7 +291,7 @@ pub(super) fn clear_left_behind(
         match entry {
             Ok(entry) => {
                 let name = entry.file_name();
-                // What one directory may still have looked at in this start.
+                // What may still be removed from one directory in this start.
                 let mut allowed = MAX_LEFT_COMMAND_FILES;
                 match clear_entry(parent, &name, deadline, &mut allowed, owned) {
                     Look::Done => {}
@@ -303,9 +303,7 @@ pub(super) fn clear_left_behind(
                         again.push((name, allowed, error));
                     }
                     Look::Again(error) => {
-                        first.get_or_insert_with(|| {
-                            leftover(parent.join(name), format!("{error:?}"))
-                        });
+                        first.get_or_insert_with(|| leftover(parent.join(name), error.to_string()));
                     }
                     Look::Left(reason) => {
                         first.get_or_insert_with(|| leftover(parent.join(name), reason.to_owned()));
@@ -314,13 +312,15 @@ pub(super) fn clear_left_behind(
             }
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
-                first.get_or_insert_with(|| leftover(parent.to_owned(), format!("{error:?}")));
+                first.get_or_insert_with(|| leftover(parent.to_owned(), error.to_string()));
             }
         }
     }
     let stuck = settle(again, deadline, |(name, allowed, last)| {
         match clear_entry(parent, name, deadline, allowed, owned) {
             Look::Done => true,
+            // What failed before says more.
+            Look::Left(OUT_OF_TIME) => false,
             Look::Left(reason) => {
                 first.get_or_insert_with(|| leftover(parent.join(name), reason.to_owned()));
                 true
@@ -332,7 +332,7 @@ pub(super) fn clear_left_behind(
         }
     });
     if let Some((name, _, error)) = stuck.into_iter().next() {
-        first.get_or_insert_with(|| leftover(parent.join(name), format!("{error:?}")));
+        first.get_or_insert_with(|| leftover(parent.join(name), error.to_string()));
     }
     first.map_or(Ok(()), Err)
 }
@@ -445,9 +445,11 @@ fn remove_entry(path: &Path, is_link: bool) -> io::Result<()> {
     })
 }
 
-/// Removes a run directory with the files in it, looking at no more of its
-/// entries than `allowed` says, which counts down. Follows no link, neither at `dir` nor
-/// inside, and goes into no directory; what is not this user's directory stays.
+/// Removes a run directory with the files in it, no more of them than `allowed`
+/// says, which counts down, and looks at no more entries than that. One that
+/// cannot be removed is not counted, so that it can be looked at again for as
+/// long as there is time. Follows no link, neither at `dir` nor inside, and goes
+/// into no directory; what is not this user's directory stays.
 fn remove_dir(
     dir: &Path,
     deadline: Instant,
@@ -464,20 +466,22 @@ fn remove_dir(
         Err(error) => return gone_is_fine(Err(error)),
     }
     let mut planted = false;
+    let mut looks = *allowed;
     for entry in fs::read_dir(dir)? {
-        if *allowed == 0 {
+        if looks == 0 {
             return Err(Stays::Left("it holds more files than a run directory"));
         }
         if Instant::now() >= deadline {
             return Err(Stays::Left(OUT_OF_TIME));
         }
-        *allowed -= 1;
+        looks -= 1;
         let entry = entry?;
         let kind = entry.file_type()?;
         if kind.is_dir() {
             planted = true;
         } else {
             gone_is_fine(remove_entry(&entry.path(), kind.is_symlink()))?;
+            *allowed = allowed.saturating_sub(1);
         }
     }
     if planted {
@@ -570,6 +574,117 @@ mod tests {
         let (dir, _) = left_behind(temp.path());
         cleared_with(temp.path(), Metadata::is_file);
         assert!(dir.join("command").is_file());
+    }
+
+    /// A file in a run directory that cannot be removed for a while.
+    mod stuck_file {
+        use std::cell::RefCell;
+
+        use super::*;
+
+        /// The questions of more looks than one directory may lose files: each
+        /// look asks twice whose the directory is.
+        const QUESTIONS: usize = 2 * (MAX_LEFT_COMMAND_FILES + 10);
+
+        type Then = Option<Box<dyn FnOnce()>>;
+
+        thread_local! {
+            /// How many questions are still to come, and what happens then.
+            static THEN: RefCell<(usize, Then)> = const {
+                RefCell::new((0, None))
+            };
+        }
+
+        /// Says yes, and does what [`THEN`] says at the last of its questions.
+        fn counted(found: &Metadata) -> bool {
+            if found.is_dir() {
+                let then = THEN.with_borrow_mut(|(questions, then)| {
+                    *questions = questions.saturating_sub(1);
+                    if *questions == 0 { then.take() } else { None }
+                });
+                if let Some(then) = then {
+                    then();
+                }
+            }
+            true
+        }
+
+        /// Keeps the file from being removed until the result is dropped.
+        #[cfg(unix)]
+        fn hold(file: &Path) -> impl Drop + 'static {
+            use std::os::unix::fs::PermissionsExt;
+            struct Held(PathBuf);
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+                }
+            }
+            let dir = file.parent().expect("a directory").to_owned();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).expect("its mode");
+            Held(dir)
+        }
+
+        #[cfg(windows)]
+        fn hold(file: &Path) -> impl Drop + 'static {
+            use std::os::windows::fs::OpenOptionsExt;
+            struct Held(Option<File>);
+            impl Drop for Held {
+                fn drop(&mut self) {
+                    self.0.take();
+                }
+            }
+            // Shared for reading and writing, not for removing.
+            let mut options = OpenOptions::new();
+            Held(Some(
+                options.read(true).share_mode(3).open(file).expect("open"),
+            ))
+        }
+
+        /// Root removes from a directory whatever its mode.
+        #[cfg(unix)]
+        fn nothing_is_stuck() -> bool {
+            rustix::process::geteuid().is_root()
+        }
+
+        #[cfg(windows)]
+        fn nothing_is_stuck() -> bool {
+            false
+        }
+
+        #[test]
+        fn a_file_that_is_freed_late_is_removed() {
+            if nothing_is_stuck() {
+                return;
+            }
+            let temp = tempfile::tempdir().expect("a directory");
+            let (dir, lock) = left_behind(temp.path());
+            let held = hold(&dir.join("command"));
+            THEN.set((QUESTIONS, Some(Box::new(move || drop(held)))));
+            let later = Instant::now() + Duration::from_secs(60);
+            let cleared = clear_left_behind(temp.path(), later, counted);
+            assert!(cleared.is_ok(), "{cleared:?}");
+            assert!(!dir.exists() && !lock.exists());
+        }
+
+        /// The time runs out in the middle of a look, which is not the reason
+        /// that a person can do something about.
+        #[test]
+        fn a_file_that_stays_stuck_is_reported_with_the_reason() {
+            if nothing_is_stuck() {
+                return;
+            }
+            let temp = tempfile::tempdir().expect("a directory");
+            let (dir, lock) = left_behind(temp.path());
+            let _held = hold(&dir.join("command"));
+            let error = fs::remove_file(dir.join("command")).expect_err("it is stuck");
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let wait = move || thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            // Halfway through the second look.
+            THEN.set((4, Some(Box::new(wait))));
+            let left = clear_left_behind(temp.path(), deadline, counted).expect_err("it stays");
+            assert_eq!(left.reason, error.to_string());
+            assert_eq!(left.path, lock);
+        }
     }
 
     #[cfg(unix)]
