@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Barrier, Mutex};
 
 use reach_host::{Chunk, Runner};
-use reach_proto::limits::MAX_LEFT_COMMAND_FILES;
+use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_LEFT_COMMAND_FILES};
 
 /// A directory the runners of one test keep their directories in.
 struct Parent {
@@ -228,6 +228,8 @@ fn a_clean_up_that_fails_does_not_stop_the_start() {
         left.reason.contains("the lock is not a file of this user"),
         "{left:?}"
     );
+    // Waiting would not help.
+    assert!(left.after < CLEAN_UP_LIMIT / 2, "{left:?}");
     assert!(dir.join("command-abc.sh").is_file());
     drop(runner);
     // The next start tries again.
@@ -235,6 +237,32 @@ fn a_clean_up_that_fails_does_not_stop_the_start() {
     let next = Runner::in_directory(&parent.path).unwrap();
     assert_eq!(next.not_cleared(), None);
     assert!(!dir.exists());
+}
+
+/// Something else has a lock open so that it cannot be removed yet, for longer
+/// than a few looks take. A host that is not scheduled halfway through removing
+/// its lock has the same effect; that state cannot be made without `unsafe`.
+#[cfg(windows)]
+#[test]
+fn a_lock_that_cannot_be_removed_for_a_while_is_waited_for() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const SHARED_FOR_READING_AND_WRITING_ONLY: u32 = 3;
+    let parent = parent();
+    let dir = left_behind(&parent.path, NAME);
+    let held = fs::File::options()
+        .read(true)
+        .share_mode(SHARED_FOR_READING_AND_WRITING_ONLY)
+        .open(lock_of(&dir))
+        .unwrap();
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            drop(held);
+        });
+        let runner = Runner::in_directory(&parent.path).unwrap();
+        assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
+    });
+    assert!(!lock_of(&dir).exists());
 }
 
 /// A run directory holds the files of commands and nothing else, so only those

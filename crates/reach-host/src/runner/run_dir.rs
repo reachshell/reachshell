@@ -46,9 +46,9 @@ const LOCK_SUFFIX: &str = ".lock";
 /// does not take for a left-behind one.
 const CREATE_ATTEMPTS: u32 = 16;
 
-/// How often what could not be cleared away is looked at before it counts as
-/// left, [`CLEAR_PAUSE`] apart.
-const CLEAR_ATTEMPTS: u32 = 10;
+/// How often a new lock that another host holds is tried before another is made,
+/// [`CLEAR_PAUSE`] apart.
+const LOCK_ATTEMPTS: u32 = 10;
 
 const CLEAR_PAUSE: Duration = Duration::from_millis(10);
 
@@ -141,9 +141,10 @@ fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
                 continue;
             }
         };
-        // A host that is just looking at it holds it for a moment.
+        // A host that is just looking at it holds it for a moment, or for long
+        // if it gets no processor time meanwhile: another name then.
         let mut answer = try_lock(&file);
-        for _ in 1..CLEAR_ATTEMPTS {
+        for _ in 1..LOCK_ATTEMPTS {
             if !matches!(answer, Err(TryLockError::WouldBlock)) {
                 break;
             }
@@ -160,9 +161,12 @@ fn lock_in(parent: &Path, try_lock: TryLock) -> io::Result<Locked> {
                 drop(file);
                 let _ = fs::remove_file(&path);
                 return match error {
-                    TryLockError::WouldBlock => Err(io::Error::other(
-                        "the lock for command files is held by another program",
-                    )),
+                    TryLockError::WouldBlock => {
+                        refused = Some(io::Error::other(
+                            "the lock for command files is held by another program",
+                        ));
+                        continue;
+                    }
                     TryLockError::Error(error) if !never_locks(&error) => Err(io::Error::new(
                         error.kind(),
                         format!("the lock for command files cannot be taken: {error}"),
@@ -239,35 +243,31 @@ enum Look {
     Again(io::Error),
 }
 
-/// Calls `settled` for each of `left` until it says yes, at most
-/// [`CLEAR_ATTEMPTS`] times and for none past `deadline`. Returns those it never
-/// did for.
+/// Calls `settled` for each of `left` until it says yes, again and again and for
+/// none past `deadline`. Returns those it never did for.
 fn settle<T>(
     mut left: Vec<T>,
     deadline: Instant,
     mut settled: impl FnMut(&mut T) -> bool,
 ) -> Vec<T> {
-    for attempt in 0..CLEAR_ATTEMPTS {
-        if left.is_empty() {
-            break;
-        }
-        if attempt > 0 {
-            thread::sleep(CLEAR_PAUSE);
-        }
+    loop {
         left.retain_mut(|item| Instant::now() >= deadline || !settled(item));
-        if Instant::now() >= deadline {
-            break;
+        if left.is_empty() || Instant::now() >= deadline {
+            return left;
         }
+        thread::sleep(CLEAR_PAUSE);
     }
-    left
 }
 
 /// Removes every left-behind run directory in `parent`. The error is the first
 /// thing found that should have gone and is still there.
 ///
 /// Another host may be removing its own directory at the same moment, which a
-/// system can answer with an error instead of "not found" (Windows does so for
-/// a file that is still open somewhere). Such an entry is looked at again.
+/// system can answer with an error instead of "not found". Windows refuses all
+/// access to a file from the moment it is marked for removal until the handle
+/// that did so is closed, and a host that gets no processor time between the two
+/// can take long. So such an entry is looked at again until `deadline`, and not
+/// a number of times.
 pub(super) fn clear_left_behind(
     parent: &Path,
     deadline: Instant,
@@ -423,7 +423,8 @@ fn clear(
                 Err(TryLockError::Error(error)) => Err(error.into()),
             }
         }
-        Ok(_) => Err(io::Error::other("the lock is not a file of this user").into()),
+        // Nobody is about to change that.
+        Ok(_) => Err(Stays::Left("the lock is not a file of this user")),
         // The lock is made first and removed last: nobody has this one.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             remove_dir(dir, deadline, allowed, owned)
@@ -503,13 +504,17 @@ mod tests {
         // What is settled is not looked at again.
         assert_eq!(calls, ["passing", "going", "going", "going"]);
 
+        // Another host may need a while: it is waited for until the time is up.
         let mut looked = 0;
-        let left = settle(vec!["stuck"], later, |_| {
+        let left = settle(vec!["slow"], later, |_| {
             looked += 1;
-            false
+            looked == 30
         });
-        assert!(!left.is_empty());
-        assert_eq!(looked, CLEAR_ATTEMPTS);
+        assert!(left.is_empty(), "given up after {looked} looks");
+
+        let soon = Instant::now() + Duration::from_millis(100);
+        assert_eq!(settle(vec!["stuck"], soon, |_| false), ["stuck"]);
+        assert!(Instant::now() >= soon);
 
         looked = 0;
         let left = settle(vec!["stuck"], Instant::now(), |_| {
@@ -822,6 +827,25 @@ mod lock_tests {
         assert_eq!(CALLS.load(Ordering::SeqCst), 3);
     }
 
+    /// Another host that is clearing away can hold the lock for longer than is
+    /// waited for, if it gets no processor time meanwhile. Under another name
+    /// the start goes on.
+    #[test]
+    fn a_lock_held_for_longer_is_left_for_another() {
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn busy_for_long(file: &File) -> Result<(), TryLockError> {
+            if CALLS.fetch_add(1, Ordering::SeqCst) < LOCK_ATTEMPTS as usize {
+                return Err(TryLockError::WouldBlock);
+            }
+            file.try_lock()
+        }
+        let (_temp, parent) = parent();
+        let runner = Runner::open(&parent, busy_for_long).expect("it starts");
+        assert!(!runner.cannot_lock());
+        // The stale directory was cleared, the first lock is gone: one of each.
+        assert_eq!(names(&parent).len(), 2, "{:?}", names(&parent));
+    }
+
     #[test]
     fn a_lock_that_stays_held_fails_the_start_and_leaves_nothing() {
         static CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -834,6 +858,7 @@ mod lock_tests {
         assert!(Runner::open(&parent, busy).is_err());
         assert_eq!(names(&parent), before);
         // Given up after a bounded number of tries.
-        assert_eq!(CALLS.load(Ordering::SeqCst), CLEAR_ATTEMPTS as usize);
+        let tries = CREATE_ATTEMPTS * LOCK_ATTEMPTS;
+        assert_eq!(CALLS.load(Ordering::SeqCst), tries as usize);
     }
 }
