@@ -1,28 +1,40 @@
 //! The honest set-up: relay, host core, host person and helpers.
 
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use reach_client::{ActiveSession, Chunk, DeviceKey, ExecError, Exit, PendingSession, open};
+use futures_util::StreamExt;
+use reach_audit::Verified;
+use reach_client::ipc::LocalSockets;
+use reach_client::ipc::frame::{Reply, Request};
+use reach_client::{
+    ActiveSession, Chunk, DaemonArgs, DeviceKey, ExecError, Exit, PendingSession, open,
+};
 use reach_host::{
     Decision, EndReason, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
 };
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::AuthPassword;
-use reach_proto::ids::{AccessToken, OneTimeSecret, RelayUrl};
+use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::relay::Role;
 use reach_relay::{Admission, OpenAdmission, Relay, RelayLimits, TokenAdmission};
 use reach_tunnel::{TunnelError, TunnelStream};
+use russh::keys::key::safe_rng;
+use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use russh::server::{self, Auth, ChannelOpenHandle, Msg, Session};
+use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::process;
-use crate::raw_ssh::RawSsh;
+use crate::raw_ssh::{AuthReply, RawSession, RawSsh};
 
 /// Longest a test waits for anything before it counts as hung.
 pub const PATIENCE: Duration = Duration::from_secs(60);
@@ -169,6 +181,48 @@ impl Rig {
             .expect("a key exchange")
     }
 
+    /// An approved session of a raw SSH client.
+    pub async fn raw_session(&mut self) -> RawSession<TunnelStream> {
+        let code: VerificationCode = "483921".parse().unwrap();
+        let mut raw = self.raw().await;
+        within("the key", raw.prove_key(LABEL)).await.unwrap();
+        let password = self.password(code);
+        let admitted = within("the secret", raw.password(LABEL, &password)).await;
+        assert_eq!(admitted.unwrap(), AuthReply::Success);
+        self.approve(code).await;
+        RawSession::new(raw)
+    }
+
+    /// A session process under `name`, whose session waits for approval, and its
+    /// verification code.
+    pub async fn session_process(&self, name: &str) -> (SessionProcess, VerificationCode) {
+        let place = self.dir.path().join("run");
+        let args = DaemonArgs {
+            name: name.to_owned(),
+            label: LABEL.to_owned(),
+            audit_dir: self.helper_logs(),
+        };
+        let invite = Invite::decode(&self.invite_text).unwrap();
+        let key = self.key("device_key");
+        let stream = self.tunnel().await;
+        let (told, hears) = oneshot::channel();
+        let serving = LocalSockets::at(&place);
+        let task = tokio::spawn(async move {
+            let _ = serving
+                .serve(args, invite, key, async { Ok(stream) }, |ready| {
+                    let _ = told.send(ready.map_err(|error| error.to_string()));
+                })
+                .await;
+        });
+        let code = within("the code", hears).await.unwrap().unwrap();
+        let process = SessionProcess {
+            name: name.to_owned(),
+            sockets: LocalSockets::at(&place),
+            task,
+        };
+        (process, code)
+    }
+
     /// The authentication password of this invite with `code`.
     pub fn password(&self, code: VerificationCode) -> String {
         AuthPassword {
@@ -252,6 +306,257 @@ impl Rig {
             }
         }
     }
+}
+
+/// A session process in this process, and the local clients that ask it.
+pub struct SessionProcess {
+    pub name: String,
+    pub sockets: LocalSockets,
+    task: JoinHandle<()>,
+}
+
+impl SessionProcess {
+    /// All replies to one request.
+    pub async fn ask(&self, request: Request) -> Vec<Reply> {
+        let asked = self.sockets.request(&self.name, request);
+        let mut replies = within("the session process", asked).await.unwrap();
+        within("the replies", async {
+            let mut all = Vec::new();
+            while let Some(reply) = replies.next().await {
+                all.push(reply.unwrap());
+            }
+            all
+        })
+        .await
+    }
+
+    /// Waits until it has ended by itself.
+    pub async fn over(self) {
+        within("the session process to end", self.task)
+            .await
+            .unwrap();
+    }
+}
+
+/// The one log in `dir`, its chain checked.
+pub fn only_log(dir: &Path) -> Verified {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    reach_audit::verify(&files.pop().unwrap()).expect("the chain holds")
+}
+
+/// What has a name in a directory.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Found {
+    Directory,
+    /// Where it leads.
+    Link(PathBuf),
+    File(Vec<u8>),
+}
+
+impl std::fmt::Debug for Found {
+    /// Short, whatever the content is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory => write!(f, "a directory"),
+            Self::Link(to) => write!(f, "a link to {}", to.display()),
+            Self::File(content) => {
+                let start = content.get(..40).unwrap_or(content).escape_ascii();
+                write!(f, "a file of {} bytes: {start}", content.len())
+            }
+        }
+    }
+}
+
+/// Everything below `dir`, no link followed. Two that are equal say that nothing
+/// was made, changed or removed in between.
+pub fn everything_in(dir: &Path) -> BTreeMap<PathBuf, Found> {
+    let mut all = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        let found = if kind.is_symlink() {
+            Found::Link(std::fs::read_link(&path).unwrap())
+        } else if kind.is_dir() {
+            all.append(&mut everything_in(&path));
+            Found::Directory
+        } else {
+            Found::File(std::fs::read(&path).unwrap())
+        };
+        all.insert(path, found);
+    }
+    all
+}
+
+/// The files beside a target that `dir` holds, which are there only while a
+/// transfer runs.
+pub fn beside_files(dir: &Path) -> Vec<PathBuf> {
+    let is_one = |path: &PathBuf| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with(".reachshell-") && name.ends_with(".part")
+    };
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(is_one)
+        .collect()
+}
+
+/// A request as a host of the attacker's own gets it. What is answered is up to
+/// the test.
+pub struct Asked {
+    handle: server::Handle,
+    channel: ChannelId,
+    /// The header of the request.
+    pub header: serde_json::Value,
+    data: mpsc::UnboundedReceiver<Vec<u8>>,
+}
+
+impl Asked {
+    pub async fn say(&self, bytes: impl Into<Vec<u8>>) {
+        let _ = self.handle.data(self.channel, bytes.into()).await;
+    }
+
+    /// Says something on standard error.
+    pub async fn complain(&self, line: &str) {
+        let line = line.to_owned();
+        let _ = self.handle.extended_data(self.channel, 1, line).await;
+    }
+
+    /// Reads this many bytes of the helper's.
+    pub async fn read(&mut self, count: usize) -> Vec<u8> {
+        let mut read = Vec::new();
+        while read.len() < count {
+            read.extend(self.data.recv().await.expect("the helper is there"));
+        }
+        read
+    }
+
+    /// Ends the channel with this exit status.
+    pub async fn end(&self, status: u32) {
+        let _ = self.handle.exit_status_request(self.channel, status).await;
+        let _ = self.handle.eof(self.channel).await;
+        let _ = self.handle.close(self.channel).await;
+    }
+
+    /// Ends the session, as a host does whose person disconnects.
+    pub async fn disconnect(&self) {
+        let (bye, none) = (Disconnect::ByApplication, String::new());
+        let _ = self.handle.disconnect(bye, none.clone(), none).await;
+    }
+}
+
+type Play = Box<dyn Fn(Asked) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// An SSH server that lets the helper in and has each request played.
+struct Hostile {
+    play: Play,
+    channels: HashMap<ChannelId, mpsc::UnboundedSender<Vec<u8>>>,
+}
+
+impl server::Handler for Hostile {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _: &str,
+        _: server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        Ok(Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from([MethodKind::Password].as_slice())),
+            partial_success: true,
+        })
+    }
+
+    async fn auth_password(&mut self, _: &str, _: &str) -> Result<Auth, Self::Error> {
+        Ok(Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        header: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let (tell, data) = mpsc::unbounded_channel();
+        self.channels.insert(channel, tell);
+        tokio::spawn((self.play)(Asked {
+            handle: session.handle(),
+            channel,
+            header: serde_json::from_slice(header).unwrap(),
+            data,
+        }));
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(asked) = self.channels.get(&channel) {
+            let _ = asked.send(data.to_vec());
+        }
+        Ok(())
+    }
+}
+
+/// An honest helper's session, through the relay, with a host that is hostile: it
+/// has the key its invite names, approves at once and answers every request as
+/// `play` does. With it the directory of the helper's key and logs.
+pub async fn with_hostile_host<F>(
+    play: impl Fn(Asked) -> F + Send + 'static,
+) -> (ActiveSession, TempDir)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let dir = tempfile::tempdir().unwrap();
+    let key = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let fingerprint = PublicKey::from(&key).fingerprint(HashAlg::Sha256);
+    let invite = Invite {
+        relay: RelayUrl::parse(&start_relay(None).await).unwrap(),
+        access_token: None,
+        session_id: "000102030405060708090a0b0c0d0eff".parse().unwrap(),
+        host_key: HostKeyFingerprint(fingerprint.sha256().unwrap()),
+        secret: OneTimeSecret::from_bytes([7; 32]),
+    };
+    let at_relay = |role| reach_tunnel::connect(&invite.relay, None, &invite.session_id, role);
+    let (host, helper) = within("pairing", async {
+        tokio::join!(at_relay(Role::Host), at_relay(Role::Helper))
+    })
+    .await;
+    let host = host.unwrap();
+    tokio::spawn(async move {
+        let handler = Hostile {
+            play: Box::new(move |asked| Box::pin(play(asked))),
+            channels: HashMap::new(),
+        };
+        let config = reach_host::server_config(key);
+        if let Ok(session) = server::run_stream(config, host, handler).await {
+            let _ = session.await;
+        }
+    });
+    let device = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
+    let signing_in = open(helper.unwrap(), &invite, &device, LABEL);
+    let pending = within("the sign-in", signing_in).await.unwrap();
+    let logs = dir.path().join("helper");
+    let session = within("approval", pending.approved(&logs)).await.unwrap();
+    (session, dir)
 }
 
 /// How a command ended and what it wrote, as the helper got it.

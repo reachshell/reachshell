@@ -5,7 +5,9 @@
 //! - [`Rig`]: a relay, a host core with a scripted host person, and helpers
 //!   that come through the real tunnel.
 //! - [`Mitm`]: a relay that is hostile.
-//! - [`RawSsh`]: an SSH client that sends what it is told to.
+//! - [`RawSsh`]: an SSH client that sends what it is told to, and [`RawSession`],
+//!   one with an approved session.
+//! - [`with_hostile_host`]: a host that is hostile.
 //! - [`find_private_key`]: the host's key, which no test is told, in a text.
 //! - [`Terminal`]: the host person at the real terminal front end.
 //! - [`logs`], [`process`]: what was logged, and what still runs.
@@ -27,6 +29,9 @@ mod terminal;
 
 pub use keys::find_private_key;
 pub use mitm::{Direction, Leg, Mitm, Wire};
-pub use raw_ssh::{AuthReply, RawSsh, SshMessage};
-pub use rig::{Family, LABEL, Output, PATIENCE, Rig, exec, native, start_relay, within};
+pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
+pub use rig::{
+    Asked, Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files,
+    everything_in, exec, native, only_log, start_relay, with_hostile_host, within,
+};
 pub use terminal::Terminal;

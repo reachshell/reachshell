@@ -8,7 +8,7 @@ use futures_util::{SinkExt, StreamExt};
 use reach_proto::relay::{PAIRED, Role, parse_relay_path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -166,6 +166,11 @@ struct Tamper {
     black_hole: bool,
     /// Flip one bit once this many bytes of this direction have passed.
     flip: Option<(Direction, usize)>,
+    /// Drop both connections once this many bytes of this direction have
+    /// passed.
+    cut: Option<(Direction, usize)>,
+    /// Bytes of this direction pass only as they are allowed.
+    slow: Option<Direction>,
 }
 
 /// What went through, in order.
@@ -175,7 +180,17 @@ type Recording = Arc<Mutex<Vec<(Direction, Vec<u8>)>>>;
 pub struct Wire {
     tamper: watch::Sender<Tamper>,
     tasks: [tokio::task::JoinHandle<()>; 2],
+    shared: Shared,
+}
+
+/// What both directions of a pair have in common.
+#[derive(Clone)]
+struct Shared {
     recorded: Recording,
+    /// The bytes that may pass in a slow direction.
+    allowed: Arc<Semaphore>,
+    /// Both connections are to be dropped.
+    cut: Arc<watch::Sender<bool>>,
 }
 
 impl Wire {
@@ -183,27 +198,31 @@ impl Wire {
         host.pair().await;
         helper.pair().await;
         let (tamper, told) = watch::channel(Tamper::default());
-        let recorded = Recording::default();
+        let shared = Shared {
+            recorded: Recording::default(),
+            allowed: Arc::new(Semaphore::new(0)),
+            cut: Arc::new(watch::channel(false).0),
+        };
         let tasks = [
             tokio::spawn(copy(
                 helper.incoming,
                 host.outgoing,
                 Direction::ToHost,
                 told.clone(),
-                Arc::clone(&recorded),
+                shared.clone(),
             )),
             tokio::spawn(copy(
                 host.incoming,
                 helper.outgoing,
                 Direction::ToHelper,
                 told,
-                Arc::clone(&recorded),
+                shared.clone(),
             )),
         ];
         Self {
             tamper,
             tasks,
-            recorded,
+            shared,
         }
     }
 
@@ -220,6 +239,28 @@ impl Wire {
             .send_modify(|tamper| tamper.flip = Some((direction, after)));
     }
 
+    /// Lets `after` further bytes pass in `direction`, to the byte, and then
+    /// drops both connections.
+    pub fn cut_after(&self, direction: Direction, after: usize) {
+        self.tamper
+            .send_modify(|tamper| tamper.cut = Some((direction, after)));
+    }
+
+    /// From now on only what [`allow`](Self::allow) lets through passes in
+    /// `direction`: a link as slow as the test makes it.
+    pub fn slow(&self, direction: Direction) {
+        self.tamper
+            .send_modify(|tamper| tamper.slow = Some(direction));
+    }
+
+    /// Lets this many bytes pass in the slow direction; what is left of an
+    /// earlier allowance lapses. A message goes as one, once there is room for
+    /// all of it.
+    pub fn allow(&self, bytes: usize) {
+        let allowed = &self.shared.allowed;
+        allowed.add_permits(bytes.saturating_sub(allowed.available_permits()));
+    }
+
     /// Drops both connections.
     pub fn cut(self) {
         for task in &self.tasks {
@@ -229,12 +270,13 @@ impl Wire {
 
     /// Both directions, each message in the order in which it came through.
     pub fn transcript(&self) -> Vec<(Direction, Vec<u8>)> {
-        self.recorded.lock().unwrap().clone()
+        self.shared.recorded.lock().unwrap().clone()
     }
 
     /// Everything that was sent through, as it was sent.
     pub fn recorded(&self, direction: Direction) -> Vec<Vec<u8>> {
-        self.recorded
+        self.shared
+            .recorded
             .lock()
             .unwrap()
             .iter()
@@ -245,32 +287,78 @@ impl Wire {
 }
 
 async fn copy(
+    from: mpsc::Receiver<Vec<u8>>,
+    to: mpsc::Sender<Message>,
+    direction: Direction,
+    tamper: watch::Receiver<Tamper>,
+    shared: Shared,
+) {
+    let mut is_cut = shared.cut.subscribe();
+    // Either way what this direction holds of the two connections is dropped.
+    tokio::select! {
+        () = pass(from, to, direction, tamper, &shared) => {}
+        _ = is_cut.wait_for(|&cut| cut) => {}
+    }
+}
+
+/// Bytes of one direction until something happens to them.
+#[derive(Default)]
+struct Countdown {
+    armed: Option<usize>,
+}
+
+impl Countdown {
+    /// Where in `bytes` it happens, `after` bytes from when it was first asked.
+    /// Later it never happens again.
+    fn at(&mut self, after: usize, bytes: &[u8]) -> Option<usize> {
+        let left = *self.armed.get_or_insert(after);
+        if left < bytes.len() {
+            self.armed = Some(usize::MAX);
+            return Some(left);
+        }
+        if left != usize::MAX {
+            self.armed = Some(left - bytes.len());
+        }
+        None
+    }
+}
+
+async fn pass(
     mut from: mpsc::Receiver<Vec<u8>>,
     to: mpsc::Sender<Message>,
     direction: Direction,
     tamper: watch::Receiver<Tamper>,
-    recorded: Recording,
+    shared: &Shared,
 ) {
-    let mut armed = None;
-    let mut passed = 0;
-    let mut flipped = false;
+    let (mut to_flip, mut to_cut) = (Countdown::default(), Countdown::default());
     while let Some(mut bytes) = from.recv().await {
-        recorded.lock().unwrap().push((direction, bytes.clone()));
+        shared
+            .recorded
+            .lock()
+            .unwrap()
+            .push((direction, bytes.clone()));
         let now = *tamper.borrow();
         if now.black_hole {
             continue;
         }
         if let Some((way, after)) = now.flip
             && way == direction
-            && !flipped
+            && let Some(at) = to_flip.at(after, &bytes)
         {
-            let left = *armed.get_or_insert(after) - passed;
-            if let Some(byte) = bytes.get_mut(left) {
-                *byte ^= 1;
-                flipped = true;
-            } else {
-                passed += bytes.len();
-            }
+            bytes[at] ^= 1;
+        }
+        if now.slow == Some(direction) {
+            let room = u32::try_from(bytes.len()).unwrap();
+            shared.allowed.acquire_many(room).await.unwrap().forget();
+        }
+        if let Some((way, after)) = now.cut
+            && way == direction
+            && let Some(at) = to_cut.at(after, &bytes)
+        {
+            bytes.truncate(at);
+            let _ = to.send(Message::binary(bytes)).await;
+            shared.cut.send_replace(true);
+            return;
         }
         if to.send(Message::binary(bytes)).await.is_err() {
             break;
