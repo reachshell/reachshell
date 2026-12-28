@@ -112,7 +112,9 @@ impl Place {
     }
 
     /// The directory of the notes of ended sessions: that of the sockets.
-    pub(crate) fn note_dir(&self) -> Result<PathBuf, IpcError> {
+    ///
+    /// It is made either way, as it is for the sockets.
+    pub(crate) fn note_dir(&self, _make: bool) -> Result<PathBuf, IpcError> {
         // A relative one is another in every directory a command is run in.
         if !self.0.is_absolute() {
             return Err(IpcError::UnsafeDirectory);

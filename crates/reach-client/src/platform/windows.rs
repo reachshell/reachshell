@@ -291,9 +291,9 @@ impl Place {
         Ok(PathBuf::from(PIPES))
     }
 
-    /// The directory of the notes of ended sessions, created if need be; a
-    /// link is not one.
-    pub(crate) fn note_dir(&self) -> Result<PathBuf, IpcError> {
+    /// The directory of the notes of ended sessions; a link is not one. Only
+    /// writing a note makes it: looking for one leaves nothing behind.
+    pub(crate) fn note_dir(&self, make: bool) -> Result<PathBuf, IpcError> {
         let directory = self
             .notes
             .clone()
@@ -302,7 +302,9 @@ impl Place {
         if !directory.is_absolute() {
             return Err(IpcError::UnsafeDirectory);
         }
-        create_private_dir(&directory)?;
+        if make {
+            create_private_dir(&directory)?;
+        }
         if std::fs::symlink_metadata(&directory)?.is_dir() {
             Ok(directory)
         } else {

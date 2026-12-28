@@ -1910,3 +1910,17 @@ async fn a_note_holds_no_text_from_the_host() {
         assert_eq!(sockets.take_note("one"), Some((kind, line.to_owned())));
     }
 }
+
+/// `connect` looks for old notes before anything is claimed, and a refused one
+/// is to leave nothing.
+#[test]
+fn looking_for_notes_makes_nothing_inside_the_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    assert_eq!(sockets.take_note("one"), None);
+    assert!(sockets.notes().is_empty());
+    sockets.clear_old_notes(Duration::ZERO);
+    let inside: Vec<_> = std::fs::read_dir(&run).into_iter().flatten().collect();
+    assert!(inside.is_empty(), "{inside:?}");
+}

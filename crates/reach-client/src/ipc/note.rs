@@ -43,7 +43,7 @@ impl LocalSockets {
     /// If `name` is no session name, the directory is not private or the file
     /// cannot be written.
     pub fn leave_note(&self, name: &str, kind: ErrorKind, message: &str) -> io::Result<()> {
-        let (directory, path) = self.note_path(name).map_err(io::Error::other)?;
+        let (directory, path) = self.note_path(name, true).map_err(io::Error::other)?;
         let note = Note {
             kind,
             message: message.to_owned(),
@@ -63,7 +63,7 @@ impl LocalSockets {
     /// at once, one gets it. A file that is no note is removed and counts as
     /// none.
     pub fn take_note(&self, name: &str) -> Option<(ErrorKind, String)> {
-        let (_, path) = self.note_path(name).ok()?;
+        let (_, path) = self.note_path(name, false).ok()?;
         let note = read_or_discard(&path, read)?;
         fs::remove_file(&path).ok()?;
         Some((note.kind, note.message))
@@ -103,16 +103,16 @@ impl LocalSockets {
 
     /// The directory of the notes and in it the file of `name`, which is
     /// checked first: it becomes part of the path.
-    fn note_path(&self, name: &str) -> Result<(PathBuf, PathBuf), IpcError> {
+    fn note_path(&self, name: &str, make: bool) -> Result<(PathBuf, PathBuf), IpcError> {
         validate_name(name)?;
-        let directory = self.place.note_dir()?;
+        let directory = self.place.note_dir(make)?;
         let path = directory.join(format!("{name}{SUFFIX}"));
         Ok((directory, path))
     }
 
     /// The name and the path of everything in the directory of the notes.
     fn files(&self) -> impl Iterator<Item = (String, PathBuf)> {
-        let directory = self.place.note_dir().ok();
+        let directory = self.place.note_dir(false).ok();
         let entries = directory.and_then(|directory| fs::read_dir(directory).ok());
         entries.into_iter().flatten().filter_map(|entry| {
             let entry = entry.ok()?;
@@ -210,7 +210,7 @@ mod tests {
         let run = dir.path().join("run");
         let sockets = LocalSockets::at(&run);
         sockets.leave_note("one", ErrorKind::Lost, "x").unwrap();
-        let directory = sockets.note_path("one").unwrap().0;
+        let directory = sockets.note_path("one", false).unwrap().0;
         let day = Duration::from_secs(24 * 60 * 60);
         let left = |directory: &Path| beside(directory).unwrap().keep().unwrap().1;
         let (old, fresh) = (left(&directory), left(&directory));
