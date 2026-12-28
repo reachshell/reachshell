@@ -1745,10 +1745,19 @@ struct Stage {
     channel: ChannelId,
     header: Value,
     got: mpsc::UnboundedReceiver<Got>,
+    accepted: bool,
 }
 
 impl Stage {
+    /// Accepts the header, as an honest host does before anything else.
+    async fn accept(&mut self) {
+        if !std::mem::replace(&mut self.accepted, true) {
+            let _ = self.handle.channel_success(self.channel).await;
+        }
+    }
+
     async fn say(&mut self, bytes: impl AsRef<[u8]>) {
+        self.accept().await;
         let bytes = bytes.as_ref().to_vec();
         let _ = self.handle.data(self.channel, bytes).await;
     }
@@ -1773,6 +1782,7 @@ impl Stage {
 
     /// Reads `count` bytes from the helper.
     async fn read(&mut self, count: usize) -> Vec<u8> {
+        self.accept().await;
         let mut read = Vec::new();
         while read.len() < count {
             match self.got.recv().await {
@@ -1852,6 +1862,7 @@ impl Handler for Hostile {
             channel,
             header: serde_json::from_slice(data).unwrap(),
             got,
+            accepted: false,
         }));
         Ok(())
     }
@@ -2278,6 +2289,41 @@ async fn success_that_comes_too_early_or_with_a_reason_is_none() {
         host.end(0).await;
     });
     assert_eq!(reason.await, UNEXPECTED);
+}
+
+/// An empty file has no acknowledgement whose absence would show it.
+#[tokio::test]
+async fn success_before_an_empty_file_was_sent_is_none() {
+    let result = push_to(0, |mut host| async move { host.end(0).await });
+    assert_eq!(result.await, UNEXPECTED);
+
+    // Accepted, but the hash could not have left: the host takes no byte.
+    let (session, dir) = hostile_with(Some(0), |mut host| async move {
+        host.accept().await;
+        host.end(0).await;
+    })
+    .await;
+    let source = dir.path().join("source");
+    std::fs::write(&source, b"").unwrap();
+    let result = session.push(&source, "theirs", false).await;
+    assert_eq!(result, UNEXPECTED);
+}
+
+/// Nothing of a file leaves for a host that has not taken the header.
+#[tokio::test]
+async fn content_is_sent_only_after_the_header_was_accepted() {
+    let (seen, mut was_seen) = mpsc::channel(1);
+    let refused = push_to(3, move |mut host| {
+        let seen = seen.clone();
+        async move {
+            let early = timeout(Duration::from_millis(100), host.got.recv()).await;
+            seen.send(early.is_err()).await.unwrap();
+            let _ = host.handle.channel_failure(host.channel).await;
+            std::future::pending::<()>().await;
+        }
+    });
+    assert_eq!(refused.await, Err(TransferError::Refused));
+    assert_eq!(was_seen.recv().await, Some(true), "it was sent unasked");
 }
 
 #[tokio::test]

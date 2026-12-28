@@ -324,6 +324,8 @@ struct Talk<'a, O> {
     /// host sends is kept after it.
     broken: Option<TransferError>,
     error: Vec<u8>,
+    /// The host has taken the header.
+    accepted: bool,
     status: Option<u32>,
     /// End of file or close has followed the status.
     ended: bool,
@@ -349,6 +351,7 @@ impl<O: Output> Talk<'_, O> {
                 self.status.get_or_insert(exit_status);
             }
             Some(ChannelMsg::Eof) => self.ended |= self.status.is_some(),
+            Some(ChannelMsg::Success) => self.accepted = true,
             Some(ChannelMsg::Failure) => self.refused = true,
             Some(ChannelMsg::Close) | None => {
                 self.ended |= self.status.is_some();
@@ -434,6 +437,19 @@ impl<O: Output> Talk<'_, O> {
         }
     }
 
+    /// Waits until the host has taken the header, which an honest one says before
+    /// anything else.
+    async fn accepted(&mut self) -> Result<(), TransferError> {
+        let deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
+        while !self.accepted {
+            if self.settled() {
+                return Err(self.outcome().err().unwrap_or(O::EARLY));
+            }
+            self.hear(deadline).await?;
+        }
+        Ok(())
+    }
+
     /// Waits for the end.
     async fn end(&mut self) -> Result<(), TransferError> {
         let mut deadline = Instant::now() + TRANSFER_IDLE_LIMIT;
@@ -487,9 +503,7 @@ impl<O: Output> Talk<'_, O> {
         if self.send(sending).await? {
             return Ok(());
         }
-        // The host's success before it has everything is none. Whether it comes in
-        // time to be seen here is chance, so no test does; what is not
-        // acknowledged fails at the end as well.
+        // The host's success before it has everything is none.
         Err(self.end().await.err().unwrap_or(O::EARLY))
     }
 }
@@ -501,6 +515,9 @@ async fn send_file(
     moved: &mut Moved,
 ) -> Result<bool, TransferError> {
     let write = talk.write.clone();
+    // Without this, an answer given before the host had anything could not be told
+    // from the result of an empty file, which has no acknowledgements.
+    talk.accepted().await?;
     while moved.0 < outgoing.size() {
         let most = talk.until(Acknowledged::next).await?;
         let read = on_disk(move || {
@@ -746,6 +763,7 @@ impl ActiveSession {
             output,
             broken: (!sent).then_some(TransferError::Lost),
             error: Vec::new(),
+            accepted: false,
             status: None,
             ended: false,
             refused: false,
