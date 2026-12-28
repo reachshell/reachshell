@@ -631,8 +631,9 @@ mod tests {
 
         use super::*;
 
-        /// The questions of more looks than one directory may lose files: each
-        /// look asks twice whose the directory is.
+        /// The questions of far more looks than one directory may lose files: of
+        /// each further look one is counted, the one of [`remove_dir`] about
+        /// whose the directory is.
         const QUESTIONS: usize = 2 * (MAX_LEFT_COMMAND_FILES + 10);
 
         type Then = Option<Box<dyn FnOnce()>>;
@@ -728,7 +729,7 @@ mod tests {
             let error = fs::remove_file(dir.join("command")).expect_err("it is stuck");
             let deadline = Instant::now() + Duration::from_secs(1);
             let wait = move || thread::sleep(deadline.saturating_duration_since(Instant::now()));
-            // Halfway through the second look.
+            // Halfway through the third look.
             THEN.set((4, Some(Box::new(wait))));
             let left = clear_left_behind(temp.path(), deadline, counted).expect_err("it stays");
             assert_eq!(left.reason, error.to_string());
