@@ -89,7 +89,8 @@ pub(crate) fn not_read() -> Option<String> {
     ignored_note(system_directories().is_some(), &named)
 }
 
-/// What root is told to use has to be its alone. Others are not checked here.
+/// What root is told to use has to be its alone, with everything above it. The
+/// directory itself is checked for every user by the host and helper cores.
 fn chosen(directory: PathBuf) -> io::Result<PathBuf> {
     if system_directories().is_some() {
         prepare_chosen_directory(&directory)?;

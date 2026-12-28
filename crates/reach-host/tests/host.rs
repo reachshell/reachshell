@@ -1590,6 +1590,28 @@ async fn a_session_whose_log_cannot_be_opened_does_not_become_active() {
     assert!(client.channel_open_session().await.is_err());
 }
 
+/// The directory is looked at again when the log is made in it: between the
+/// start of the host and the approval it can have been opened to others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_whose_log_others_could_replace_by_then_does_not_become_active() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rig = Rig::new().await;
+    let logs = rig.audit.path().join("logs");
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let mut client = rig.client().await;
+    assert!(sign_in(&mut client, rig.secret()).await);
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::ApprovalRequested { .. }
+    ));
+    rig.handle.decide(Decision::Pick(code())).await;
+    rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
+        .await;
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
+}
+
 /// A command runs as the host user and can remove the log. The next record
 /// finds that out, and the session ends rather than go on unrecorded. On
 /// Windows an open log cannot be removed.

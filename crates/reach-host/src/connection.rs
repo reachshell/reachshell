@@ -46,9 +46,9 @@ pub enum HostError {
     /// The operating system gave no randomness for the invite and the host key.
     #[error("the operating system provides no randomness")]
     Randomness,
-    /// The directory of the audit logs could not be created, or no file can be
-    /// written in it.
-    #[error("the folder for the audit log cannot be created or written: {0}")]
+    /// The directory of the audit logs could not be created, no file can be
+    /// written in it, or (Unix) it is not one that only this user can write in.
+    #[error("the folder for the audit log cannot be used: {0}")]
     AuditDir(#[source] io::Error),
     /// Commands could not be prepared.
     #[error("commands cannot be run on this computer: {0}")]

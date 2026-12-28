@@ -204,6 +204,49 @@ fn host_without_a_usable_relay_refuses() {
     terminal.until("only allowed for this computer");
 }
 
+/// Where another user can write, or aim a link, they decide what the log of a
+/// session is. The host names the directory and the reason, and shows no invite,
+/// whether the place was named on its command line, by the variable, or is the
+/// usual one.
+#[test]
+fn host_refuses_an_audit_directory_that_is_not_the_users_alone() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let unused = world.dir.path().join("unused");
+    let refused = |directory: &Path, args: &[&str], variable: &str, state: &Path, says: &str| {
+        let mut all = vec!["host", "--no-gui", "--relay", &world.relay];
+        all.extend(args);
+        let env = [
+            ("REACHSHELL_AUDIT_DIR", variable),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ];
+        let mut terminal = Terminal::start_with(&world, &all, 200, &env);
+        assert!(!terminal.end().success(), "{}", text(&terminal.shown));
+        let screen = text(&terminal.shown);
+        let wanted = format!("{}: {says}", directory.display());
+        assert!(screen.contains(&wanted), "no {wanted:?}: {screen}");
+        assert!(!screen.contains("invite"), "{screen}");
+    };
+    for (n, (unfit, says)) in common::UNFIT.into_iter().enumerate() {
+        let named = world.dir.path().join(format!("named-{n}"));
+        unfit.put(&named);
+        let path = named.to_str().unwrap();
+        let elsewhere = unused.to_str().unwrap();
+        refused(&named, &["--audit-dir", path], elsewhere, &unused, says);
+        refused(&named, &[], path, &unused, says);
+        // An empty variable counts as none.
+        let state = world.dir.path().join(format!("state-{n}"));
+        let usual = state.join("reachshell/audit");
+        unfit.put(&usual);
+        refused(&usual, &[], "", &state, says);
+    }
+    let owner = "it belongs to user 0";
+    refused(Path::new("/"), &["--audit-dir", "/"], "", &unused, owner);
+    refused(Path::new("/"), &[], "/", &unused, owner);
+    assert!(!unused.exists());
+}
+
 /// What an earlier command planted can make the clean-up at the start take
 /// long. The host still ends when it is told to.
 #[test]

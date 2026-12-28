@@ -45,7 +45,6 @@ use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
 use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
-use crate::platform::create_private_dir;
 use crate::policy::{AdmissionPolicy, InvitePolicy};
 use crate::runner::{RunError, Runner, is_elevated};
 use crate::ssh::server_config;
@@ -288,7 +287,7 @@ pub(crate) async fn launch<C: Connector>(
 /// Creates the folder of the audit logs and shows that a file can be written
 /// there, so that a host whose sessions could not be recorded shows no invite.
 fn prepare_audit_dir(directory: &std::path::Path) -> std::io::Result<()> {
-    create_private_dir(directory)?;
+    reach_audit::prepare_directory(directory)?;
     // A new file under a random name, removed again: no log is touched.
     tempfile::Builder::new()
         .prefix(".probe-")

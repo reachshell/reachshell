@@ -466,7 +466,7 @@ impl PendingSession {
         let PendingSession { link, code, opened } = self;
         // Before the wait, so that a hopeless folder costs no approval.
         let directory = audit_dir.to_owned();
-        tokio::task::spawn_blocking(move || platform::create_private_dir(&directory))
+        tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
             .await
             .ok()
             .and_then(Result::ok)

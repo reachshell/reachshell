@@ -1387,6 +1387,61 @@ async fn a_helper_that_cannot_write_its_log_gets_no_session() {
     assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
 }
 
+/// Found out before the wait: nobody approves here.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_helper_whose_log_others_could_replace_is_not_left_waiting() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let rig = Rig::new().await;
+    let pending = rig.pending().await;
+    let open = rig.helper_dir();
+    std::fs::create_dir(&open).unwrap();
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let failed = timeout(PATIENCE, pending.approved(&open))
+        .await
+        .expect("no wait")
+        .err()
+        .expect("no session");
+    assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
+}
+
+/// The directory is looked at again when the log is made in it: during the wait
+/// for approval it can have been opened to others.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_helper_whose_log_others_could_replace_by_then_gets_no_session() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut rig = Rig::new().await;
+    let pending = rig.pending().await;
+    let code = pending.code();
+    next(&mut rig.events).await;
+    let logs = rig.helper_dir();
+    let approved = tokio::spawn({
+        let logs = logs.clone();
+        async move { pending.approved(&logs).await }
+    });
+    // It is made before the wait, which nothing ends until the decision below.
+    timeout(PATIENCE, async {
+        while !logs.exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o777)).unwrap();
+    rig.handle.decide(Decision::Pick(code)).await;
+    let failed = timeout(PATIENCE, approved)
+        .await
+        .unwrap()
+        .unwrap()
+        .err()
+        .expect("no session");
+    assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
+    assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
+}
+
 #[test]
 fn device_key_is_created_once_and_owner_only() {
     let dir = tempfile::tempdir().unwrap();

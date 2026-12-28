@@ -256,6 +256,56 @@ impl Drop for World {
     }
 }
 
+/// What can stand where the audit logs go and is refused.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub enum Unfit {
+    /// A link to a directory that would do.
+    Link,
+    File,
+    /// This user's directory, with a mode.
+    Open(u32),
+}
+
+/// Each with what the refusal says.
+#[cfg(unix)]
+pub const UNFIT: [(Unfit, &str); 5] = [
+    (Unfit::Link, "it is a link"),
+    (Unfit::File, "it is not a directory"),
+    (Unfit::Open(0o720), "others have access to it (mode 720)"),
+    (Unfit::Open(0o702), "others have access to it (mode 702)"),
+    // Only the owner of a file may remove it there; anyone may still make one.
+    (Unfit::Open(0o1777), "others have access to it (mode 777)"),
+];
+
+#[cfg(unix)]
+impl Unfit {
+    /// Puts it at `place`, in a directory of this user's that is made if need
+    /// be.
+    pub fn put(self, place: &std::path::Path) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let mode = |at: &std::path::Path, mode| {
+            fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        match self {
+            Self::Link => {
+                let real = place.with_extension("real");
+                fs::create_dir(&real).unwrap();
+                mode(&real, 0o700);
+                std::os::unix::fs::symlink(&real, place).unwrap();
+            }
+            Self::File => fs::write(place, "").unwrap(),
+            Self::Open(open) => {
+                fs::create_dir(place).unwrap();
+                mode(place, open);
+            }
+        }
+    }
+}
+
 /// What `connect` said.
 pub struct Connected {
     pub name: String,

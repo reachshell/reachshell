@@ -16,7 +16,6 @@ use tokio::time::timeout;
 
 use crate::ipc::server::{self, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
-use crate::platform;
 use crate::session::Phase;
 use crate::{ConnectError, DeviceKey, open};
 
@@ -254,15 +253,16 @@ impl LocalSockets {
     }
 }
 
-/// Creates the directory of the audit logs and shows that a file there takes
-/// bytes: an empty one can be made where the disk is full or a quota used up.
-/// The error names the directory and the reason.
+/// Creates the directory of the audit logs if need be, checks that it is one
+/// for them (Unix: that only this user can write in it) and shows that a file
+/// there takes bytes: an empty one can be made where the disk is full or a quota
+/// used up. The error names the directory and the reason.
 async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
     use std::io::Write as _;
 
     let at = directory.to_owned();
     tokio::task::spawn_blocking(move || {
-        platform::create_private_dir(&at)?;
+        reach_audit::prepare_directory(&at)?;
         // A new file under a random name, removed again: no log is touched.
         let mut probe = tempfile::Builder::new()
             .prefix(".probe-")

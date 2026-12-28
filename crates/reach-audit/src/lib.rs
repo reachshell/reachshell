@@ -21,7 +21,7 @@ pub use stamp::utc_stamp;
 #[doc(hidden)]
 pub use verify::verify_reader;
 pub use verify::{Verified, verify};
-pub use writer::AuditWriter;
+pub use writer::{AuditWriter, prepare_directory};
 
 /// Longest line of an audit log, in bytes, without its newline.
 ///

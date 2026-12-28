@@ -1239,6 +1239,7 @@ dependencies = [
  "data-encoding",
  "proptest",
  "reach-proto",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

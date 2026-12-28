@@ -692,6 +692,46 @@ fn connect_refuses_an_audit_directory_it_cannot_use() {
     assert_eq!(connected.name, "unrecorded");
 }
 
+/// Where another user can write, or aim a link, they decide what the log of a
+/// session is. `connect` names the directory and the reason, whether it was
+/// named to it or is the usual one.
+#[cfg(unix)]
+#[test]
+fn connect_refuses_an_audit_directory_that_is_not_the_users_alone() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let host = world.host();
+    let refused = |directory: &Path, named: &str, state: &Path, says: &str| {
+        let mut command = world.command(&["connect", "-", "--name", "unrecorded"]);
+        command
+            .env("REACHSHELL_AUDIT_DIR", named)
+            .env("XDG_STATE_HOME", state);
+        world.remember("unrecorded");
+        let output = finish(command, host.invite.as_bytes(), PATIENCE);
+        assert_own_failure(&output, "audit log");
+        let said = text(&output.stderr);
+        let wanted = format!("{}: {says}", directory.display());
+        assert!(said.contains(&wanted), "no {wanted:?}: {said}");
+        nothing_claimed(&world);
+    };
+    let unused = world.dir.path().join("unused");
+    for (n, (unfit, says)) in common::UNFIT.into_iter().enumerate() {
+        let named = world.dir.path().join(format!("named-{n}"));
+        unfit.put(&named);
+        refused(&named, named.to_str().unwrap(), &unused, says);
+        // An empty variable counts as none.
+        let state = world.dir.path().join(format!("state-{n}"));
+        let usual = state.join("reachshell/audit");
+        unfit.put(&usual);
+        refused(&usual, "", &state, says);
+    }
+    refused(Path::new("/"), "/", &unused, "it belongs to user 0");
+    assert!(!unused.exists());
+    // The invite was not used up.
+    world.connect(&host, &["--name", "unrecorded"]);
+}
+
 #[test]
 fn an_empty_command_is_refused() {
     let Some(world) = World::new() else {
