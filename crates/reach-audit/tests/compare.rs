@@ -507,7 +507,7 @@ fn ends() -> Vec<Option<TransferResult>> {
 /// helper, a column for each of the host; once for logs without any content, and
 /// once with the same content in both, which is then all that either side counted.
 ///
-/// `.` agree, `c` cut short, `u` end unseen, `k` not kept, `x` never.
+/// `.` agree, also on a refusal, `c` cut short, `u` end unseen, `k` not kept, `x` never.
 type Table = [(&'static str, &'static str, &'static str); 15];
 
 #[rustfmt::skip]
@@ -517,13 +517,13 @@ const TO_HOST: Table = [
     ("no end      ", "ccc ccccxccccxcc", "ccc ccccxxcccxcc"),
     ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
     ("replaced    ", "xx. xxxxxxxxxxxx", "xx. xxxxxxxxxxxx"),
-    ("Exists      ", "xxx cxxxxxxxxxxx", "xxx cxxxxxxxxxxx"),
-    ("NotFound    ", "xxx xcxxxxxxxxxx", "xxx xcxxxxxxxxxx"),
-    ("NotAFile    ", "xxx xxcxxxxxxxxx", "xxx xxcxxxxxxxxx"),
-    ("IsADirectory", "xxx xxxcxxxxxxxx", "xxx xxxcxxxxxxxx"),
+    ("Exists      ", "xxx .xxxxxxxxxxx", "xxx .xxxxxxxxxxx"),
+    ("NotFound    ", "xxx x.xxxxxxxxxx", "xxx x.xxxxxxxxxx"),
+    ("NotAFile    ", "xxx xx.xxxxxxxxx", "xxx xx.xxxxxxxxx"),
+    ("IsADirectory", "xxx xxx.xxxxxxxx", "xxx xxx.xxxxxxxx"),
     ("TooLarge    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("NoParent    ", "xxx xxxxxcxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "cxx ccccxccccxcc", "cxx xxxxxxcxcxcx"),
+    ("NoParent    ", "xxx xxxxx.xxxxxx", "xxx xxxxxxxxxxxx"),
+    ("Denied      ", "cxx ccccxc.ccxcc", "cxx xxxxxx.xcxcx"),
     ("NoSpace     ", "xxx xxxxxxxcxxxx", "xxx xxxxxxxcxxxx"),
     ("Mismatch    ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
@@ -539,12 +539,12 @@ const FROM_HOST: Table = [
     ("done        ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
     ("replaced    ", "x.x xxxxxxxxxxxx", "x.x xxxxxxxxxxxx"),
     ("Exists      ", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
-    ("NotFound    ", "xkx xcxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
-    ("NotAFile    ", "xkx xxcxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("NotFound    ", "xkx x.xxxxxxxxxx", "xkx xxxxxxxxxxxx"),
+    ("NotAFile    ", "xkx xx.xxxxxxxxx", "xkx xxxxxxxxxxxx"),
     ("IsADirectory", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
-    ("TooLarge    ", "xxx xxxxcxxxxxxx", "xxx xxxxxxxxxxxx"),
+    ("TooLarge    ", "xxx xxxx.xxxxxxx", "xxx xxxxxxxxxxxx"),
     ("NoParent    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "ckx xxxxxxcxcxcx", "ckx xxxxxxcxcxcx"),
+    ("Denied      ", "ckx xxxxxx.xcxcx", "ckx xxxxxx.xcxcx"),
     ("NoSpace     ", "ckx xxxxxxxxcxcx", "ckx xxxxxxxxcxcx"),
     ("Mismatch    ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
@@ -744,7 +744,12 @@ fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
             differ(&more, &pull(reason, BLOCK), content.clone());
         }
         // What the host said.
-        noted(&pull(reason, BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+        for size in [BLOCK, 0] {
+            match reason {
+                Denied => agree(&pull(reason, size), &pull(reason, BLOCK)),
+                _ => noted(&pull(reason, size), &pull(reason, BLOCK), CUT_SHORT),
+            }
+        }
         for own in [Denied, NoSpace, Io] {
             if own == reason {
                 continue;
@@ -791,7 +796,10 @@ fn a_helper_that_failed_to_read_left_the_host_nothing_to_fail_on() {
             noted(&push(own, BLOCK), &push(lost, BLOCK), CUT_SHORT);
         }
         // What the host said.
-        noted(&push(own, BLOCK), &push(own, BLOCK), CUT_SHORT);
+        match own {
+            Denied => agree(&push(own, BLOCK), &push(own, BLOCK)),
+            _ => noted(&push(own, BLOCK), &push(own, BLOCK), CUT_SHORT),
+        }
     }
 }
 
@@ -804,7 +812,13 @@ fn a_host_looks_at_the_name_only_before_and_after_the_content() {
     for reason in [Exists, NotFound, NotAFile, IsADirectory] {
         for helper in [reason, Mismatch, Stalled] {
             for size in [0, 2 * BLOCK] {
-                noted(&push(helper, 2 * BLOCK), &push(reason, size), CUT_SHORT);
+                let (helper_log, host_log) = (push(helper, 2 * BLOCK), push(reason, size));
+                // Refused, and both say so, also if some was on the way.
+                if helper == reason {
+                    agree(&helper_log, &host_log);
+                } else {
+                    noted(&helper_log, &host_log, CUT_SHORT);
+                }
             }
             for size in [BLOCK, 3 * BLOCK] {
                 let host = push(reason, size);

@@ -214,12 +214,12 @@ Otherwise it is a note. So is a start without an end, and a question, whose reco
 | `done` | `done` | `done` |
 | `replaced` | `replaced` | `done`: only the helper knows what was on its own disk |
 | `mismatch`, `stalled` | failed or none: note. `done`, `replaced`: note, the helper did not learn it | failed or none: note. `done`: note, not kept |
-| `io`, `denied` | failed or none: note. Where the host failed and has as much content as the helper, and not none: only the same, `mismatch` or `stalled` | as to the host, also without any content |
+| `io`, `denied` | failed or none: note, but `denied` on both sides: agreed. Where the host failed and has as much content as the helper, and not none: only the same, `mismatch` or `stalled` | as to the host, also without any content |
 | `no_space` | failed with the same: note | as `io` from the host |
-| `not_found`, `not_a_file` | failed with the same: note | failed with the same: note. `done`: note, not kept |
-| `exists`, `is_a_directory` | failed with the same: note | `done`: note, not kept |
-| `no_parent` | failed with the same: note | never |
-| `too_large` | never | failed with the same: note |
+| `not_found`, `not_a_file` | failed with the same: agreed | failed with the same: agreed. `done`: note, not kept |
+| `exists`, `is_a_directory` | failed with the same: agreed | `done`: note, not kept |
+| `no_parent` | failed with the same: agreed | never |
+| `too_large` | never | failed with the same: agreed |
 | `overrun` | never | never |
 
 What a host can fail with: to the host everything but `too_large` and `overrun`; from the host only `not_found`, `not_a_file`, `denied`, `too_large`, `mismatch`, `stalled` and `io`. It finds `not_found`, `not_a_file` and `too_large` of a file it is to send, and `no_parent` of one it is to receive, only before any content has moved: with a size other than 0 they are a difference, whatever the helper has. What is at the target of a file it is to receive (`exists`, `not_found`, `not_a_file`, `is_a_directory`) it finds when it creates the file beside the target, before any content, and when it gives the file its name, after all of it and the hash, which the helper sends once it has counted everything: with a size that is neither 0 nor the helper's they are a difference. The same size always has to be the same hash. Beyond that:
@@ -227,6 +227,8 @@ What a host can fail with: to the host everything but `too_large` and `overrun`;
 - Done on both sides, or done on the host and not learned by the helper: the same size and hash. The host is done only after the hash, which the helper sends last.
 - Done on the host and not kept by the helper: the helper has at most 1 MiB less, which is what the host sends without an acknowledgement. For `not_found`, `not_a_file`, `exists` and `is_a_directory` it has all of it: the helper finds these on its own disk only when it gives the file its name. With less content `exists` and `is_a_directory` cannot be, and the other two were the host's answer. An empty file has no less, so there they can be either.
 - Failed on both sides: the sender has at most 1 MiB more than the receiver. The receiver has more only if both were interrupted or gave up (`mismatch`, `stalled`), and then at most one block of 64 KiB: a sender counts a block once it has left, so one that is interrupted may have sent a block that it did not count, and only a receiver that is interrupted after it has counted that block. A side that failed at its own file was not interrupted. As the sender it had counted everything it sent; as the receiver it failed at a block that had been sent. So where both have as much and neither was interrupted, the sender had nothing more to read and the receiver nothing to write: the two reasons are the same one, which the host found and stated. The one exception is a transfer to the host without any content, where the host can fail to create its file while the helper fails to read the first block.
+
+Failed with the same is a note where the transfer was cut short or something went wrong (`mismatch`, `stalled`, `io`, `no_space`). Where both have it as refused for the same reason (`exists`, `not_found`, `not_a_file`, `is_a_directory`, `no_parent`, `too_large`, `denied`), and size and hash fit as said above, nothing is open and there is no note, also if a part of the content was on its way.
 
 One honest case is reported as a difference: a host that cannot write the *end* of a command or transfer to its log still sends the result, and then ends the session. The helper then has an exit, a finished transfer or a reason it can only have from the host or after the host's success, and the host's log stops after the start and is not closed. It looks exactly like a log whose end was cut off, so it is not excused.
 

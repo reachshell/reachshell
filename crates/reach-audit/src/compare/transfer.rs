@@ -118,7 +118,30 @@ pub(super) fn judge(
     if !receiver.follows(sender, uncounted) {
         return content;
     }
+    if told && refusal(mine) {
+        return Ok(None);
+    }
     cut_short
+}
+
+/// Whether a side says no with this reason, rather than being interrupted or
+/// running into trouble. A transfer that both logs have as failed with the same
+/// one leaves nothing open: that is how it ended.
+fn refusal(reason: Failure) -> bool {
+    match reason {
+        Failure::Exists
+        | Failure::NotFound
+        | Failure::NotAFile
+        | Failure::IsADirectory
+        | Failure::TooLarge
+        | Failure::NoParent
+        | Failure::Denied => true,
+        Failure::NoSpace
+        | Failure::Mismatch
+        | Failure::Overrun
+        | Failure::Stalled
+        | Failure::Io => false,
+    }
 }
 
 /// Where the reason of a failed transfer in the helper's log can come from. A
