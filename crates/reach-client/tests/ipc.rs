@@ -1517,6 +1517,49 @@ async fn a_session_without_its_log_is_over_before_the_host_hears_of_it() {
     ended(daemon).await;
 }
 
+/// The rest of a message that is refused by its length is taken, not left
+/// unread: closing over that can throw the answer away.
+#[tokio::test]
+async fn a_client_that_says_too_much_is_told_so_after_its_last_word() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let mut connection = sockets.connect_raw("one").await.unwrap();
+    let length = 4 * MAX_IPC_MESSAGE;
+    let said = async {
+        connection
+            .write_all(&u32::try_from(length).unwrap().to_be_bytes())
+            .await?;
+        for _ in 0..length / 4096 {
+            connection.write_all(&[b'x'; 4096]).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let said = timeout(PATIENCE, said).await.expect("all of it is taken");
+    said.expect("all of it is taken");
+    let mut answer = timeout(PATIENCE, connection.read_u32())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    let body = u32::from_be_bytes(answer[..].try_into().unwrap());
+    answer.resize(4 + usize::try_from(body).unwrap(), 0);
+    connection.read_exact(&mut answer[4..]).await.unwrap();
+    assert!(matches!(
+        decode_reply(&answer),
+        Ok(Reply::Error {
+            kind: ErrorKind::BadRequest,
+            ..
+        })
+    ));
+    drop(connection);
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
 #[tokio::test]
 async fn disconnect_gets_through_when_every_other_place_is_taken() {
     let mut rig = Rig::new().await;

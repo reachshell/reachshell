@@ -246,8 +246,10 @@ impl<S: Release + AsyncWrite + Unpin> AsyncWrite for Unlingering<S> {
 /// Creates the first instance of a pipe that only `sid` can open. It fails if
 /// the name exists, whoever made it.
 fn create_pipe(pipe: &str, sid: &str) -> Result<PipeListener, IpcError> {
-    // A protected list with one entry: everything, for this user.
-    let access = U16CString::from_str(format!("D:P(A;;GA;;;{sid})"))
+    // This user owns it, also where the system would make the Administrators the
+    // owner of what an elevated process creates. A protected list with one entry:
+    // everything, for this user.
+    let access = U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;{sid})"))
         .map_err(|_| io::Error::other("the SID is not usable"))?;
     let name = pipe.to_ns_name::<GenericNamespaced>()?;
     ListenerOptions::new()
@@ -458,5 +460,7 @@ mod tests {
             pipe_owner_is_trusted(&owner, &sid, elevated),
             "owner {owner}, user {sid}, elevated {elevated}"
         );
+        // Not the group of administrators, whoever that would let in.
+        assert_eq!(owner, sid);
     }
 }

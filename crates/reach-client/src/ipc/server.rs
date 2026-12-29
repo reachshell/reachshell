@@ -11,7 +11,7 @@
 //! A connection is closed by the session process only once its client has left
 //! or has been given up, since closing it can throw away what the client has
 //! not read. So the connections that exist are those of the limit, and beside
-//! them as many again whose clients were told that every place is taken.
+//! them as many again whose clients were turned away.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,7 +45,8 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// more of them run than there are places.
 const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
 
-/// The most clients that are waited for after they were told [`BUSY`]. They keep
+/// The most clients that are waited for after they were told [`BUSY`], or that
+/// their request is none. They keep
 /// no connection place meanwhile, or a few of them that do not leave would keep
 /// `disconnect` out. One beyond these is not waited for.
 const TURNED_AWAY: usize = MAX_IPC_CONNECTIONS;
@@ -153,10 +154,7 @@ where
         Ok(Ok(request)) => request,
         Ok(Err(error @ (super::IpcError::Protocol | super::IpcError::TooLong))) => {
             let reply = failed(ErrorKind::BadRequest, &error.to_string());
-            if send(&mut to, &reply).await.is_ok() {
-                until_gone(&mut from).await;
-            }
-            return;
+            return turn_away(&mut from, &mut to, &reply, &shared.turned_away, slot).await;
         }
         _ => return,
     };
@@ -168,17 +166,7 @@ where
             Ok(place) => Some(Arc::new(place)),
             Err(_) => {
                 let reply = failed(ErrorKind::Busy, BUSY);
-                if let Ok(_waited_for) = shared.turned_away.clone().try_acquire_owned() {
-                    drop(slot);
-                    if send(&mut to, &reply).await.is_ok() {
-                        until_gone(&mut from).await;
-                    }
-                } else {
-                    // Without waiting even for the client to take it: the reply
-                    // goes out if there is room for it.
-                    let _ = timeout(Duration::ZERO, send(&mut to, &reply)).await;
-                }
-                return;
+                return turn_away(&mut from, &mut to, &reply, &shared.turned_away, slot).await;
             }
         },
     };
@@ -303,6 +291,30 @@ where
     };
     if delivered {
         until_gone(&mut from).await;
+    }
+}
+
+/// Tells a client why nothing is done for it. Its connection place is free at
+/// once; the client is waited for on one of the places of `turned_away`.
+async fn turn_away(
+    from: &mut (impl AsyncRead + Unpin),
+    to: &mut (impl AsyncWrite + Unpin),
+    reply: &Reply,
+    turned_away: &Semaphore,
+    slot: Option<OwnedSemaphorePermit>,
+) {
+    if let Ok(_waited_for) = turned_away.try_acquire() {
+        drop(slot);
+        if send(to, reply).await.is_ok() {
+            // It may still be saying what nobody wants to hear. That is read,
+            // since closing over it can throw the reply away.
+            let rest = async { while matches!(from.read(&mut [0; 4096]).await, Ok(1..)) {} };
+            let _ = timeout(IPC_WRITE_TIMEOUT, rest).await;
+        }
+    } else {
+        // Without waiting even for the client to take it: the reply goes out if
+        // there is room for it.
+        let _ = timeout(Duration::ZERO, send(to, reply)).await;
     }
 }
 
