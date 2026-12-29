@@ -26,9 +26,8 @@ use reach_proto::code::VerificationCode;
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    IPC_INFO_TIMEOUT, MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS,
-    MAX_ENDED_NOTE_LEN, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
-    SESSION_STOP_LIMIT,
+    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN,
+    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN, SESSION_STOP_LIMIT,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use russh::keys::key::safe_rng;
@@ -902,14 +901,14 @@ async fn stale_socket_is_replaced() {
     ended(second).await;
 }
 
-/// A listener that does not hold the lock of the name is left alone too.
-#[cfg(unix)]
 /// A session process that takes a request and then says nothing: a question
 /// about the host has its time, a transfer waits for as long as the session
 /// process is there.
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
+    use reach_proto::limits::IPC_INFO_TIMEOUT;
+
     use tokio::io::AsyncReadExt as _;
 
     let dir = tempfile::tempdir().unwrap();
@@ -1017,6 +1016,8 @@ async fn a_socket_that_takes_no_connection_does_not_hold_up_the_listing() {
     drop((listener, waiting));
 }
 
+/// A listener that does not hold the lock of the name is left alone too.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_socket_that_answers_is_never_removed() {
     use std::os::unix::fs::DirBuilderExt;
