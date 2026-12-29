@@ -162,6 +162,16 @@ fn invariant_5_a_space_the_shell_does_not_split_at_is_shown() {
     );
 }
 
+/// Two that fonts draw as nothing: the Khitan filler and the musical note head
+/// that is there to be empty.
+#[test]
+fn invariant_5_a_character_that_is_drawn_empty_is_shown() {
+    for empty in ['\u{16fe4}', '\u{1d159}'] {
+        let shown = plain(&render(&command(&format!("rm{empty}x"))));
+        assert_eq!(shown, "Command 1 (sh):\n> rm\u{fffd}x\n", "{empty:?}");
+    }
+}
+
 #[test]
 fn render_escapes_control_sequences() {
     let hostile = b"a\x1b[2Jb\rc\x07\x9b\x7f\xc2\x9b\xe2\x80\xae\xff\td";

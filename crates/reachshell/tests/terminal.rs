@@ -460,6 +460,18 @@ fn invariant_6_end_of_input_ends_the_host_and_its_commands() {
     });
 }
 
+/// Somebody who presses Ctrl-C again, or a system that asks twice, does not cut
+/// the end short: a host that just went would leave its commands running.
+#[test]
+fn invariant_6_more_signals_do_not_keep_the_host_from_ending_its_commands() {
+    a_running_command_dies_with_the_host(|terminal| {
+        for signal in [Signal::INT, Signal::INT, Signal::TERM, Signal::HUP] {
+            terminal.signal(signal);
+            thread::sleep(Duration::from_millis(1));
+        }
+    });
+}
+
 /// A suspended host would have its commands run on with no live view.
 #[test]
 fn invariant_6_the_stop_signal_ends_the_host_and_its_commands() {
