@@ -34,7 +34,9 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::{Label, label_is_own, pipe_descriptor, pipe_is_elevated, pipe_owner_is_trusted};
+use super::{
+    Label, label_is_own, only_label, pipe_descriptor, pipe_is_elevated, pipe_owner_is_trusted,
+};
 use crate::ipc::{IpcError, validate_name};
 
 /// Creates the directory, and any parent that is missing. A new one inherits
@@ -263,6 +265,7 @@ fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
     }
     // SAFETY: `list` is not null, so it is the list the call above returned.
     let count = unsafe { (*list).AceCount };
+    let mut labels = Vec::new();
     for index in 0..u32::from(count) {
         let mut entry: *mut c_void = null_mut();
         // SAFETY: the list is still allocated and `index` is below its count; the
@@ -285,9 +288,9 @@ fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
         // SAFETY: the system hands out valid lists, so this is a valid SID, and
         // the descriptor it is in is still allocated.
         let level = unsafe { last_number_of(sid.cast()) }?;
-        return Ok(Some(Label { level, mask }));
+        labels.push(Label { level, mask });
     }
-    Ok(None)
+    Ok(only_label(&labels))
 }
 
 /// What has to happen to a pipe before its handle is closed.
@@ -828,6 +831,10 @@ mod tests {
             (
                 "a label to hand down",
                 format!("S:(ML;OICIIO;NW;;;S-1-16-{own})"),
+            ),
+            (
+                "a second label",
+                format!("S:(ML;;NW;;;S-1-16-{own})(ML;;NW;;;S-1-16-{lower})"),
             ),
         ] {
             let bound = place

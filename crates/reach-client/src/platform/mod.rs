@@ -44,6 +44,12 @@ fn pipe_descriptor(sid: &str, level: u32) -> String {
     format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;S-1-16-{level})")
 }
 
+/// The label of an object, of all those in its list that apply to it.
+#[cfg(any(windows, test))]
+fn only_label(labels: &[Label]) -> Option<Label> {
+    labels.first().copied()
+}
+
 /// Whether the label read back from a pipe keeps out every level below `own`,
 /// and names no other level than that.
 #[cfg(any(windows, test))]
@@ -133,6 +139,22 @@ mod tests {
             ),
         ] {
             assert_eq!(label_is_own(label, HIGH), served, "{label:?}");
+        }
+    }
+
+    #[test]
+    fn invariant_10_one_of_several_labels_is_not_taken_for_the_label() {
+        let labels = |levels: &[u32]| levels.iter().map(|&level| label(level).unwrap()).collect();
+        for (levels, only) in [
+            (&[HIGH][..], label(HIGH)),
+            (&[], None),
+            (&[HIGH, MEDIUM], None),
+            (&[MEDIUM, HIGH], None),
+            // Nor when they agree: a session process writes one.
+            (&[HIGH, HIGH], None),
+        ] {
+            let labels: Vec<Label> = labels(levels);
+            assert_eq!(only_label(&labels), only, "{levels:?}");
         }
     }
 
