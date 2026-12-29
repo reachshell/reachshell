@@ -470,6 +470,44 @@ async fn a_peer_held_up_in_a_write_learns_of_the_end_at_once() {
     assert_eq!(began.elapsed(), Duration::ZERO);
 }
 
+/// A send to a side that has left fails, and what it said last, its goodbye
+/// among it, is still on its way to the other side, which is held up in a write
+/// and reads nothing yet. That has to arrive all the same.
+#[tokio::test(start_paused = true)]
+async fn what_a_side_said_before_it_left_still_arrives() {
+    const LAST: usize = 20;
+    let core = open(RelayLimits::default());
+    let began = Instant::now();
+    let mut host = upgrade(serve_pipe(&core, PEER, 1024), url(sid(1), Role::Host)).await;
+    // Has room for all that the helper says at the end.
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+    let writing = tokio::spawn(async move {
+        for _ in 0..16 {
+            send(&mut host, &[0; MAX_WS_MESSAGE]).await;
+        }
+        host
+    });
+    settle().await;
+    assert!(!writing.is_finished());
+    for _ in 0..LAST {
+        send(&mut helper, &[1; 1000]).await;
+    }
+    send(&mut helper, b"goodbye").await;
+    let _ = helper.close(None).await;
+    settle().await;
+    drop(helper);
+
+    let mut host = writing.await.unwrap();
+    for _ in 0..LAST {
+        expect_binary(&mut host, &[1; 1000]).await;
+    }
+    expect_binary(&mut host, b"goodbye").await;
+    assert_eq!(expect_close(&mut host).await, NORMAL);
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
 /// Taking what a peer sends does not let it stay: one that never stops sending
 /// and never reads has the same time as one that is silent.
 #[tokio::test(start_paused = true)]
