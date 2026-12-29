@@ -367,4 +367,19 @@ mod tests {
         mode(&base, 0o755);
         assert!(below(top, &base, "audit", me()).is_err());
     }
+
+    /// The reason is the one of the system, and not only that nothing is there.
+    #[test]
+    fn a_directory_that_cannot_be_made_is_refused_with_the_reason() {
+        // Root makes one wherever it likes.
+        if me() == ROOT {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a directory");
+        mode(temp.path(), 0o500);
+        let said = refused(temp.path(), &temp.path().join("logs"), me());
+        mode(temp.path(), 0o700);
+        let denied = io::Error::from(rustix::io::Errno::ACCESS).to_string();
+        assert!(said.ends_with(&denied), "{said}");
+    }
 }

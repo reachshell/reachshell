@@ -458,6 +458,18 @@ async fn the_helper_leaving_while_pending_voids_the_request() {
     }
 }
 
+/// A connection that is dropped at any moment after the helper signed in, by a
+/// program that ends or a task that is stopped, leaves no invite to use again.
+#[tokio::test(start_paused = true)]
+async fn invariant_4_a_connection_dropped_after_sign_in_spends_the_invite() {
+    let host = Host::new();
+    let conn = host.pending().await;
+    assert_eq!(host.spent(), None);
+    conn.server.abort();
+    assert!(conn.server.await.unwrap_err().is_cancelled());
+    assert_eq!(host.spent(), Some(SpendReason::SessionEnded));
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_decision_sent_before_the_request_is_ignored() {
     for early in [Decision::Deny, Decision::Pick(code())] {

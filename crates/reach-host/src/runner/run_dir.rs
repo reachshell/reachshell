@@ -669,6 +669,42 @@ mod tests {
         assert!(dir.join("command").is_file());
     }
 
+    /// An entry that cannot even be looked at is not one that has gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_looked_at_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root looks at everything.
+        if Os::is_elevated() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a directory");
+        left_behind(temp.path());
+        let mode = |mode| {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).expect("its mode");
+        };
+        // Its names can be read, and nothing else.
+        mode(0o400);
+        let soon = Instant::now() + Duration::from_millis(100);
+        let cleared = clear_left_behind(temp.path(), soon, any_owner);
+        mode(0o700);
+        assert!(cleared.is_err());
+    }
+
+    /// Only a lock that is not there says that nobody holds the directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_whose_lock_cannot_be_looked_at_stays() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (dir, lock) = left_behind(temp.path());
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut allowed = MAX_LEFT_COMMAND_FILES;
+        // Nothing can be below a file.
+        let cleared = clear(&dir, &lock.join("below"), later, &mut allowed, any_owner);
+        assert!(matches!(cleared, Err(Stays::Failed(_))));
+        assert!(dir.join("command").is_file());
+    }
+
     /// A child that this process has just started has a copy of every open file
     /// until it runs its program (Unix). Such a copy must not keep the lock: the
     /// next look would take the directory for one whose runner lives.

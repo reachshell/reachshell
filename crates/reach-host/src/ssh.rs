@@ -354,13 +354,8 @@ impl Handler for HostHandler {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         // `new_size` is what is left of the window after russh has sent what
-        // waited for it. An adjustment that leaves none open moved nothing by
-        // itself, such as one of zero bytes; what it let go counts when it is
-        // written to the stream, which is next.
-        self.channels.progress.adjusted();
-        if new_size > 0 {
-            self.channels.progress.made();
-        }
+        // waited for it.
+        self.channels.progress.adjusted(new_size);
         Ok(())
     }
 

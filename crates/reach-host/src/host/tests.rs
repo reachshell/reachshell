@@ -18,11 +18,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
 
-use common::{FLOOD, PATIENCE, STALL, code, handshake, header, run, sign_in, start};
+use common::{FLOOD, PATIENCE, STALL, code, collect, handshake, header, run, sign_in, start};
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 use reach_audit::Record;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
+use reach_proto::limits::HELPER_NOTICE_TIMEOUT;
 use reach_proto::transfer::{PushHeader, Request, encode_request};
 use sha2::{Digest, Sha256};
 use tokio::io::DuplexStream;
@@ -313,6 +314,45 @@ async fn a_stalled_helper_does_not_delay_an_audit_failure() {
     assert_eq!(spent, SpendReason::SessionEnded);
     timeout(PATIENCE, rig.handle.closed()).await.unwrap();
     assert_eq!(rig.records().len(), 2);
+}
+
+/// The helper is told how its command or transfer ended also if that could not
+/// be recorded, and gets a moment for it when it is behind with something else.
+#[tokio::test]
+async fn an_end_that_cannot_be_recorded_still_reaches_a_helper_that_lags() {
+    let directory = tempfile::tempdir().unwrap();
+    let push = encode_request(&Request::Push(PushHeader {
+        seq: 2,
+        path: directory.path().join("file").to_str().unwrap().to_owned(),
+        size: 0,
+        force: false,
+    }));
+    let nothing = Sha256::digest(b"");
+    let asked: [(&str, &[u8], u32); 2] = [
+        (&header(2, 60), b"exit 7", 7),
+        (std::str::from_utf8(&push).unwrap(), &nothing, 0),
+    ];
+    for (header_of_it, sent, status) in asked {
+        // The session and both starts.
+        let mut rig = Rig::new(Some(3)).await;
+        let client = rig.session().await;
+        let mut stalled = start(&client, &header(1, 600), FLOOD.as_bytes()).await;
+        timeout(PATIENCE, stalled.wait()).await.unwrap().unwrap();
+        tokio::time::sleep(STALL).await;
+        let mut behind = start(&client, header_of_it, sent).await;
+        while !matches!(
+            rig.event().await,
+            HostEvent::CommandFinished { seq: 2, .. } | HostEvent::TransferFinished { seq: 2, .. }
+        ) {}
+        // The session is ending now, and nothing gets past the output of the
+        // first command until that is read.
+        tokio::time::sleep(HELPER_NOTICE_TIMEOUT / 4).await;
+        let reading = tokio::spawn(async move { while stalled.wait().await.is_some() {} });
+        let reply = collect(&mut behind).await;
+        assert_eq!(reply.exit, Some(status), "{header_of_it}");
+        assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
+        reading.abort();
+    }
 }
 
 /// Everything this crate and the others of the workspace log, at every level.
