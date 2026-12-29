@@ -57,6 +57,15 @@ fn prepare(given: &Path, remote: &str) -> Result<PathBuf, String> {
             "the path on the host has to be 1 to {MAX_TRANSFER_PATH_LEN} bytes long"
         ));
     }
+    // Before it is made absolute, which drops a `.` at the end and with it the
+    // word that this is no file.
+    if can_only_be_a_directory(given) {
+        return Err(
+            "the path on this computer can only name a directory: it ends in a separator or in \
+             a separator and a dot; name the file"
+                .to_owned(),
+        );
+    }
     let local = std::path::absolute(given)
         .map_err(|error| format!("the path on this computer cannot be used: {error}"))?;
     // The frames of the local socket carry text.
@@ -64,6 +73,16 @@ fn prepare(given: &Path, remote: &str) -> Result<PathBuf, String> {
         return Err(not_utf8(given));
     }
     Ok(local)
+}
+
+/// Whether a path ends in a separator, or in a separator and `.`: then it names
+/// a directory or nothing, never a file.
+fn can_only_be_a_directory(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let before_dot = bytes.strip_suffix(b".").unwrap_or(bytes);
+    before_dot
+        .last()
+        .is_some_and(|last| std::path::is_separator(char::from(*last)))
 }
 
 /// Why the absolute form of `given` is no text: the path itself, or what the
@@ -134,6 +153,20 @@ async fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dot_or_a_separator_at_the_end_is_no_file() {
+        for path in ["a/", "a/.", "/", "./", "a/b/.", "//"] {
+            assert!(can_only_be_a_directory(Path::new(path)), "{path}");
+        }
+        for path in [
+            "a", "a.", "a/b", "a/.b", "a/..b", ".", "a/b.", ".hidden", "",
+        ] {
+            assert!(!can_only_be_a_directory(Path::new(path)), "{path}");
+        }
+        assert_eq!(can_only_be_a_directory(Path::new("a\\")), cfg!(windows));
+        assert_eq!(can_only_be_a_directory(Path::new("a\\.")), cfg!(windows));
+    }
 
     /// Only Linux lets a test make such a current directory.
     #[test]

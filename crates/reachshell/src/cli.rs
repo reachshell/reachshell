@@ -222,8 +222,9 @@ pub(crate) struct ExecArgs {
 /// What `push` and `pull` have to say about themselves.
 const TRANSFER_HELP: &str =
     "One regular file, at most 512 MiB. A file that is at the target stays \
-unless --force is given. The path on the host is taken as it is, a relative one from the directory \
-commands start in.
+unless --force is given. On Unix a new file is its owner's alone and one that replaces a file takes \
+over that file's permission bits and group; on Windows the file has what its directory hands down. \
+The path on the host is taken as it is, a relative one from the directory commands start in.
 
 Exit status: 0 done; 1 not transferred, with the reason on standard error; 125 for no result (no \
 session, session lost, busy) and for a wrong command line.";

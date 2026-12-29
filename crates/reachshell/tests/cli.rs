@@ -1223,6 +1223,34 @@ fn pull_refuses_an_existing_local_file_with_exit_1() {
     assert_eq!(std::fs::read(&here).unwrap(), b"abc");
 }
 
+/// Making a path absolute drops a `/.` at its end, and with it the word that it
+/// can only be a directory: `file/.` would become the file.
+#[test]
+fn a_local_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    world.session(&mut host);
+    let [there, here, new] = ["there", "here", "new"].map(|file| at(&world, file));
+    std::fs::write(&there, "abc").unwrap();
+    std::fs::write(&here, "old").unwrap();
+    let endings: &[&str] = if cfg!(windows) {
+        &["/.", "/", "\\.", "\\"]
+    } else {
+        &["/.", "/"]
+    };
+    for ending in endings {
+        let local = format!("{here}{ending}");
+        let output = world.run(&["pull", "--force", &there, &local]);
+        assert_own_failure(&output, "can only name a directory");
+        assert_eq!(std::fs::read(&here).unwrap(), b"old", "{ending}");
+        let output = world.run(&["push", &local, &new]);
+        assert_own_failure(&output, "can only name a directory");
+        assert!(!Path::new(&new).exists(), "{ending}");
+    }
+}
+
 #[test]
 fn a_relative_local_path_is_taken_from_the_current_directory() {
     let Some(world) = World::new() else {
