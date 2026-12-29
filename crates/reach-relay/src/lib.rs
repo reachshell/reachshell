@@ -11,6 +11,7 @@
 mod address;
 mod admission;
 mod limits;
+mod platform;
 mod server;
 mod table;
 

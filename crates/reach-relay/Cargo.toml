@@ -20,4 +20,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# `std` for the test that captures the diagnostic log.
+tracing = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }
