@@ -4,8 +4,9 @@
 //! Whoever reaches the local socket of a session can run commands on the host,
 //! so it is open to the user who started the session and to nobody else
 //! (threat 11): on Unix a socket in a directory only its owner can enter, on
-//! Windows a named pipe whose access list names only the current user. Both
-//! ends check who is at the other one.
+//! Windows a named pipe whose access list names only the current user, and whose
+//! integrity label keeps out what runs with a lower level than the session
+//! process. Both ends check who is at the other one.
 //!
 //! One connection carries one [`Request`](frame::Request) and its
 //! [`Reply`](frame::Reply)s, each a length-checked [frame].
@@ -48,6 +49,20 @@ pub enum IpcError {
     /// The other end of the local socket runs as another user.
     #[error("the local session belongs to another user; nothing was sent")]
     Untrusted,
+    /// The session process of this name is the user's own and has a higher
+    /// integrity level than this process. Only on Windows.
+    #[error(
+        "session \"{0}\" runs elevated and this command does not; run it from an elevated \
+         terminal. Nothing was sent."
+    )]
+    Elevated(String),
+    /// The pipe just made does not carry the integrity level of this process, so
+    /// that programs with a lower one could open it. Only on Windows.
+    #[error(
+        "the local pipe does not keep out programs with fewer rights than this one; no session \
+         was started"
+    )]
+    Unlabelled,
     /// The command text is over [`MAX_COMMAND_LEN`].
     #[error("a command is at most {} bytes long", MAX_COMMAND_LEN)]
     CommandTooLong,

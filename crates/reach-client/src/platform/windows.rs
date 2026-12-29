@@ -1,9 +1,10 @@
+use std::borrow::Cow;
 use std::ffi::c_void;
 use std::fs::{File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::ptr::null_mut;
@@ -12,10 +13,10 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener as PipeListener, Stream};
 use interprocess::local_socket::traits::tokio::Listener as _;
-use interprocess::local_socket::{GenericNamespaced, ListenerOptions, ToNsName};
-use interprocess::os::windows::local_socket::ListenerOptionsExt;
+use interprocess::os::windows::named_pipe::PipeListenerOptions;
+use interprocess::os::windows::named_pipe::local_socket::tokio::Listener as LocalListener;
 use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
-use interprocess::os::windows::named_pipe::tokio::DuplexPipeStream;
+use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream, PipeListener as Instances};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -25,10 +26,15 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
-use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
+use windows_sys::Win32::Security::{
+    ACE_HEADER, ACL, GetAce, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
+    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::pipe_owner_is_trusted;
+use super::{Label, label_is_own, pipe_descriptor, pipe_is_elevated, pipe_owner_is_trusted};
 use crate::ipc::{IpcError, validate_name};
 
 /// Creates the directory, and any parent that is missing. A new one inherits
@@ -85,6 +91,13 @@ const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 /// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened as itself.
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+/// `READ_CONTROL`: only to ask an object for its owner and label.
+const READ_CONTROL: u32 = 0x0002_0000;
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
+const LABEL_ENTRY: u8 = 17;
+/// Room for a label in the information of a token, in 8-byte words: a pointer,
+/// the attributes and a SID, which has at most 68 bytes.
+const TOKEN_LABEL_WORDS: usize = 16;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 /// Pause while every instance of a pipe is taken, and the first one after a
@@ -166,6 +179,116 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     Ok(unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy())
 }
 
+/// The last number of a SID, which in one of an integrity level is the level.
+///
+/// # Safety
+///
+/// `sid` points to a valid SID that stays allocated for the call.
+unsafe fn last_number_of(sid: PSID) -> io::Result<u32> {
+    // SAFETY: the caller vouches for the SID. The count is a part of it.
+    let count = unsafe { *GetSidSubAuthorityCount(sid) };
+    let last = count
+        .checked_sub(1)
+        .ok_or_else(|| io::Error::other("the integrity level has no number"))?;
+    // SAFETY: as above, and `last` is below the count, so that the pointer
+    // leads to a number inside the SID.
+    Ok(unsafe { *GetSidSubAuthority(sid, u32::from(last)) })
+}
+
+/// The integrity level in a token that was opened to query it.
+fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
+    let mut room = [0_u64; TOKEN_LABEL_WORDS];
+    let size = u32::try_from(size_of_val(&room)).map_err(io::Error::other)?;
+    let mut used = 0;
+    // SAFETY: the handle is open for as long as it is borrowed, `size` is the
+    // size of `room` in bytes, and both out pointers are to locals.
+    let read = unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            TokenIntegrityLevel,
+            room.as_mut_ptr().cast(),
+            size,
+            &mut used,
+        )
+    };
+    if read == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: on success `room` begins with this structure, for which it is large
+    // enough and, as 8-byte words, aligned.
+    let label = unsafe { room.as_ptr().cast::<TOKEN_MANDATORY_LABEL>().read() };
+    // SAFETY: the SID is a valid one inside `room`, which outlives the call.
+    unsafe { last_number_of(label.Label.Sid) }
+}
+
+/// The integrity level of this process.
+fn own_level() -> io::Result<u32> {
+    let mut token = null_mut();
+    // SAFETY: the handle of the current process is always valid and is not
+    // closed; the out pointer is to a local.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call above opened this handle, and nothing else owns it.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    level_in(token.as_handle())
+}
+
+/// The integrity label of the object behind an open handle; `None` if it has
+/// none of its own, which Windows treats as Medium.
+fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
+    let mut list: *mut ACL = null_mut();
+    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+    // SAFETY: the handle is open for as long as it is borrowed. The two out
+    // pointers are to locals; the parts not asked for may be null.
+    let status = unsafe {
+        GetSecurityInfo(
+            object.as_raw_handle(),
+            SE_KERNEL_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            &mut list,
+            &mut descriptor,
+        )
+    };
+    if status != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(status.cast_signed()));
+    }
+    // `list` points into the descriptor, which lives to the end of this function.
+    let _descriptor = Allocated(descriptor);
+    if list.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `list` is not null, so it is the list the call above returned.
+    let count = unsafe { (*list).AceCount };
+    for index in 0..u32::from(count) {
+        let mut entry: *mut c_void = null_mut();
+        // SAFETY: the list is still allocated and `index` is below its count; the
+        // out pointer is to a local.
+        if unsafe { GetAce(list, index, &mut entry) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: every entry of a list begins with this header, and entries are
+        // aligned to four bytes, more than it needs.
+        let header = unsafe { entry.cast::<ACE_HEADER>().read() };
+        if header.AceType != LABEL_ENTRY {
+            continue;
+        }
+        let entry = entry.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
+        // SAFETY: an entry of this type has this layout, aligned to four bytes.
+        let mask = unsafe { (*entry).Mask };
+        // SAFETY: as above; only the address is taken, at which the SID begins.
+        let sid = unsafe { &raw mut (*entry).SidStart };
+        // SAFETY: the system hands out valid lists, so this is a valid SID, and
+        // the descriptor it is in is still allocated.
+        let level = unsafe { last_number_of(sid.cast()) }?;
+        return Ok(Some(Label { level, mask }));
+    }
+    Ok(None)
+}
+
 /// What has to happen to a pipe before its handle is closed.
 pub(crate) trait Release {
     fn release(&self);
@@ -243,33 +366,98 @@ impl<S: Release + AsyncWrite + Unpin> AsyncWrite for Unlingering<S> {
     }
 }
 
-/// Creates the first instance of a pipe that only `sid` can open. It fails if
-/// the name exists, whoever made it.
-fn create_pipe(pipe: &str, sid: &str) -> Result<PipeListener, IpcError> {
-    // This user owns it, also where the system would make the Administrators the
-    // owner of what an elevated process creates. A protected list with one entry:
-    // everything, for this user.
-    let access = U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;{sid})"))
-        .map_err(|_| io::Error::other("the SID is not usable"))?;
-    let name = pipe.to_ns_name::<GenericNamespaced>()?;
-    ListenerOptions::new()
-        .name(name)
-        .security_descriptor(SecurityDescriptor::deserialize(&access)?)
-        .create_tokio()
-        .map_err(|error| {
-            let exists = matches!(
-                error.raw_os_error(),
-                Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)
-            ) || matches!(
-                error.kind(),
-                io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
-            );
-            if exists {
-                IpcError::NameInUse
-            } else {
-                error.into()
+/// Creates the first instance of a pipe with a security descriptor. It fails if
+/// the name exists, whoever made it, and if the pipe does not have the label of
+/// the integrity level `level`: then it is closed again, with nobody served.
+fn create_pipe(pipe: &str, descriptor: &str, level: u32) -> Result<PipeListener, IpcError> {
+    let unusable = |_| io::Error::other("the SID is not usable");
+    let descriptor = U16CString::from_str(descriptor).map_err(unusable)?;
+    let path = U16CString::from_str(format!("{PIPES}{pipe}")).map_err(unusable)?;
+    let mut options = PipeListenerOptions::new();
+    options.path = Cow::Owned(path);
+    options.security_descriptor = Some(SecurityDescriptor::deserialize(&descriptor)?);
+    // The listener for `tokio` does not show its handle, this one does.
+    let first = options.create_duplex::<Bytes>().map_err(|error| {
+        let exists = matches!(
+            error.raw_os_error(),
+            Some(ERROR_ACCESS_DENIED | ERROR_PIPE_BUSY)
+        ) || matches!(
+            error.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied
+        );
+        if exists {
+            IpcError::NameInUse
+        } else {
+            error.into()
+        }
+    })?;
+    let first = OwnedHandle::from(first);
+    // All instances of a pipe share the label of the first.
+    if !label_is_own(label_of(first.as_handle())?, level) {
+        return Err(IpcError::Unlabelled);
+    }
+    let instances = Instances::<Bytes, Bytes>::from_handle_and_options(first, options)?;
+    Ok(LocalListener::from(instances).into())
+}
+
+/// Opens the pipe `path` of the session `name` as a client and makes sure that it
+/// belongs to `sid`. `level` is the integrity level this is done with.
+async fn open_pipe(name: &str, path: &str, sid: &str, level: u32) -> Result<File, IpcError> {
+    let file = loop {
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .custom_flags(FILE_FLAG_OVERLAPPED)
+            .open(path);
+        match opened {
+            Ok(file) => break file,
+            // Bounded by the caller's time limit.
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                sleep(PIPE_PAUSE).await;
             }
-        })
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(IpcError::NoSession);
+            }
+            Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
+                return Err(why_denied(name, path, sid, level).await);
+            }
+            Err(error) => return Err(error.into()),
+        }
+    };
+    if owner_of(file.as_handle()).is_ok_and(|owner| pipe_owner_is_trusted(&owner, sid)) {
+        Ok(file)
+    } else {
+        Err(IpcError::Untrusted)
+    }
+}
+
+/// Why this process may not open the pipe `path`: it is that of an elevated
+/// session process of the same user, or somebody else has taken the name. The
+/// pipe is opened once more, only to ask for its owner and label.
+async fn why_denied(name: &str, path: &str, sid: &str, level: u32) -> IpcError {
+    let asked = loop {
+        let opened = OpenOptions::new()
+            .access_mode(READ_CONTROL)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path);
+        match opened {
+            // Bounded by the caller's time limit.
+            Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                sleep(PIPE_PAUSE).await;
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return IpcError::NoSession,
+            Err(_) => return IpcError::Untrusted,
+            Ok(file) => break file,
+        }
+    };
+    let (owner, label) = (owner_of(asked.as_handle()), label_of(asked.as_handle()));
+    match (owner, label) {
+        (Ok(owner), Ok(label)) if pipe_is_elevated(&owner, sid, label, level) => {
+            IpcError::Elevated(name.to_owned())
+        }
+        _ => IpcError::Untrusted,
+    }
 }
 
 impl Place {
@@ -356,33 +544,7 @@ impl Place {
     ) -> Result<Unlingering<DuplexPipeStream<Bytes>>, IpcError> {
         let sid = own_sid()?;
         let path = format!("{PIPES}{}{name}", self.prefix(&sid));
-        let file = loop {
-            let opened = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .security_qos_flags(SECURITY_IDENTIFICATION)
-                .custom_flags(FILE_FLAG_OVERLAPPED)
-                .open(&path);
-            match opened {
-                Ok(file) => break file,
-                // Bounded by the caller's time limit.
-                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
-                    sleep(PIPE_PAUSE).await;
-                }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    return Err(IpcError::NoSession);
-                }
-                Err(error) if error.raw_os_error() == Some(ERROR_ACCESS_DENIED) => {
-                    return Err(IpcError::Untrusted);
-                }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        let trusted =
-            owner_of(file.as_handle()).is_ok_and(|owner| pipe_owner_is_trusted(&owner, &sid));
-        if !trusted {
-            return Err(IpcError::Untrusted);
-        }
+        let file = open_pipe(name, &path, &sid, own_level()?).await?;
         let stream = DuplexPipeStream::<Bytes>::try_from(OwnedHandle::from(file))
             .map_err(|_| io::Error::other("the pipe cannot be used"))?;
         Ok(Unlingering(stream))
@@ -391,12 +553,26 @@ impl Place {
     /// Claims the name and listens on it. The first instance of a pipe can be
     /// created only once, and the pipe is gone when its process is, so nothing
     /// is ever left over or taken over.
+    ///
+    /// Nothing is served on a pipe that does not carry the integrity level of
+    /// this process (invariant 10).
     pub(crate) async fn bind(&self, name: &str) -> Result<Listener, IpcError> {
-        let sid = own_sid()?;
+        self.bind_with(name, pipe_descriptor).await
+    }
+
+    /// [`Place::bind`] with the security descriptor that `descriptor` gives for
+    /// the SID and the integrity level of this process.
+    async fn bind_with(
+        &self,
+        name: &str,
+        descriptor: impl Fn(&str, u32) -> String,
+    ) -> Result<Listener, IpcError> {
+        let (sid, level) = (own_sid()?, own_level()?);
         let pipe = format!("{}{name}", self.prefix(&sid));
+        let descriptor = descriptor(&sid, level);
         let mut tries = 1;
         let listener = loop {
-            match create_pipe(&pipe, &sid) {
+            match create_pipe(&pipe, &descriptor, level) {
                 Err(IpcError::NameInUse) if tries < CLAIM_TRIES => {
                     tries += 1;
                     sleep(PIPE_PAUSE).await;
@@ -440,9 +616,24 @@ impl Listener {
 
 #[cfg(test)]
 mod tests {
-    #![allow(clippy::unwrap_used)]
+    #![allow(clippy::unwrap_used, clippy::panic)]
+
+    use std::ptr::null;
+
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{
+        DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        TokenImpersonation,
+    };
+    use windows_sys::Win32::System::Threading::SetThreadToken;
 
     use super::*;
+
+    const LOW: u32 = 0x1000;
+    const MEDIUM: u32 = 0x2000;
+    /// `SE_GROUP_INTEGRITY`.
+    const INTEGRITY: u32 = 0x20;
 
     /// The check that guards every request, on the pipe of this very process.
     #[tokio::test]
@@ -455,5 +646,161 @@ mod tests {
         let sid = own_sid().unwrap();
         // Not the group of administrators, also where this process is elevated.
         assert_eq!(owner, sid);
+    }
+
+    /// The level below that of this process. A pipe without a label counts as
+    /// Medium, so beside an elevated process only this one shows that there is
+    /// one.
+    fn one_level_down() -> u32 {
+        match own_level().unwrap() {
+            level if level > MEDIUM => MEDIUM,
+            level if level > LOW => LOW,
+            _ => 0,
+        }
+    }
+
+    /// Gives the calling thread, and it alone, the token of this process with the
+    /// integrity level `level`.
+    fn lower_this_thread(level: u32) {
+        let text = U16CString::from_str(format!("S-1-16-{level}")).unwrap();
+        let (mut own, mut lowered) = (null_mut(), null_mut());
+        let mut sid: PSID = null_mut();
+        // SAFETY: the handle of the current process is always valid; the out
+        // pointer is to a local.
+        let opened = unsafe {
+            OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own)
+        };
+        assert_ne!(opened, 0, "{}", io::Error::last_os_error());
+        // SAFETY: the call above opened this handle, and nothing else owns it.
+        let own = unsafe { OwnedHandle::from_raw_handle(own) };
+        // SAFETY: the token is open, no attributes are given, and the out pointer
+        // is to a local.
+        let copied = unsafe {
+            DuplicateTokenEx(
+                own.as_raw_handle(),
+                TOKEN_ADJUST_DEFAULT | TOKEN_IMPERSONATE | TOKEN_QUERY,
+                null(),
+                SecurityImpersonation,
+                TokenImpersonation,
+                &mut lowered,
+            )
+        };
+        assert_ne!(copied, 0, "{}", io::Error::last_os_error());
+        // SAFETY: as for the first handle.
+        let lowered = unsafe { OwnedHandle::from_raw_handle(lowered) };
+        // SAFETY: `text` is a NUL-terminated string, the out pointer is to a
+        // local.
+        let read = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
+        assert_ne!(read, 0, "{}", io::Error::last_os_error());
+        let _sid = Allocated(sid);
+        let label = TOKEN_MANDATORY_LABEL {
+            Label: SID_AND_ATTRIBUTES {
+                Sid: sid,
+                Attributes: INTEGRITY,
+            },
+        };
+        // SAFETY: `sid` is the valid SID of the call above.
+        let length = unsafe { GetLengthSid(sid) };
+        let size = u32::try_from(size_of_val(&label)).unwrap() + length;
+        // SAFETY: the token is open, `label` is the structure this class takes,
+        // and it and its SID outlive the call.
+        let set = unsafe {
+            SetTokenInformation(
+                lowered.as_raw_handle(),
+                TokenIntegrityLevel,
+                (&raw const label).cast(),
+                size,
+            )
+        };
+        assert_ne!(set, 0, "{}", io::Error::last_os_error());
+        // SAFETY: no thread is named, which means the calling one, and the token
+        // is one to impersonate with. The thread keeps a reference of its own.
+        let taken = unsafe { SetThreadToken(null(), lowered.as_raw_handle()) };
+        assert_ne!(taken, 0, "{}", io::Error::last_os_error());
+    }
+
+    /// What a client with the level `level` gets at the pipe of session `name`.
+    async fn open_with(place: &Place, name: &str, level: u32) -> Result<(), IpcError> {
+        let sid = own_sid().unwrap();
+        let path = format!("{PIPES}{}{name}", place.prefix(&sid));
+        let name = name.to_owned();
+        // A thread of its own: its token goes with it.
+        let client = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            lower_this_thread(level);
+            runtime
+                .block_on(open_pipe(&name, &path, &sid, level))
+                .map(drop)
+        });
+        tokio::task::spawn_blocking(|| client.join().unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn invariant_10_the_pipe_reads_back_the_level_of_this_process() {
+        let place = Place::at(Path::new("label"));
+        let mut listener = place.bind("one").await.unwrap();
+        // The first instance and the one that is made when it is taken.
+        for _ in 0..2 {
+            let (client, _server) = tokio::join!(place.connect("one"), listener.accept());
+            let label = label_of(client.unwrap().0.as_handle()).unwrap();
+            assert!(label_is_own(label, own_level().unwrap()), "{label:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn invariant_10_a_lowered_token_cannot_open_the_pipe() {
+        let place = Place::at(Path::new("lowered"));
+        let mut listener = place.bind("one").await.unwrap();
+        for _ in 0..2 {
+            let refused = open_with(&place, "one", one_level_down()).await;
+            assert!(
+                matches!(&refused, Err(IpcError::Elevated(name)) if name == "one"),
+                "{refused:?}"
+            );
+            // The client that asked for the owner, and is gone.
+            let _ = listener.accept().await;
+        }
+        // It is the level that was refused, not the copied token.
+        let own = own_level().unwrap();
+        open_with(&place, "one", own).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn invariant_10_a_pipe_without_the_own_level_is_not_served() {
+        let place = Place::at(Path::new("unlabelled"));
+        let bare = |sid: &str| format!("O:{sid}D:P(A;;GA;;;{sid})");
+        let lower = one_level_down();
+        for (case, label) in [
+            ("no label", String::new()),
+            ("a lower level", format!("S:(ML;;NW;;;S-1-16-{lower})")),
+        ] {
+            let bound = place
+                .bind_with("one", |sid, _| format!("{}{label}", bare(sid)))
+                .await;
+            assert!(matches!(bound, Err(IpcError::Unlabelled)), "{case}");
+            // Nothing is left of it, and the name is free.
+            assert!(place.list().unwrap().is_empty(), "{case}");
+        }
+        place.bind("one").await.unwrap();
+    }
+
+    /// A pipe that refuses for another reason than its level.
+    #[tokio::test]
+    async fn a_refusal_without_a_higher_level_is_not_called_elevation() {
+        let place = Place::at(Path::new("squatted"));
+        // The user may only read the descriptor.
+        let _listener = place
+            .bind_with("one", |sid, level| {
+                format!("O:{sid}D:P(A;;RC;;;{sid})S:(ML;;NW;;;S-1-16-{level})")
+            })
+            .await
+            .unwrap();
+        let refused = place.connect("one").await.map(drop);
+        assert!(matches!(refused, Err(IpcError::Untrusted)), "{refused:?}");
     }
 }

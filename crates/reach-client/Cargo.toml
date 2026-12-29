@@ -48,8 +48,9 @@ rustix = { workspace = true, features = ["fs", "net", "system"] }
 interprocess = { workspace = true }
 sysinfo = { workspace = true }
 widestring = { workspace = true }
-# Who owns a pipe, and closing one without waiting for its client.
-windows-sys = { workspace = true }
+# Who owns a pipe, its integrity label and that of this process, and closing one
+# without waiting for its client.
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
