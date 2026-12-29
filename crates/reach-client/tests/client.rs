@@ -3300,7 +3300,7 @@ async fn a_header_that_does_not_leave_is_lost() {
 #[tokio::test]
 async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
     const PIPE: usize = 1024;
-    // Both transfers are well under way by then.
+    // All three are well under way by then.
     const HEARD: usize = 4 * 1024 * 1024;
     let mut rig = Rig::new().await;
     let (near, helper_end) = tokio::io::duplex(PIPE);
@@ -3350,10 +3350,15 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
     bulk(&theirs, "theirs");
     let (pushed, pulled) = (rig.dir.path().join("pushed"), rig.dir.path().join("pulled"));
     let (target, source) = (text(&pushed), text(&theirs));
-    let transfers = async {
+    // A pull alone may wait for the acknowledgement of its blocks when nothing is
+    // heard any more, and has then nothing to send. A command always has.
+    let (out, unwanted) = mpsc::channel(1);
+    drop(unwanted);
+    let work = async {
         tokio::join!(
             session.push(&mine, &target, false),
             session.pull(&source, &pulled, false),
+            session.exec(None, flood(), LIMIT, out),
         )
     };
     let ending = async {
@@ -3375,12 +3380,13 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
         // The clock of tokio goes in milliseconds.
         let bound = HELPER_SEND_TIMEOUT + Duration::from_millis(10);
         let mut at_bound = None;
-        let reason = loop {
+        let mut reason = None;
+        while reason.is_none() {
             rest().await;
-            match rig.events.try_recv() {
-                Ok(HostEvent::SessionEnded { reason }) => break reason,
-                Ok(_) => continue,
-                Err(_) => {}
+            while let Ok(event) = rig.events.try_recv() {
+                if let HostEvent::SessionEnded { reason: why } = event {
+                    reason = Some(why);
+                }
             }
             let left = bound.saturating_sub(last.elapsed());
             if left.is_zero() {
@@ -3390,17 +3396,18 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
             } else {
                 tokio::time::advance(left.min(Duration::from_secs(1))).await;
             }
-        };
+        }
         drop(release);
         tokio::time::resume();
         reason
     };
-    let ((push, pull), reason) = tokio::join!(transfers, ending);
-    assert_eq!(reason, EndReason::HelperStalled);
+    let ((push, pull, command), reason) = tokio::join!(work, ending);
+    assert_eq!(reason, Some(EndReason::HelperStalled));
     assert_eq!(push, Err(TransferError::Lost));
     assert_eq!(pull, Err(TransferError::Lost));
+    assert_eq!(command, Err(ExecError::Lost));
     let [before, since] = [0, 1].map(|at: usize| taken[at].load(Ordering::SeqCst));
-    assert!(before > TRANSFER_BLOCK, "the pull was not under way");
+    assert!(before > TRANSFER_BLOCK, "nothing was under way");
     assert!(since <= READ_AHEAD_LIMIT + PIPE, "{since}");
 }
 
