@@ -261,7 +261,7 @@ Stateless beyond an in-memory table of waiting and active sessions. It authentic
 
 The request is `GET /v1/session/<session ID>?role=host|helper`, with the access token as `Authorization: Bearer`. The relay sends one text message, `paired`, when both sides are there; everything after it is copied. It says why it ends a connection by the WebSocket close code: 4401 not admitted (access token), 4404 no host under this session ID, 4408 no helper came in time, 4409 a host is already registered, 4410 the session reached its duration or byte limit, 4429 too many connections.
 
-It bounds how long a side waits, how long a session lasts and how many bytes it carries, and it ends a pair when one peer does not accept a message within 30 seconds. Connections are limited in three ways:
+It bounds how long a side waits, how long a session lasts and how many bytes it carries, and it ends a pair when one peer does not accept a message within 30 seconds. The operating system probes each silent connection (every 15 seconds, given up after 3 unanswered probes, as on the two sides), so that a peer whose network died keeps its place for about a minute only and not until one of these limits; behind a reverse proxy the proxy has to do that. Connections are limited in three ways:
 
 - **In total**, 4096 by default, counting those in the handshake, waiting and paired. Beyond that, new connections are dropped unanswered.
 - **Per client**, 20 by default. An IPv4 address is one client, and so is an IPv6 /64; an IPv4-mapped IPv6 address counts as its IPv4 address.

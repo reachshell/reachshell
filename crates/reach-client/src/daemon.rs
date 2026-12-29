@@ -297,7 +297,8 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
             .prefix(".probe-")
             .tempfile_in(&at)?;
         probe.write_all(&[0; 512])?;
-        // Some file systems say only now that there is no room.
+        // Some file systems say only now that there is no room. No test shows it: it
+        // takes such a file system, with its quota used up.
         probe.as_file().sync_all()?;
         probe.close()
     })

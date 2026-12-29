@@ -1347,6 +1347,7 @@ dependencies = [
  "futures-util",
  "reach-proto",
  "serde_json",
+ "socket2",
  "subtle",
  "tokio",
  "tokio-tungstenite",

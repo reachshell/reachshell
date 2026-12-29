@@ -15,10 +15,13 @@ use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use reach_proto::ids::SessionId;
-use reach_proto::limits::{CONNECT_TIMEOUT, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE};
+use reach_proto::limits::{
+    CONNECT_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE,
+};
 use reach_proto::relay::{PAIRED, Role, close, parse_relay_path};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -561,8 +564,7 @@ impl Relay {
                 Some(_) = connections.join_next() => {}
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        // Keystrokes must not wait for a full packet.
-                        if stream.set_nodelay(true).is_err() {
+                        if prepare(&stream).is_err() {
                             continue;
                         }
                         let core = self.core.clone();
@@ -580,6 +582,19 @@ impl Relay {
     }
 }
 
+/// Sets up a connection that was accepted. Keystrokes must not wait for a full
+/// packet; and the system probes a silent peer as the two sides do, so that one
+/// whose network died without a word does not keep its place, which its host
+/// needs when it comes back, until the time limit of the wait or the session.
+fn prepare(stream: &TcpStream) -> io::Result<()> {
+    stream.set_nodelay(true)?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(KEEPALIVE_INTERVAL)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(u32::try_from(KEEPALIVE_MAX).unwrap_or(u32::MAX));
+    SockRef::from(stream).set_tcp_keepalive(&keepalive)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -589,6 +604,23 @@ mod tests {
     use tokio::time::advance;
     use tokio_tungstenite::client_async;
     use tokio_tungstenite::tungstenite::protocol::Role as Side;
+
+    #[tokio::test]
+    async fn a_silent_peer_is_probed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let near = TcpStream::connect(listener.local_addr().unwrap());
+        let (_near, accepted) = tokio::join!(near, listener.accept());
+        let (stream, _) = accepted.unwrap();
+        assert!(!SockRef::from(&stream).keepalive().unwrap());
+        prepare(&stream).unwrap();
+        assert!(stream.nodelay().unwrap());
+        let socket = SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            usize::try_from(socket.tcp_keepalive_retries().unwrap()).unwrap(),
+            KEEPALIVE_MAX
+        );
+    }
 
     /// The waiter's deadline passes after the partner has joined the table but
     /// before its socket has arrived. No schedule reaches that moment reliably,
