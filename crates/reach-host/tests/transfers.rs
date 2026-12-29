@@ -21,14 +21,14 @@ use common::{
 use reach_audit::{Record, TransferResult};
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::limits::{
-    EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_REFUSED_COMMANDS,
-    MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    HELPER_SEND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_REFUSED_COMMANDS, MAX_TRANSFER_PATH_LEN,
+    MAX_TRANSFER_SIZE, OUTPUT_EVENT_RESERVE, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{
     ACK, Direction, Failure, HostInfo, InfoHeader, PullHeader, PushHeader, REPLACED_LINE, Request,
     encode_request,
 };
-use rig::{Rig, longest_text, sha, tasks_come_to};
+use rig::{Rig, flood_with_small_pieces, longest_text, sha, tasks_come_to};
 use russh::client::Msg;
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, sleep, timeout};
@@ -1256,11 +1256,16 @@ async fn a_transfer_the_front_end_does_not_take_writes_nothing() {
 /// session, and what cannot be shown at all is not said.
 #[tokio::test]
 async fn what_the_front_end_does_not_take_ends_the_session() {
-    for room in [1, 0] {
+    // Side by side, because each waits for the time an event has to be taken.
+    let with_room_for = async |room| {
         let mut rig = Rig::new().await;
         let client = rig.session().await;
-        let full = (EVENT_CHANNEL_CAPACITY - room) as u64;
-        for seq in 1..=full {
+        // Output fills all but the places it may not take, and is not logged
+        // piece by piece: each question is, and synced. Its start is among the
+        // output's events and its end is one more.
+        flood_with_small_pieces(&rig, &client).await;
+        let full = 1 + (OUTPUT_EVENT_RESERVE - 1 - room) as u64;
+        for seq in 2..=full {
             let reply = collect(&mut open(&client, info_header(seq)).await).await;
             assert_eq!(reply.exit, Some(0));
         }
@@ -1281,7 +1286,8 @@ async fn what_the_front_end_does_not_take_ends_the_session() {
             }
         };
         assert_eq!(end, EndReason::HostClosed);
-    }
+    };
+    tokio::join!(with_room_for(1), with_room_for(0));
 }
 
 #[tokio::test]

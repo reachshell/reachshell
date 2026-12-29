@@ -255,6 +255,30 @@ async fn key_then_secret_authenticates() {
     assert_eq!(host.spent(), None, "the session is running");
 }
 
+/// The host person is shown one key and one label, so they have to be those of
+/// the last proof, and the secret has to come under that name.
+#[tokio::test]
+async fn a_second_proven_key_takes_the_place_of_the_first() {
+    let mut host = Host::new();
+    let (mut client, _server) = host.proven().await;
+    let second = new_key();
+    let blob = second.public_key().to_bytes().unwrap();
+    assert!(partial_success(
+        &prove(&mut client, "bert@desk", second).await
+    ));
+    let under_the_first = offer_password(&mut client, USER, &password(SECRET)).await;
+    assert!(!under_the_first.success());
+    host.nothing_authenticated();
+    let under_the_second = offer_password(&mut client, "bert@desk", &password(SECRET)).await;
+    assert!(under_the_second.success());
+    let Some(HostEvent::ApprovalRequested { label, device, .. }) = host.received.recv().await
+    else {
+        panic!("no request");
+    };
+    assert_eq!(label, "bert@desk");
+    assert_eq!(device.0, <[u8; 32]>::from(Sha256::digest(&blob)));
+}
+
 #[tokio::test]
 async fn disconnecting_after_authentication_spends_the_invite() {
     let host = Host::new();

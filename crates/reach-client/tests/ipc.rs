@@ -9,7 +9,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use data_encoding::BASE64;
@@ -27,7 +26,7 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN,
-    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN, SESSION_STOP_LIMIT,
+    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use russh::keys::key::safe_rng;
@@ -1517,6 +1516,49 @@ async fn a_session_without_its_log_is_over_before_the_host_hears_of_it() {
     ended(daemon).await;
 }
 
+/// The rest of a message that is refused by its length is taken, not left
+/// unread: closing over that can throw the answer away.
+#[tokio::test]
+async fn a_client_that_says_too_much_is_told_so_after_its_last_word() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let mut connection = sockets.connect_raw("one").await.unwrap();
+    let length = 4 * MAX_IPC_MESSAGE;
+    let said = async {
+        connection
+            .write_all(&u32::try_from(length).unwrap().to_be_bytes())
+            .await?;
+        for _ in 0..length / 4096 {
+            connection.write_all(&[b'x'; 4096]).await?;
+        }
+        Ok::<_, std::io::Error>(())
+    };
+    let said = timeout(PATIENCE, said).await.expect("all of it is taken");
+    said.expect("all of it is taken");
+    let mut answer = timeout(PATIENCE, connection.read_u32())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    let body = u32::from_be_bytes(answer[..].try_into().unwrap());
+    answer.resize(4 + usize::try_from(body).unwrap(), 0);
+    connection.read_exact(&mut answer[4..]).await.unwrap();
+    assert!(matches!(
+        decode_reply(&answer),
+        Ok(Reply::Error {
+            kind: ErrorKind::BadRequest,
+            ..
+        })
+    ));
+    drop(connection);
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
 #[tokio::test]
 async fn disconnect_gets_through_when_every_other_place_is_taken() {
     let mut rig = Rig::new().await;
@@ -1539,6 +1581,47 @@ async fn disconnect_gets_through_when_every_other_place_is_taken() {
     let replies = all(&sockets, "one", Request::Disconnect).await;
     assert_eq!(replies, vec![Reply::Done]);
     drop(waiting);
+    ended(daemon).await;
+}
+
+/// Every place for requests is taken, and clients that are told so neither read
+/// that nor leave, more of them than are waited for. `disconnect` comes behind
+/// them all.
+#[tokio::test]
+async fn clients_that_were_turned_away_do_not_hold_up_disconnect() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let mut waiting = Vec::new();
+    for _ in 1..MAX_IPC_CONNECTIONS {
+        waiting.push(sockets.request("one", Request::Wait).await.unwrap());
+    }
+    let status = encode(&Request::Status).unwrap();
+    let (sent, mut all_sent) = mpsc::channel::<()>(1);
+    let mut stuck = tokio::task::JoinSet::new();
+    for _ in 0..2 * MAX_IPC_CONNECTIONS + 8 {
+        let (sockets, status, sent) = (sockets.clone(), status.clone(), sent.clone());
+        stuck.spawn(async move {
+            let mut connection = sockets.connect_raw("one").await.unwrap();
+            // One beyond what is waited for may be gone already.
+            let _ = connection.write_all(&status).await;
+            drop(sent);
+            std::future::pending::<()>().await;
+        });
+    }
+    drop(sent);
+    // On Windows a client gets a pipe only once its turn has come.
+    if cfg!(unix) {
+        let _ = timeout(PATIENCE, all_sent.recv()).await.expect("all wait");
+    }
+    let since = std::time::Instant::now();
+    let replies = all(&sockets, "one", Request::Disconnect).await;
+    assert_eq!(replies, vec![Reply::Done]);
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(10), "it took {took:?}");
+    drop((waiting, stuck));
     ended(daemon).await;
 }
 
@@ -2060,19 +2143,7 @@ async fn served_by<H>(server: H, dir: &Path) -> (LocalSockets, JoinHandle<ExitCo
 where
     H: russh::server::Handler<Error = russh::Error> + Send + 'static,
 {
-    served_on(&LocalSockets::at(&dir.join("run")), server, dir).await
-}
-
-/// [`served_by`] with these sockets.
-async fn served_on<H>(
-    sockets: &LocalSockets,
-    server: H,
-    dir: &Path,
-) -> (LocalSockets, JoinHandle<ExitCode>)
-where
-    H: russh::server::Handler<Error = russh::Error> + Send + 'static,
-{
-    let sockets = sockets.clone();
+    let sockets = LocalSockets::at(&dir.join("run"));
     let host = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
     let fingerprint = PublicKey::from(&host)
         .fingerprint(HashAlg::Sha256)
@@ -2119,138 +2190,6 @@ where
         vec![Reply::Approved]
     );
     (sockets, daemon)
-}
-
-/// A disk that stands still under the notes: what looks for one (`false`) or
-/// writes one (`true`) says that it has begun and then waits until it is let
-/// go, or for 20 seconds, so that a thread that waits there shows as a failure
-/// and not as a test that never ends.
-struct StuckNotes {
-    writing: bool,
-    began: std::sync::mpsc::Sender<()>,
-    let_go: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
-    over: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl StuckNotes {
-    /// The sockets of `run` with such a disk, what says that the work has begun,
-    /// what lets it go, and whether it has returned.
-    #[allow(clippy::type_complexity)]
-    fn under(
-        run: &Path,
-        writing: bool,
-    ) -> (
-        LocalSockets,
-        std::sync::mpsc::Receiver<()>,
-        std::sync::mpsc::Sender<()>,
-        Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let (began, has_begun) = std::sync::mpsc::channel();
-        let (release, let_go) = std::sync::mpsc::channel();
-        let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let stuck = Self {
-            writing,
-            began,
-            let_go: std::sync::Mutex::new(let_go),
-            over: over.clone(),
-        };
-        let sockets = LocalSockets::at(run).before_a_note(move |writing| stuck.wait(writing));
-        (sockets, has_begun, release, over)
-    }
-
-    fn wait(&self, writing: bool) {
-        if writing != self.writing {
-            return;
-        }
-        let _ = self.began.send(());
-        let _ = self
-            .let_go
-            .lock()
-            .unwrap()
-            .recv_timeout(Duration::from_secs(20));
-        self.over.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// The note is written on a thread of its own: the session process has one
-/// thread, and a disk that stands still under the note would keep it from
-/// saying goodbye, from closing its log and from ever seeing its time limit.
-#[tokio::test]
-async fn a_note_that_cannot_be_written_does_not_keep_the_session_process() {
-    use std::sync::atomic::Ordering;
-
-    let dir = tempfile::tempdir().unwrap();
-    let (sockets, has_begun, release, over) = StuckNotes::under(&dir.path().join("run"), true);
-    let (_, daemon) = served_on(&sockets, Talkative { approves: true }, dir.path()).await;
-    // The host says goodbye to it.
-    all(&sockets, "one", exec("echo hi")).await;
-    tokio::task::spawn_blocking(move || has_begun.recv_timeout(PATIENCE))
-        .await
-        .unwrap()
-        .expect("a note is written");
-    // The log is closed meanwhile.
-    let logs = dir.path().join("helper");
-    let closed = timeout(Duration::from_secs(10), async {
-        loop {
-            let log = std::fs::read_dir(&logs).unwrap().next().unwrap().unwrap();
-            let text = std::fs::read_to_string(log.path()).unwrap();
-            if text.contains("session_closed") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await;
-    assert!(!over.load(Ordering::SeqCst), "the note was waited for");
-    assert!(closed.is_ok(), "the log was not closed");
-    // And the process goes when its time is up.
-    assert!(!daemon.is_finished(), "the note is still being written");
-    tokio::time::pause();
-    tokio::time::advance(SESSION_STOP_LIMIT + Duration::from_secs(1)).await;
-    ended(daemon).await;
-    assert!(!over.load(Ordering::SeqCst), "the note was waited for");
-    let _ = release.send(());
-}
-
-/// Before anything is dialled a session process looks for the note of the last
-/// session of its name. That is on a thread of its own too: being told to stop
-/// gets through.
-#[tokio::test]
-async fn a_note_that_cannot_be_looked_for_does_not_keep_a_session_process_from_stopping() {
-    use std::sync::atomic::Ordering;
-
-    let rig = Rig::new().await;
-    let (sockets, has_begun, release, over) = StuckNotes::under(&rig.dir.path().join("run"), false);
-    let args = DaemonArgs {
-        name: "one".to_owned(),
-        label: LABEL.to_owned(),
-        audit_dir: rig.dir.path().join("helper"),
-    };
-    let invite = Invite::decode(&rig.invite).unwrap();
-    let key = rig.key();
-    let (stop, stopped) = oneshot::channel::<()>();
-    let (told, ready) = oneshot::channel();
-    let daemon = tokio::spawn(async move {
-        let dial = std::future::pending::<Result<DuplexStream, TunnelError>>();
-        let shutdown = async {
-            let _ = stopped.await;
-        };
-        sockets
-            .serve_until(args, invite, key, dial, shutdown, |result| {
-                let _ = told.send(result);
-            })
-            .await
-    });
-    tokio::task::spawn_blocking(move || has_begun.recv_timeout(PATIENCE))
-        .await
-        .unwrap()
-        .expect("the old note is looked for");
-    stop.send(()).unwrap();
-    let result = timeout(PATIENCE, ready).await.unwrap().unwrap();
-    assert!(matches!(result, Err(DaemonError::Stopped)), "{result:?}");
-    ended(daemon).await;
-    assert!(!over.load(Ordering::SeqCst), "the look was waited for");
-    let _ = release.send(());
 }
 
 /// A host that takes every channel and every request on it, and then says

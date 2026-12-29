@@ -15,10 +15,13 @@ use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use reach_proto::ids::SessionId;
-use reach_proto::limits::{CONNECT_TIMEOUT, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE};
+use reach_proto::limits::{
+    CONNECT_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE,
+};
 use reach_proto::relay::{PAIRED, Role, close, parse_relay_path};
+use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout};
@@ -33,6 +36,7 @@ use tracing::{debug, info, warn};
 use crate::address::{address_key, forwarded_address};
 use crate::admission::Admission;
 use crate::limits::{ClientAddress, RelayLimits};
+use crate::platform::is_no_such_option;
 use crate::table::{Join, Table, Ticket};
 
 const BEARER: &str = "Bearer ";
@@ -559,14 +563,11 @@ impl Relay {
             tokio::select! {
                 () = &mut shutdown => break,
                 Some(_) = connections.join_next() => {}
-                accepted = self.listener.accept() => match accepted {
-                    Ok((stream, peer)) => {
-                        // Keystrokes must not wait for a full packet.
-                        if stream.set_nodelay(true).is_err() {
-                            continue;
-                        }
+                accepted = self.accept() => match accepted {
+                    Ok(None) => {}
+                    Ok(Some((stream, peer))) => {
                         let core = self.core.clone();
-                        connections.spawn(async move { core.serve(stream, peer.ip()).await });
+                        connections.spawn(async move { core.serve(stream, peer).await });
                     }
                     Err(error) => {
                         warn!(%error, "accept failed");
@@ -577,6 +578,51 @@ impl Relay {
         }
         connections.shutdown().await;
         Ok(())
+    }
+
+    /// The next connection, set up, with the address it comes from; `None` for
+    /// one that cannot be set up and is dropped. Nothing is lost if this is
+    /// dropped while it waits.
+    async fn accept(&self) -> io::Result<Option<(TcpStream, IpAddr)>> {
+        let (stream, peer) = self.listener.accept().await?;
+        let prepared = prepare(&stream);
+        Ok(usable(prepared).then(|| (stream, peer.ip())))
+    }
+}
+
+/// Whether a connection can be served after it was set up with this result. One
+/// that cannot is not dropped in silence.
+fn usable(prepared: io::Result<()>) -> bool {
+    match prepared {
+        Ok(()) => true,
+        Err(error) => {
+            warn!(%error, "connection dropped: its options cannot be set");
+            false
+        }
+    }
+}
+
+/// Sets up a connection that was accepted. Keystrokes must not wait for a full
+/// packet; and the system probes a silent peer as the two sides do, so that one
+/// whose network died without a word does not keep its place, which its host
+/// needs when it comes back, until the time limit of the wait or the session.
+///
+/// Both make a relay better and neither is needed to be one: a system that does
+/// not have an option goes on without it, or its relay would refuse everybody.
+fn prepare(stream: &TcpStream) -> io::Result<()> {
+    if_there_is_one(stream.set_nodelay(true))?;
+    let keepalive = TcpKeepalive::new()
+        .with_time(KEEPALIVE_INTERVAL)
+        .with_interval(KEEPALIVE_INTERVAL)
+        .with_retries(u32::try_from(KEEPALIVE_MAX).unwrap_or(u32::MAX));
+    if_there_is_one(SockRef::from(stream).set_tcp_keepalive(&keepalive))
+}
+
+/// The result of setting an option, but not of one that this system lacks.
+fn if_there_is_one(set: io::Result<()>) -> io::Result<()> {
+    match set {
+        Err(error) if is_no_such_option(&error) => Ok(()),
+        set => set,
     }
 }
 
@@ -589,6 +635,104 @@ mod tests {
     use tokio::time::advance;
     use tokio_tungstenite::client_async;
     use tokio_tungstenite::tungstenite::protocol::Role as Side;
+    use tracing::field::{Field, Visit};
+    use tracing::span::{Attributes, Id};
+    use tracing::{Metadata, Subscriber};
+
+    #[tokio::test]
+    async fn a_silent_peer_is_probed() {
+        let address = "127.0.0.1:0".parse().unwrap();
+        let relay = Relay::bind(address, Arc::new(OpenAdmission), RelayLimits::default())
+            .await
+            .unwrap();
+        let near = TcpStream::connect(relay.local_addr());
+        let (_near, accepted) = tokio::join!(near, relay.accept());
+        let (stream, _) = accepted.unwrap().unwrap();
+        assert!(stream.nodelay().unwrap());
+        let socket = SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(
+            usize::try_from(socket.tcp_keepalive_retries().unwrap()).unwrap(),
+            KEEPALIVE_MAX
+        );
+    }
+
+    /// The code of this system for an option it does not have, as the system
+    /// gives it.
+    fn no_such_option() -> io::Error {
+        let code = if cfg!(windows) {
+            10042
+        } else if cfg!(any(target_os = "linux", target_os = "android")) {
+            92
+        } else {
+            42
+        };
+        io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn an_option_that_the_system_lacks_refuses_nobody() {
+        assert!(if_there_is_one(Ok(())).is_ok());
+        assert!(if_there_is_one(Err(no_such_option())).is_ok());
+        assert!(if_there_is_one(Err(io::ErrorKind::Unsupported.into())).is_ok());
+        for kind in [
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            assert!(if_there_is_one(Err(kind.into())).is_err(), "{kind}");
+        }
+    }
+
+    /// Collects the lines of this crate.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<String>>);
+
+    struct Line<'a>(&'a mut String);
+
+    impl Visit for Line<'_> {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, " {}={value:?}", field.name());
+        }
+    }
+
+    impl Subscriber for Captured {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.target().starts_with("reach_")
+        }
+
+        fn new_span(&self, _: &Attributes<'_>) -> Id {
+            Id::from_u64(1)
+        }
+
+        fn record(&self, _: &Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &Id, _: &Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(&mut Line(&mut lock(&self.0)));
+        }
+
+        fn enter(&self, _: &Id) {}
+
+        fn exit(&self, _: &Id) {}
+    }
+
+    /// No system fails here when it is asked to, so the result is handed in.
+    #[test]
+    fn a_connection_that_cannot_be_set_up_is_dropped_with_a_line() {
+        let captured = Captured::default();
+        tracing::subscriber::with_default(captured.clone(), || {
+            assert!(usable(Ok(())));
+            assert_eq!(*lock(&captured.0), "");
+            assert!(!usable(Err(io::Error::other("no such luck"))));
+        });
+        let line = lock(&captured.0).clone();
+        assert!(line.contains("connection dropped"), "{line}");
+        assert!(line.contains("no such luck"), "{line}");
+    }
 
     /// The waiter's deadline passes after the partner has joined the table but
     /// before its socket has arrived. No schedule reaches that moment reliably,

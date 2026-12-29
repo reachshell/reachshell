@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 futures-util = { workspace = true }
 reach-proto = { workspace = true }
+# Probing a silent connection, as `reach-tunnel` does at the other end.
+socket2 = { workspace = true }
 subtle = { workspace = true }
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 tokio-tungstenite = { workspace = true }
@@ -18,4 +20,6 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
+# `std` for the test that captures the diagnostic log.
+tracing = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "test-util"] }

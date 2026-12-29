@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 use std::future::ready;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
@@ -287,16 +287,22 @@ impl Permits {
 }
 
 /// What a test has put before every step on the disk.
+#[cfg(test)]
 type SlowDisk = Arc<dyn Fn() + Send + Sync>;
 
-static SLOW_DISK: RwLock<Option<SlowDisk>> = RwLock::new(None);
+#[cfg(test)]
+thread_local! {
+    /// Of one test only: a test and the host in it share a thread, and other
+    /// tests have others.
+    static SLOW_DISK: std::cell::RefCell<Option<SlowDisk>> = const { std::cell::RefCell::new(None) };
+}
 
 /// A slow disk for a test: `wait` is called at the start of every step on the
-/// disk of every host in this process, on the thread of that step, until
-/// `None` is given. Nothing else is how a test gets a disk that stands still.
-#[doc(hidden)]
-pub fn before_every_step_on_the_disk(wait: Option<SlowDisk>) {
-    *SLOW_DISK.write().unwrap_or_else(PoisonError::into_inner) = wait;
+/// disk of the hosts that run on this thread, on the thread of that step, until
+/// `None` is given.
+#[cfg(test)]
+pub(crate) fn before_every_step_on_the_disk(wait: Option<SlowDisk>) {
+    SLOW_DISK.set(wait);
 }
 
 /// Runs one step on the disk. One that takes longer than the limit is given up:
@@ -305,15 +311,15 @@ pub fn before_every_step_on_the_disk(wait: Option<SlowDisk>) {
 pub(crate) async fn on_disk<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
-    let step = move || {
-        let slow = SLOW_DISK
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if let Some(wait) = slow {
-            wait();
+    #[cfg(test)]
+    let step = {
+        let slow = SLOW_DISK.with_borrow(Clone::clone);
+        move || {
+            if let Some(wait) = slow {
+                wait();
+            }
+            step()
         }
-        step()
     };
     match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),

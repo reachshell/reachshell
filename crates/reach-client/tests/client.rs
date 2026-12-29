@@ -31,8 +31,8 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, TRANSFER_BLOCK,
-    TRANSFER_IDLE_LIMIT,
+    MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT,
+    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
@@ -1216,9 +1216,9 @@ async fn a_channel_open_that_timed_out_returns_its_place() {
     let session = Arc::new(rig.active_over(stream).await);
     tokio::time::pause();
     host_traffic.send_replace(false);
-    // One fewer than the host has places: with all of them unanswered the
-    // connection would be given up.
-    let held: Vec<_> = (1..MAX_CONCURRENT_COMMANDS)
+    // As many as the host has places. Their callers give up, the connection does
+    // not yet.
+    let held: Vec<_> = (0..MAX_CONCURRENT_COMMANDS)
         .map(|_| {
             let session = session.clone();
             tokio::spawn(async move {
@@ -2848,24 +2848,31 @@ async fn an_answer_that_does_not_come_is_not_waited_for_without_end() {
 }
 
 /// Opens that nobody waits for any more still wait for the host, and no more of
-/// them than it has places. Once they hold every place the host answers
-/// nothing at all: the connection counts as lost, where before every request
-/// was refused for as long as the session went on.
+/// them than it has places. Once all of these are held by opens that have waited
+/// for as long as a host may take, the host answers nothing at all: the
+/// connection counts as lost, or every request would be refused for as long as
+/// the session went on.
 #[tokio::test(start_paused = true)]
-async fn a_host_that_answers_no_open_is_given_up_once_every_place_waits_for_it() {
+async fn a_host_that_answers_no_open_is_given_up_once_every_place_waits_too_long() {
     let (session, dir) = scripted(Script::HoldOpen).await;
     let limit = Duration::from_secs(1);
+    let mut last = Instant::now();
+    // One after the other, so that the first is far older than the last.
     for _ in 0..MAX_CONCURRENT_COMMANDS {
-        let early = timeout(Duration::ZERO, session.closed()).await;
-        assert!(early.is_err(), "a place is left");
+        last = Instant::now();
         let (ended, took) = timed(&session, limit).await;
         // Not sent, so not "lost".
         assert_eq!(ended, Err(ExecError::Refused));
         assert!(took >= CONNECT_TIMEOUT, "{took:?}");
     }
-    timeout(PATIENCE, session.closed())
+    timeout(FOREVER, session.closed())
         .await
         .expect("the session is over");
+    let took = last.elapsed();
+    assert!(
+        took >= OPEN_ANSWER_LIMIT && took < OPEN_ANSWER_LIMIT + Duration::from_secs(1),
+        "the last open had waited for {took:?}"
+    );
     let (ended, took) = timed(&session, limit).await;
     assert_eq!(ended, Err(ExecError::Lost));
     assert!(took < CONNECT_TIMEOUT, "one more was opened: {took:?}");
@@ -2877,52 +2884,70 @@ async fn a_host_that_answers_no_open_is_given_up_once_every_place_waits_for_it()
     assert_eq!(reason, "connection lost");
 }
 
-/// Opens whose callers went away without waiting take the places just the same.
+/// Opens whose callers went away without waiting take the places just the same,
+/// and nobody has to ask for anything for the end to be noticed.
 #[tokio::test(start_paused = true)]
-async fn opens_that_nobody_waited_for_are_found_by_the_next_request() {
+async fn opens_that_nobody_waited_for_end_the_session_too() {
     let (session, _dir) = scripted(Script::HoldOpen).await;
     let limit = Duration::from_secs(1);
+    let mut last = Instant::now();
     for _ in 0..MAX_CONCURRENT_COMMANDS {
+        last = Instant::now();
         let left = timeout(Duration::from_secs(1), timed(&session, limit)).await;
         assert!(left.is_err(), "the open is not answered");
     }
-    tokio::time::sleep(CONNECT_TIMEOUT).await;
-    let early = timeout(Duration::ZERO, session.closed()).await;
-    assert!(early.is_err(), "nobody has asked since");
-    let (ended, took) = timed(&session, limit).await;
-    assert_eq!(ended, Err(ExecError::Lost));
-    assert!(took < CONNECT_TIMEOUT, "one more was opened: {took:?}");
-    timeout(PATIENCE, session.closed())
+    timeout(FOREVER, session.closed())
         .await
         .expect("the session is over");
+    let took = last.elapsed();
+    assert!(
+        took >= OPEN_ANSWER_LIMIT && took < OPEN_ANSWER_LIMIT + Duration::from_secs(1),
+        "the last open had waited for {took:?}"
+    );
 }
 
-/// As many opens as the host has places, all of them young: that is a host
-/// which is busy, and the next request is turned away without ending anything.
+/// As many opens as the host has places, whose callers have all been refused:
+/// that is a host which is slow. The next request is turned away without ending
+/// anything, for as long as the host may take.
 #[tokio::test(start_paused = true)]
-async fn opens_that_still_have_their_time_do_not_end_the_session() {
+async fn opens_that_only_their_callers_gave_up_do_not_end_the_session() {
     let (session, _dir) = scripted(Script::HoldOpen).await;
     let limit = Duration::from_secs(1);
+    let began = Instant::now();
     let waiting = (0..MAX_CONCURRENT_COMMANDS).map(|_| timed(&session, limit));
-    let one_more = async {
-        // After the others have asked.
-        tokio::time::sleep(CONNECT_TIMEOUT / 2).await;
-        let turned_away = timed(&session, limit).await;
-        let early = timeout(Duration::ZERO, session.closed()).await;
-        assert!(early.is_err(), "the host still has its time");
-        turned_away
+    let more = async {
+        // After the others have asked: while their callers wait, just after
+        // these have been refused, and just before the host's time is up.
+        let just = Duration::from_secs(1);
+        for at in [
+            CONNECT_TIMEOUT / 2,
+            CONNECT_TIMEOUT + just,
+            OPEN_ANSWER_LIMIT - just,
+        ] {
+            tokio::time::sleep_until(began + at).await;
+            let (ended, took) = timed(&session, limit).await;
+            assert_eq!(ended, Err(ExecError::Refused), "after {at:?}");
+            assert!(took < just, "one more was opened: {took:?}");
+            let early = timeout(Duration::ZERO, session.closed()).await;
+            assert!(early.is_err(), "ended after {at:?}");
+        }
     };
-    let (waited, (ended, took)) = tokio::join!(futures_util::future::join_all(waiting), one_more);
-    assert_eq!(ended, Err(ExecError::Refused));
-    assert!(took < CONNECT_TIMEOUT / 2, "{took:?}");
-    // Their time runs out in the same moment, and with it the connection's: the
-    // first is told that it was not sent, and the others may find it cut off.
+    let (waited, ()) = tokio::join!(futures_util::future::join_all(waiting), more);
     for (ended, _) in waited {
-        assert!(
-            matches!(ended, Err(ExecError::Refused | ExecError::Lost)),
-            "{ended:?}"
-        );
+        assert_eq!(ended, Err(ExecError::Refused));
     }
+}
+
+/// One place short of all of them unanswered, and every one of these for far too
+/// long: the host may still answer the next, so the session goes on.
+#[tokio::test(start_paused = true)]
+async fn a_place_that_is_left_keeps_the_session() {
+    let (session, _dir) = scripted(Script::HoldOpen).await;
+    let limit = Duration::from_secs(1);
+    let waiting = (1..MAX_CONCURRENT_COMMANDS).map(|_| timed(&session, limit));
+    futures_util::future::join_all(waiting).await;
+    let early = timeout(OPEN_ANSWER_LIMIT * 2, session.closed()).await;
+    assert!(early.is_err(), "a place is left");
 }
 
 /// Whoever holds the session has to end it then.

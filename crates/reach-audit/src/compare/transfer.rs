@@ -118,7 +118,35 @@ pub(super) fn judge(
     if !receiver.follows(sender, uncounted) {
         return content;
     }
+    let nothing_moved = helper.size == 0 && host.size == 0;
+    if told && refusal(mine, nothing_moved) {
+        return Ok(None);
+    }
     cut_short
+}
+
+/// Whether a side says no with this reason, rather than being interrupted or
+/// running into trouble. A transfer that both logs have as failed with the same
+/// one leaves nothing open: that is how it ended.
+///
+/// Reading or writing an open file can fail with `denied` too. Only while
+/// neither log has any content is it what the system said when the file was to
+/// be opened or created.
+fn refusal(reason: Failure, nothing_moved: bool) -> bool {
+    match reason {
+        Failure::Exists
+        | Failure::NotFound
+        | Failure::NotAFile
+        | Failure::IsADirectory
+        | Failure::TooLarge
+        | Failure::NoParent => true,
+        Failure::Denied => nothing_moved,
+        Failure::NoSpace
+        | Failure::Mismatch
+        | Failure::Overrun
+        | Failure::Stalled
+        | Failure::Io => false,
+    }
 }
 
 /// Where the reason of a failed transfer in the helper's log can come from. A

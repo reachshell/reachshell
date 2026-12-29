@@ -12,6 +12,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use rustix::fs::{Mode, OFlags, fstat, open, openat};
+use rustix::io::Errno;
 
 fn effective_user() -> u32 {
     rustix::process::geteuid().as_raw()
@@ -79,9 +80,24 @@ pub(crate) fn prepare_directory(directory: &Path) -> io::Result<()> {
     }
 }
 
+/// What `fsync` answers for a directory on a file system that cannot do it;
+/// `INVAL` is the word its manual has for that.
+const CANNOT_SYNC: [Errno; 4] = [Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP, Errno::NOSYS];
+
 /// Creates a log, readable and writable by its owner only, in a directory that
 /// [`open_directory`] takes.
 pub(crate) fn create_log(path: &Path) -> io::Result<File> {
+    // No test shows that this is the call of the system: it takes a power
+    // failure to lose a name.
+    create_log_with(path, |directory| rustix::fs::fsync(directory))
+}
+
+/// [`create_log`] with the step that makes the name durable, which a test lets
+/// fail.
+fn create_log_with(
+    path: &Path,
+    sync: impl FnOnce(&OwnedFd) -> rustix::io::Result<()>,
+) -> io::Result<File> {
     let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
     // It has no separator at its end, however the path was put together.
     let directory = match path.parent() {
@@ -91,7 +107,13 @@ pub(crate) fn create_log(path: &Path) -> io::Result<File> {
     let directory = open_directory(directory, effective_user())?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let file = openat(&directory, name, flags, Mode::RUSR | Mode::WUSR)?;
-    Ok(file.into())
+    // The records are synced with the file, its name with the directory. Not every
+    // file system can do that, and a log on one that cannot is better than none.
+    // Any other failure says that the name may not last, and with it the log.
+    match sync(&directory) {
+        Err(error) if !CANNOT_SYNC.contains(&error) => Err(error.into()),
+        _ => Ok(file.into()),
+    }
 }
 
 /// Fails unless `path` still names the open `file`. Nothing keeps a Unix file
@@ -146,6 +168,34 @@ mod tests {
             let shown = format!("(mode {:o})", open & 0o777);
             let said = refused(&directory);
             assert_eq!(said, format!("others can write in it {shown}"));
+        }
+    }
+
+    #[test]
+    fn the_name_of_a_log_is_made_durable_where_that_can_be_done() {
+        let (_temp, directory) = private();
+        let looked_at = fs::metadata(&directory).unwrap().ino();
+        let made = |name: &str, answer: rustix::io::Result<()>| {
+            let mut synced = None;
+            let log = create_log_with(&directory.join(name), |open| {
+                synced = Some(rustix::fs::fstat(open).unwrap().st_ino);
+                answer
+            });
+            assert_eq!(synced, Some(looked_at), "not the directory of the log");
+            log.map(drop)
+        };
+        made("synced", Ok(())).unwrap();
+        for (name, lacking) in [
+            ("a", Errno::INVAL),
+            ("b", Errno::NOTSUP),
+            ("c", Errno::OPNOTSUPP),
+            ("d", Errno::NOSYS),
+        ] {
+            made(name, Err(lacking)).unwrap();
+        }
+        for (name, broken) in [("e", Errno::IO), ("f", Errno::NOSPC), ("g", Errno::ROFS)] {
+            let error = made(name, Err(broken)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(broken.raw_os_error()));
         }
     }
 

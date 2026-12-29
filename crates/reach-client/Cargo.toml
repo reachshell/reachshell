@@ -46,8 +46,6 @@ rustix = { workspace = true, features = ["fs", "net", "system"] }
 [target.'cfg(windows)'.dependencies]
 # Named pipes with a security descriptor, and who a process runs as.
 interprocess = { workspace = true }
-# Whether this process is elevated.
-privilege = { workspace = true }
 sysinfo = { workspace = true }
 widestring = { workspace = true }
 # Who owns a pipe, and closing one without waiting for its client.

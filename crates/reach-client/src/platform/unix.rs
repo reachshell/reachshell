@@ -74,28 +74,48 @@ fn check_private(dir: &Path) -> Result<(), IpcError> {
     }
 }
 
+/// A socket that waits for nothing and that no program started meanwhile
+/// inherits: it is made so in one step.
+#[cfg(target_os = "linux")]
+fn socket_that_does_not_wait() -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+
+    let flags = SocketFlags::CLOEXEC | SocketFlags::NONBLOCK;
+    rustix::net::socket_with(AddressFamily::UNIX, SocketType::STREAM, flags, None)
+}
+
+/// The same in steps, since macOS has no other way: a program that another thread
+/// starts between the first two inherits a socket that is connected to nothing.
+#[cfg(not(target_os = "linux"))]
+fn socket_that_does_not_wait() -> rustix::io::Result<std::os::fd::OwnedFd> {
+    use rustix::net::{AddressFamily, SocketType};
+
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&socket, true)?;
+    Ok(socket)
+}
+
 /// Finds out whether something listens on the socket at `path`, without waiting
 /// for it: an ordinary connect waits, for as long as it takes, where as many
 /// connections wait to be taken as the listener lets wait. Such a socket counts
-/// as listened on, where the system tells it from one that nothing listens on
-/// (Linux does; macOS refuses both alike).
+/// as listened on, where the system tells it from one that nothing listens on.
+/// Linux does. macOS refuses both alike, so a session process whose queue is
+/// full (128 clients) is not listed there. Its lock would tell, but not help: a
+/// request to it is refused the same way.
 fn knock(path: &Path) -> io::Result<()> {
     use rustix::io::Errno;
-    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
-
-    let address = SocketAddrUnix::new(path)?;
-    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
-    // Not every system makes a socket that way from the start. It is closed
-    // again before this returns.
-    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
-    rustix::io::ioctl_fionbio(&socket, true)?;
+    let address = rustix::net::SocketAddrUnix::new(path)?;
+    let socket = socket_that_does_not_wait()?;
     match rustix::net::connect(&socket, &address) {
         Ok(()) | Err(Errno::AGAIN) => Ok(()),
         Err(error) => Err(error.into()),
     }
 }
 
-/// Whether the other end of the socket runs as this user.
+/// Whether the other end of the socket runs as this user. macOS no longer says
+/// so of a client that has left, which is then not served: its request, whatever
+/// it was, is not carried out. Linux still says so.
 fn same_user(stream: &UnixStream) -> bool {
     stream
         .peer_cred()
@@ -412,6 +432,16 @@ mod tests {
         let parent = dir.path().join("p");
         create_private_dir(&parent).unwrap();
         (dir, parent)
+    }
+
+    /// That it is so from the first moment cannot be seen from here.
+    #[test]
+    fn the_socket_to_knock_with_is_not_inherited_and_does_not_wait() {
+        let socket = socket_that_does_not_wait().unwrap();
+        let inherited = rustix::io::fcntl_getfd(&socket).unwrap();
+        assert!(inherited.contains(rustix::io::FdFlags::CLOEXEC));
+        let flags = rustix::fs::fcntl_getfl(&socket).unwrap();
+        assert!(flags.contains(OFlags::NONBLOCK));
     }
 
     /// Another user cannot be had in a test, so the check is asked for one.

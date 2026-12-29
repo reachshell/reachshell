@@ -49,6 +49,10 @@ pub fn system_directories() -> Option<SystemDirectories> {
 /// Why a directory, as `lstat` describes it, is not one of `euid`'s own that
 /// others have no more access to than `open` allows.
 ///
+/// An access list shows here on Linux: its mask, the most it gives anyone but the
+/// owner and the others, stands in place of the group's bits. On macOS a list is
+/// beside the mode and is not seen; giving one takes the owner of the directory.
+///
 /// `open_directory` in the Unix module of `reach-audit` says the same of the
 /// directory of the audit logs, about a link, a type and an owner in the same
 /// words: change both.

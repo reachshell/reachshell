@@ -19,6 +19,11 @@ fn absolute(variable: &str) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
 }
 
+/// A path without what is no name at its end: a `.`, if it is there.
+pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
+    path.strip_suffix(b".").unwrap_or(path)
+}
+
 /// The notes of ended sessions are with the sockets, so `key`, the path of the
 /// device key, is not asked for.
 pub(crate) fn keep_notes(sockets: LocalSockets, _key: fn() -> io::Result<PathBuf>) -> LocalSockets {

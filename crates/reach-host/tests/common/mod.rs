@@ -124,6 +124,11 @@ pub async fn sign_in(client: &mut Client, secret: [u8; 32]) -> bool {
         .is_ok_and(|result| result.success())
 }
 
+/// The text for the native shell of this system.
+pub fn native<'a>(unix: &'a str, powershell: &'a str) -> &'a str {
+    if cfg!(windows) { powershell } else { unix }
+}
+
 pub fn header(seq: u64, timeout_secs: u32) -> String {
     format!(r#"{{"seq":{seq},"shell":null,"timeout_secs":{timeout_secs}}}"#)
 }

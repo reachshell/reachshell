@@ -229,6 +229,28 @@ fn a_target_that_appears_during_the_transfer_is_not_replaced_without_force() {
     assert!(at.is_dir());
 }
 
+/// Whether the file system of `dir` keeps the permission bits it is given. exFAT
+/// has none and shows the same for every file; there the test says that it did
+/// not run.
+#[cfg(unix)]
+fn keeps_permission_bits(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+
+    let probe = tempfile::NamedTempFile::new_in(dir).unwrap();
+    let keeps = [0o640, 0o604].into_iter().all(|bits| {
+        fs::set_permissions(probe.path(), fs::Permissions::from_mode(bits)).is_ok()
+            && mode(probe.path()) == bits
+    });
+    if !keeps {
+        // Written past the capture of the test runner, so that it shows.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: the file system of the temporary directory has no permission bits"
+        );
+    }
+    keeps
+}
+
 /// Unix only: Windows has no permission bits.
 #[cfg(unix)]
 #[test]
@@ -236,6 +258,9 @@ fn force_replaces_a_file_and_keeps_its_permission_bits_but_not_setuid() {
     use std::os::unix::fs::PermissionsExt;
 
     let dir = temp();
+    if !keeps_permission_bits(dir.path()) {
+        return;
+    }
     let target = dir.path().join("file");
     fs::write(&target, BEFORE).unwrap();
     // On macOS a file has the group of its directory, and setgid cannot be set
@@ -244,7 +269,6 @@ fn force_replaces_a_file_and_keeps_its_permission_bits_but_not_setuid() {
     std::os::unix::fs::chown(&target, None, Some(group)).unwrap();
     // Wider than a usual umask leaves, so that the umask is seen not to count.
     fs::set_permissions(&target, fs::Permissions::from_mode(0o6757)).unwrap();
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
     assert_eq!(mode(&target), 0o6757, "the bits could not be set");
     let incoming = arrived(&target, true);
     let beside = dir.path().join(&names(dir.path())[0]);
@@ -261,6 +285,9 @@ fn force_keeps_the_group_of_the_replaced_file() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 
     let dir = temp();
+    if !keeps_permission_bits(dir.path()) {
+        return;
+    }
     let target = dir.path().join("file");
     fs::write(&target, BEFORE).unwrap();
     let usual = fs::metadata(&target).unwrap().gid();
@@ -295,6 +322,10 @@ fn force_onto_a_free_name_replaces_nothing_and_onto_a_file_replaces_it() {
     assert_eq!(fs::read(&target).unwrap(), CONTENT);
     assert_eq!(names(dir.path()), ["file"]);
 }
+
+// On macOS only a `TMPDIR` on exFAT brings the test above to the replacing rename
+// that stands in where nothing else takes a free name. What leads there is
+// tested by itself in `platform/unix.rs` and `incoming.rs`.
 
 /// With `force` and nothing at the target the name is taken as a free one, so
 /// that of transfers that arrive together exactly one finds nothing there.
@@ -342,6 +373,63 @@ fn of_transfers_that_arrive_together_one_replaces_nothing() {
     assert_eq!(names(dir.path()).len(), 40);
 }
 
+/// Linux only: the name of an access list, and of the one that a directory hands
+/// down to new files.
+#[cfg(target_os = "linux")]
+const ACCESS: &str = "system.posix_acl_access";
+#[cfg(target_os = "linux")]
+const HANDED_DOWN: &str = "system.posix_acl_default";
+
+/// Gives `path` an access list: the rights of its owner, of the named user 65534,
+/// of its group, and the mask. Others have none. Without access lists on the
+/// file system it says that the test did not run, and returns `false`.
+#[cfg(target_os = "linux")]
+fn set_list(path: &Path, list: &str, [owner, named, group, mask]: [u16; 4]) -> bool {
+    use rustix::fs::{XattrFlags, setxattr};
+
+    // Version 2, then entries of a kind, the rights and an ID, all little-endian.
+    let mut value = 2_u32.to_le_bytes().to_vec();
+    for (kind, rights, id) in [
+        (0x01_u16, owner, u32::MAX),
+        (0x02, named, 65534),
+        (0x04, group, u32::MAX),
+        (0x10, mask, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        value.extend(kind.to_le_bytes());
+        value.extend(rights.to_le_bytes());
+        value.extend(id.to_le_bytes());
+    }
+    match setxattr(path, list, &value, XattrFlags::empty()) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::NOTSUP) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: the file system of the temporary directory has no access lists"
+            );
+            false
+        }
+        Err(error) => panic!("{error}"),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn has_list(path: &Path) -> bool {
+    match rustix::fs::getxattr(path, ACCESS, &mut [0_u8; 256]) {
+        Ok(_) => true,
+        Err(rustix::io::Errno::NODATA) => false,
+        Err(error) => panic!("{error}"),
+    }
+}
+
+/// The lower twelve bits of the mode.
+#[cfg(unix)]
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::metadata(path).unwrap().permissions().mode() & 0o7777
+}
+
 /// Linux only: an access list that the directory hands down to new files. The
 /// mode of a file for its owner only masks it; the mode of a replaced file,
 /// given to the new one, would open it to whom the list names.
@@ -350,48 +438,10 @@ fn of_transfers_that_arrive_together_one_replaces_nothing() {
 fn a_replaced_files_bits_do_not_open_an_inherited_access_list() {
     use std::os::unix::fs::PermissionsExt;
 
-    use rustix::fs::{XattrFlags, getxattr, setxattr};
-    use rustix::io::Errno;
-
-    const ACCESS: &str = "system.posix_acl_access";
-    // Version 2, then entries of a kind, the rights and an ID, all little-endian:
-    // owner rwx, the named user 65534 r-x, group r-x, mask r-x, others none.
-    let mut list = 2_u32.to_le_bytes().to_vec();
-    for (kind, rights, id) in [
-        (0x01_u16, 7_u16, u32::MAX),
-        (0x02, 5, 65534),
-        (0x04, 5, u32::MAX),
-        (0x10, 5, u32::MAX),
-        (0x20, 0, u32::MAX),
-    ] {
-        list.extend(kind.to_le_bytes());
-        list.extend(rights.to_le_bytes());
-        list.extend(id.to_le_bytes());
-    }
     let dir = temp();
-    match setxattr(
-        dir.path(),
-        "system.posix_acl_default",
-        &list,
-        XattrFlags::empty(),
-    ) {
-        Ok(()) => {}
-        Err(Errno::NOTSUP) => {
-            let _ = writeln!(
-                std::io::stderr(),
-                "SKIPPED: the file system of the temporary directory has no access lists"
-            );
-            return;
-        }
-        Err(error) => panic!("{error}"),
+    if !set_list(dir.path(), HANDED_DOWN, [7, 5, 5, 5]) {
+        return;
     }
-    let has_list = |path: &Path| match getxattr(path, ACCESS, &mut [0_u8; 256]) {
-        Ok(_) => true,
-        Err(Errno::NODATA) => false,
-        Err(error) => panic!("{error}"),
-    };
-    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
-
     let target = dir.path().join("file");
     fs::write(&target, BEFORE).unwrap();
     // The file that is replaced has no list: its group may read, nobody else.
@@ -412,6 +462,75 @@ fn a_replaced_files_bits_do_not_open_an_inherited_access_list() {
     let new = dir.path().join("new");
     assert_eq!(commit(arrived(&new, true)), Ok(false));
     assert_eq!(mode(&new), 0o600);
+}
+
+/// Linux only: what a file with an access list shows as the bits of its group is
+/// the mask of the list, which can be more than its group ever had.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_mask_of_a_replaced_files_access_list_does_not_become_rights_of_its_group() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    fs::write(&target, BEFORE).unwrap();
+    // The group may read; only the named user may write as well.
+    if !set_list(&target, ACCESS, [7, 6, 4, 6]) {
+        return;
+    }
+    assert_eq!(mode(&target), 0o760, "the mask is not shown");
+    assert_eq!(commit(arrived(&target, true)), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(mode(&target), 0o700);
+    assert!(!has_list(&target));
+
+    // One that appears during the transfer counts the same.
+    let later = dir.path().join("later");
+    let incoming = arrived(&later, true);
+    fs::write(&later, BEFORE).unwrap();
+    assert!(set_list(&later, ACCESS, [6, 6, 4, 6]));
+    assert_eq!(commit(incoming), Ok(true));
+    assert_eq!(mode(&later), 0o600);
+}
+
+/// Unix only: a directory in which files can be made and that cannot be listed.
+/// Nothing lists it, so it takes a file where the system can hold such a one
+/// open (Linux); elsewhere it is refused.
+#[cfg(unix)]
+#[test]
+fn a_directory_that_can_only_be_written_takes_a_file_where_the_system_allows_it() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp();
+    let closed = dir.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    let set = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    set(0o300);
+    if fs::read_dir(&closed).is_ok() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: this account lists a directory that it may only write in"
+        );
+        return;
+    }
+    let target = closed.join("file");
+    let ended: Vec<_> = [false, true]
+        .into_iter()
+        .map(|force| {
+            let mut incoming = Incoming::create(&target, force)?;
+            incoming.write(CONTENT)?;
+            commit(incoming)
+        })
+        .collect();
+    // Dropped before its end: the file beside the target goes there too.
+    drop(Incoming::create(&closed.join("dropped"), false));
+    set(0o700);
+    if cfg!(target_os = "linux") {
+        assert_eq!(ended, [Ok(false), Ok(true)]);
+        assert_eq!(names(&closed), ["file"]);
+        assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    } else {
+        assert_eq!(ended, [Err(Failure::Denied), Err(Failure::Denied)]);
+        assert_eq!(names(&closed), [""; 0]);
+    }
 }
 
 #[test]
@@ -590,12 +709,35 @@ fn a_name_that_ends_in_a_dot_is_the_one_windows_makes_of_it() {
 #[test]
 fn a_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
     let dir = temp();
-    for name in ["new/", "new/.", "new/..", ".", ".."] {
+    let mut only_directories = vec!["new/", "new/.", "new/..", ".", ".."];
+    if cfg!(windows) {
+        // Windows leaves out dots and spaces at the end of a path, and with them
+        // the word that this is no file.
+        only_directories.extend(["new\\. ", "new/ ", "new\\...", "new\\. .", "new/.  "]);
+    }
+    for name in only_directories {
         // `join` keeps these as they are written.
         let target = dir.path().join(name);
-        assert_eq!(refused(&target, false), Failure::IsADirectory, "{name}");
+        for force in [false, true] {
+            assert_eq!(
+                refused(&target, force),
+                Failure::IsADirectory,
+                "{name:?} {force}"
+            );
+        }
     }
     assert_eq!(names(dir.path()), [""; 0]);
+}
+
+/// Unix only: there a dot and a space are a name like any other.
+#[cfg(unix)]
+#[test]
+fn a_name_of_dots_and_spaces_is_a_name() {
+    let dir = temp();
+    for name in [". ", " ", "..."] {
+        assert_eq!(commit(arrived(&dir.path().join(name), false)), Ok(false));
+    }
+    assert_eq!(names(dir.path()), [" ", ". ", "..."]);
 }
 
 #[test]
@@ -996,9 +1138,35 @@ fn a_device_name_is_refused_before_anything_is_created() {
         r"\\.\COM1",
         r"\\.\CON",
         r"\\.\pipe\reachshell-none",
+        // Verbatim, and what the system makes that of.
+        r"\\?\NUL",
+        r"\\?\COM1",
+        r"\\?\pipe\reachshell-none",
+        r"\\?\C:",
+        r"\\?\C:name",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}",
+        r"\\?\GLOBALROOT\Device\Null",
+        r"\\?\GLOBALROOT\Device\NamedPipe\reachshell-none",
+        "//?/NUL",
+        "//?/COM1",
+        "//?/pipe/reachshell-none",
+        r"\\?/NUL",
+        "//./NUL",
+        // A pipe by way of the network, also of this computer.
+        r"\\localhost\pipe\reachshell-none",
+        r"\\localhost\PIPE\reachshell-none",
+        r"\\?\UNC\localhost\pipe\reachshell-none",
+        "//localhost/mailslot/reachshell-none",
+        // The share that leads to the pipes.
+        r"\\localhost\ipc$\reachshell-none",
+        r"\\?\UNC\localhost\IPC$\reachshell-none",
     ] {
         for force in [false, true] {
-            assert_eq!(pushed(Path::new(path), force), Err(Failure::NotAFile));
+            assert_eq!(
+                pushed(Path::new(path), force),
+                Err(Failure::NotAFile),
+                "{path}"
+            );
         }
         assert_eq!(not_opened(Path::new(path)), Failure::NotAFile, "{path}");
     }
@@ -1018,6 +1186,68 @@ fn a_device_name_is_refused_before_anything_is_created() {
         let mut outgoing = Outgoing::open(&path).unwrap();
         assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT, "{name}");
     }
+}
+
+/// Windows only: a verbatim path of a pipe. Refused by the path alone, so whoever
+/// serves the pipe sees nobody come.
+#[cfg(windows)]
+#[test]
+fn a_pipe_named_by_a_verbatim_path_is_not_even_opened() {
+    let name = format!("reachshell-test-{}", std::process::id());
+    // Says "ready" once the pipe is there, and then who came within two seconds.
+    let script = format!(
+        "$p = New-Object System.IO.Pipes.NamedPipeServerStream('{name}', 'InOut', 1, 'Byte', \
+         'Asynchronous'); $w = $p.WaitForConnectionAsync(); Write-Output ready; \
+         if ($w.Wait(2000)) {{ Write-Output opened }} else {{ Write-Output nobody }}"
+    );
+    for form in [r"\\?\pipe\", "//?/pipe/", r"\\localhost\pipe\"] {
+        let mut server = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said =
+            std::io::BufRead::lines(std::io::BufReader::new(server.stdout.take().unwrap()));
+        assert_eq!(said.next().unwrap().unwrap(), "ready");
+        let path = format!("{form}{name}");
+        let ended = [
+            Outgoing::open(Path::new(&path)).err(),
+            pushed(Path::new(&path), true).err(),
+        ];
+        assert_eq!(said.next().unwrap().unwrap(), "nobody", "{path}");
+        assert_eq!(ended, [Some(Failure::NotAFile); 2], "{path}");
+        server.wait().unwrap();
+    }
+}
+
+/// Windows only: verbatim paths of files go on working.
+#[cfg(windows)]
+#[test]
+fn a_file_named_by_a_verbatim_path_is_written_and_read() {
+    let dir = temp();
+    let verbatim = fs::canonicalize(dir.path()).unwrap();
+    // The volume by its name instead of its drive.
+    let drive = format!("{}\\", drive(dir.path()));
+    let output = std::process::Command::new("mountvol")
+        .args([&drive, "/L"])
+        .output()
+        .unwrap();
+    let volume = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+    let on_volume = volume + dir.path().to_str().unwrap().strip_prefix(&drive).unwrap();
+    let slashes = format!("//?/{}", dir.path().display()).replace('\\', "/");
+    for (name, parent) in [
+        ("one", verbatim.to_str().unwrap()),
+        ("two", on_volume.as_str()),
+        ("three", slashes.as_str()),
+    ] {
+        let separator = if name == "three" { '/' } else { '\\' };
+        let path = PathBuf::from(format!("{parent}{separator}{name}"));
+        assert_eq!(pushed(&path, false), Ok(false), "{}", path.display());
+        let mut outgoing = Outgoing::open(&path).unwrap();
+        assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT);
+    }
+    assert_eq!(names(dir.path()), ["one", "three", "two"]);
 }
 
 /// Runs `icacls` on `path`, which sets who may do what with it.

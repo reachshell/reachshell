@@ -129,8 +129,8 @@ async fn the_logs_of_a_session_with_transfers_agree() {
     rig.spent().await;
 
     let found = compare(&only_log(&rig.helper_logs()), &only_log(&rig.host_logs())).unwrap();
-    assert_eq!(found.differences, []);
-    assert_eq!(found.notes, [Note::CutShort { seq: 5 }]);
+    // Also of the refusal, since both have it with its reason.
+    assert_eq!((found.differences, found.notes), (vec![], vec![]));
 }
 
 /// Of each size a push takes the content to the host and a pull brings it back:
@@ -330,9 +330,10 @@ async fn an_awkward_path_names_that_file_and_is_shown_clean() {
     }
     let found = compare(&helper, &host).unwrap();
     assert_eq!(found.differences, []);
-    // A note for each that both sides have as failed, and for no other.
-    let refused: Vec<_> = (seq + 1..=last).map(|seq| Note::CutShort { seq }).collect();
-    assert_eq!(found.notes, refused);
+    // None for what both have as refused, which are the first three, of the
+    // directory. The others, on Windows, both have as failed with an error.
+    let failed: Vec<_> = (seq + 4..=last).map(|seq| Note::CutShort { seq }).collect();
+    assert_eq!(found.notes, failed);
 }
 
 /// What `info` and `sessions` ask, from the local socket to the host core. The
@@ -428,7 +429,14 @@ async fn the_logs_of_a_session_that_ends_under_a_transfer_agree() {
 
         let found = compare(&only_log(&rig.helper_logs()), &only_log(&rig.host_logs())).unwrap();
         assert_eq!(found.differences, [], "to the host: {to_host}");
-        assert_eq!(found.notes.first(), Some(&Note::CutShort { seq: 1 }));
+        // Both have the refusal with its reason: only the other can be open.
+        let open = |note: &Note| {
+            matches!(
+                note,
+                Note::CutShort { seq } | Note::NotKept { seq } | Note::EndUnseen { seq } if *seq == 2
+            )
+        };
+        assert!(found.notes.iter().all(open), "{:?}", found.notes);
     }
 }
 

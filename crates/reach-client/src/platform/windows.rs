@@ -246,8 +246,10 @@ impl<S: Release + AsyncWrite + Unpin> AsyncWrite for Unlingering<S> {
 /// Creates the first instance of a pipe that only `sid` can open. It fails if
 /// the name exists, whoever made it.
 fn create_pipe(pipe: &str, sid: &str) -> Result<PipeListener, IpcError> {
-    // A protected list with one entry: everything, for this user.
-    let access = U16CString::from_str(format!("D:P(A;;GA;;;{sid})"))
+    // This user owns it, also where the system would make the Administrators the
+    // owner of what an elevated process creates. A protected list with one entry:
+    // everything, for this user.
+    let access = U16CString::from_str(format!("O:{sid}D:P(A;;GA;;;{sid})"))
         .map_err(|_| io::Error::other("the SID is not usable"))?;
     let name = pipe.to_ns_name::<GenericNamespaced>()?;
     ListenerOptions::new()
@@ -376,10 +378,8 @@ impl Place {
                 Err(error) => return Err(error.into()),
             }
         };
-        // Elevation that cannot be told is none: that trusts less.
-        let elevated = privilege::is_elevated().unwrap_or(false);
-        let trusted = owner_of(file.as_handle())
-            .is_ok_and(|owner| pipe_owner_is_trusted(&owner, &sid, elevated));
+        let trusted =
+            owner_of(file.as_handle()).is_ok_and(|owner| pipe_owner_is_trusted(&owner, &sid));
         if !trusted {
             return Err(IpcError::Untrusted);
         }
@@ -453,10 +453,7 @@ mod tests {
         let client = client.unwrap();
         let owner = owner_of(client.0.as_handle()).unwrap();
         let sid = own_sid().unwrap();
-        let elevated = privilege::is_elevated().unwrap();
-        assert!(
-            pipe_owner_is_trusted(&owner, &sid, elevated),
-            "owner {owner}, user {sid}, elevated {elevated}"
-        );
+        // Not the group of administrators, also where this process is elevated.
+        assert_eq!(owner, sid);
     }
 }

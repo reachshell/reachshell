@@ -20,6 +20,13 @@ fn absolute(variable: &str) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
 }
 
+/// A path without what the system leaves out at its end: every dot and space.
+pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
+    let end = path.iter().rposition(|byte| !b". ".contains(byte));
+    path.split_at(end.map_or(0, |last| last.saturating_add(1)))
+        .0
+}
+
 /// The notes of ended sessions go to `sessions`, beside the device key at
 /// `key`: named pipes are in no directory. Without that place none is kept.
 pub(crate) fn keep_notes(sockets: LocalSockets, key: fn() -> io::Result<PathBuf>) -> LocalSockets {

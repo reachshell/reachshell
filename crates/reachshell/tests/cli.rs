@@ -1236,7 +1236,8 @@ fn a_local_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
     std::fs::write(&there, "abc").unwrap();
     std::fs::write(&here, "old").unwrap();
     let endings: &[&str] = if cfg!(windows) {
-        &["/.", "/", "\\.", "\\"]
+        // The system leaves out dots and spaces at the end of a path.
+        &["/.", "/", "\\.", "\\", "\\. ", "\\ ", "/...", "/. ."]
     } else {
         &["/.", "/"]
     };
@@ -1546,7 +1547,10 @@ fn a_path_with_control_characters_is_echoed_visibly() {
         replaced: false,
     };
     let (local, remote) = ("lo\u{1b}\ncal", "re\u{202e}\rmote");
-    let (shown_local, shown_remote) = ("lo\u{fffd}\u{fffd}cal", "re\u{fffd}\u{fffd}mote");
+    let (shown_local, shown_remote) = (
+        "lo\u{fffd}\u{fffd}cal",
+        "\u{2068}re\u{fffd}\u{fffd}mote\u{2069}",
+    );
     answering(&world, done());
     assert_eq!(
         said(&world.run(&["push", "-s", "fake", local, remote])),
@@ -1556,6 +1560,44 @@ fn a_path_with_control_characters_is_echoed_visibly() {
     assert_eq!(
         said(&world.run(&["pull", "-s", "fake", remote, local])),
         format!("received {shown_remote} as {shown_local} (3 B, SHA-256 {ABC_HASH})")
+    );
+}
+
+/// As strict as the live view of the host: a blank that makes it another name
+/// leaves a sign, and right-to-left letters turn nothing round outside the path.
+#[cfg(unix)]
+#[test]
+fn a_path_that_ends_in_a_space_or_reads_from_the_right_is_echoed_as_the_live_view_shows_it() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let done = || Reply::Transferred {
+        size: 3,
+        sha256: ABC_HASH.to_owned(),
+        replaced: false,
+    };
+    for (path, shown) in [
+        ("there ", "there\u{fffd}"),
+        ("the re  ", "the re\u{fffd}\u{fffd}"),
+        ("there\u{a0}x", "\u{2068}there\u{fffd}x\u{2069}"),
+        ("\u{5d0}\u{5d1}", "\u{2068}\u{5d0}\u{5d1}\u{2069}"),
+    ] {
+        answering(&world, done());
+        assert_eq!(
+            said(&world.run(&["push", "-s", "fake", "x", path])),
+            format!("sent x to {shown} (3 B, SHA-256 {ABC_HASH})")
+        );
+        answering(&world, done());
+        assert_eq!(
+            said(&world.run(&["pull", "-s", "fake", path, "x"])),
+            format!("received {shown} as x (3 B, SHA-256 {ABC_HASH})")
+        );
+    }
+    // The local one too.
+    answering(&world, done());
+    assert_eq!(
+        said(&world.run(&["pull", "-s", "fake", "there", "\u{5d0} "])),
+        format!("received there as \u{2068}\u{5d0}\u{fffd}\u{2069} (3 B, SHA-256 {ABC_HASH})")
     );
 }
 
@@ -1931,6 +1973,37 @@ fn a_note_older_than_a_day_is_cleared_by_connect() {
     world.connect(&host, &["--name", "one"]);
     assert!(!world.note_file("old").exists());
     assert!(world.note_file("new").exists());
+}
+
+/// A session that ends unasked can then leave no note, so its helper hears of
+/// it before.
+#[test]
+fn connect_says_what_is_in_the_place_of_a_note() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let place = world.note_file("fw");
+    let runs = world.dir.path().join("run");
+    if !runs.exists() {
+        std::fs::create_dir(&runs).unwrap();
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(&runs, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(place.join("something")).unwrap();
+    let output = world.run_with(&["connect", "-", "--name", "fw"], host.invite.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = Connected::read(&text(&output.stdout));
+    world.remember("fw");
+    let said = text(&output.stderr);
+    assert!(
+        said.starts_with("reachshell: no note can say why this session ends: ")
+            && said.contains("fw.ended"),
+        "{said}"
+    );
+    assert_eq!(said.lines().count(), 1, "{said}");
+    host.approve(&world.runtime, &connected.code);
+    assert!(place.join("something").is_dir());
 }
 
 /// Stands in for a session process of `name`, which answers every request with

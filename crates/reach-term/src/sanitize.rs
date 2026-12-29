@@ -50,7 +50,9 @@ pub(crate) fn printable(c: char) -> bool {
                 | '\u{fff0}'..='\u{fffb}'
                 | '\u{110bd}'
                 | '\u{13430}'..='\u{1345f}'
+                | '\u{16fe4}'
                 | '\u{1bca0}'..='\u{1bca3}'
+                | '\u{1d159}'
                 | '\u{1d173}'..='\u{1d17a}'
                 | '\u{e0000}'..='\u{e0fff}'
         ))
@@ -118,6 +120,30 @@ impl Marks {
 pub fn in_line(text: &str) -> String {
     let mut marks = Marks::default();
     text.chars().map(|c| marks.show(c)).collect()
+}
+
+/// A foreign path or name as it can stand in one line of the program's own, as
+/// strictly as the live view shows it: every blank that could make it another
+/// name leaves a sign (a tab, a newline, a carriage return, an [`odd_space`], a
+/// space at the end). One that is not all ASCII is isolated, so that
+/// right-to-left letters turn nothing round beside it; an isolate around every
+/// other would only be in the way of whoever copies it.
+#[must_use]
+pub fn name_in_line(name: &str) -> String {
+    let body = name.trim_end_matches(' ');
+    let blanks = name.len().saturating_sub(body.len());
+    let signs = |c| if odd_space(c) { REPLACEMENT } else { c };
+    let shown: String = body
+        .chars()
+        .map(signs)
+        .chain(std::iter::repeat_n(REPLACEMENT, blanks))
+        .collect();
+    let shown = in_line(&shown);
+    if name.is_ascii() {
+        shown
+    } else {
+        format!("{ISOLATE}{shown}{END_ISOLATE}")
+    }
 }
 
 /// A JSON document on one line, as a serializer writes it, with every character
@@ -323,6 +349,22 @@ mod tests {
             escaped,
             "\"a\\u007f\\u009b\\u202e\\u2028\\udb40\\udc41 é \\\\ \\\" 王\""
         );
+    }
+
+    /// Every blank that the live view gives a sign has one here, too.
+    #[test]
+    fn a_name_in_a_line_hides_no_blank_and_turns_nothing_round() {
+        for (name, shown) in [
+            ("/a b", "/a b"),
+            ("/a ", "/a\u{fffd}"),
+            ("  ", "\u{fffd}\u{fffd}"),
+            ("/a\tb\r\n", "/a\u{fffd}b\u{fffd}\u{fffd}"),
+            ("\u{3000}", "\u{2068}\u{fffd}\u{2069}"),
+            ("/\u{5d0} ", "\u{2068}/\u{5d0}\u{fffd}\u{2069}"),
+            ("a\u{2069}b", "\u{2068}a\u{fffd}b\u{2069}"),
+        ] {
+            assert_eq!(name_in_line(name), shown, "{name:?}");
+        }
     }
 
     /// The JSON string of `text`, which has no C0 control here.
