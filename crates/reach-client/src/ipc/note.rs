@@ -43,6 +43,9 @@ impl LocalSockets {
     /// If `name` is no session name, the directory is not private or the file
     /// cannot be written.
     pub fn leave_note(&self, name: &str, kind: ErrorKind, message: &str) -> io::Result<()> {
+        if let Some(hook) = &self.note_hook {
+            hook.run(true);
+        }
         let (directory, path) = self.note_path(name, true).map_err(io::Error::other)?;
         let note = Note {
             kind,
@@ -63,6 +66,9 @@ impl LocalSockets {
     /// at once, one gets it. A file that is no note is removed and counts as
     /// none.
     pub fn take_note(&self, name: &str) -> Option<(ErrorKind, String)> {
+        if let Some(hook) = &self.note_hook {
+            hook.run(false);
+        }
         let (_, path) = self.note_path(name, false).ok()?;
         let note = read_or_discard(&path, read)?;
         fs::remove_file(&path).ok()?;

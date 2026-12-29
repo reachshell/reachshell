@@ -152,8 +152,6 @@ impl LocalSockets {
                 return fail;
             }
         };
-        // What the last session of this name left says nothing of this one.
-        self.take_note(&args.name);
         let bound = listener.bound();
         let mut told_to_stop = std::pin::pin!(async {
             tokio::select! {
@@ -161,6 +159,21 @@ impl LocalSockets {
                 () = bound.lost() => {}
             }
         });
+        // What the last session of this name left says nothing of this one. On a
+        // thread of its own: this one is the only one that looks whether it is
+        // told to stop, and the disk may stand still.
+        let (sockets, name) = (self.clone(), args.name.clone());
+        let cleared = tokio::task::spawn_blocking(move || drop(sockets.take_note(&name)));
+        let stopped = tokio::select! {
+            biased;
+            () = &mut told_to_stop => true,
+            _ = cleared => false,
+        };
+        if stopped {
+            drop(listener);
+            ready(Err(DaemonError::Stopped));
+            return fail;
+        }
         let connected = async {
             let stream = dial.await.map_err(ConnectError::from)?;
             open(stream, &invite, &key, &args.label).await
@@ -233,17 +246,27 @@ impl LocalSockets {
             };
             // Before the goodbye, so that whoever asks meanwhile is told why.
             phase.send_replace(ended.clone());
-            // Before the name is given up, so that whoever finds no session
-            // finds the note, and before the goodbye, which may take long. No
-            // test sees the order: the moment between the two is too short.
-            if unasked && let Phase::Ended(kind, why) = &ended {
-                // Nobody is left to tell if it cannot be written.
-                let _ = self.leave_note(&args.name, *kind, why);
-            }
-            if let Some(active) = &active {
-                // Also after the host has ended it: this closes the log.
-                active.disconnect().await;
-            }
+            // Begun before the goodbye, which may take long, and done before the
+            // name is given up, so that whoever finds no session finds the note.
+            // No test sees the order: the moment between the two is too short.
+            // On a thread of its own: on this one, the only one, a disk that
+            // stands still would stop the goodbye and the limit of all this.
+            let note = async {
+                if unasked && let Phase::Ended(kind, why) = &ended {
+                    let (sockets, name) = (self.clone(), args.name.clone());
+                    let (kind, why) = (*kind, why.clone());
+                    // Nobody is left to tell if it cannot be written.
+                    let written = move || drop(sockets.leave_note(&name, kind, &why));
+                    let _ = tokio::task::spawn_blocking(written).await;
+                }
+            };
+            let goodbye = async {
+                if let Some(active) = &active {
+                    // Also after the host has ended it: this closes the log.
+                    active.disconnect().await;
+                }
+            };
+            tokio::join!(note, goodbye);
             let _ = shut.send(());
             let _ = server.await;
         };

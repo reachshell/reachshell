@@ -1,6 +1,7 @@
 //! Where the local sockets are, and which sessions there are.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use reach_proto::limits::{IPC_REQUEST_TIMEOUT, IPC_STALL_LIMIT, MAX_SESSION_NAME_LEN};
@@ -15,6 +16,25 @@ pub struct LocalSockets {
     pub(crate) place: platform::Place,
     pub(crate) request_timeout: Duration,
     pub(crate) stall_limit: Duration,
+    /// See [`LocalSockets::before_a_note`].
+    pub(crate) note_hook: Option<NoteHook>,
+}
+
+/// What a test has run before a note is looked for (`false`) or written
+/// (`true`).
+#[derive(Clone)]
+pub(crate) struct NoteHook(Arc<dyn Fn(bool) + Send + Sync>);
+
+impl NoteHook {
+    pub(crate) fn run(&self, writing: bool) {
+        (self.0)(writing);
+    }
+}
+
+impl std::fmt::Debug for NoteHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("NoteHook")
+    }
 }
 
 impl LocalSockets {
@@ -40,7 +60,17 @@ impl LocalSockets {
             place,
             request_timeout: IPC_REQUEST_TIMEOUT,
             stall_limit: IPC_STALL_LIMIT,
+            note_hook: None,
         }
+    }
+
+    /// Runs `hook` on the calling thread before a note is taken (`false`) or
+    /// left (`true`): a disk that stands still, for tests.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn before_a_note(mut self, hook: impl Fn(bool) + Send + Sync + 'static) -> Self {
+        self.note_hook = Some(NoteHook(Arc::new(hook)));
+        self
     }
 
     /// Where the notes of ended sessions are kept on Windows, where the sockets
