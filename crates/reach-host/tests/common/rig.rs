@@ -20,7 +20,10 @@ use reach_host::{
 };
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
-use reach_proto::limits::{INVITE_TTL, MAX_COMMAND_LEN};
+use reach_proto::limits::{
+    EVENT_CHANNEL_CAPACITY, INVITE_TTL, MAX_COMMAND_LEN, OUTPUT_EVENT_RESERVE,
+};
+use russh::ChannelMsg;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -28,7 +31,9 @@ use tokio::io::DuplexStream;
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
-use crate::common::{self, PATIENCE, code, handshake, sign_in};
+use crate::common::{
+    self, Client, PATIENCE, Reply, code, handshake, header, native, sign_in, start,
+};
 
 /// A connector that hands out the streams a test sends it.
 pub struct Streams {
@@ -240,4 +245,48 @@ pub async fn tasks_come_to(rig: &Rig, wanted: usize) {
     })
     .await
     .unwrap_or_else(|_| panic!("{} command tasks", rig.handle.live_command_tasks()));
+}
+
+/// Runs command 1, whose output takes every place of the event channel that
+/// output may take, provided that nothing reads the events. Afterwards the
+/// channel has `EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE` events up to the
+/// output and one more, the end of the command.
+pub async fn flood_with_small_pieces(rig: &Rig, client: &Client) -> Reply {
+    let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
+    // Pieces of two bytes, far below the byte budget, until the helper has had
+    // more of them than there are places. How many writes a read of the host
+    // takes together is up to the system, so the command is not told a number:
+    // it writes until the test has seen enough, and its time does not hang on
+    // how long a sleep or the start of a process takes. The empty loop keeps
+    // the pieces small.
+    let enough = places + 50;
+    let stop = rig.audit.path().join("enough");
+    let stop_at = stop.display();
+    let unix = format!(
+        "while [ ! -e '{stop_at}' ]; do echo x; j=0; while [ $j -lt 100 ]; do j=$((j+1)); done; done"
+    );
+    let powershell = format!(
+        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); \
+         while (-not [IO.File]::Exists('{stop_at}')) {{ $o.Write($b,0,2); $o.Flush(); \
+         for ($j = 0; $j -lt 100; $j++) {{ }} }}"
+    );
+    let text = native(&unix, &powershell);
+    let mut channel = start(client, &header(1, 600), text.as_bytes()).await;
+    let (mut reply, mut pieces) = (Reply::default(), 0);
+    timeout(PATIENCE, async {
+        while let Some(message) = channel.wait().await {
+            if matches!(message, ChannelMsg::Data { .. }) {
+                pieces += 1;
+                if pieces == enough {
+                    std::fs::write(&stop, "").unwrap();
+                }
+            }
+            reply.take(message);
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{pieces} pieces of {enough} in time"));
+    assert_eq!(reply.exit, Some(0));
+    assert!(pieces >= enough, "{pieces}");
+    reply
 }

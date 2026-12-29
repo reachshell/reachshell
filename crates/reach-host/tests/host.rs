@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use common::{
     FLOOD, PATIENCE, Reply, STALL, USER, code, collect, handshake, handshake_with_window, header,
-    header_for, run, sign_in, start,
+    header_for, native, run, sign_in, start,
 };
 use data_encoding::BASE64;
 use reach_audit::{Exit, Record, Side};
@@ -30,18 +30,13 @@ use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
     MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS, OUTPUT_EVENT_RESERVE,
 };
-use rig::{Rig, config, longest_text, next, sha, tasks_come_to};
+use rig::{Rig, config, flood_with_small_pieces, longest_text, next, sha, tasks_come_to};
 use russh::ChannelMsg;
 use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::time::{sleep, timeout};
 
 const WINDOWS: bool = cfg!(windows);
-
-/// The text for the native shell of this system.
-fn native<'a>(unix: &'a str, powershell: &'a str) -> &'a str {
-    if WINDOWS { powershell } else { unix }
-}
 
 /// Says hello and then stays for a minute, having said which process it is.
 fn sleeper() -> &'static str {
@@ -1060,41 +1055,7 @@ async fn output_leaves_the_last_places_to_what_happens() {
     let mut rig = Rig::new().await;
     let client = rig.session().await;
     let places = EVENT_CHANNEL_CAPACITY - OUTPUT_EVENT_RESERVE;
-    // Pieces of two bytes, far below the byte budget, until the helper has had
-    // more of them than there are places. How many writes a read of the host
-    // takes together is up to the system, so the command is not told a number:
-    // it writes until the test has seen enough, and its time does not hang on
-    // how long a sleep or the start of a process takes. The empty loop keeps
-    // the pieces small.
-    let enough = places + 50;
-    let stop = rig.audit.path().join("enough");
-    let stop_at = stop.display();
-    let unix = format!(
-        "while [ ! -e '{stop_at}' ]; do echo x; j=0; while [ $j -lt 100 ]; do j=$((j+1)); done; done"
-    );
-    let powershell = format!(
-        "$o = [Console]::OpenStandardOutput(); $b = [byte[]](120,10); \
-         while (-not [IO.File]::Exists('{stop_at}')) {{ $o.Write($b,0,2); $o.Flush(); \
-         for ($j = 0; $j -lt 100; $j++) {{ }} }}"
-    );
-    let text = native(&unix, &powershell);
-    let mut channel = start(&client, &header(1, 600), text.as_bytes()).await;
-    let (mut reply, mut pieces) = (Reply::default(), 0);
-    timeout(PATIENCE, async {
-        while let Some(message) = channel.wait().await {
-            if matches!(message, ChannelMsg::Data { .. }) {
-                pieces += 1;
-                if pieces == enough {
-                    std::fs::write(&stop, "").unwrap();
-                }
-            }
-            reply.take(message);
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("{pieces} pieces of {enough} in time"));
-    assert_eq!(reply.exit, Some(0));
-    assert!(pieces >= enough, "{pieces}");
+    let reply = flood_with_small_pieces(&rig, &client).await;
     let written = reply.stdout.len();
     let mut ran = 1;
     for seq in 2..100 {
