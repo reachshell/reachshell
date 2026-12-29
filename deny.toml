@@ -13,17 +13,43 @@ ignore = []
 # Extended only when `cargo deny check` names a licence.
 # ISC: aws-lc-rs, aws-lc-sys, rustls-webpki and untrusted, all behind TLS.
 # 0BSD: recvmsg and doctest-file, behind interprocess (local IPC).
+# Zlib: slotmap, behind glow, and foldhash, behind hashbrown (the window).
 [licenses]
-allow = ["0BSD", "Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+allow = ["0BSD", "Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0", "Zlib"]
 confidence-threshold = 0.8
-# Root certificates that rustls-platform-verifier builds in for WebAssembly only;
-# the licence covers that data and is allowed for that crate alone.
-exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" }]
+exceptions = [
+    # Root certificates that rustls-platform-verifier builds in for WebAssembly only;
+    # the licence covers that data and is allowed for that crate alone.
+    { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+    # The fonts built into egui; the licences cover the font files and are allowed
+    # for that crate alone.
+    { allow = ["OFL-1.1", "Ubuntu-font-1.0"], crate = "epaint_default_fonts" },
+    # The Windows clipboard behind arboard, and its error type.
+    { allow = ["BSL-1.0"], crate = "clipboard-win" },
+    { allow = ["BSL-1.0"], crate = "error-code" },
+]
 # MIT is allowed up front; without this an empty dependency graph warns.
 unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"
+deny = [
+    # The app has no tray icon to hide in (invariant 5).
+    { crate = "tray-icon", reason = "the app never runs without its window" },
+    { crate = "ksni", reason = "the app never runs without its window" },
+    # AccessKit's data types (`accesskit`) are a fixed part of egui since 0.34. Its
+    # platform adapters are not: they bring a second large tree (D-Bus on Linux).
+    # Whether the app gets screen-reader support is decided in milestone 4; until
+    # then no feature may bring one in unnoticed.
+    { crate = "accesskit_android", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_atspi_common", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_ios", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_macos", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_unix", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_windows", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_winit", reason = "screen-reader support is undecided" },
+    { crate = "accesskit_xplat", reason = "screen-reader support is undecided" },
+]
 skip = [
     # tokio 1.55 depends on windows-link 0.101 directly, while the windows-sys
     # 0.61 used by mio, socket2 and errno still brings 0.2.
@@ -47,6 +73,32 @@ skip = [
     { crate = "windows-sys@0.61.2", reason = "older copy behind tokio, mio and errno" },
     # russh-cryptovec is on nix 0.31; process-wrap (command runner) is on 0.32.
     { crate = "nix@0.31.4", reason = "older copy behind russh-cryptovec" },
+    # winit 0.30 (the window) is a release behind the rest of the tree on the Apple
+    # crates, on calloop and on smithay-client-toolkit; smithay-clipboard and arboard
+    # have the newer ones.
+    { crate = "bitflags@1.3.2", reason = "older copy behind winit's core-graphics and redox_syscall" },
+    { crate = "block2@0.5.1", reason = "older copy behind winit 0.30" },
+    { crate = "calloop@0.13.0", reason = "older copy behind winit 0.30" },
+    { crate = "calloop-wayland-source@0.3.0", reason = "older copy behind winit 0.30" },
+    { crate = "core-foundation@0.9.4", reason = "older copy behind winit 0.30" },
+    { crate = "objc2@0.5.3", reason = "older copy behind winit 0.30" },
+    { crate = "objc2-app-kit@0.2.2", reason = "older copy behind winit 0.30" },
+    { crate = "objc2-foundation@0.2.2", reason = "older copy behind winit 0.30" },
+    { crate = "objc2-ui-kit@0.2.2", reason = "older copy behind winit 0.30, iOS only" },
+    { crate = "rustix@0.38.44", reason = "older copy behind winit 0.30" },
+    { crate = "linux-raw-sys@0.4.15", reason = "older copy behind rustix 0.38 in winit 0.30" },
+    { crate = "smithay-client-toolkit@0.19.2", reason = "older copy behind winit 0.30" },
+    { crate = "thiserror@1.0.69", reason = "older copy behind winit 0.30's calloop" },
+    { crate = "thiserror-impl@1.0.69", reason = "older copy behind winit 0.30's calloop" },
+    { crate = "windows-sys@0.52.0", reason = "older copy behind winit 0.30 and glutin" },
+    # Behind winit on Android and Redox only, which the app is not built for.
+    { crate = "jni-sys@0.3.1", reason = "older copy behind ndk in winit, Android only" },
+    { crate = "redox_syscall@0.4.1", reason = "older copy behind winit 0.30, Redox only" },
+    { crate = "redox_syscall@0.5.18", reason = "older copy behind parking_lot_core, Redox only" },
+    # The window's clipboard and icon.
+    { crate = "hashbrown@0.15.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
+    { crate = "foldhash@0.1.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
+    { crate = "miniz_oxide@0.8.9", reason = "older copy behind png" },
 ]
 wildcards = "deny"
 # Covers path dependencies of private (`publish = false`) crates only. Publishable
