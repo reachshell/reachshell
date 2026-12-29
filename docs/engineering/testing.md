@@ -49,9 +49,11 @@ They do have a few entry points that are public only for tests and fuzz targets,
 | `reach_host::Runner::in_directory` | run directories under a parent of the test's own, which has to be as private as the usual one |
 | `reach_host::HostConfig::command_files` | the same for a whole host; no test writes into the user's own directories |
 | `reach_tunnel::{connect_with, register_with}` | another limit on reaching the relay |
+| `reach_host::before_every_step_on_the_disk` | a disk that stands still under a transfer; one for the whole process, so its test has a file of its own |
+| `reach_client::ipc::LocalSockets::before_a_note` | a disk that stands still under a note |
 | `reach_host::fuzzing::{exec_header, helper_label}`, `reach_relay::parse_headers`, `reach_client::ipc::frame::decode_reply`, `reach_client::ipc::parse_note`, `reach_audit::verify_reader` | fuzz targets |
 
-The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, or changes a limit that only the caller's own process lives with, and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
+The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, changes a limit that only the caller's own process lives with, or holds a step on the disk back, and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
 
 ## Fuzzing
 

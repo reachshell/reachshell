@@ -26,7 +26,7 @@
 
 use std::collections::VecDeque;
 use std::future::ready;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
@@ -274,12 +274,35 @@ impl Permits {
     }
 }
 
+/// What a test has put before every step on the disk.
+type SlowDisk = Arc<dyn Fn() + Send + Sync>;
+
+static SLOW_DISK: RwLock<Option<SlowDisk>> = RwLock::new(None);
+
+/// A slow disk for a test: `wait` is called at the start of every step on the
+/// disk of every host in this process, on the thread of that step, until
+/// `None` is given. Nothing else is how a test gets a disk that stands still.
+#[doc(hidden)]
+pub fn before_every_step_on_the_disk(wait: Option<SlowDisk>) {
+    *SLOW_DISK.write().unwrap_or_else(PoisonError::into_inner) = wait;
+}
+
 /// Runs one step on the disk. One that takes longer than the limit is given up:
 /// it ends on its own when the disk is back, and what it holds is dropped then,
 /// which removes the file beside a target.
 pub(crate) async fn on_disk<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, Failure> {
+    let step = move || {
+        let slow = SLOW_DISK
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(wait) = slow {
+            wait();
+        }
+        step()
+    };
     match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
         Err(_) => Err(Failure::Stalled),
