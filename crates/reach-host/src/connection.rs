@@ -4,7 +4,7 @@
 use std::io;
 use std::path::PathBuf;
 use std::pin::{Pin, pin};
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 
@@ -259,10 +259,10 @@ where
         channels.clone(),
         link.session.is_some().then_some(send_requests),
     );
-    let shutting_down = Arc::new(Notify::new());
+    let closing = Arc::new(Closing::default());
     let stream = Watched {
         inner: stream,
-        shutting_down: shutting_down.clone(),
+        closing: closing.clone(),
         progress: channels.progress.clone(),
         written: 0,
     };
@@ -319,8 +319,8 @@ where
     let mut connection = Connection {
         session,
         handle,
-        shutting_down,
-        ended: finished.map(|ended| end_of(&ended)),
+        ended: finished.map(|ended| end_of(&ended, &closing)),
+        closing,
     };
     let (ending, _) = watch::channel(false);
     let (fault, faults) = mpsc::channel(1);
@@ -593,8 +593,8 @@ impl FrontEnd<'_> {
 struct Connection<F> {
     session: Pin<Box<F>>,
     handle: Handle,
-    /// Signalled when russh starts to close the stream.
-    shutting_down: Arc<Notify>,
+    /// What the stream showed of the end.
+    closing: Arc<Closing>,
     /// Set once `session` has completed; it must not be polled again.
     ended: Option<EndReason>,
 }
@@ -612,12 +612,13 @@ where
         tokio::select! {
             biased;
             ended = &mut self.session => {
-                let end = end_of(&ended);
+                let end = end_of(&ended, &self.closing);
                 self.ended = Some(end);
                 end
             }
-            // The host did not ask for this, so the helper said goodbye.
-            () = self.shutting_down.notified() => EndReason::HelperDisconnected,
+            // The host did not ask for this: the helper said goodbye, or the
+            // stream ended without one.
+            () = self.closing.begun.notified() => self.closing.unasked(),
         }
     }
 
@@ -641,22 +642,50 @@ where
     }
 }
 
-fn end_of(ended: &Result<(), russh::Error>) -> EndReason {
+/// Why a connection ended that the host did not end. russh ends the same way
+/// for a goodbye and for a stream that just stops, so `closing` says which it
+/// was.
+fn end_of(ended: &Result<(), russh::Error>, closing: &Closing) -> EndReason {
     match ended {
-        Ok(()) | Err(russh::Error::HUP | russh::Error::Disconnect) => EndReason::HelperDisconnected,
+        Ok(()) | Err(russh::Error::HUP | russh::Error::Disconnect) => closing.unasked(),
         Err(russh::Error::IO(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
-            EndReason::HelperDisconnected
+            closing.unasked()
         }
         Err(_) => EndReason::ConnectionLost,
     }
 }
 
-/// The stream, telling when russh begins to close it (russh can stay in that
-/// state until its inactivity timeout, so the host has to know) and how much it
-/// takes.
+/// What the stream of a connection showed of its end.
+#[derive(Default)]
+struct Closing {
+    /// Signalled when russh begins to close the stream. It can stay in that state
+    /// until its inactivity timeout, so the host has to know.
+    begun: Notify,
+    /// Whether it has begun to.
+    has_begun: AtomicBool,
+    /// Whether the stream ended or failed before that. russh closes a stream it
+    /// was told goodbye on before it reads further, so one that ends first ended
+    /// without a goodbye: the relay or the network went, or the helper's
+    /// program did without a word. A goodbye is inside what only the helper can
+    /// write, so whoever carries the stream cannot make one up.
+    cut: AtomicBool,
+}
+
+impl Closing {
+    /// Why a connection is over that the host did not end.
+    fn unasked(&self) -> EndReason {
+        if self.cut.load(Ordering::Relaxed) {
+            EndReason::ConnectionLost
+        } else {
+            EndReason::HelperDisconnected
+        }
+    }
+}
+
+/// The stream, telling how it comes to its end and how much it takes.
 struct Watched<S> {
     inner: S,
-    shutting_down: Arc<Notify>,
+    closing: Arc<Closing>,
     /// Told of the bytes the stream takes.
     progress: Progress,
     /// Bytes taken since it was last told.
@@ -669,7 +698,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_read(cx, buf)
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        let ended = match &read {
+            Poll::Ready(Ok(())) => buf.filled().len() == before && buf.remaining() > 0,
+            Poll::Ready(Err(_)) => true,
+            Poll::Pending => false,
+        };
+        if ended && !self.closing.has_begun.load(Ordering::Relaxed) {
+            self.closing.cut.store(true, Ordering::Relaxed);
+        }
+        read
     }
 }
 
@@ -695,27 +734,99 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.shutting_down.notify_one();
+        self.closing.has_begun.store(true, Ordering::Relaxed);
+        self.closing.begun.notify_one();
         Pin::new(&mut self.inner).poll_shutdown(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::*;
+
+    fn watched<S>(inner: S) -> (Watched<S>, Arc<Closing>) {
+        let closing = Arc::new(Closing::default());
+        let stream = Watched {
+            inner,
+            closing: closing.clone(),
+            progress: Progress::default(),
+            written: 0,
+        };
+        (stream, closing)
+    }
+
+    /// A stream that ends, or fails, while nobody was closing it was cut. One
+    /// that ends once this side has begun to close it ends as it should.
+    #[tokio::test]
+    async fn a_stream_that_ends_before_it_is_closed_was_cut() {
+        let mut byte = [0];
+        // It ends.
+        let (near, far) = tokio::io::duplex(8);
+        let (mut stream, closing) = watched(near);
+        drop(far);
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(closing.unasked(), EndReason::ConnectionLost);
+
+        // It fails.
+        let broken = a_stream_that_fails();
+        let (mut stream, closing) = watched(broken);
+        assert!(stream.read(&mut byte).await.is_err());
+        assert_eq!(closing.unasked(), EndReason::ConnectionLost);
+
+        // It is closed from here, and then ends.
+        let (near, far) = tokio::io::duplex(8);
+        let (mut stream, closing) = watched(near);
+        stream.shutdown().await.unwrap();
+        drop(far);
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 0);
+        assert_eq!(closing.unasked(), EndReason::HelperDisconnected);
+
+        // Bytes, and a reader that asks for none, are no end.
+        let (near, mut far) = tokio::io::duplex(8);
+        let (mut stream, closing) = watched(near);
+        far.write_all(&[1]).await.unwrap();
+        assert_eq!(stream.read(&mut []).await.unwrap(), 0);
+        assert_eq!(stream.read(&mut byte).await.unwrap(), 1);
+        assert_eq!(closing.unasked(), EndReason::HelperDisconnected);
+    }
+
+    /// A stream whose every read fails.
+    fn a_stream_that_fails() -> impl AsyncRead + AsyncWrite + Unpin {
+        struct Broken;
+        impl AsyncRead for Broken {
+            fn poll_read(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                _buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Poll::Ready(Err(io::ErrorKind::ConnectionReset.into()))
+            }
+        }
+        impl AsyncWrite for Broken {
+            fn poll_write(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+        Broken
+    }
 
     /// What the stream takes counts as progress, a keepalive's worth does not.
     #[tokio::test]
     async fn bytes_taken_by_the_stream_are_progress() {
-        let progress = Progress::default();
-        let mut stream = Watched {
-            inner: tokio::io::sink(),
-            shutting_down: Arc::new(Notify::new()),
-            progress: progress.clone(),
-            written: 0,
-        };
+        let (mut stream, _) = watched(tokio::io::sink());
+        let progress = stream.progress.clone();
         stream.write_all(&[0; 100]).await.unwrap();
         let waited = progress.awaiting(std::future::pending::<()>());
         tokio::pin!(waited);

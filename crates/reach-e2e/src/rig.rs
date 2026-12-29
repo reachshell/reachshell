@@ -25,7 +25,7 @@ use reach_relay::{Admission, OpenAdmission, Relay, RelayLimits, TokenAdmission};
 use reach_tunnel::{TunnelError, TunnelStream};
 use tempfile::TempDir;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 
 use crate::process;
@@ -61,6 +61,12 @@ pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
 
 /// A relay in this process on a port of the system's choice. Returns its URL.
 pub async fn start_relay(token: Option<&str>) -> String {
+    start_relay_to_kill(token).await.0
+}
+
+/// [`start_relay`], and what kills that relay: it then drops every connection
+/// without a word to either side, as a relay does whose process is killed.
+pub async fn start_relay_to_kill(token: Option<&str>) -> (String, AbortHandle) {
     let admission: Arc<dyn Admission> = match token {
         Some(token) => Arc::new(TokenAdmission(AccessToken::parse(token).unwrap())),
         None => Arc::new(OpenAdmission),
@@ -73,8 +79,8 @@ pub async fn start_relay(token: Option<&str>) -> String {
         .await
         .unwrap();
     let url = format!("ws://{}", relay.local_addr());
-    tokio::spawn(relay.run(std::future::pending()));
-    url
+    let running = tokio::spawn(relay.run(std::future::pending()));
+    (url, running.abort_handle())
 }
 
 /// A host core at a relay, the person in front of it, and what its helpers

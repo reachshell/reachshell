@@ -16,7 +16,7 @@ use reach_client::ipc::frame::{ErrorKind, Reply, Request, State};
 use reach_client::{ExecError, Exit, TransferError, open};
 use reach_e2e::{
     LABEL, Rig, Terminal, beside_files, content, exec, native, only_log, skipped_in_part,
-    start_relay, within,
+    start_relay, start_relay_to_kill, within,
 };
 use reach_host::{ConnectorError, EndReason, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::ids::{AccessToken, RelayUrl};
@@ -429,6 +429,31 @@ async fn the_logs_of_a_session_that_ends_under_a_transfer_agree() {
         let found = compare(&only_log(&rig.helper_logs()), &only_log(&rig.host_logs())).unwrap();
         assert_eq!(found.differences, [], "to the host: {to_host}");
         assert_eq!(found.notes.first(), Some(&Note::CutShort { seq: 1 }));
+    }
+}
+
+/// The relay dies under a session. Neither side said goodbye, and neither is
+/// told that the other did: to both the connection was lost, on the screen and
+/// in the log.
+#[tokio::test]
+async fn a_relay_that_dies_is_a_lost_connection_and_nobodys_goodbye() {
+    let (url, relay) = start_relay_to_kill(None).await;
+    let mut rig = Rig::at(&url, None).await;
+    let session = rig.session().await;
+    let ran = exec(&session, hello(), LIMIT).await;
+    assert_eq!(ran.ended, Ok(Exit::Code(0)));
+
+    relay.abort();
+    let (_, ended, _) = rig.spent().await;
+    assert_eq!(ended, Some(EndReason::ConnectionLost));
+    within("the helper to notice", session.closed()).await;
+    within("disconnect", session.disconnect()).await;
+    for logs in [rig.host_logs(), rig.helper_logs()] {
+        let log = only_log(&logs);
+        let Some((_, Record::SessionClosed { reason })) = log.records.last() else {
+            panic!("{:?}", log.records.last());
+        };
+        assert_eq!(reason, "connection lost", "{}", logs.display());
     }
 }
 

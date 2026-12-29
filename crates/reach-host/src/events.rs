@@ -278,9 +278,10 @@ impl Drop for HostEvents {
 pub enum EndReason {
     /// The host side refused or disconnected.
     HostDisconnected,
-    /// The helper left.
+    /// The helper said goodbye.
     HelperDisconnected,
-    /// The connection broke or stopped answering.
+    /// The connection broke, stopped answering, or ended without a goodbye:
+    /// the relay, the network, or a helper whose program went without one.
     ConnectionLost,
     /// The front end stopped taking events, so there is no live view.
     HostClosed,

@@ -1193,7 +1193,8 @@ async fn disconnect_in_the_middle_removes_the_beside_file() {
             End::ConnectionDrops => {
                 drop(channel);
                 drop(client);
-                EndReason::HelperDisconnected
+                // Nobody said goodbye.
+                EndReason::ConnectionLost
             }
         };
         let events = rig.ends_with(ended, SpendReason::SessionEnded).await;
