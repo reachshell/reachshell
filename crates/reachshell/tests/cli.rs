@@ -2152,3 +2152,81 @@ fn a_note_beside_a_relative_device_key_is_not_read() {
     assert_own_failure(&finish(command, b"", PATIENCE), "reachshell connect");
     assert!(planted.join("planted.ended").exists());
 }
+
+/// A copy of `reachshell` that Windows starts one integrity level below this
+/// process: a new process has no higher one than the label of its program file
+/// says. Low would prove nothing beside an elevated process, because Windows
+/// takes a pipe without a label for Medium.
+#[cfg(windows)]
+fn lowered(world: &World) -> std::path::PathBuf {
+    let copy = world.dir.path().join("lowered.exe");
+    std::fs::copy(BINARY, &copy).unwrap();
+    let mut label = Command::new("icacls");
+    let below = if reach_host::is_elevated() {
+        "Medium"
+    } else {
+        "Low"
+    };
+    label.arg(&copy).args(["/setintegritylevel", below]);
+    let labelled = finish(label, b"", PATIENCE);
+    assert!(labelled.status.success(), "{}", text(&labelled.stdout));
+    copy
+}
+
+/// Threat 11: the session process has a higher integrity level than the command,
+/// as one that was started from an elevated terminal has.
+#[cfg(windows)]
+#[test]
+fn invariant_10_a_command_of_lower_integrity_is_refused_and_told_why() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let name = world.session(&mut host);
+    let program = lowered(&world);
+    let run_lowered = |args: &[&str]| {
+        let mut command = Command::new(&program);
+        let usual = world.command(args);
+        command.args(args);
+        for (key, value) in usual.get_envs() {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        finish(command, b"", PATIENCE)
+    };
+
+    let refusal = format!(
+        "session \"{name}\" runs elevated and this command does not; run it from an elevated \
+         terminal. Nothing was sent."
+    );
+    let session = ["-s", name.as_str()];
+    for command in [
+        &["wait"][..],
+        &["exec", "--", "Write-Output ran"],
+        &["info"],
+        &["disconnect"],
+    ] {
+        let args = [&command[..1], &session, &command[1..]].concat();
+        assert_own_failure(&run_lowered(&args), &refusal);
+    }
+    // The only session is found without its name too.
+    assert_own_failure(&run_lowered(&["info"]), &refusal);
+
+    assert_eq!(
+        printed(&run_lowered(&["sessions"])),
+        format!("{name}  elevated")
+    );
+    let json = printed(&run_lowered(&["sessions", "--json"]));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).unwrap(),
+        serde_json::json!([{"name": name, "state": "elevated"}])
+    );
+
+    // The session is as it was for a command of its own level.
+    assert_eq!(
+        printed(&world.run(&["sessions"])),
+        format!("{name}  active")
+    );
+}
