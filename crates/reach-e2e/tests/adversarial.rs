@@ -1118,7 +1118,9 @@ async fn a_host_that_floods_a_helper_it_does_not_read_is_given_up() {
     })
     .await;
     let session = Arc::new(session);
-    // With one push a place, so that they fill the way to the host.
+    // One push a place, which is all a helper has on the way at once. Whether that
+    // fills the way to the host, and the helper has to wait, is up to how much
+    // the sockets of this system hold; the helper has to end in both cases.
     let large = dir.path().join("large");
     std::fs::write(&large, content(2 * MAX_UNACKED_BLOCKS * TRANSFER_BLOCK)).unwrap();
     let pushes: Vec<_> = (0..MAX_CONCURRENT_COMMANDS)
