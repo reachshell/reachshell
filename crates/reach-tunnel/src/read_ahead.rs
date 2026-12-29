@@ -373,6 +373,14 @@ mod tests {
     }
 
     #[test]
+    fn a_reader_without_room_learns_nothing() {
+        let mut stream = played([Step::Bytes(b"one"), Step::End]);
+        gives(&mut stream, 0, b"");
+        gives(&mut stream, 3, b"one");
+        gives(&mut stream, 3, b"");
+    }
+
+    #[test]
     fn an_error_of_reading_fails_no_write() {
         let mut stream = played([Step::Fail(io::ErrorKind::ConnectionReset)]);
         assert!(write(&mut stream).is_pending());
