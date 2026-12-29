@@ -2945,6 +2945,50 @@ async fn a_session_whose_log_is_gone_counts_as_closed() {
     assert_eq!(names(dir.path()), ["device_key", "helper"]);
 }
 
+/// The log fails after a transfer is done: the file is in place, and nothing
+/// takes it back. The error says so, so that the caller does not take the
+/// transfer for one that did not happen.
+#[tokio::test]
+async fn a_transfer_that_is_done_but_not_recorded_says_that_the_file_is_in_place() {
+    for op in ["pull", "push"] {
+        let place = Arc::new(std::sync::Mutex::new(PathBuf::new()));
+        let logs = place.clone();
+        let (session, dir) = hostile(move |mut host| {
+            let logs = logs.lock().unwrap().clone();
+            async move {
+                // The start is recorded, the end cannot be.
+                std::fs::remove_file(logs.join(&names(&logs)[0])).unwrap();
+                match host.header["op"].as_str() {
+                    Some("pull") => host.say(pulled(3, b"new", hash(b"new"))).await,
+                    _ => host.take(3).await,
+                }
+                host.end(0).await;
+            }
+        })
+        .await;
+        *place.lock().unwrap() = dir.path().join("helper");
+        let here = directory(&dir, "here");
+        let mine = here.join("mine");
+        std::fs::write(&mine, "new").unwrap();
+        let result = if op == "pull" {
+            std::fs::write(&mine, "before").unwrap();
+            timeout(PATIENCE, session.pull("theirs", &mine, true)).await
+        } else {
+            timeout(PATIENCE, session.push(&mine, "theirs", true)).await
+        };
+        assert_eq!(result.unwrap(), Err(TransferError::Unrecorded), "{op}");
+        assert_eq!(std::fs::read(&mine).unwrap(), b"new", "{op}");
+        assert_eq!(names(&here), ["mine"], "{op}");
+        timeout(PATIENCE, session.closed()).await.expect("closed");
+        assert!(session.log_failed(), "{op}");
+    }
+    let said = TransferError::Unrecorded.to_string();
+    assert!(
+        said.contains("is in place") && said.contains("no record") && said.contains("session"),
+        "{said}"
+    );
+}
+
 /// A disk that stands still for longer than the limit, on the one thread there
 /// is for it. The clock is moved by hand.
 #[test]

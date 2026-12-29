@@ -87,6 +87,16 @@ pub enum TransferError {
     /// a transfer is not begun.
     #[error("the audit log cannot be written")]
     AuditLog,
+    /// The transfer is done and the file is in place, at the local path of a
+    /// pull or on the host after a push, perhaps instead of one that was there.
+    /// But the helper's audit log could not be written: it has the start of this
+    /// transfer and no record of its end, and the session ends. Nothing is taken
+    /// back: removing the file could remove one that is wanted.
+    #[error(
+        "the file was transferred and is in place, but the audit log cannot be written: \
+         it has no record of the end of this transfer, and the session ends"
+    )]
+    Unrecorded,
     /// What this side found, about its own file or about what the host sent. A
     /// host that broke the rules is a [`Failure::Mismatch`]. After
     /// [`Failure::Stalled`] a file to the host may have arrived all the same.
@@ -693,7 +703,8 @@ impl ActiveSession {
     ///
     /// # Errors
     ///
-    /// See [`TransferError`]. The target is as it was then.
+    /// See [`TransferError`]. The target is as it was then, but for
+    /// [`TransferError::Unrecorded`]: then the file is in place.
     pub async fn pull(
         &self,
         remote: &str,
@@ -752,7 +763,7 @@ impl ActiveSession {
             Ok(answer) => host_info(&answer).ok_or(ExecError::BadAnswer),
             Err(TransferError::NotActive) => Err(ExecError::NotActive),
             Err(TransferError::Refused) => Err(ExecError::Refused),
-            Err(TransferError::AuditLog) => Err(ExecError::AuditLog),
+            Err(TransferError::AuditLog | TransferError::Unrecorded) => Err(ExecError::AuditLog),
             Err(TransferError::Lost | TransferError::Local(Failure::Stalled)) => {
                 Err(ExecError::Lost)
             }
@@ -801,23 +812,34 @@ impl ActiveSession {
         (size, sha256): Moved,
     ) -> Result<Transferred, TransferError> {
         let sha256 = HEXLOWER.encode(&sha256);
-        self.record(Record::TransferFinished {
-            seq,
-            result: match result {
-                Ok(true) => TransferResult::Replaced,
-                Ok(false) => TransferResult::Done,
-                Err(TransferError::Local(failure) | TransferError::Remote(failure)) => {
-                    TransferResult::Failed(failure)
-                }
-                // As the host records a transfer whose helper went away.
-                Err(TransferError::Lost) => TransferResult::Failed(Failure::Mismatch),
-                // As the host records one that it does not begin.
-                Err(_) => TransferResult::Failed(Failure::Io),
-            },
-            size,
-            sha256: sha256.clone(),
-        })
-        .await?;
+        let recorded = self
+            .record(Record::TransferFinished {
+                seq,
+                result: match result {
+                    Ok(true) => TransferResult::Replaced,
+                    Ok(false) => TransferResult::Done,
+                    Err(TransferError::Local(failure) | TransferError::Remote(failure)) => {
+                        TransferResult::Failed(failure)
+                    }
+                    // As the host records a transfer whose helper went away.
+                    Err(TransferError::Lost) => TransferResult::Failed(Failure::Mismatch),
+                    // As the host records one that it does not begin. Nothing
+                    // comes here as `Unrecorded`, which only this function says.
+                    Err(_) => TransferResult::Failed(Failure::Io),
+                },
+                size,
+                sha256: sha256.clone(),
+            })
+            .await;
+        if let Err(error) = recorded {
+            // The file is where it was to go, and the caller has to know.
+            let done = result.is_ok();
+            return Err(if done {
+                TransferError::Unrecorded
+            } else {
+                error.into()
+            });
+        }
         result.map(|replaced| Transferred {
             size,
             sha256,

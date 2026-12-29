@@ -348,7 +348,9 @@ fn transferred(result: Result<Transferred, TransferError>) -> Reply {
         }
         Err(TransferError::NotActive) => ErrorKind::NotActive,
         Err(TransferError::Refused) => ErrorKind::Refused,
-        Err(TransferError::Lost | TransferError::AuditLog) => ErrorKind::Lost,
+        Err(TransferError::Lost | TransferError::AuditLog | TransferError::Unrecorded) => {
+            ErrorKind::Lost
+        }
     };
     let message = result.err().map(|error| error.to_string());
     failed(kind, &message.unwrap_or_default())
@@ -468,6 +470,20 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+
+    /// A local client hears that the file is in place, in the words of the
+    /// error, with the kind that tells it to look before it tries again.
+    #[test]
+    fn a_transfer_that_was_not_recorded_is_told_as_it_is() {
+        let Reply::Error { kind, message } = transferred(Err(TransferError::Unrecorded)) else {
+            panic!("no error");
+        };
+        assert_eq!(kind, ErrorKind::Lost);
+        assert!(
+            message.contains("is in place") && message.contains("no record"),
+            "{message}"
+        );
+    }
 
     fn shared() -> Shared {
         Shared {
