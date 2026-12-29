@@ -22,7 +22,10 @@
 //! The host runs eight commands at once, and a channel holds one of those places
 //! from its open to its close. So a channel open is never abandoned: it is
 //! waited for in a task of its own, and a channel nobody waits for any more is
-//! closed when it arrives.
+//! closed when it arrives. No more opens wait than the host has places. When
+//! every one of them has waited for longer than its caller does, the host
+//! answers nothing and nothing more could be asked of it: the connection is
+//! given up as lost, at that moment or with the next request.
 //!
 //! # Audit first
 //!
@@ -57,7 +60,7 @@ use russh::{
 };
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{Mutex, RwLock, Semaphore, mpsc, oneshot, watch};
+use tokio::sync::{Mutex, RwLock, mpsc, oneshot, watch};
 use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::audit::AuditLog;
@@ -252,6 +255,8 @@ pub(crate) struct Link {
     /// Shared with the tasks that wait for a channel to open.
     handle: Arc<client::Handle<Pinned>>,
     end: watch::Receiver<Option<End>>,
+    /// The sender of `end`, for a connection that is given up as lost.
+    give_up: watch::Sender<Option<End>>,
     /// Taken to cut the connection off.
     cord: StdMutex<Option<Cord>>,
     /// True once this side has cut the connection off. Its end may never be
@@ -281,6 +286,19 @@ impl Link {
         );
     }
 
+    /// Gives the connection up as lost, unless it has ended already, and cuts it
+    /// off: the host answers nothing any more.
+    fn lose(&self) {
+        // A goodbye that came first stays the reason. No test comes here with
+        // one: a connection that has ended answers its opens with an error.
+        self.give_up.send_if_modified(|end| {
+            let unsaid = end.is_none();
+            end.get_or_insert(End::Lost);
+            unsaid
+        });
+        self.cut();
+    }
+
     /// Resolves once this side has cut the connection off.
     pub(crate) async fn severed(&self) {
         // The sender lives as long as `self`.
@@ -294,6 +312,52 @@ impl Link {
             _ = end.wait_for(Option::is_some) => {}
             () = self.severed() => {}
         }
+    }
+}
+
+/// The channel opens that wait for the host's answer, each with the time it was
+/// asked at: as many as the host has places for commands, and no more.
+#[derive(Default)]
+struct Opens(StdMutex<Vec<Arc<Instant>>>);
+
+/// One of [`Opens`], until it is dropped.
+struct Waiting {
+    opens: Arc<Opens>,
+    since: Arc<Instant>,
+}
+
+impl Opens {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Instant>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place among them, if one is left.
+    fn wait(opens: &Arc<Self>) -> Option<Waiting> {
+        let mut all = opens.all();
+        if all.len() >= MAX_CONCURRENT_COMMANDS {
+            return None;
+        }
+        let since = Arc::new(Instant::now());
+        all.push(since.clone());
+        Some(Waiting {
+            opens: opens.clone(),
+            since,
+        })
+    }
+
+    /// Whether every place is taken by an open that has waited for as long as
+    /// its caller does, or longer.
+    fn unanswered(&self) -> bool {
+        let all = self.all();
+        all.len() >= MAX_CONCURRENT_COMMANDS
+            && all.iter().all(|since| since.elapsed() >= CONNECT_TIMEOUT)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut all = self.opens.all();
+        all.retain(|since| !Arc::ptr_eq(since, &self.since));
     }
 }
 
@@ -319,9 +383,9 @@ pub struct ActiveSession {
     log: AuditLog,
     /// True once a record could not be written, which ends the session.
     log_failed: watch::Sender<bool>,
-    /// One for each channel open that waits for the host. A host that never
-    /// answers must not collect more and more of them.
-    opening: Arc<Semaphore>,
+    /// The channel opens that wait for the host. A host that never answers must
+    /// not collect more and more of them.
+    opening: Arc<Opens>,
     /// The number of the last command or transfer. Held while one is announced, so
     /// that the host sees the numbers rise.
     last_seq: Mutex<u64>,
@@ -381,7 +445,7 @@ where
     let (end, ended) = watch::channel(None);
     let handler = Pinned {
         host_key: invite.host_key,
-        end,
+        end: end.clone(),
     };
     // Dropping the cord, as on every early return, ends russh's task.
     let (stream, cord) = Cut::new(stream);
@@ -412,6 +476,7 @@ where
         link: Link {
             handle: Arc::new(handle),
             end: ended,
+            give_up: end,
             cord: StdMutex::new(Some(cord)),
             severed: watch::Sender::new(false),
         },
@@ -517,7 +582,7 @@ impl PendingSession {
             link,
             log,
             log_failed: watch::Sender::new(false),
-            opening: Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
+            opening: Arc::default(),
             last_seq: Mutex::new(0),
             commands: RwLock::new(()),
         })
@@ -737,8 +802,13 @@ impl ActiveSession {
     /// Opens the channel of one command or transfer.
     pub(crate) async fn open_channel(&self) -> Result<Channel<Msg>, ExecError> {
         // The host would run no more than these.
-        let waiting = self.opening.clone().try_acquire_owned();
-        let waiting = waiting.map_err(|_| ExecError::Refused)?;
+        let Some(waiting) = Opens::wait(&self.opening) else {
+            // Nothing of the command has been sent.
+            return Err(match self.given_up() {
+                true => ExecError::Lost,
+                false => ExecError::Refused,
+            });
+        };
         let handle = self.link.handle.clone();
         let (answer, answered) = oneshot::channel();
         // Not given up with its caller: the host takes a place when it gets the
@@ -755,11 +825,26 @@ impl ActiveSession {
         };
         match answered {
             // Nothing of the command has been sent.
-            Err(_) => Err(ExecError::Refused),
+            Err(_) => {
+                self.given_up();
+                Err(ExecError::Refused)
+            }
             Ok(Ok(Ok(mut unclaimed))) => unclaimed.0.take().ok_or(ExecError::Lost),
             Ok(Ok(Err(russh::Error::ChannelOpenFailure(_)))) => Err(ExecError::Refused),
             Ok(_) => Err(ExecError::Lost),
         }
+    }
+
+    /// Gives the connection up as lost if the host has answered none of as many
+    /// channel opens as it has places, each for longer than its caller waits:
+    /// nothing more could be asked of it, for as long as it stays that way.
+    /// Says whether it was given up.
+    fn given_up(&self) -> bool {
+        let unanswered = self.opening.unanswered();
+        if unanswered {
+            self.link.lose();
+        }
+        unanswered
     }
 
     /// Numbers a command or transfer, writes the record that `begin` makes of the
