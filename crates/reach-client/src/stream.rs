@@ -226,21 +226,23 @@ mod tests {
         }
     }
 
-    /// A peer that takes the goodbye, and then sends without end or says nothing.
+    /// A peer that takes the goodbye, then sends that many bytes, one with each
+    /// read, and ends. Or it says nothing.
     struct Staying {
-        sends: bool,
+        sends: Option<usize>,
     }
 
     impl AsyncRead for Staying {
         fn poll_read(
-            self: Pin<&mut Self>,
+            mut self: Pin<&mut Self>,
             _: &mut Context<'_>,
             buf: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            if !self.sends {
-                return Poll::Pending;
+            let left = ready!(self.sends.map_or(Poll::Pending, Poll::Ready));
+            if left > 0 {
+                self.sends = Some(left - 1);
+                buf.put_slice(&[0]);
             }
-            buf.put_slice(&[0]);
             Poll::Ready(Ok(()))
         }
     }
@@ -263,10 +265,22 @@ mod tests {
         }
     }
 
+    /// It takes more than it drops at once without waiting for anything else.
+    #[tokio::test(start_paused = true)]
+    async fn who_leaves_reads_much_without_a_pause() {
+        let (mut stream, cord) = Cut::new(Staying {
+            sends: Some(3 * DROPPED_AT_ONCE),
+        });
+        cord.leave();
+        let began = Instant::now();
+        stream.shutdown().await.unwrap();
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
     /// No peer holds up one that leaves for longer than the limit.
     #[tokio::test(start_paused = true)]
     async fn who_leaves_waits_no_longer_than_the_limit() {
-        for sends in [true, false] {
+        for sends in [Some(usize::MAX), None] {
             let (mut stream, cord) = Cut::new(Staying { sends });
             cord.leave();
             let closing = tokio::spawn(async move { stream.shutdown().await });
@@ -274,12 +288,12 @@ mod tests {
             tokio::task::yield_now().await;
             tokio::time::advance(SHUTDOWN_TIMEOUT - step).await;
             tokio::task::yield_now().await;
-            assert!(!closing.is_finished(), "sends: {sends}");
+            assert!(!closing.is_finished(), "sends: {sends:?}");
             tokio::time::advance(2 * step).await;
             for _ in 0..10 {
                 tokio::task::yield_now().await;
             }
-            assert!(closing.is_finished(), "sends: {sends}");
+            assert!(closing.is_finished(), "sends: {sends:?}");
         }
     }
 }

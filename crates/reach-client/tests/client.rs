@@ -3457,6 +3457,39 @@ async fn a_disconnect_while_a_push_is_held_up_is_the_hosts() {
     assert_eq!(closing_reason(&rig.helper_dir()), "host disconnected");
 }
 
+/// A helper that leaves has read all that the host sent, and the end of it, before
+/// its stream goes: a system would drop its goodbye otherwise.
+#[tokio::test]
+async fn a_helper_that_leaves_reads_to_the_end_first() {
+    let mut rig = Rig::new().await;
+    let (waits, _) = watch::channel(false);
+    let (ended, has_ended) = watch::channel(false);
+    let near = Closing {
+        inner: rig.dial().await,
+        waits,
+        ended,
+    };
+    let session = rig.active_over(near).await;
+    let theirs = rig.dir.path().join("theirs");
+    bulk(&theirs, "theirs");
+    let (source, target) = (text(&theirs), rig.dir.path().join("pulled"));
+    let leaving = async {
+        assert!(matches!(
+            next(&mut rig.events).await,
+            HostEvent::TransferStarted { .. }
+        ));
+        session.disconnect().await;
+        *has_ended.borrow()
+    };
+    let (pull, read_to_the_end) = timeout(PATIENCE, async {
+        tokio::join!(session.pull(&source, &target, false), leaving)
+    })
+    .await
+    .expect("both end");
+    assert_eq!(pull, Err(TransferError::Lost));
+    assert!(read_to_the_end);
+}
+
 /// Nor may it lose the result of a command that had arrived by then.
 #[tokio::test]
 async fn a_result_that_arrived_while_a_write_was_held_up_is_kept() {
