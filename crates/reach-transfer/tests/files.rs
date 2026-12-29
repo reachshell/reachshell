@@ -1157,9 +1157,16 @@ fn a_device_name_is_refused_before_anything_is_created() {
         r"\\localhost\PIPE\reachshell-none",
         r"\\?\UNC\localhost\pipe\reachshell-none",
         "//localhost/mailslot/reachshell-none",
+        // The share that leads to the pipes.
+        r"\\localhost\ipc$\reachshell-none",
+        r"\\?\UNC\localhost\IPC$\reachshell-none",
     ] {
         for force in [false, true] {
-            assert_eq!(pushed(Path::new(path), force), Err(Failure::NotAFile));
+            assert_eq!(
+                pushed(Path::new(path), force),
+                Err(Failure::NotAFile),
+                "{path}"
+            );
         }
         assert_eq!(not_opened(Path::new(path)), Failure::NotAFile, "{path}");
     }
