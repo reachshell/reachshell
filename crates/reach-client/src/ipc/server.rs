@@ -5,7 +5,8 @@
 //! host: it has a time limit for its request, a limit on how long it may keep a
 //! message waiting, and one on how long it may hold back a command's output. A
 //! client that leaves or is given up does not end its command or transfer, which
-//! runs to its end and is recorded.
+//! runs to its end and is recorded, and keeps its place among the requests until
+//! then.
 //!
 //! A connection is closed by the session process only once its client has left
 //! or has been given up, since closing it can throw away what the client has
@@ -22,7 +23,7 @@ use reach_proto::limits::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
@@ -38,7 +39,9 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The places a request other than `disconnect` can have. The one left over is
 /// for `disconnect`, so that commands and transfers that run for long cannot
-/// keep the helper from ending them.
+/// keep the helper from ending them. A command, a transfer or a question to the
+/// host keeps its place until it has ended, with or without its client, so no
+/// more of them run than there are places.
 const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
 
 const BUSY: &str =
@@ -66,6 +69,10 @@ pub(crate) struct Shared {
 pub(crate) fn others() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(OTHER_REQUESTS))
 }
+
+/// One of the places of [`Shared::others`], shared by a connection and the work
+/// it started.
+type Place = Arc<OwnedSemaphorePermit>;
 
 /// Why a request is not begun, as an error reply says it.
 type Denied = (ErrorKind, String);
@@ -142,11 +149,12 @@ where
         }
         _ => return,
     };
-    // Kept until the connection is closed.
-    let _place = match &request {
+    // Kept until the connection is closed, and by a command, a transfer or a
+    // question that goes on without its client until that has ended.
+    let place = match &request {
         Request::Disconnect => None,
         _ => match shared.others.clone().try_acquire_owned() {
-            Ok(place) => Some(place),
+            Ok(place) => Some(Arc::new(place)),
             Err(_) => {
                 if send(&mut to, &failed(ErrorKind::Busy, BUSY)).await.is_ok() {
                     until_gone(&mut from).await;
@@ -210,8 +218,11 @@ where
                 let (out, chunks) = mpsc::channel(1);
                 // In a task of its own: the command goes on, and is recorded,
                 // whatever becomes of this client.
-                let command =
-                    tokio::spawn(async move { session.exec(shell, &text, limit, out).await });
+                let held = place.clone();
+                let command = tokio::spawn(async move {
+                    let _held = held;
+                    session.exec(shell, &text, limit, out).await
+                });
                 let ending = async {
                     match command.await {
                         Ok(Ok(exit)) => Reply::Exit { exit },
@@ -229,7 +240,7 @@ where
                 let reply = match transferable(&shared, &local, &remote) {
                     Ok(session) => {
                         let work = async move { session.push(&local, &remote, force).await };
-                        outlive(async { transferred(work.await) }).await
+                        outlive(place.clone(), async { transferred(work.await) }).await
                     }
                     Err((kind, why)) => failed(kind, &why),
                 };
@@ -243,7 +254,7 @@ where
                 let reply = match transferable(&shared, &local, &remote) {
                     Ok(session) => {
                         let work = async move { session.pull(&remote, &local, force).await };
-                        outlive(async { transferred(work.await) }).await
+                        outlive(place.clone(), async { transferred(work.await) }).await
                     }
                     Err((kind, why)) => failed(kind, &why),
                 };
@@ -258,7 +269,7 @@ where
                                 Err(error) => no_info(error),
                             }
                         };
-                        outlive(work).await
+                        outlive(place.clone(), work).await
                     }
                     Err((kind, why)) => failed(kind, &why),
                 };
@@ -288,11 +299,17 @@ async fn gone(from: &mut (impl AsyncRead + Unpin)) {
 }
 
 /// Runs something in a task of its own: it goes on, and is recorded, whatever
-/// becomes of the client that waits here.
-async fn outlive(work: impl Future<Output = Reply> + Send + 'static) -> Reply {
-    tokio::spawn(work)
-        .await
-        .unwrap_or_else(|_| failed(ErrorKind::Lost, &ExecError::Lost.to_string()))
+/// becomes of the client that waits here. Its place is taken until it has ended.
+async fn outlive(
+    place: Option<Place>,
+    work: impl Future<Output = Reply> + Send + 'static,
+) -> Reply {
+    tokio::spawn(async move {
+        let _place = place;
+        work.await
+    })
+    .await
+    .unwrap_or_else(|_| failed(ErrorKind::Lost, &ExecError::Lost.to_string()))
 }
 
 /// The session for a transfer between these paths, or what to answer instead.

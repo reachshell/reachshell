@@ -34,7 +34,7 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::{MethodKind, MethodSet};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
@@ -1909,6 +1909,147 @@ async fn a_note_holds_no_text_from_the_host() {
         assert!(!file.contains("evil"), "{file}");
         assert_eq!(sockets.take_note("one"), Some((kind, line.to_owned())));
     }
+}
+
+/// A session process, approved, whose host is `server`.
+async fn served_by<H>(server: H, dir: &Path) -> (LocalSockets, JoinHandle<ExitCode>)
+where
+    H: russh::server::Handler<Error = russh::Error> + Send + 'static,
+{
+    let sockets = LocalSockets::at(&dir.join("run"));
+    let host = PrivateKey::random(&mut safe_rng(), Algorithm::Ed25519).unwrap();
+    let fingerprint = PublicKey::from(&host)
+        .fingerprint(HashAlg::Sha256)
+        .sha256()
+        .unwrap();
+    let invite = Invite {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        session_id: "000102030405060708090a0b0c0d0eff".parse().unwrap(),
+        host_key: HostKeyFingerprint(fingerprint),
+        secret: OneTimeSecret::from_bytes([7; 32]),
+    };
+    let key = DeviceKey::load_or_create(&dir.join("device_key")).unwrap();
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let config = reach_host::server_config(host);
+    tokio::spawn(async move {
+        if let Ok(session) = russh::server::run_stream(config, far, server).await {
+            let _ = session.await;
+        }
+    });
+    let args = DaemonArgs {
+        name: "one".to_owned(),
+        label: LABEL.to_owned(),
+        audit_dir: dir.join("helper"),
+    };
+    let served = sockets.clone();
+    let (told, ready) = oneshot::channel();
+    let daemon = tokio::spawn(async move {
+        served
+            .serve(
+                args,
+                invite,
+                key,
+                async { Ok::<_, TunnelError>(near) },
+                |result| {
+                    let _ = told.send(result);
+                },
+            )
+            .await
+    });
+    timeout(PATIENCE, ready).await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        all(&sockets, "one", Request::Wait).await,
+        vec![Reply::Approved]
+    );
+    (sockets, daemon)
+}
+
+/// A host that takes every channel and every request on it, and then says
+/// nothing more. It counts the requests.
+struct Mute(watch::Sender<usize>);
+
+impl russh::server::Handler for Mute {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        _key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Reject {
+            proceed_with_methods: Some(MethodSet::from([MethodKind::Password].as_slice())),
+            partial_success: true,
+        })
+    }
+
+    async fn auth_password(
+        &mut self,
+        _user: &str,
+        _password: &str,
+    ) -> Result<russh::server::Auth, Self::Error> {
+        Ok(russh::server::Auth::Accept)
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: russh::Channel<russh::server::Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        _channel: russh::ChannelId,
+        _data: &[u8],
+        _session: &mut russh::server::Session,
+    ) -> Result<(), Self::Error> {
+        self.0.send_modify(|requests| *requests += 1);
+        Ok(())
+    }
+}
+
+/// A command, a transfer and a question go on without the client that asked,
+/// so their places are taken for as long as they do: a host that lets them all
+/// hang would otherwise collect as many of them as clients come and go.
+#[tokio::test]
+async fn work_that_goes_on_without_its_client_keeps_its_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (requests, mut asked) = watch::channel(0);
+    let (sockets, daemon) = served_by(Mute(requests), dir.path()).await;
+    let before = *asked.borrow();
+    let source = dir.path().join("source");
+    std::fs::write(&source, "abc").unwrap();
+    for number in 1..MAX_IPC_CONNECTIONS {
+        let local = dir.path().join(format!("pulled-{number}"));
+        let request = match number % 4 {
+            0 => pull("there", &local, false),
+            1 => exec("anything"),
+            2 => push(&source, "there", false),
+            _ => Request::Info,
+        };
+        let replies = sockets.request("one", request).await;
+        // One after the other: no more than a few channels are opened at once.
+        timeout(PATIENCE, asked.wait_for(|asked| *asked == before + number))
+            .await
+            .expect("the host is asked")
+            .unwrap();
+        // Not before: where a peer that has left cannot be told to be this user,
+        // its request is not served at all.
+        drop(replies);
+    }
+    assert_eq!(
+        error_kind(&all(&sockets, "one", Request::Status).await),
+        ErrorKind::Busy,
+        "the places of abandoned work were free"
+    );
+    // The one place that is for nothing else.
+    let replies = all(&sockets, "one", Request::Disconnect).await;
+    assert_eq!(replies, vec![Reply::Done]);
+    ended(daemon).await;
 }
 
 /// `connect` looks for old notes before anything is claimed, and a refused one
