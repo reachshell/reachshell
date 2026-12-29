@@ -470,6 +470,12 @@ fn anything_but_the_exact_written_form_is_malformed() {
         good.replace(r#""time":1"#, r#""time": 1"#),
         good.replace(r#""reason":"r""#, r#""reason":"\u0072""#),
         good.replace(r#""time":1,"#, ""),
+        good.replace(r#""time":1"#, r#""time":-1"#),
+        good.replace(r#""time":1"#, r#""time":-0"#),
+        good.replace(r#""time":1"#, r#""time":1.0"#),
+        // One more than the largest.
+        good.replace(r#""time":1"#, r#""time":18446744073709551616"#),
+        format!("\u{feff}{good}"),
         good.replace(&zeros, &"0".repeat(63)),
         good.replace(&zeros, &"A".repeat(64)),
         format!("{good}{good}"),
@@ -485,6 +491,21 @@ fn anything_but_the_exact_written_form_is_malformed() {
             ),
             "accepted: {:.200}",
             line
+        );
+    }
+}
+
+#[test]
+fn a_line_that_is_not_utf_8_is_malformed() {
+    let zeros = "0".repeat(64);
+    let around =
+        format!(r#"{{"prev":"{zeros}","time":1,"record":{{"type":"session_closed","reason":""#);
+    // A lone byte, a surrogate, and a letter in more bytes than it needs.
+    for wrong in [&b"\xff"[..], b"\xed\xa0\x80", b"\xc1\xb2"] {
+        let line = [around.as_bytes(), wrong, b"\"}}\n"].concat();
+        assert!(
+            matches!(verify_bytes(&line), Err(AuditError::Malformed { line: 1 })),
+            "{wrong:?}"
         );
     }
 }

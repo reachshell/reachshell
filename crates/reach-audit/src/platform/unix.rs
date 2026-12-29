@@ -91,6 +91,10 @@ pub(crate) fn create_log(path: &Path) -> io::Result<File> {
     let directory = open_directory(directory, effective_user())?;
     let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
     let file = openat(&directory, name, flags, Mode::RUSR | Mode::WUSR)?;
+    // The records are synced with the file, its name with the directory. Not every
+    // file system can do that, and a log on one that cannot is better than none.
+    // No test shows it: it takes a power failure to lose a name.
+    let _ = rustix::fs::fsync(&directory);
     Ok(file.into())
 }
 
