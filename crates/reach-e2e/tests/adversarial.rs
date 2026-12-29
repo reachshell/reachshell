@@ -25,9 +25,9 @@ use reach_e2e::{
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
-    HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
-    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    CHANNEL_WINDOW, HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES,
+    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE,
+    MAX_UNACKED_BLOCKS, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
@@ -926,13 +926,18 @@ impl Drop for Clock {
     }
 }
 
-/// Sends a file one way or the other over a link that lets two blocks through
-/// every ten seconds. Returns how long that took by the clock.
+/// Sends a file one way or the other over a link that lets a good block through
+/// every seven seconds. Returns how long that took by the clock.
 async fn over_a_slow_link(to_host: bool) -> Duration {
-    const STEP: Duration = Duration::from_secs(10);
-    // Two blocks and what SSH puts around them, so that at least one more
-    // becomes whole with every step.
-    const PASSES: usize = 2 * TRANSFER_BLOCK + 4096;
+    const STEP: Duration = Duration::from_secs(7);
+    // A block and what SSH puts around it, so that at least one more becomes
+    // whole with every step.
+    const PASSES: usize = TRANSFER_BLOCK + 4096;
+    // All that the host may have on the way passes before it takes the helper for
+    // stuck. The link is then empty until the host has heard of it and sends on,
+    // and the clock waits for that.
+    const WINDOW_PASSES_IN: u32 = (CHANNEL_WINDOW as usize + 4096).div_ceil(PASSES) as u32;
+    const { assert!(STEP.as_secs() * (WINDOW_PASSES_IN as u64) < HELPER_SEND_TIMEOUT.as_secs()) };
     let mut mitm = Mitm::start().await;
     let mut rig = Rig::at(&mitm.url, None).await;
     let (wire, session) = tokio::join!(mitm.wire(), rig.session());
@@ -971,10 +976,12 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
     };
     let mut before = 0;
     loop {
-        // The clock stands still until something has moved, however long this
-        // machine takes for it.
+        // The clock stands still until it is the link that everything waits for,
+        // however long this machine takes for its own part. Going on with each
+        // block on the disk is not enough: several arrive together, and each would
+        // count as time in which the host hears nothing, before it could.
         let since = std::time::Instant::now();
-        while !transfer.is_finished() && written() <= before {
+        while !transfer.is_finished() && (written() <= before || !wire.is_held()) {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_micros(200));
             assert!(since.elapsed() < PATIENCE, "nothing moves after {before}");
