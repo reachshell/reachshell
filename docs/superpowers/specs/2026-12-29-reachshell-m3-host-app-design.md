@@ -1,6 +1,6 @@
 # reachshell milestone 3 — the app: getting help in a window
 
-Date: 2026-12-29 · Status: proposed, not yet approved by the user · Builds on: [v1 design](2026-12-26-reachshell-v1-design.md), [milestone 2](2026-12-28-reachshell-m2-helper-cli-design.md)
+Date: 2026-12-29 · Status: proposed, revised after a builder's reading, not yet approved by the user · Builds on: [v1 design](2026-12-26-reachshell-v1-design.md), [milestone 2](2026-12-28-reachshell-m2-helper-cli-design.md)
 
 Vocabulary: [GLOSSARY.md](../../../GLOSSARY.md). Shape today: [architecture overview](../../architecture/overview.md). Attacks and defences: [threat model](../../architecture/threat-model.md). Mockups the user approved: `.superpowers/mockups/m3-host/index.html` (six screens, German; not in the repository).
 
@@ -16,7 +16,7 @@ Milestone 3 gives the host person a window: double-click one program, nothing to
 
 1. A host person who has never opened a terminal starts a session: double-click, paste one setup text (once), copy the invite, type the six-digit code.
 2. The app shows everything terminal mode shows. No event of the host core is without a place in the window.
-3. Disconnect is on the screen whenever a helper is connected, and closing the window disconnects.
+3. Disconnect is in the window, outside anything that scrolls, whenever a helper is connected, and closing the window disconnects.
 4. The app needs no installation and no administrator rights on Windows 10/11, a current macOS and a mainstream Linux desktop.
 5. English and German, from translation tables, starting in the system's language.
 6. On Windows the host person can restart the app with administrator rights from inside it.
@@ -27,7 +27,8 @@ Milestone 3 gives the host person a window: double-click one program, nothing to
 
 - "Give help" in the window. It is not shown at all, not even greyed out, until it exists. When it comes it manages (relays, setup texts, paste an invite and connect, show the code large, list and end sessions) and watches what one's own agent does in a session. It gets no field for running commands by hand.
 - Installers, signing, notarising, updates, a desktop entry on Linux, a disk image on macOS. Milestone 4.
-- Screen-reader support. `eframe` can provide it (AccessKit), at the price of a second large dependency tree on Linux. Decided with milestone 4 (open question 4).
+- Screen-reader support, if the user agrees (open question vi). `eframe` can provide it (AccessKit), at the price of a second large dependency tree on Linux.
+- A sound or a system notification for an approval request. The app raises its window where the system lets it and asks for attention in the task bar.
 - Fonts beyond those built into `egui`. A character they lack is drawn as a box (see "Untrusted text in a window").
 - Reading a session again after its end in the app. The audit log is for that; the end screen says where it is.
 - A viewer for the audit log.
@@ -54,6 +55,7 @@ These would make the milestone a failure even if it works:
 - The stop list of `AGENTS.md` holds. Nothing here lets the relay see content, adds cryptography or weakens an invariant test. `unsafe` appears only in the `platform` module of `reach-gui`.
 - Terminal mode behaves as it does today, to the byte.
 - Builds are unsigned until milestone 4. Windows SmartScreen and macOS Gatekeeper warn, and the download says how to go on. This is the first thing the colleague will see; it is accepted for this milestone (*decided by the user*: no installer and no signing in milestone 3).
+- The builds are artifacts of the pre-release workflow (`.github/workflows/prerelease.yml`, on `origin/main` since this design was begun; the work starts from a branch that has it). They are no release, need a GitHub login to fetch, arrive inside an outer zip and are kept 30 days. How the colleague gets one is open question vii.
 - The host core's rule stands: an event that says what happens and is not taken within 5 seconds ends the session. The app is built so that this never depends on the window being drawn.
 
 ## Approaches considered
@@ -109,7 +111,14 @@ New dependency edges, top to bottom:
 
 Nothing depends on `reach-gui`. `reach-app` and `reach-gui` do not depend on `reach-term`, nor it on them. (*Author's calls.*)
 
-**`reach-text`.** `reach-term`'s `sanitize.rs` holds two things. One is a judgement about characters that any front end needs: `printable`, `odd_space`, `combining`, `Marks` (at most two combining marks), `in_line`, `name_in_line`, `escape_json`, the `Utf8` reader, and beside them `readable_size` and the label rule from `view.rs` (`label_pieces` without its line breaking: no quotation mark, and `#` for every digit of a label with more than three). The other is what a terminal needs: `Block`, `Markers`, the 78 columns, the isolates. The first moves to `reach-text` with its tests and its fuzz target (`helper_label` keeps its entry point in `reach-host`). The second stays. `reach-term` re-exports what `reachshell` uses today, so `reachshell` does not change. The move is mechanical: no test of `reach-term` or `reachshell` changes its expectation. Two copies of this judgement would drift, and that drift would be a hole in one front end.
+**`reach-text`.** The rules for untrusted text are in two places of `reach-term` today, and the second is easy to miss.
+
+- `sanitize.rs` has the judgement about single characters: `printable`, `odd_space`, `combining`, `Marks` (at most two combining marks), `in_line`, `escape_json`, the `Utf8` reader. Beside them, in `view.rs`, are `readable_size` and the label rule (`label_pieces`: no quotation mark, and `#` for every digit of a label with more than three).
+- `Block::push` and `Block::push_name`, steered by `Markers::{exact, name}`, have the rules for a command's text and a path: a lone carriage return starts a new line, and in a command's text is shown as a sign; an odd space is a sign; a tab is four spaces, or in a name a sign; a newline in a name is a sign; spaces at the end of a name are signs. The same functions also do what only a terminal needs: the 78 columns, the markers, the isolates.
+
+So `Block` is split (*author's call*). A pure step goes to `reach-text`: text in, with the kind of block (output, command text, name), and out a sequence of lines, each a run of characters that may be shown and the way it began (a line of the text, or what follows a lone carriage return). `reach-term` keeps the step that wraps those lines at 78 columns, puts the marker in front and the isolates around. `name_in_line` is split the same way: the pure form moves, the wrapper that adds isolates around a name that is not all ASCII stays in `reach-term`, because it is made for a terminal. `reach-term` re-exports what `reachshell` uses today (`in_line`, `name_in_line`, `escape_json`, `readable_size`), so `reachshell` does not change, and no test of `reach-term` or `reachshell` changes its expectation. Only then is it true that the window and the terminal judge text by the same code. Two copies would drift, and that drift would be a hole in one front end.
+
+`Shown`, the type of text that passed these rules, is defined in `reach-text` with constructors only there. `reach-app` re-exports the type and not the constructors; `reach-gui` has no edge to `reach-text`.
 
 **`reach-app`** has three layers.
 
@@ -125,10 +134,10 @@ Nothing depends on `reach-gui`. `reach-app` and `reach-gui` do not depend on `re
   ```
 
   `Screen` is an enum with one variant for each screen below, each holding everything that screen shows, as text that has already passed `reach-text` (a type `Shown` that only the sanitiser makes) or as a key into the translation tables. `Action` is what a person can do (`GetHelp`, `Digit(u8)`, `Allow`, `Deny`, `Disconnect`, `CloseWindow`, …). `Effect` is what has to happen outside (`StartHost`, `Decide(Decision)`, `Disconnect`, `CopyInvite`, `StoreSetup`, `ShowFolder`, `RestartElevated`, `Exit`, …). Each screen lists the actions it offers; the window draws one control for each and has no other.
-- *The driver* is the only async part: a task that takes the host's events as they come, hands each to the model under a lock, carries out the effects that concern the host (`StartHost`, `Decide`, `Disconnect`, waiting for `closed`), passes the others to the window over a bounded channel, and wakes the window. It takes its events through a trait, as `reach_term::run` does, so that tests can feed their own.
-- *The settings store* reads and writes the files named under "Setup text".
+- *The driver* is the only async part: a task that takes the host's events as they come, hands each to the model under a lock, carries out the effects that concern the host (`StartHost`, `Decide`, `Disconnect`, waiting for `closed`), passes the others to the window, and wakes the window. It never waits for the window: the channel to it is bounded and written with `try_send`, and a full one counts as a window that no longer draws (see the frame watch). It takes its events through a trait, as `reach_term::run` does, so that tests can feed their own.
+- *The settings store* reads and writes the files named under "Setup text". Its checks of owner and mode, and its opening without following a link, differ by system and sit in a `platform` module of `reach-app`, by the project's rule. They need no `unsafe` (`rustix`), so the crate keeps `forbid(unsafe_code)`.
 
-**`reach-gui`** is `eframe::App::update`: lock, copy what the visible part of the screen needs, unlock, draw, turn clicks and keys into `Action`s. It names `HostEvent` nowhere. Its `platform` module holds what needs the system.
+**`reach-gui`** is `eframe::App::update`: lock, copy what the visible part of the screen needs, unlock, draw, turn clicks and keys into `Action`s. It names `HostEvent` nowhere. Its `platform` module holds what needs the system, and is the only place of this milestone with `unsafe`: the crate's manifest carries its own `[lints]` with `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`, as `reachshell`'s does, which `reach-e2e/tests/manifests.rs` holds every such crate to.
 
 ### The app on each system
 
@@ -143,10 +152,12 @@ The window title is `reachshell`, as in the mockups. The file is not called `rea
 | Download | `.zip` | `.zip` made with `ditto`, the bundle signed ad hoc | `.tar.gz` |
 
 - **Windows.** `#![windows_subsystem = "windows"]` in every profile. A build script embeds the icon, the version and a manifest (`asInvoker`, per-monitor DPI awareness, long paths). The manifest also switches off Windows' guessing of installers by file name. `assets/reachshell.ico` is made once by hand from `assets/logo.svg` and committed, as are `reachshell.icns` and a PNG for the window.
-- **macOS.** The workflow builds the bundle with a few shell lines, no bundling tool: `Info.plist` from a template (`CFBundleIdentifier` `io.github.reachshell.app`, `CFBundleName` `reachshell`, the version, `LSMinimumSystemVersion`, `NSHighResolutionCapable`), the executable, the icon, and `reachshell` beside the executable for "Set up command line". `LSUIElement` and `LSBackgroundOnly` are never set; the workflow fails if the plist has either. `codesign --force --sign -` gives the bundle an ad-hoc signature, without which an Apple Silicon Mac does not run it at all. Gatekeeper still refuses the download: the person allows it under System Settings, Privacy & Security, "Open Anyway", or removes the quarantine in a terminal. The download's `README.txt` says both.
+- **macOS.** The workflow builds the bundle with a few shell lines, no bundling tool: `Info.plist` from a template (`CFBundleIdentifier` `dev.reachshell.app`, the project's own domain, `CFBundleName` `reachshell`, the version, `LSMinimumSystemVersion`, `NSHighResolutionCapable`), the executable, the icon, and `reachshell` beside the executable for "Set up command line". `LSUIElement` and `LSBackgroundOnly` are never set; the workflow fails if the plist has either. The linker already signs the executable ad hoc; `codesign --force --sign -` signs the bundle as a whole, so that its parts agree. Gatekeeper still refuses the download: the person allows it under System Settings, Privacy & Security, "Open Anyway", or removes the quarantine in a terminal. The download's `README.txt` says both.
 - **Linux.** A window needs the system's X11, Wayland and GL libraries, which `winit` and `glutin` load at run time. A static musl program cannot load them, so this one target links glibc. The workflow checks that the program needs no version of glibc above the minimum and no library outside glibc at link time. Without a display the app prints one line that names `reachshell host --no-gui` and exits with 2. It never falls back to a terminal mode of its own. Double-click on a bare executable is not something Linux desktops agree on; that is accepted until the installer.
-- **Renderer.** `glow` (OpenGL) on all three: the smallest tree. It needs OpenGL 2.0, which a Windows machine without a graphics driver (a fresh virtual machine, some remote-desktop sessions) does not have. The first slice proves the window on the three test machines, the Windows virtual machine among them. If it does not open there, Windows alone builds with `wgpu` restricted to Direct3D 12, whose software adapter is part of Windows; the plan records which it is.
-- **Arguments.** `--version` prints the version and exits. Every other argument is refused with exit 2 and starts nothing. The app reads no `REACHSHELL_` variable.
+- **Renderer.** `glow` (OpenGL) on all three: the smallest tree. The first slice proves the window on the three test machines, a Windows virtual machine without a graphics driver and a remote-desktop session among them. (Only if it does not open there is another renderer for Windows looked at, and the plan then says which.)
+- **Version.** The first slice pins the version of `eframe` and `egui` and reads the feature list again against it; this document names none.
+- **Arguments.** `--version` prints the version and exits. Every other argument is refused with exit 2 and starts nothing. The app reads no `REACHSHELL_` variable. (It reads what says where a user's files and display are: `HOME`, `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `LOCALAPPDATA`, `DISPLAY` and the like.)
+- **Libraries on Windows.** See "Restart as administrator".
 - **The pre-release workflow** gets a second set of jobs beside the command-line ones: build `reachshell-app` for the target above and `reachshell` as the command-line job builds it (Linux: the static musl one), pack them with `LICENSE`, a `README.txt` and `SHA256SUMS` as `reachshell-app-<commit>-<target>`. The job packs the archive itself, because the artifact store drops permissions and would break a bundle. Checks: `--version` on each system; Windows, the subsystem is GUI and no Visual C++ runtime is needed; macOS, `plutil -lint`, the two forbidden keys, `codesign --verify`; Linux, the glibc check, a start without a display that exits 2 with its line, and a start under `xvfb-run` that stays up, ends within 10 seconds of `SIGTERM` and exits 0.
 
 ### Setup text
@@ -156,7 +167,7 @@ The window title is `reachshell`, as in the mockups. The file is not called `rea
 `"rss1."` followed by unpadded base64url of: version `0x01`, token length (`u8`, 0 for none), token, relay URL length (`u16`, big endian), relay URL, and the first 4 bytes of SHA-256 over everything before them.
 
 - It carries the relay address and the relay's access token, and nothing else: no name to display, no expiry (the codec has no clock, and a token is withdrawn at the relay).
-- The prefix is the mockup's. It is the invite's `rs1.` with one letter more, so that each parser can tell the other's text and say so. The digit is the version, where the invite has it.
+- The prefix is the mockup's. It is the invite's `rs1.` with one letter more, so that each parser can tell the other's text and say so. The digit is the version, where the invite has it. A text that starts with `rss`, other digits and a dot is `UnsupportedVersion`, not "not a setup text"; so is a version byte other than 1 under a checksum that holds.
 - Base64 hides nothing. It keeps the token from being read off at a glance or typed on its own, and makes the text one word that survives a chat program.
 - `reach_proto::setup::RelaySetup { relay: RelayUrl, access_token: Option<AccessToken> }` with `encode` (a `Zeroizing<String>`, sized once) and `decode`. `Debug` shows no token.
 - **Reading.** The cleaning of the invite (`is_mangling`: whitespace, quotes, invisible characters), shared. At most `MAX_SETUP_TEXT_LEN` = 1024 characters after cleaning, asserted at compile time to hold the largest text (648 bytes before base64). Nothing is interpreted before the checksum holds. Token and address go through `AccessToken::parse` and `RelayUrl::parse`, so a `ws://` address to anything but loopback is refused here too. Bytes left over are damage. Decoding into the program's own wiped buffer, as the invite does.
@@ -179,21 +190,24 @@ The window title is `reachshell`, as in the mockups. The file is not called `rea
 reachshell setup-text --relay <URL> [--relay-token <TOKEN>]
 ```
 
-The two options are those of `host`, with the same environment variables (`REACHSHELL_RELAY`, `REACHSHELL_RELAY_TOKEN`) and the same advice in the help to prefer the variable. It prints the setup text as one line on standard output and nothing else there. With a token the text is a secret: the help says so, and when standard output is a terminal one line on standard error says who may have it (anyone who gets it can use the relay; it gives no access to any computer). A wrong address or token is exit 125 with the reason, nothing typed repeated. Exit 0 otherwise.
+The two options are those of `host`, with the same environment variables (`REACHSHELL_RELAY`, `REACHSHELL_RELAY_TOKEN`) and the same advice in the help to prefer the variable. It prints the setup text as one line on standard output and nothing else there. `--output <FILE>` writes it to a new file instead (UTF-8, one line, on Unix its owner's alone from creation, an existing file refused), and the help names it as the way to make the settings file beside the program: a redirect in Windows PowerShell 5.1 writes UTF-16, which the app does not read (*author's call*). With a token the text is a secret: the help says so, and when standard output is a terminal one line on standard error says who may have it (anyone who gets it can use the relay; it gives no access to any computer). A wrong address or token is exit 125 with the reason, nothing typed repeated. Exit 0 otherwise.
 
 **Where the app takes it from**, first match wins (*author's call*):
 
 1. **The stored setting:** what this person pasted. `reachshell/relay_setup` in the per-user configuration directory, beside the device key (`$XDG_CONFIG_HOME` or `~/.config`; macOS `~/Library/Application Support`; Windows `%LOCALAPPDATA%`).
-2. **The settings file beside the program:** `reachshell-setup.txt` in the folder of the executable; on macOS in the folder of the bundle. It holds one setup text, so that whoever prepares an installation makes it with `reachshell setup-text > reachshell-setup.txt`.
+2. **The settings file beside the program:** `reachshell-setup.txt` in the folder of the executable; on macOS in the folder of the bundle. It holds one setup text, so that whoever prepares an installation makes it with `reachshell setup-text --output reachshell-setup.txt`.
 3. Neither: the first-start screen.
 
-Environment variables are not read. A double-clicked program has no environment anybody set for it, and a token in the environment can be read by every command of the session that looks for it (threat 25). The person's own paste wins over the file because it is the one they can change from the window: if the file won, Settings could not replace a stale one. A prepared installation never stores anything, so there the file always counts.
+No `REACHSHELL_` variable is read. A double-clicked program has no environment anybody set for it, and a token in the environment can be read by every command of the session that looks for it (threat 25). The person's own paste wins over the file because it is the one they can change from the window: if the file won, Settings could not replace a stale one. A prepared installation never stores anything, so there the file always counts.
 
 - **Both files hold the setup text itself**, one line. One format, one parser, one fuzz target.
 - **Stored file.** Unix: written beside its name with mode 0600 at creation and renamed; the directory made 0700 if missing. Read without following a link, only from a regular file of this user that group and others cannot open, at most 4 KiB; anything else is refused, and the first-start screen names the file and the reason. Windows: a regular file that is no link; what protects it is the access list the profile hands down, as for the device key.
-- **File beside the program.** Read once at start, at most 4 KiB, a regular file, no link followed. One that is there and cannot be used is said on the first-start screen, with the reason; it is never passed over in silence. On macOS a downloaded app that still has its quarantine runs from a random read-only place, where its neighbour is not; then the first-start screen comes.
+- **No silent change of relay.** "First match wins" is about files that are absent. A stored file that is there and cannot be used (wrong owner or mode, damaged, too long) stops the start at the setup screen with the file and the reason, also when a good file lies beside the program. A file beside the program that cannot be used, while a good setting is stored, is said in Settings.
+- **File beside the program.** Read once at start, at most 4 KiB, UTF-8, a regular file, no link followed. One that is there and cannot be used is said on the first-start screen, with the reason; it is never passed over in silence. On macOS a downloaded app that still has its quarantine runs from a random read-only place, where its neighbour is not; then the first-start screen comes.
+- **Who may have written that file** is not something its owner and mode can settle: it lies in a folder of downloads or on a share, a prepared installation needs it readable by everyone who starts the program, and a shell redirect makes it so anyway. It is read whatever its rights. On Unix, Settings says when others than the user can write it or read it (it may hold a token). What a planted file gains is exactly what a relay has: the host registers at the planter's relay, the invite names that relay, and the helper dials it too. That relay sees both addresses, the times and the sizes, and can refuse service. It cannot read or change the session, which is SSH end to end to the host key in the invite, and it cannot start one, which takes the invite and the approval. The relay is untrusted by design (threat 1), so a planted file is a relay operator the two people did not choose, and no more. Two things limit even that: the file counts only while nothing is stored, and the invite screen and Settings name the relay's host and port. This goes into the threat model as it stands here.
 - **In memory** the token is in `AccessToken`, which wipes itself and prints nothing. The model holds the relay's host and port, whether there is a token, and which source it came from. It has no field that can hold the token; the driver keeps the `RelaySetup` for `Host::start`.
-- **On the screen** the pasted text is visible in the field until it is taken, then the field is emptied. After that the app shows the relay's host and port and "with access token" or "without", never the token and never the text again.
+- **On the screen** the pasted text is visible in the field until it is taken. Then the field is emptied together with the state the toolkit keeps for it (`egui` keeps an undo history for each text field), so that undo brings nothing back; a test types undo after acceptance. After that the app shows the relay's host and port and "with access token" or "without", never the token and never the text again.
+- **On the clipboard** the setup text stays after the paste, as an invite does after "Copy invite"; a clipboard history or one that is synchronised keeps it longer. The app does not clear what it did not put there. Threat 4 says this of the invite; the new threat for the setup text says it too. What it costs is the use of the relay.
 - **In logs.** The app installs no log subscriber, as `host` does not. There is no crash report and no diagnostic file.
 - **Settings** (reached from the start screen only, so that a relay never changes under a running host): the relay and its source; "Replace setup text"; "Forget", which removes the stored file; the log folder; the version; "Set up command line".
 
@@ -201,21 +215,22 @@ Environment variables are not read. A double-clicked program has no environment 
 
 English wording is given here. German follows the mockups, in their voice (*du*), with these fixed words: relay → *Relay* (*decided by the user*; the mockup's first screen still says "Vermittlungsserver" in one sentence, which becomes "über welches Relay die Verbindung läuft"), invite → *Einladung*, setup text → *Einrichtungs-Text*, helper → *Helfer*, session → *Sitzung*, audit log → *Protokoll*, disconnect → *Trennen*, device fingerprint → *Geräte-Kennung*. German for lines the mockups do not have is written by the builder and read by the user.
 
-Every screen has the language switch (EN, DE) in a row at the top of the window, and the window is never smaller than 640 by 480.
+Every screen has the language switch (EN, DE) in a row at the top of the window, and the window is never smaller than 640 by 480. The tab key goes through the controls in reading order.
 
 **1. Setup** (only without a stored setting and without a usable file beside the program). "Setup. The person who wants to help you has sent you a setup text. Paste it here. This is needed only once." A field ("Paste the setup text here (it starts with rss1.)"), "Paste from clipboard", "Continue". Below: "The text tells this program which relay the connection goes through. It does not yet let anyone onto this computer."
 
 **2. Start.** "What would you like to do?" One card: "Get help. Someone you know will be able to run commands on this computer with their AI agent. You see everything and can disconnect at any time." with the button "Get help". No second card (*decided by the user*; the mockup shows a greyed one). Along the bottom: "Running without administrator rights" and, on Windows, "Restart as administrator"; or "Running with administrator rights", marked red. "Settings".
 
-**3. Invite.** The warning stands above the invite on the same screen (*decided by the user*): "**Only continue if you know the person helping you.** Whoever gets this invite and is approved by you can run commands and transfer files on this computer." Then "Your invite", the invite in a field, "Copy invite" (which says "Copied" for two seconds), "Valid for another 9:42 minutes · works once", "Send the invite to the person helping you. Then wait here until they connect.", "Waiting for the helper …" and "Cancel". Until the relay holds the host's place there is no invite: the screen says "Connecting to the relay {host and port} …" and, if it cannot, why, and that it goes on trying. "Cancel" disconnects and returns to Start.
+**3. Invite.** The warning stands above the invite on the same screen (*decided by the user*): "**Only continue if you know the person helping you.** (Open question iv: with "and asked for this help yourself".) Whoever gets this invite and is approved by you can run commands and transfer files on this computer." Then "Your invite", the invite in a field, "Copy invite" (which says "Copied" for two seconds), "Valid for another 9:42 minutes · works once", "Send the invite to the person helping you. Then wait here until they connect.", "Waiting for the helper …" and "Cancel". Until the relay holds the host's place there is no invite: the screen says "Connecting to the relay {host and port} …" and, if it cannot, why, and that it goes on trying. "Cancel" disconnects and returns to Start. Between the click on "Get help" and the first event the screen says "Starting …" with "Cancel": `Host::start` clears away what earlier hosts left, which can take two seconds, and there is no handle yet. "Cancel" or closing the window then drops the start, as `reachshell host` does on a signal.
 
-**4. Approval.** "Someone wants to connect." Three rows: "Calls themselves", the label and the tag "not verified"; "Device fingerprint", whole (the mockup shortens it; the audit log names the whole one, and so does terminal mode); "Rights of this program", "normal user rights" with the tag "not an administrator", or, red, "administrator rights: the helper can change anything on this computer". A notice: "What this computer outputs goes to the AI service your helper uses." Then "**Ask your helper for their six-digit code and type it here.**", six boxes, "A wrong code refuses the connection and uses up the invite.", the time left of the 5 minutes, "Deny" and "Allow connection".
+**4. Approval.** "Someone wants to connect." Three rows: "Calls themselves", the label and the tag "not verified"; "Device fingerprint", whole (the mockup shortens it; the audit log names the whole one, and so does terminal mode); "Rights of this program", "normal user rights" with the tag "not an administrator", or, red, "administrator rights: the helper can change anything on this computer". A notice: "What this computer outputs goes to the AI service your helper uses." Then "**Ask your helper for their six-digit code and type it here.**", six boxes, "A wrong code refuses the connection and uses up the invite.", the time left, "Deny" and "Allow connection". The event carries no time; the model counts `reach_proto::limits::APPROVAL_TIMEOUT` from the arrival of the request.
 
 - The boxes take the digits 0 to 9 and nothing else; a paste counts if it is six digits, spaces and hyphens aside. The digits are shown as typed.
 - "Allow connection" is disabled until there are six. Enter does the same as the button and nothing before that. Nothing is sent at the sixth digit: a typo can still be corrected, and a wrong code costs the invite.
 - There is no other way to allow. The app answers a request with `Decision::Pick` of the typed code or with `Decision::Deny`, exactly once.
 - The three candidates the host core sends are dropped when the event arrives. No screen state holds them. (*Decided by the user*: the code is typed, as in terminal mode. [ADR 0008](../../adr/0008-random-verification-code.md) and the code are the authority, not the v1 design's "pick one of three", which the documents still carry in places; see "Documents and ADRs".)
 - The label is shown under the rule of terminal mode: at most 64 characters, no digits if it has more than three.
+- The window raises itself and asks for attention. The boxes take keys only after a click in the window or one second after the screen appeared, so that digits and an Enter meant for another program do not land in them. Where the system lets a program neither restore nor raise its window (Wayland), only attention is asked for.
 
 **5. Live view.** A bar that never scrolls: "Connected to {label} (not verified)", "for 04:12 · 3 commands · 1 file", and "Disconnect" in red. Below it one running view (*decided by the user*, not a list beside a detail). At the bottom: "Everything is recorded in a log on this computer." and "Show log folder".
 
@@ -229,7 +244,11 @@ Every screen has the language switch (EN, DE) in a row at the top of the window,
 
 The view follows the end. Scrolled up, it stands still, the bar goes on counting, and "New activity below" brings it back. Durations are those the window measured between two events. Sizes have the form of `readable_size`, with the decimal sign of the language.
 
+**Closing.** After "Disconnect" the button reads "Disconnecting …" and is disabled, and the rows go on arriving (the commands that were stopped). After a close request with a host the window shows "Ending the session … Everything the helper started is being stopped." (*Die Sitzung wird beendet … Alles, was der Helfer gestartet hat, wird gestoppt.*) and nothing to click, until the host core is closed or 30 seconds have passed. Then it closes.
+
 **6. Ended.** "The session has ended.", the reason in one plain sentence, and "Nobody has access to this computer any more." Then: helper (label, "not verified"), duration, commands ("4, 1 of them stopped"), files ("1 sent from this computer, 0 received"), and the path of the audit log. "Show log folder", "Close", "New invite". An invite that was spent without a session has the same screen without the summary.
+
+Which sentence: the model waits for `InviteSpent`, the last event. The host core sends `SessionEnded { HostDisconnected }` before it for a refusal, a wrong code and an unanswered request alike, so the end reason alone would say "You disconnected" of a wrong code. If the session never became active and the spend reason is not `SessionEnded`, the spend reason chooses the sentence; otherwise the end reason does (*author's call*).
 
 | What happened | Sentence |
 |---|---|
@@ -238,19 +257,25 @@ The view follows the end. Scrolled up, it stands still, the bar goes on counting
 | `ConnectionLost` | The connection to the helper was lost. |
 | `HelperStalled` | The helper stopped responding. |
 | `TooManyRefusals` | The session ended because too many of the helper's commands were refused. |
-| `AuditFailed` | The session ended because the log could not be written: {what the system said}. |
+| `AuditFailed`, after `AuditLogUnavailable` | The session did not begin because its log could not be made. Below it, on a row of its own, what the system said. |
+| `AuditFailed`, otherwise | The session ended because the log could no longer be written. (The host core gives no reason then.) |
 | `HostClosed` | The session ended because this window could no longer show what happens. |
-| Spent: `Denied`, by the button | You refused the connection. The invite cannot be used again. |
-| Spent: `Denied`, no answer in 5 minutes | The request was not answered in time. The invite cannot be used again. |
+| Spent: `Denied`, the model sent `Deny` | You refused the connection. The invite cannot be used again. |
+| Spent: `Denied`, the model sent `Disconnect` while the request was open | You disconnected. The invite cannot be used again. |
+| Spent: `Denied`, nothing sent and the time over | The request was not answered in time. The invite cannot be used again. |
+| Spent: `Denied`, anything else (the host core also refuses when it cannot draw random numbers, before any request is shown) | The connection was refused. The invite cannot be used again. |
 | Spent: `WrongCode` | The code did not match. The connection was refused and the invite cannot be used again. |
 | Spent: `TooManyFailures` | Too many failed attempts to connect. The invite cannot be used again. |
 | Spent: `Expired` | The invite has expired. Nobody connected. |
 | `RelayFailed`, refused access | The relay did not accept this program. Ask the person helping you for a new setup text. (with "Settings") |
 | `RelayFailed`, other | The connection to the relay could not be made: {reason}. |
-| `Host::start` failed | This program could not start a session: {reason}. |
+| Spent: `HostClosed` | No sentence of its own: after "Cancel" the Start screen; after `RelayFailed` its sentence; after the frame watch the `HostClosed` sentence above |
+| `Host::start`: `AuditDir` | The folder for the log cannot be used. (*Der Ordner für das Protokoll kann nicht benutzt werden.*) Below it the folder and what the system said, on rows of their own. |
+| `Host::start`: `Runner` | The folder for the helper's commands cannot be used. (*Der Ordner für die Befehle des Helfers kann nicht benutzt werden.*) Below it what the system said. |
+| `Host::start`: `Randomness` | This computer gave no random numbers, so no invite can be made. (*Dieser Computer hat keine Zufallszahlen geliefert; es kann keine Einladung erstellt werden.*) |
 | Not closed within 30 seconds | This program did not finish closing in time. Check that nothing the helper started is still running. |
 
-The host core does not say whether `Denied` was the button or the clock; the model knows which answer it sent.
+The host core does not say why it spent an invite as `Denied`; the model knows what it sent.
 
 ### Every event, and what the window shows
 
@@ -258,9 +283,9 @@ Nothing terminal mode shows is missing. The column on the right names what the t
 
 | `HostEvent` | The window | Terminal mode |
 |---|---|---|
-| `LeftoversRemain` | A note on the invite screen and as the first row of the live view: the directory, the first entry, the reason, each through `in_line` | one line |
-| `CleanUpUnavailable` | The same place: files of earlier commands are not cleared away from {directory} | one line |
-| `RelayConnecting` | Invite screen without an invite: "Connecting to the relay {relay} …" | one line |
+| `LeftoversRemain` | A note on the invite screen and as the first rows of the live view: a sentence of the program, and under it the directory, the first entry and the reason, each on a row of its own | one line |
+| `CleanUpUnavailable` | The same place: "Files of earlier commands are not cleared away, because the file system cannot lock files:" and the directory on its row | one line |
+| `RelayConnecting` | Invite screen without an invite: "Connecting to the relay" and beside it, in a widget of its own, the host and port | one line |
 | `RelayUnreachable` | Before the invite: the reason in its place, "Still trying", "Cancel". After it: a notice above the invite, which stays | one line |
 | `RelayRestored` | The notice goes | one line |
 | `InviteReady` | Invite screen: warning, invite, countdown from `expires_in` | warning, then invite |
@@ -273,9 +298,9 @@ Nothing terminal mode shows is missing. The column on the right names what the t
 | `TransferFinished` | Its end row. `Failure::Mismatch` reads "it was cut short, or the content is not what was announced"; the other reasons are translated from the closed set, not from their English line | the same |
 | `InfoSent` | The information row | the same |
 | `RelayFailed` | Ended screen, the two relay rows above | one line |
-| `AuditLogUnavailable` | Kept for the `AuditFailed` sentence that follows | one line |
-| `SessionEnded` | Commands still open get their rows closed; Ended screen | the same |
-| `InviteSpent` | Ended screen for a spend without a session. After "Cancel": Start. Nothing if no invite was ever shown | one line, or none |
+| `AuditLogUnavailable` | Its reason is kept for the first `AuditFailed` sentence | one line |
+| `SessionEnded` | Commands still open get their rows closed. The reason is kept; the screen waits for `InviteSpent` | the same |
+| `InviteSpent` | Ended screen, with the sentence chosen as said under screen 6. After "Cancel": Start. Nothing if no invite was ever shown | one line, or none |
 
 | What the front end sends | When |
 |---|---|
@@ -288,10 +313,11 @@ Lines of terminal mode that have no event: "Disconnecting." becomes the disabled
 
 ### Changes to the host core
 
-The decision is that nothing about the security core changes, and nothing here touches authentication, approval, the invite, the runner or the audit log. The window needs two things of the event surface that terminal mode does not (*author's calls*; open question 1 has a third):
+The decision is that nothing about the security core changes, and nothing here touches authentication, approval, the invite, the runner or the audit log. The window needs three things of the surface around it that terminal mode does not (*author's calls*; open questions ii and iii would add two changes that do touch the core, which is why they are the user's):
 
-1. **A kind for relay trouble.** `ConnectorError::Unavailable` carries an English sentence, which a German window cannot show. It gains the kind beside it (name not found, certificate not trusted, not a relay, no connection, no answer in time, too many connections, other). `Display` stays to the letter, so terminal mode prints what it prints today.
+1. **A kind for relay trouble, from `reach-tunnel` up.** `ConnectorError::Unavailable(String)` is made from `TunnelError`, whose `Unreachable(String)` and `Protocol(String)` hold only English text, some of it variable (an HTTP status, an `io::ErrorKind`). A German window cannot show that. So `reach-tunnel` gives each of its failures a kind (name not found, certificate not trusted, not a relay, no connection, no answer in time, too many connections, other), `ConnectorError::Unavailable` carries it beside the text, and `Display` of both stays to the letter, so terminal mode prints what it prints today. The tests of `reach-host` and `reach-term` that build these errors change their constructors, not their expectations.
 2. **The path of the audit log.** No event says where the log of this session is, and the end screen has to. `SessionActive` gains `audit_log: PathBuf`. Terminal mode ignores it.
+3. **A disconnect that is not async.** `HostHandle::disconnect` is an `async fn` whose body waits for nothing. The app has to call it where no runtime can be entered: in a panic hook and when the process exits (see "The window's life"). `HostHandle::disconnect_now` is that body as a plain function, and `disconnect` calls it.
 
 Beside these, the per-user directories (`config_dir`, `state_dir`) move from the `platform` module of `reachshell` into `reach-host`, next to `system_directories`, so that both executables have one definition of where files are. `reachshell host` without `--no-gui` no longer says that the window comes later; it names `reachshell-app`.
 
@@ -299,12 +325,18 @@ Beside these, the per-user directories (`config_dir`, `state_dir`) move from the
 
 The helper's label, a command's text, output, a transfer's path, and the names in `LeftoversRemain` are untrusted. A window is not a terminal: nothing in it interprets escape sequences. What remains of threat 24 is a text that looks like the program's own, hides what runs, reorders its surroundings, floods, or spells a code. (*Author's calls.*)
 
-- **One way in.** All of it becomes `Shown` in `reach-app`, through `reach-text`, when the event arrives. `reach-gui` cannot make a `Shown` and draws nothing else of foreign origin. Controls, bidi controls and invisible characters become U+FFFD, combining marks beyond two as well, bytes that are not UTF-8 as well. A tab is four spaces in output; in a command's text every carriage return and odd space is a sign; in a path also every tab, newline and space at the end. These are terminal mode's rules, from the same code.
+- **One way in.** All of it becomes `Shown` in `reach-app`, through `reach-text`, when the event arrives. `reach-gui` cannot make a `Shown` and draws nothing else of foreign origin. Controls, bidi controls and invisible characters become U+FFFD, combining marks beyond two as well, bytes that are not UTF-8 as well. A tab is four spaces in output; in a command's text every carriage return and odd space is a sign; in a path also every tab, newline and space at the end. These are terminal mode's rules, and after the split of `Block` they come from the same code.
 - **No isolates.** Terminal mode wraps untrusted text in bidi isolates, because a terminal may reorder. The window puts none in: they are themselves characters that are not shown. Instead every piece of untrusted text is laid out on its own, in its own widget, so that whatever a toolkit does with direction stays inside that piece. `egui` lays text out left to right today. Whether that changed is looked at with each upgrade of `egui`, and the change description says so.
-- **Program and foreign text never share a line.** The program's rows are made of translated constants and numbers. Foreign text is in rows of its own, each with a margin the program draws: `>` for a line of a command's text or a path, blank for output, `!` for standard error, `+` for the rest of a line the model cut, `^` for what follows a lone carriage return. A row the toolkit wraps has an empty margin on its further lines. So a line of the text, a wrapped rest and a line of the program cannot be taken for one another: terminal mode's three markers, in a margin.
+- **Program and foreign text never share a piece of text.** A sentence of the program is a translated constant with numbers of the program's own in it, and nothing from outside is ever put into it. Where the two stand together, the foreign value is a widget of its own beside the constant: the label after "Connected to" and before "(not verified)", the relay's host and port after "Connecting to the relay". A path, a name from the file system and a text the operating system wrote get a row of their own under the sentence. So no foreign text can end a sentence of the program, start one, or reorder it.
+- **Rows of the live view have a margin the program draws:** `>` for a line of a command's text or a path, blank for output, `!` for standard error, `+` for the rest of a line the model cut, `^` for what follows a lone carriage return. A row the toolkit wraps has an empty margin on its further lines. So a line of the text, a wrapped rest and a row of the program cannot be taken for one another: terminal mode's three markers, in a margin.
 - **A command's text is always whole**, however long: it is what runs. The model cuts a line of more than 1024 characters into pieces, so that no single widget is unbounded. Over 4 KiB the command is announced before and after, as in terminal mode.
 - **Output** is shown up to 256 KiB for each command, both streams together, the first bytes; the rest is counted and announced. Terminal mode has 64 KiB; a window can be scrolled and takes more.
-- **What is kept.** The live view holds at most 48 MiB (`VIEW_KEPT_BYTES`), counted as the bytes of the text after sanitising plus 64 for each row. Over that, the oldest entries that have ended go, whole, and one row at the top says how many and that the audit log has them. An entry that still runs never goes. That always fits: 8 running commands of 1 MiB each, every byte replaced by a sign of three, are 24 MiB, and a compile-time assertion ties the constant to those limits. The counts in the bar and on the end screen are not affected.
+- **What is kept.** An entry keeps its text as one buffer of the bytes that are shown, with the offset of each row beside it. It counts as: the bytes of the buffer, 4 for each row, and 256 for the entry. The live view holds at most 96 MiB of that (`VIEW_KEPT_BYTES`). Over it, the oldest entries that have ended go, whole, and one row at the top says how many and that the audit log has them. An entry that still runs never goes, and a command's text is never cut. That this always fits is arithmetic, not hope:
+  - One byte of a command's text costs at most 7: a lone carriage return is a sign of three bytes and a new row of four. (A tab is four spaces, a newline a row of four, a control character a sign of three; the cut at 1024 characters adds one row for at least 1024 bytes.) A text of 1 MiB is at most 7 MiB.
+  - One byte of output costs at most 4 (a tab, or a newline's row; a byte that is not UTF-8 is a sign of three). 256 KiB shown are at most 1 MiB.
+  - A path of 4096 bytes is at most 28 KiB, less than a command, and a transfer takes a place a command could have.
+  - So the 8 places hold at most 8 × (7 + 1) MiB = 64 MiB, and 2 KiB for the entries. 96 MiB leaves 32 MiB for what has ended. A compile-time assertion states the sum from `MAX_CONCURRENT_COMMANDS`, `MAX_COMMAND_LEN` and the two constants of the window, and the property test feeds texts of carriage returns, tabs and newlines.
+  - This is what the model holds. Beside it are the host core's 16 MiB of waiting events and what the toolkit lays out of the visible part. The counts in the bar and on the end screen are not affected by what goes.
 - **Cost of a frame** is bounded by what is visible, not by what is kept. How (row heights kept per width, `ScrollArea::show_viewport`) is the builder's.
 - **Never outside our own widgets.** Untrusted text does not go into the window title, a system dialog, a notification or the clipboard by the program's doing. The title is one of three fixed texts. (A person may select rows of the live view and copy them; that is their act, and what they get is the sanitised text.)
 - **The label** appears on three screens, each time with "not verified", never beside the code boxes.
@@ -312,16 +344,30 @@ The helper's label, a command's text, output, a transfer's path, and the names i
 
 ### The window's life, against the invariants
 
-(*Author's calls*, each against decision 12, the rule that the host program never runs hidden, and against invariants 5 and 6.)
+(*Author's calls*, each against decision 12, the rule that the host program never runs hidden, and against invariants 5 and 6. What an undrawn window means for a session is open question i and is written here as recommended, not as decided.)
+
+**How the kill is guaranteed today, and what the window relies on.** Three things end the kill group. `HostHandle::disconnect` kills first, before it tells the host core anything. The host core's task kills when it ends, and `Runner` kills when it is dropped. All three need the process to be alive and running its code. Beyond them, on Windows every command is in a Job Object that closes with the host program *however* it ends. On Unix there is no such thing: threat 12 says that a host program killed by a signal or aborted leaves its commands running, and that front ends must turn a signal into an orderly end. Terminal mode does that with its signal handlers, registered before the invite exists. A window has more ways to end than a terminal program, so the app has more to catch:
+
+| The app ends by | What kills |
+|---|---|
+| "Disconnect", "Cancel", the close button, the frame watch | the driver calls `disconnect`, then waits for `closed` |
+| `eframe::run_native` returning, for any reason | `main` disconnects and waits up to 30 seconds before the process ends |
+| The event loop's exit callback (`eframe::App::on_exit`) | the same, in the callback, blocking |
+| `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT`, `SIGTSTP` (Unix; the list of `reachshell host`) | the driver disconnects, the window closes in order |
+| A panic on any thread (a dependency's; the project's code has none) | a panic hook, set before the window exists, calls `disconnect_now` and then the earlier hook. On macOS a panic inside a window callback cannot unwind to `main` and aborts; the hook has run by then |
+| The process calling `exit` without returning to `main`: Quit in the macOS menu or Dock and log-out there (`terminate:`), a lost X11 connection | a function registered with `atexit` (Unix, one `unsafe` call in the `platform` module) calls `disconnect_now`. The audit log then has no last record and reads as not closed |
+| Log-off and shut-down on Windows, which reach a window program as messages `winit` does not hand on; the task manager | the Job Objects. The audit log has no last record |
+| `SIGKILL`, an abort without a panic, a crash in a graphics driver (Unix) | nothing. This is threat 12's residual risk as it stands today for `reachshell host`, and stays |
+
+Each row but the last two has a test (see "Tests"); Quit on macOS is also in the manual session, because whether it goes through `on_exit`, `exit` or both is not known here.
 
 - **A host core exists only behind a window.** `Host::start` is called in one place, as the effect of "Get help" or "New invite", which only a window that is drawn can produce. If the window cannot be created, `eframe` returns an error before any of that: on Windows a system message box says so, elsewhere a line on standard error, and the program exits with 2.
-- **The window is built visible.** One function makes the `ViewportBuilder`; it never sets it invisible, minimised or without a task-bar entry, and a test holds it to that. `deny.toml` bans the tray crates (`tray-icon`, `ksni`), so that one cannot arrive unnoticed.
-- **Closing is disconnecting.** A close request, in any state with a host, is `Action::CloseWindow`: the window stays for the moment, the driver disconnects (which kills first), and the window closes when the host core is closed or after 30 seconds (`CLOSE_TIMEOUT`, terminal mode's). There is no "really close?" question: a way out must not ask. When `eframe::run_native` returns for any reason, a caught panic of the window thread included, `main` does the same once more before the process ends.
-- **Signals.** On Unix `SIGINT`, `SIGTERM`, `SIGHUP`, `SIGQUIT` and `SIGTSTP` disconnect and end the app in order, the list of `reachshell host`. On Windows log-off and shut-down reach a window program as messages that `winit` does not hand on; there the Job Objects end the commands with the process, and the audit log stays without its last record. That goes into threat 12.
-- **Minimising is allowed.** The rule forbids the *program* to hide. A person who puts a window away has done what a person does who puts another window over a terminal, and invariant 5 already says that a terminal is all the program can check. The app stays in the task bar or dock, its title says "session active", and it has no tray icon to go to. The alternative, ending a session when its window is minimised, would punish the ordinary case: a session of twenty minutes during which the host person goes on working. For an approval request the app restores itself and asks for attention, because nothing can go on without the person. This reading of the rule changes the text of invariant 5 and is the user's to confirm (open question 5).
-- **Events are taken whether or not the window draws.** A minimised window is not drawn on every system. The driver takes events on its own task and the model keeps them, so the host core's 5 seconds never run out because of that.
-- **A window that should draw and does not is no live view.** Each frame tells the model how far it has drawn and whether the window is minimised. If something that says what happens (session active, a command or transfer started or finished, information sent, the approval request) has not been drawn 10 seconds after it arrived (`VIEW_DEADLINE`, terminal mode's), while the window is not minimised, `tick` returns `Disconnect` and the end screen has the `HostClosed` sentence. The driver ticks once a second; a gap of more than 5 seconds between two ticks means the process itself did not run (sleep, a stop signal), and the time starts again. This is terminal mode's "a terminal that takes nothing ends the session" for a window: a hung window thread or a lost graphics device.
-- **One instance for each user.** The app holds a lock on `reachshell/app.lock` in the configuration directory (`File::try_lock`, in the standard library). A second start shows a window that says reachshell is already open, and nothing else. Two invites on one screen confuse; this is not a security rule, and `reachshell host` may still run beside it.
+- **The window is built visible and makes itself visible.** One function makes the `ViewportBuilder`; it never sets it invisible, minimised or without a task-bar entry, and a test holds it to that. That is not enough: a shortcut set to "run minimised", or a launcher that passes a hidden show state, can override the first show on Windows. So the first frame's effects are `Visible(true)`, `Minimized(false)` and a request for focus, once, whatever the builder said; and since a host starts only by a click on a drawn screen, a launcher cannot have a host without a person at a visible window. Afterwards it does this for an approval request only, because nothing can go on without the person; otherwise where the window is is the person's business. `deny.toml` bans the tray crates (`tray-icon`, `ksni`), so that one cannot arrive unnoticed.
+- **Closing is disconnecting.** A close request, in any state with a host, is `Action::CloseWindow`: the window stays and says that the session is being ended (see "Closing" under the screens), the driver disconnects (which kills first), and the window closes when the host core is closed or after 30 seconds (`CLOSE_TIMEOUT`, terminal mode's). There is no "really close?" question: a way out must not ask.
+- **Events are taken whether or not the window draws.** A window that is minimised, covered, on another workspace or behind a locked screen is not drawn on every system. The driver takes events on its own task and the model keeps them, so the host core's 5 seconds never run out because of that.
+- **An undrawn window (open question i; recommended reading).** The rule forbids the *program* to hide. A person who minimises the window, covers it, switches workspace or locks the screen has done what a person does who puts another window over a terminal, and invariant 5 already says that a terminal is all the program can check. Under the recommended reading the session goes on in all of these: the app stays in the task bar or dock with "session active" in its title, has no tray icon to go to, and what happened meanwhile is in the view when the person looks again. While the window is away, neither the live view nor Disconnect is before the person's eyes; that is the cost, and it is the same cost as a covered terminal. The other reading ends a session whose window is not drawn for 10 seconds for whatever reason, a locked screen included; it keeps "always on the screen" literal and ends the ordinary twenty-minute session of a person who goes on working.
+- **The frame watch.** Under either reading, a window that *should* draw and does not is no live view: a hung window thread, a lost graphics device. Each frame tells the model the revision of the model it has drawn (a counter that every event raises; whether a row is in view does not matter) and what the system says of the window (minimised, hidden, covered, where it says so). If something that says what happens (session active, a command or transfer started or finished, information sent, the approval request) is in a revision that has not been drawn 10 seconds after it arrived (`VIEW_DEADLINE`, terminal mode's), `tick` returns `Disconnect` and the end screen has the `HostClosed` sentence. So does a full channel to the window. Under the recommended reading a frame is owed only while the system asks the window to draw; how each system says that, and that Wayland reports no minimising at all, is on the list to verify, and the watch is built on "the system asked for a frame and none came", not on "is minimised". The driver ticks once a second; a gap of more than 5 seconds between two ticks means the process itself did not run (sleep, a stop signal), and the time starts again. The watch ends the session by `disconnect`, which kills first; the audit log therefore says that the host disconnected, and the screen says why. Closing the event channel instead would make the log say that the front end stopped, but the host core then learns of it only with its next event, and the kill would wait for that.
+- **One instance for each user.** The app holds a lock on `reachshell/app.lock` in the configuration directory (`File::try_lock`, in the standard library). A second start shows a window that says reachshell is already open, and nothing else. On a file system that cannot lock, the app starts all the same. Two invites on one screen confuse; this is not a security rule, and `reachshell host` may still run beside it.
 - **Sleep.** Nothing special. After waking, the host core finds a dead connection by its keepalives within about a minute, and the end screen says the connection was lost. The countdown of the invite uses the clock the host core uses.
 - **"New invite"** starts a new host with the setup that is in force, once the old one is closed. An invite appears only by a click: an expired one is not renewed by itself, so that a window left open does not hold a place at the relay for ever.
 - **No click lands on something else.** The one consequential control, "Allow connection", needs typed digits. The approval screen is a screen, not a dialog over another. "Disconnect" does not move when rows arrive.
@@ -329,35 +375,42 @@ The helper's label, a command's text, output, a transfer's path, and the names i
 
 ### Restart as administrator (Windows)
 
-(*Decided by the user*: the control exists on Windows only, with the normal prompt. The rest is the *author's call*.)
+(*Decided by the user*: the control exists on Windows only, with the normal prompt. The rest is the *author's call*, except the order against threat 19, which is open question ii.)
 
 - **Where.** On the start screen only, where no host runs. So there is never a pending invite to lose, and the question of what happens to one does not arise.
-- **How.** `ShellExecuteExW` with the verb `runas` on the app's own path, without arguments. `windows-sys` is in the tree; the call is about thirty lines of `unsafe` in `reach-gui`'s `platform/windows.rs`, each block with its `// SAFETY:`. The app gives up its instance lock, makes the call, and exits when Windows says the new one started. If the person says no at the prompt, it takes the lock again and stays as it is; any other failure is shown with what the system said.
+- **How.** `ShellExecuteExW` with the verb `runas` on the app's own path, without arguments. `windows-sys` is in the tree; the call is about thirty lines of `unsafe` in `reach-gui`'s `platform/windows.rs`, each block with its `// SAFETY:`. The app gives up its instance lock, makes the call, and exits when Windows says the new one started. If the person says no at the prompt, it takes the lock again and stays as it is; any other failure is shown with what the system said, on a row of its own.
 - **Afterwards** the new instance is on the start screen with "Running with administrator rights" in red and no restart control. The approval screen marks the rights red and adds the sentence that the helper can change anything on this computer, as terminal mode does.
 - **Another account.** If the prompt asked for another person's password, the new instance runs as that account and has that account's files: no stored setup text, so it asks for one again, unless a settings file lies beside the program. Nothing is handed from the old instance to the new one, by argument, environment or file: the first two would show the token, and the third would be an input to an elevated program that an unelevated one wrote. Accepted for this milestone.
 - **Not offered** when the app is elevated already.
+- **Libraries planted beside the program.** The app is started from a folder of downloads, where a browser can put a file without the person running anything. Windows looks for a library in the program's own folder before the system's, for every library that is not on its short list of known ones, and a window program loads several such late (`opengl32.dll` and what the graphics stack pulls in, `dwmapi.dll`, `uxtheme.dll`). A planted one would run inside the app, and after "Restart as administrator" with administrator rights. Two things close this, on every start and not only the elevated one:
+  - The program is linked with `/DEPENDENTLOADFLAG:0x800`, so that the libraries it names itself are taken from the system directory only (Windows 10 version 1607 and later, which is the minimum here). The C runtime is linked in already, so there is no runtime library to look for.
+  - The first statement of `main` is `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, in the `platform` module, so that everything loaded by name later comes from there too.
+  - Tests: the workflow reads the flag out of the built program (`dumpbin /loadconfig`); a test on Windows puts a library of its own beside a test program that has made the call and sees that loading it by name fails.
+  - What remains: a library that some part of the system loads into the process by a full path of its own choosing (a graphics driver, a shell extension) is the system's; and whoever can write the folder can replace the program itself, which the prompt then elevates. That is a program of the same user tampering with the app, as threat 16 says of the host program, and no manifest or flag helps against it. The prompt names an unsigned program by its file name until milestone 4 signs it.
+- **Threat 19 (open question ii).** An elevated Windows host writes its command files into `%LOCALAPPDATA%\reachshell\run`, which programs of the same account without elevation can write: they can change a command before the shell reads it and so gain administrator rights. The threat model records this as a known limit of `reachshell host` in an elevated terminal. This button makes it one click for people who cannot weigh it. The recommended order is to harden first: an elevated host keeps its command files in a directory that only administrators and SYSTEM can write, as root's host does on Unix. That is a change to the runner, which decision 11 leaves alone, so it is the user's to allow; the slice with the button comes after it.
 
 ### Set up command line
 
 *Decided by the user*: Settings has the button, and real installers are milestone 4. How much the button does in this milestone is the *author's call*, and it is the smaller version, said plainly: with "Give help" not in the window yet, the button serves a helper who downloaded the app and wants `reachshell` in their terminal. That is worth a copy and, on Windows, one registry value. It is not worth editing people's shell start files.
 
 - **Where the command-line program comes from.** It is shipped beside the app in the same download: Windows `command-line\reachshell.exe` in the folder (so that the top of the folder has one program to double-click), macOS inside the bundle, Linux in the archive. Embedding it in the app was rejected: the build would have to order two executables, and a program that writes another program out of itself is what endpoint protection looks for. Without the file beside it, the button is disabled and says why.
+- **The copy.** Written beside the target and renamed onto it, never through a link at the target (a link there is replaced, not followed). A `reachshell.exe` that is running cannot be replaced on Windows; the panel then says so with the system's reason and changes nothing. Whether the download's mark (quarantine on macOS, the zone mark on Windows) travels with the copy, and what the system then says at the first start from a terminal, is on the list to verify; the panel says what was found.
 - **What is asked first.** A panel that says exactly what will happen, with the paths, and "Set up" and "Cancel". If a `reachshell` is at the target, it says that it will be replaced.
 - **Windows.** Copy to `%LOCALAPPDATA%\Programs\reachshell\reachshell.exe`; append that folder to the user's `Path` in `HKCU\Environment`, at the end, so that it shadows nothing, keeping the value's type; tell running programs that the environment changed. No administrator rights. The registry calls are `unsafe` in the `platform` module; working out the new value from the old one is a pure function in `reach-app` with its tests.
 - **macOS and Linux.** Copy to `~/.local/bin/reachshell`, mode 0755, the folder made if missing. No shell start file is edited. The panel shows the one line that puts the folder on the search path, with "Copy", and says where it goes (`~/.zprofile` on macOS). On most Linux desktops the folder is on the path once it exists.
-- **Undoing.** "Remove command line" deletes the file and, on Windows, takes the folder out of `Path` if the entry is exactly ours.
+- **Undoing.** "Remove command line" deletes the file if its content is that of the one shipped beside the app, and otherwise asks a second time, naming the file: it may not be one the app put there. On Windows it takes the folder out of `Path` if the entry is exactly ours.
 - **Not offered** when the app is elevated: it would write into another account, or into the user's own with rights it does not need.
-- It is the last slice of the milestone and can move to milestone 4 without touching "Get help" (open question 3).
+- It is the last slice of the milestone and can be cut from it without touching "Get help": about a tenth of this design and a threat of its own (open question v).
 
 ### Languages
 
 (*Decided by the user*: English and German, from tables, the system's language at first, a switch in the window.)
 
 - `enum Language { En, De }` and `enum Text { … }`, one variant for each sentence. Two functions, one for each language, each a `match` over every variant. A sentence without a translation does not compile. No translation crate.
-- Values go in by name (`{n}`, `{relay}`), never by order. A value from outside is never put into a sentence of the program; it has a row of its own.
+- Numbers of the program's own go in by name (`{n}`), never by order. A value from outside is never put into a sentence; it is a widget or a row of its own (see "Untrusted text in a window").
 - The first language is German if the system's language tag starts with `de`, else English. The switch stores `en` or `de` in `reachshell/language`, which is read strictly and otherwise ignored.
 - The fixed English lines of the core (`Failure::line`, `ConnectorError`'s words) are not shown in German: the window translates from the enum.
-- Text the operating system wrote (the reason an audit log cannot be written) is shown as it came, through `in_line`.
+- Text the operating system wrote (the reason an audit log cannot be made, a folder cannot be used) is shown as it came, in the system's language, through `in_line`, on a row of its own under a translated sentence.
 
 ## Decisions
 
@@ -379,30 +432,34 @@ The helper's label, a command's text, output, a transfer's path, and the names i
 *Author's calls* (each with its reason above):
 
 1. Three new crates: `reach-text`, `reach-app`, `reach-gui`; the state layer is `reach-app`, with no toolkit in its tree.
-2. The character rules move from `reach-term` to `reach-text`; the terminal's markers and isolates stay.
-3. The app is `reachshell-app` (`reachshell.app` on macOS), window title `reachshell`, bundle identifier `io.github.reachshell.app`.
+2. `Block` and `name_in_line` are split: the rules for characters, lines, command text and names go to `reach-text` as a pure step; columns, markers and isolates stay in `reach-term`. `Shown` is made only in `reach-text`.
+3. The app is `reachshell-app` (`reachshell.app` on macOS), window title `reachshell`, bundle identifier `dev.reachshell.app`.
 4. Linux: `x86_64-unknown-linux-gnu`, glibc 2.35, an archive; no terminal fallback inside the app.
-5. Renderer `glow`, with `wgpu` on Direct3D 12 for Windows if the first slice shows OpenGL missing there.
-6. The app takes `--version` and no other argument, and reads no environment variable.
-7. Setup text: `rss1.`, the invite's layout without the session fields, 1024 characters, its own errors, and the invite codec learns to name a setup text.
-8. `reachshell setup-text` takes the options and variables of `host`.
-9. The stored paste wins over the file beside the program; both hold the setup text itself; the stored one is `reachshell/relay_setup`, owner only.
-10. The model holds no token and no verification-code candidate.
-11. The code boxes take digits only, accept a paste of six, and send nothing before the button or Enter.
-12. The device fingerprint is shown whole.
-13. Margins instead of line markers; no bidi isolates; each untrusted text laid out on its own.
-14. 256 KiB of output for each command, 48 MiB kept, oldest ended entries dropped with a note.
-15. Untrusted text never in the title, a system dialog or a notification.
-16. Closing never asks; minimising is allowed; the app restores itself for an approval request.
-17. A frame watch of 10 seconds ends a session whose window does not draw.
-18. One instance for each user; the app refuses root on Unix.
-19. "Restart as administrator" only on the start screen, by `ShellExecuteExW`; nothing handed to the new instance.
-20. "Set up command line" copies a program shipped beside the app; Windows gets the per-user `Path` entry; Unix gets the copy and a line to add, no edited shell files.
-21. The audit log is shown as a path, with "Show log folder"; the app opens no log file.
-22. Two additions to the event surface: a kind in `ConnectorError::Unavailable`, the log's path in `SessionActive`; the user directories defined once in `reach-host`.
-23. Translations as two exhaustive `match`es; `sys-locale` for the first language.
-24. `egui_kittest` as a development dependency, without pixel comparison.
-25. No screen-reader support in this milestone.
+5. Renderer `glow`; the version of `egui` is pinned in the first slice.
+6. The app takes `--version` and no other argument, and reads no `REACHSHELL_` variable.
+7. Setup text: `rss1.`, the invite's layout without the session fields, 1024 characters, its own errors, `rss` with another digit read as a newer version, and the invite codec learns to name a setup text.
+8. `reachshell setup-text` takes the options and variables of `host`, and `--output`.
+9. The stored paste wins over the file beside the program; both hold the setup text itself; the stored one is `reachshell/relay_setup`, owner only; a stored file that cannot be used stops the start and never falls through to the other.
+10. The file beside the program is read whatever its rights; Settings says when others can read or write it.
+11. The model holds no token and no verification-code candidate. The setup field is emptied with its undo history.
+12. The code boxes take digits only, accept a paste of six, send nothing before the button or Enter, and take keys only after a click or one second.
+13. The device fingerprint is shown whole.
+14. The end sentence is chosen at `InviteSpent`: by the spend reason if the session never became active, else by the end reason. `Denied` has four sentences, `AuditFailed` two.
+15. A "Starting …" state that can be cancelled, and a closing screen for the up to 30 seconds.
+16. Margins instead of line markers; no bidi isolates; each untrusted text laid out on its own; no foreign value inside a sentence of the program.
+17. 256 KiB of output for each command; 96 MiB kept, counted with 4 bytes a row and 256 an entry; oldest ended entries dropped with a note.
+18. Untrusted text never in the title, a system dialog or a notification.
+19. Closing never asks. The app shows and restores its window at its first frame and for an approval request, and at no other time.
+20. A frame watch of 10 seconds, counted in revisions of the model, ends by `disconnect` a session whose window should draw and does not; the driver never waits for the window.
+21. The kill is also reached from a panic hook, from `on_exit` and from `atexit`, through a new `HostHandle::disconnect_now`.
+22. One instance for each user, where the file system can lock; the app refuses root on Unix.
+23. "Restart as administrator" only on the start screen, by `ShellExecuteExW`; nothing handed to the new instance; libraries from the system directory only (`/DEPENDENTLOADFLAG`, `SetDefaultDllDirectories`).
+24. "Set up command line" copies a program shipped beside the app, beside-and-rename, never through a link; Windows gets the per-user `Path` entry; Unix gets the copy and a line to add, no edited shell files; "Remove" deletes only the shipped content without asking again.
+25. The audit log is shown as a path, with "Show log folder" (`explorer.exe` from the system directory, `/usr/bin/open`, `/usr/bin/xdg-open`; without the last the button is disabled and the path stays); the app opens no log file.
+26. Additions around the host core: kinds for relay trouble from `reach-tunnel` up, the log's path in `SessionActive`, `disconnect_now`; the user directories defined once in `reach-host`.
+27. Translations as two exhaustive `match`es; `sys-locale` for the first language.
+28. `egui_kittest` as a development dependency, without pixel comparison.
+29. A fuzz target for the text step of `reach-text`.
 
 ## Tests
 
@@ -410,30 +467,33 @@ By the layers of [testing.md](../../engineering/testing.md). The window is thin 
 
 | What | Where | How |
 |---|---|---|
-| Character rules | `reach-text` | The unit and property tests that are in `reach-term` today, moved. `reach-term`'s own tests pass unchanged. |
-| Setup text | `reach-proto` | Unit: the wire form built by hand, round trip, with and without token, at the largest size, every single changed character, every truncation, an invite pasted, chat mangling, leftover bytes, `ws://` to a public host, an unknown version, `Debug` without the token, buffers sized once. Property: `decode(encode(x)) == x`; `decode` never panics on any text nor on checksummed bytes. |
+| Character rules | `reach-text` | The unit tests of `sanitize.rs` move with the functions they test. New: unit tests of the line step for each kind of block, and property tests (never a character that is not `printable`; the cost of a text stays under the 7 and 4 bytes a byte that the bound assumes). `reach-term`'s tests, its property test over `render` among them, stay where they are and pass with unchanged expectations. |
+| Character rules | `fuzz/` | No target covers this code today (`helper_label` fuzzes `reach_host::ssh::sanitise_label`, which stays in `reach-host`). A new target `shown_text` feeds bytes through the `Utf8` reader and the line step of each kind. |
+| Setup text | `reach-proto` | Unit: the wire form built by hand, round trip, `rss2.` and a version byte of 2 as a newer version, with and without token, at the largest size, every single changed character, every truncation, an invite pasted, chat mangling, leftover bytes, `ws://` to a public host, an unknown version, `Debug` without the token, buffers sized once. Property: `decode(encode(x)) == x`; `decode` never panics on any text nor on checksummed bytes. |
 | Setup text | `fuzz/` | Target `setup_text` with seeds, and a dictionary with the prefix. Listed in testing.md and threat 13. |
-| `setup-text` command | `crates/reachshell/tests/` | Output decodes to what was given; nothing else on standard output; the token is in no error; exit codes. |
-| The model | `reach-app`, unit | For every `HostEvent` in every screen: the next screen and the effects. The table "Every event" is the list of cases. Every end and spend reason has its sentence. Time passed in: countdowns, durations, the frame watch and its reset after a gap. |
-| The model | `reach-app`, property | Over any sequence of events and actions: it never panics; `Decide(Pick(c))` is returned only on the approval screen, only for `Allow`, and `c` is the six digits typed since that request came; kept bytes never exceed the bound; no entry that runs is dropped; a `Shown` holds only what `printable` allows. |
+| `setup-text` command | `crates/reachshell/tests/` | Output decodes to what was given; nothing else on standard output; `--output` writes UTF-8 without a mark, owner only on Unix, and refuses a file that is there; the token is in no error; exit codes. |
+| The model | `reach-app`, unit | For every `HostEvent` in every screen: the next screen and the effects. The table "Every event" is the list of cases. Every row of the table of end sentences is a case, each with the order of events the host core really sends (`SessionEnded { HostDisconnected }`, then `InviteSpent { WrongCode }`). Cancel while starting. Time passed in: countdowns, the approval time, durations, the frame watch by revisions and its reset after a gap, a full channel to the window. |
+| The model | `reach-app`, property | Over any sequence of events and actions: it never panics; `Decide(Pick(c))` is returned only on the approval screen, only for `Allow`, and `c` is the six digits typed since that request came; kept bytes, counted with rows and entries, never exceed the bound, with texts made of carriage returns, tabs and newlines among the inputs; no entry that runs is dropped and no command text is cut; a `Shown` holds only what `printable` allows. |
 | Translations | `reach-app`, unit | Every `Text` in both languages is not empty and has the same names to fill in; no German sentence has "Vermittlungsserver"; no sentence is the same in both languages unless it is on a short list (`Relay`, `OK`). Completeness itself is the compiler's. |
-| Settings store | `reach-app`, component | On a real disk in a directory of the test: a stored file open to others is refused (Unix), a link is not followed, a file over 4 KiB is refused, the stored one wins over the file beside, "Forget" removes it, the written file is 0600 from creation. |
+| Settings store | `reach-app`, component | On a real disk in a directory of the test: a stored file open to others is refused (Unix), a link is not followed, a file over 4 KiB is refused, the stored one wins over the file beside, a stored one that cannot be used stops and does not fall through, a file in UTF-16 is refused with its sentence, "Forget" removes it, the written file is 0600 from creation. |
 | Search-path value | `reach-app`, unit and property | Adding is idempotent, removing takes exactly our entry, other entries and their order survive, with and without a trailing semicolon. |
 | The app against the real host core | `crates/reach-e2e/tests/app.rs` | The driver and the model, no window: a relay, a real host core, the real helper. A whole session with a command, both streams, a transfer each way and `info`; the end by each side; a wrong code; deny; no answer; expiry; a relay that refuses the token; a relay that is not there and comes back. |
-| The window | `reach-gui`, with `egui_kittest` | Each screen state in both languages is drawn without a panic at 640 by 480; every action the screen offers has an enabled control with its translated name, and there is no control beyond those; "Allow connection" is disabled with five digits and enabled with six; typing into the boxes produces the `Action`s. No pixels are compared. |
-| Platform | `reach-gui`, on its system | Windows: the `Path` value round trip in a registry key of the test's own. The elevation prompt cannot be automated; it is in the manual session. |
+| The window | `reach-gui`, with `egui_kittest` | Each screen state in both languages is drawn without a panic at 640 by 480; every action the screen offers has an enabled control with its translated name, and there is no control beyond those; "Allow connection" is disabled with five digits and enabled with six; typing into the boxes produces the `Action`s, and not in the first second; after a setup text is accepted, undo leaves the field empty; the first frame asks for a visible, restored window. No pixels are compared. |
+| Platform | `reach-gui`, on its system | Windows: the `Path` value round trip in a registry key of the test's own; a library beside a test program is not loaded by name after `SetDefaultDllDirectories`. Unix: a small program that starts a host with a command and a grandchild running and then calls `std::process::exit`, and one that panics on another thread: nothing of the command survives either. The elevation prompt cannot be automated; it is in the manual session. |
+| Command-line copy | `reach-gui`, component | A link at the target is replaced and not followed; a failed copy leaves the old file; "Remove" leaves a file with other content until asked again. |
 | The program | pre-release workflow | The checks listed under "The app on each system". |
-| By hand | before the milestone is called done | A session on a freshly set up machine of each system, from the download, German and English; on Windows also "Restart as administrator" under the same and under another account, a remote-desktop session, and the window minimised during a session. |
+| By hand | before the milestone is called done | A session on a freshly set up machine of each system, from the download, German and English; on Windows also "Restart as administrator" under the same and under another account, a remote-desktop session, and the window minimised, covered and behind a locked screen during a session. On macOS: Quit from the menu and from the Dock, and log-out, each with a command running, and a look for what survived. On Windows: the app started from a shortcut set to "run minimised". |
 
 **Security invariants, the window's side.** The numbers are those of the threat model; the full-stack ones live in `reach-e2e`.
 
 - `invariant_1_the_app_cannot_approve_without_the_typed_code` (e2e): for sequences of actions that do not contain the right six digits followed by `Allow`, the session never becomes active and the helper's channel is never opened. With the property test of the model above.
-- `invariant_1_no_candidate_reaches_a_screen` (`reach-app`): after `ApprovalRequested`, no screen state in its `Debug` form, and no text the model hands out, contains any of the three candidates.
-- `invariant_5_the_window_is_built_visible` (`reach-gui`): the viewport is not invisible, not minimised, in the task bar.
+- `invariant_1_the_code_is_not_on_the_screen_before_it_is_typed` (`reach-app`): after `ApprovalRequested` and before any digit is typed, no screen state in its `Debug` form, and no text the model hands out, contains the helper's code or a decoy; afterwards it holds the typed digits in the boxes and nowhere else.
+- `invariant_5_the_window_is_built_visible_and_shows_itself` (`reach-gui`): the viewport is not invisible, not minimised, in the task bar; the first frame commands it visible and restored; later only an approval request does, and nothing ever commands it hidden or minimised.
 - `invariant_5_a_host_starts_only_from_a_drawn_screen` (`reach-app`): `StartHost` is an effect of `GetHelp` and `NewInvite` and of nothing else, in any state.
 - `invariant_5_disconnect_is_offered_wherever_a_helper_is_connected` (`reach-app`, and drawn in `reach-gui`): the approval screen and the live view offer `Disconnect` or `Deny`, and the invite screen `Cancel`, in every state they can be in.
-- `invariant_5_a_window_that_draws_nothing_ends_the_session` (e2e): frames stop while a command runs; the session ends within the limit and the command's process is gone. And its counterpart: a minimised window keeps its session.
+- `invariant_5_a_window_that_draws_nothing_ends_the_session` (e2e): frames stop while a command runs; the session ends within the limit and the command's process is gone. Its counterpart, a window the system does not ask to draw, depends on open question i.
 - `invariant_6_closing_the_window_ends_every_process` (e2e): `CloseWindow` while a command with a grandchild runs; nothing of it survives, and the audit log is closed.
+- `invariant_6_an_exit_or_a_panic_ends_every_process` (`reach-gui`, Unix): the two small programs of the platform row. What no test can hold, and the threat model says so: `SIGKILL`, an abort without a panic.
 - `invariant_7_the_access_token_is_on_no_screen_and_in_no_log` (e2e): a session through a relay with a known token; the token is in no screen state, no translated text, no diagnostic line and neither audit log, searched in the forms the existing test of invariant 7 uses.
 
 Every guard gets its test seen red, as testing.md asks; the change descriptions list guard, test and observed failure. The new entry points for tests (`reach_proto` needs none; `reach-app` exposes the driver's event trait, which is its real interface) are added to testing.md's table only if one turns out to be needed.
@@ -445,11 +505,11 @@ Every guard gets its test seen red, as testing.md asks; the change descriptions 
 | `eframe`, `egui` | the window | ADR 0002 | Emil Ernerfeldt and Rerun | see below |
 | `sys-locale` | the system's language at first start | on macOS and Windows that is a system call behind `unsafe`, which this would otherwise add to the `platform` module twice | 1Password | MIT or Apache-2.0 |
 | `winresource` (build, Windows) | icon, version and manifest in the `.exe` | compiling a resource file needs the system's resource compiler found and called | Benjamin Richner, the maintained fork of `winres` | MIT |
-| `egui_kittest` (development) | drawing a screen without a window and asking what is on it | `egui` can run a frame headless by itself, but finding a control by name and role in what it drew is what this crate is | the `egui` maintainers, released with it | as `egui` |
+| `egui_kittest` (development) | drawing a screen without a window and asking what is on it | `egui` can run a frame headless by itself, but finding a control by name and role in what it drew is what this crate is | the `egui` maintainers, released with it | as `egui`; it finds controls through the AccessKit tree, so AccessKit's core is in the development tree, not in the program |
 
 Features: `eframe` with `default-features = false`, then `default_fonts`, `glow`, `x11`, `wayland`. Not `accesskit`, `persistence` or anything for the web. `egui_kittest` without its `wgpu` and `snapshot` features.
 
-Nothing new for: the clipboard (`egui`'s own, through `arboard`), opening the log folder (the system's file manager started by its full path with `std::process`, the folder as one argument, no shell), the instance lock (`std`), the files (`rustix`, in the tree), translations and settings (a few lines each), elevation and the search path (`windows-sys`, in the tree, with the features `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging` and `Win32_System_Registry`).
+Nothing new for: the clipboard (`egui`'s own, through `arboard`), opening the log folder (the system's file manager started by its full path with `std::process`, the folder as one argument, no shell), the instance lock (`std`), the files (`rustix`, in the tree), translations and settings (a few lines each), elevation, the library search and the search path (`windows-sys`, in the tree, with the features `Win32_UI_Shell`, `Win32_UI_WindowsAndMessaging`, `Win32_System_LibraryLoader` and `Win32_System_Registry`), `atexit` (`libc`, in the tree).
 
 What `eframe` brings: `winit` and `raw-window-handle` (the rust-windowing group), `glutin` and `glow`, `arboard` (1Password) and `smithay-clipboard`, `epaint` with its fonts, `image` with `png` for the icon, the `objc2` family on macOS, `x11-dl` or `x11rb` and the `wayland-*` and `smithay-client-toolkit` crates on Linux. It is by far the largest addition the project has made.
 
@@ -468,13 +528,15 @@ In the change that makes each true:
 - **overview.md.** Two executables: `reachshell` and the app. The crate list and the dependency direction. A section "The app" in the manner of "Terminal front end": screens, bounds, the frame watch, closing. "The executable" gains `setup-text`. "Files" gains the stored setup, the language, the lock and the file beside the program. Connection step 1 (where the relay comes from) and step 7 (the sentence about the three candidates). `SessionActive` and `ConnectorError`.
 - **threat-model.md.**
   - Threats 4 and 8: the code is typed in the window too; the sentences about picking from three go.
-  - Threat 12: closing the window, a crash of the window thread, log-off on Windows.
+  - Threat 12: the table of ways the app ends and what kills in each; what remains (`SIGKILL`, an abort without a panic, on Unix).
+  - Threat 19, as open question ii is answered: either the hardened directory of an elevated host, or the limit repeated with the button named.
+  - A new threat: a library planted beside the app. The two defences, their tests, and what remains.
   - Threat 13: the setup text, the two settings files and the language file among the parsers; the fuzz target.
   - Threat 24 is the terminal's. A new threat beside it for the window: the same aims, the defences under "Untrusted text in a window", and the residual risk (glyphs the fonts lack, look-alike letters, a long command that scrolls, a toolkit that may one day reorder text, copies of the invite and of a pasted setup text that `egui` keeps and does not wipe).
   - Threat 25: the app reads no environment variable and takes no secret as an argument; the stored setup text is a secret in a file.
-  - A new threat: a setup text that leaks, or that a stranger hands to a host person. Who holds one can use that relay (threat 17) and reach no computer. A stranger's setup text points the app at the stranger's relay, which sees what any relay sees and can deny service; it is also the first step of a fraud by telephone, which the sentence on the setup screen and the warning with the invite answer. Residual: an elevated app reads a setting that unelevated programs of the same account can write, which changes the relay and nothing else.
+  - A new threat: a setup text that leaks, or that a stranger hands to a host person. Who holds one can use that relay (threat 17) and reach no computer. A stranger's setup text points the app at the stranger's relay, which sees what any relay sees and can deny service; it is also the first step of a fraud by telephone, which the sentence on the setup screen and the warning with the invite answer. The same for a settings file planted beside the program, with the answer given under "Setup text". The setup text on the clipboard and in its history. Residual: an elevated app reads a setting that unelevated programs of the same account can write, which changes the relay and nothing else.
   - A new threat: the app changes the user's search path and puts a program there. Per-user folder, appended last, asked first, undone by a button; residual as for every per-user installation.
-  - Invariant 5 says "on a terminal or in a window", with what a window can and cannot check (minimised, covered) and the new tests by name.
+  - Invariant 5 says "on a terminal or in a window", with what a window can and cannot check and the new tests by name, worded as open question i is answered.
 - **testing.md.** The GUI row names `reach-app` and `reach-gui` and what each tests; the fuzz row gains `setup_text`.
 - **rust-guidelines.md.** "Structure": the window draws only what `reach-app` hands it; untrusted text reaches a screen only as `Shown`.
 - **README.md.** Status, "How it works" (a window for the host person), where the pre-release builds are and what the system says about an unsigned one.
@@ -482,46 +544,96 @@ In the change that makes each true:
 
 ADRs:
 
-- **0011 — One app for both sides, beside the command-line program.** Replaces "GUI on the host side only" of the v1 design.
-- **0012 — The relay is set up by one pasted text.** Format family, what it carries, why not two fields, a file alone or an address with a token in it.
-- **0013 — The verification code is typed in every front end.** Replaces "picks it from three" of the v1 design: a click on one of three is right one time in three for a person who was told nothing, a typed code one time in a million, and no code on the screen leaves nothing to read out to a caller.
-- **0014 — A window the person minimised is still a live view; a window that does not draw is not.** If the user confirms open question 5.
+Numbers start at 0012: 0011 is the integrity label on the pipe, which merges first. If another record lands before these, they take the next free numbers.
+
+- **0012 — One app for both sides, beside the command-line program.** Replaces "GUI on the host side only" of the v1 design.
+- **0013 — The relay is set up by one pasted text.** Format family, what it carries, why not two fields, a file alone or an address with a token in it.
+- **0014 — The verification code is typed in every front end.** Replaces "picks it from three" of the v1 design: a click on one of three is right one time in three for a person who was told nothing, a typed code one time in a million, and no code on the screen leaves nothing to read out to a caller.
+- **0015 — What a live view is in a window.** Written as open question i is answered.
 
 ## Debt paid in this milestone
 
-- Picking from three is gone from the glossary, the overview and the threat model, where it described a window that will not be built; and from the host core, if the user agrees (open question 1).
+- Picking from three is gone from the glossary, the overview and the threat model, where it described a window that will not be built; and from the host core, if the user agrees (open question iii).
 - The per-user directories are defined once, in a library, instead of in the `reachshell` executable.
-- The character rules have a crate of their own instead of being a public corner of the terminal front end that `reachshell` reaches into.
+- The rules for untrusted text have a crate of their own, and those for command text and names are no longer inside the function that also wraps terminal lines.
 - `InviteError` tells a setup text from other text, so that the two cannot be mixed up without a word.
 
 ## Order of work
 
-Each slice is usable and tested when it lands.
+Every slice is tested when it lands. A person can use the result from slice 5 on; slices 2 to 4 are parts (a helper can make a setup text after slice 3). The work starts from a branch that has the pre-release workflow and the integrity label on the pipe.
 
-1. **A window on three systems.** An empty `reach-gui` that opens a window with the start screen's words, built by the pre-release workflow for all four targets. Exit: it opens on the three test machines, the Windows virtual machine and a remote-desktop session among them; it exits 2 without a display on Linux; `cargo deny check` is green on the real tree; the renderer is settled. Nothing else is built before this holds.
-2. **`reach-text`.** The move, with no change in what any program prints.
-3. **Setup text.** The codec, its fuzz target, `reachshell setup-text`, `InviteError::ASetupText`, ADR 0012, glossary and threat model. Usable: a helper can make one.
-4. **The app without a window.** `reach-app`: model, translations, driver, with the two additions to the event surface and the move of the user directories. The whole of "Get help" runs in `reach-e2e` against the real host core, and the window-side invariant tests are there. ADR 0013 and the corrected documents.
-5. **The window.** Screens 2 to 6 over the model, closing, signals, the frame watch, one instance. Then the settings store with screen 1 and Settings. Usable: "Get help" from a build, with a relay. ADR 0011 and 0014, overview, threat model, testing.md.
-6. **Packaging.** Icon, manifest, bundle, archives, the checks in the workflow, README. Usable: download, double-click.
-7. **Restart as administrator.**
-8. **Set up command line.**
-9. **The manual sessions**, and what they turn up.
+1. **A window on three systems.** An empty `reach-gui` that opens a window with the start screen's words, built by the pre-release workflow for all four targets and packed as it will be: the Windows program with its subsystem, manifest and library flag, the macOS bundle with its `Info.plist` and ad-hoc signature, the Linux archive. Icons and the workflow's further checks can wait for slice 8. The version of `egui` is pinned. Exit: the download opens by double-click on the three test machines, a Windows virtual machine without a graphics driver and a remote-desktop session among them; it exits 2 without a display on Linux; `cargo deny check` is green on the real tree; the list "To verify while planning" is answered. Nothing else is built before this holds.
+2. **`reach-text`.** The split of `Block` and the move, with no change in what any program prints; the fuzz target.
+3. **Setup text.** The codec, its fuzz target, `reachshell setup-text`, `InviteError::ASetupText`, ADR 0013, glossary and threat model.
+4. **The app without a window.** `reach-app`: model, translations, driver, with the additions around the host core and the move of the user directories. The whole of "Get help" runs in `reach-e2e` against the real host core, and the window-side invariant tests are there. ADR 0014 and the corrected documents. Needs open questions i, iii and iv answered.
+5. **The window, from Start to Approval.** Start, "Starting …", Invite and Approval over the model, with the relay taken from a settings file beside the program; closing, the ways the app ends, one instance, the first frame. Usable: an invite and an approval from a window; the session is then shown only as "active", with Disconnect.
+6. **The live view and the end.** Screen 5 with its bounds, the frame watch, the closing screen, screen 6. Usable: "Get help", whole, for a prepared installation. ADR 0012 and 0015, overview, threat model, testing.md.
+7. **Setup and Settings.** The settings store, screen 1, Settings, the language file. Usable: "Get help" for someone who was sent a setup text.
+8. **Packaging, the rest.** Icons, version resource, the workflow's checks, the download's `README.txt`, README.
+9. **Command files of an elevated host,** if open question ii is answered that way.
+10. **Restart as administrator.**
+11. **Set up command line,** unless it is cut (open question v).
+12. **The manual sessions**, and what they turn up.
 
 ## To verify while planning
 
+None of `egui`, `eframe`, `winit`, `glutin`, `arboard`, `sys-locale`, `winresource` or `egui_kittest` was built or read for this document; what it says of them is from memory. Slice 1 answers these before anything rests on them:
+
+- The version of `egui` and `eframe` to pin, the shape of `App::update` in it, and whether its features can be cut down as listed, read from `cargo tree`; whether AccessKit can be left out of the program at all in that version.
 - That `eframe` builds on a bare Linux runner without development packages, and which system packages the `xvfb` check needs.
-- Whether `eframe` calls `update` for a minimised window on each system, and how it reports minimised; the frame watch is specified so that either answer works.
-- That a Wayland session under GNOME gives the window a title bar with a close button.
-- That `eframe`'s features can be cut down as listed, read from `cargo tree`.
-- That `egui` still lays text out left to right without reordering, in the version that is taken.
+- OpenGL on a Windows virtual machine without a graphics driver and over remote desktop.
+- Licences in the tree, and crates marked unmaintained.
 - How `eframe` reports a window it cannot create, on each system, and that it does so before the app's code starts anything.
+- Whether the window is drawn, and what the system reports, when it is minimised, fully covered, hidden (Cmd-H on macOS), on another workspace, and behind a locked screen or a sleeping display, on each system; that Wayland reports no minimising.
+- Whether a program can restore and raise its own window: Wayland (expected: neither), Windows (its rules against taking the focus), macOS.
+- Which path Quit in the menu, Quit in the Dock and log-out take on macOS (`on_exit`, `exit`, both), what a lost X11 connection does, and whether `atexit` functions run in each.
+- That a panic in a window callback runs the panic hook before the process ends, on each system.
+- That a launcher's show state (a shortcut set to "run minimised", `STARTUPINFO`) is overridden by the first frame's commands.
+- That emptying a text field's state removes its undo history.
+- That `/DEPENDENTLOADFLAG` and `SetDefaultDllDirectories` leave the window working on Windows, the graphics libraries included.
+- That a Wayland session under GNOME gives the window a title bar with a close button.
+- That `egui` still lays text out left to right without reordering.
+- That `egui_kittest` works with the program's feature set, and what it adds to the development tree.
+- Whether the quarantine and the zone mark travel with a copied `reachshell`.
 
 ## Open questions for the user
 
-1. **Remove the three candidates from the host core?** `ApprovalRequested` still carries the real code among two decoys, for a window that will not use them. The app drops them unread, but they are the real code in a front end's memory with no purpose. Removing the field and the drawing of decoys touches `approval.rs`, which decision 11 leaves alone. *Recommendation:* remove them in slice 4, with ADR 0013; the comparison of the typed code is in the core already and does not change.
-2. **The warning's wording.** The mockup says "Only continue if you know the person helping you." Terminal mode adds "and asked for this help yourself", which is the sentence that speaks to a call from a stranger. *Recommendation:* add it in both languages.
-3. **"Set up command line" in the smaller form?** A copy and, on Windows, the per-user `Path`; on macOS and Linux a copy to `~/.local/bin` and a line to add by hand, since nothing else works there without administrator rights or edited shell files. *Recommendation:* yes, as the last slice; the full form comes with the installer.
-4. **No screen-reader support in this milestone?** It would add AccessKit and, on Linux, a D-Bus stack. *Recommendation:* leave it out now and decide with milestone 4, when the dependency tree of the window is known and settled.
-5. **Invariant 5 for a window.** "The app never hides itself; a person may minimise it; a window that should draw and does not ends the session." This rewrites the text of a security invariant. *Recommendation:* accept, with ADR 0014.
-6. **The names.** `reachshell-app` for the file, `io.github.reachshell.app` as the bundle identifier. The identifier is hard to change once builds are signed in milestone 4. *Recommendation:* accept both, unless a domain of the project's own is to be used for the identifier.
+Each is written with both ways and a recommendation; none is decided here.
+
+**i. When does an undrawn window end the session?**
+- *A:* Whenever the window has not been drawn for 10 seconds, for whatever reason. Locking the screen, minimising or covering the window ends the session. "Always on the screen" stays literal; a session lasts only while the person looks at nothing else.
+- *B:* Only when the window should draw and does not: a hung window thread, a lost graphics device. A window the person or the system put out of sight (minimised, covered, another workspace, a locked screen) keeps its session, as a covered terminal does. The app itself never hides; that part is not in question.
+- Either way invariant 5 is reworded for a window, with ADR 0015, and that rewording is the user's to approve.
+- *Recommendation:* B.
+
+**ii. "Restart as administrator" before or after hardening the command files of threat 19?**
+- *A:* Ship the button with the limit as it is: an elevated Windows host runs command files from a folder that unelevated programs of the same account can write. The threat model repeats it and names the button.
+- *B:* Harden first, within this milestone: an elevated host keeps its command files where only administrators and SYSTEM can write. That changes the runner, which decision 11 leaves alone. The button comes after it.
+- *Recommendation:* B.
+
+**iii. Remove the three candidates from the host core?**
+- *A:* Leave `ApprovalRequested { candidates }` and the drawing of decoys. The app drops them unread; they remain the real code, among two others, in a front end's memory with no purpose.
+- *B:* Remove the field, `approval::candidates` and `VerificationCode::try_candidates`, with the tests that exist for them (`candidates_contain_the_helpers_code_once`, `candidates_are_never_printed`) and the edits this needs in the tests of `reach-host`, `reach-term`, `reach-client` and `reach-e2e`. It touches `approval.rs`; the comparison of the typed code, which is in the core already, does not change.
+- Needed before slice 4.
+- *Recommendation:* B, with ADR 0014.
+
+**iv. The warning's wording.**
+- *A:* As the mockup: "Only continue if you know the person helping you."
+- *B:* As terminal mode: "… and asked for this help yourself", in both languages. It is the half-sentence that speaks to a call from a stranger.
+- Needed before slice 5.
+- *Recommendation:* B.
+
+**v. "Set up command line".**
+- *A:* The smaller form described above, as the last slice: a copy and, on Windows, the per-user `Path`; on macOS and Linux a copy to `~/.local/bin` and a line to add by hand, since nothing else works there without administrator rights or edited shell files.
+- *B:* Cut it from this milestone; the installer of milestone 4 does it properly. That takes out about a tenth of this design and one new threat, and changes decision 10.
+- *Recommendation:* A.
+
+**vi. Screen-reader support.**
+- *A:* In this milestone: `eframe` with AccessKit, and on Linux the D-Bus stack it needs.
+- *B:* Not in this milestone; decided with milestone 4, when the window's dependency tree is known and settled.
+- *Recommendation:* B.
+
+**vii. How does the colleague get the program before milestone 4?**
+- *A:* The helper downloads the workflow's artifact (GitHub login, 30 days) and forwards the archive, with the setup text or with a settings file in it. The README says so. No unsigned program is offered to the public.
+- *B:* A public download: a GitHub pre-release or the project's website. Anyone gets it without a login, and an unsigned remote-execution program with the project's name is then in the open before it had its review.
+- *Recommendation:* A, and no public download of unsigned programs before the release milestone.
