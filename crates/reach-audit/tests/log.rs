@@ -513,6 +513,26 @@ fn append_refuses_a_record_verify_would_reject() {
     assert_eq!(verify(&path).unwrap().records, vec![(2, closed())]);
 }
 
+/// The writer and the verifier agree on where the limit lies.
+#[test]
+fn a_line_of_exactly_the_longest_length_is_written_and_verifies() {
+    let dir = tempfile::tempdir().unwrap();
+    let closed_because = |length: usize| Record::SessionClosed {
+        reason: "x".repeat(length),
+    };
+    let bare = dir.path().join("bare");
+    write_log(&bare, &[closed_because(0)]);
+    let overhead = fs::read(&bare).unwrap().len() - 1;
+
+    let path = dir.path().join("log");
+    let mut writer = AuditWriter::create(&path).unwrap();
+    let longest = closed_because(MAX_LINE_LEN - overhead);
+    // The same time as in the bare log, so that only the reason differs.
+    writer.append(1_000, &longest).unwrap();
+    assert_eq!(fs::read(&path).unwrap().len(), MAX_LINE_LEN + 1);
+    assert_eq!(verify(&path).unwrap().records.len(), 1);
+}
+
 #[test]
 fn largest_capped_output_fits_in_a_line() {
     let mut digest = OutputDigest::new();

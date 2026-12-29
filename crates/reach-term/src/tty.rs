@@ -78,6 +78,14 @@ pub fn check_terminal() -> Result<(), NotInteractive> {
 mod tests {
     use super::*;
 
+    /// Under a test runner that has no terminal, as in CI, this is a refusal.
+    #[test]
+    fn invariant_5_the_streams_of_this_process_are_what_is_checked() {
+        let stdin = std::io::stdin().is_terminal();
+        let stdout = std::io::stdout().is_terminal();
+        assert_eq!(check_terminal(), require_interactive(stdin, stdout));
+    }
+
     #[test]
     fn a_terminal_under_80_columns_is_too_narrow() {
         assert_eq!(require_width(Some(MIN_COLUMNS - 1)), Err(TooNarrow));

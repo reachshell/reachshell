@@ -15,7 +15,7 @@ use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::{Direction, Failure};
-use reach_term::{View, render, require_interactive};
+use reach_term::{View, render, require_interactive, require_width};
 use zeroize::Zeroizing;
 
 const CAP: usize = 64 * 1024;
@@ -964,4 +964,50 @@ fn paths_that_differ_only_in_blanks_are_shown_differently() {
         plain(&render(&command("a\tb \n"))),
         "Command 1 (sh):\n> a    b \n"
     );
+}
+
+#[test]
+fn only_a_command_of_more_than_four_kibibytes_is_announced() {
+    // Neither ahead of the command nor behind it.
+    assert!(!render(&command(&"a".repeat(4096))).contains("bytes"));
+    let shown = render(&command(&"a".repeat(4097)));
+    assert_eq!(shown.matches("4097 bytes").count(), 2, "{shown:.200}");
+}
+
+#[test]
+fn a_command_without_output_gets_no_heading_for_it() {
+    let mut view = View::default();
+    let mut shown = view.render(&command("true"));
+    shown += &view.render(&finished(1, Exit::Code(0), 0));
+    assert_eq!(
+        plain(&shown),
+        "Command 1 (sh):\n> true\n(command 1 ended with exit code 0)\n"
+    );
+}
+
+/// What was cut off in the middle of a character does not vanish.
+#[test]
+fn a_character_cut_off_at_the_end_of_a_command_is_shown_as_damaged() {
+    let mut view = View::default();
+    let mut shown = view.render(&output(b"\xe2\x82"));
+    shown += &view.render(&finished(1, Exit::Code(0), 0));
+    assert_eq!(
+        plain(&shown),
+        "Command 1:\n    \u{fffd}\n(command 1 ended with exit code 0)\n"
+    );
+}
+
+#[test]
+fn a_name_of_ordinary_length_reads_on_one_line() {
+    let label = "a".repeat(50);
+    assert!(plain(&render(&request(&label, false))).contains(&label));
+}
+
+/// The executable prints these as the reason why it does not start.
+#[test]
+fn a_refusal_to_start_says_what_the_person_has_to_change() {
+    let refused = require_interactive(false, true).unwrap_err().to_string();
+    assert!(refused.contains("terminal window"), "{refused}");
+    let narrow = require_width(Some(40)).unwrap_err().to_string();
+    assert!(narrow.contains("80 columns"), "{narrow}");
 }

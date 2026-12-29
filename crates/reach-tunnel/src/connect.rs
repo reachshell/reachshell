@@ -373,6 +373,7 @@ mod tests {
     use rustls::NamedGroup;
     use socket2::SockRef;
     use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::error::TlsError;
     use tokio_tungstenite::{MaybeTlsStream, accept_async};
 
     use super::*;
@@ -413,6 +414,45 @@ mod tests {
         };
         assert!(SockRef::from(tcp).keepalive().unwrap());
         drop(relay);
+    }
+
+    /// The person is told what to look at: the certificate, TLS or the
+    /// connection. Most of these no server can be made to provoke reliably.
+    #[test]
+    fn each_failure_of_the_handshake_is_told_as_what_it_is() {
+        let tls = |cause| Error::Io(io::Error::new(io::ErrorKind::InvalidData, cause));
+        let cases = [
+            (
+                tls(rustls::Error::InvalidCertificate(
+                    rustls::CertificateError::Expired,
+                )),
+                "its certificate is not trusted",
+            ),
+            (
+                tls(rustls::Error::HandshakeNotComplete),
+                "the TLS connection could not be verified",
+            ),
+            (
+                Error::Io(io::ErrorKind::ConnectionReset.into()),
+                "the connection was lost (connection reset)",
+            ),
+            (
+                Error::Tls(TlsError::InvalidDnsName),
+                "the TLS connection could not be set up",
+            ),
+            (
+                Error::Protocol(ProtocolError::HandshakeIncomplete),
+                "the connection was closed during the handshake",
+            ),
+        ];
+        for (error, why) in cases {
+            assert_eq!(handshake_failure(error), unreachable(why));
+        }
+        // What answers, but not as a WebSocket server, did not get lost.
+        assert!(matches!(
+            handshake_failure(Error::Protocol(ProtocolError::WrongHttpMethod)),
+            TunnelError::Protocol(_)
+        ));
     }
 
     /// With an answer of the test's own: what a real resolver says depends on

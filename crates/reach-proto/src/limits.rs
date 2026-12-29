@@ -267,3 +267,26 @@ const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRA
 // `disconnect` must not give up on a session process that is still ending in
 // order.
 const _: () = assert!(IPC_DISCONNECT_TIMEOUT.as_secs() >= SESSION_STOP_LIMIT.as_secs() + 10);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bounds that the documentation states, or that decide what a hostile
+    /// peer can make this program hold or how long a permission lasts. Raising
+    /// or lowering one is a decision, not a side effect.
+    #[test]
+    fn the_security_bounds_are_the_documented_ones() {
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * KIB;
+        let minutes = |n: u64| Duration::from_secs(n * 60);
+
+        assert_eq!(INVITE_TTL, minutes(15));
+        assert_eq!(APPROVAL_TIMEOUT, minutes(5));
+        assert_eq!(MAX_COMMAND_TIMEOUT, minutes(24 * 60));
+        assert_eq!(MAX_COMMAND_LEN, MIB);
+        assert_eq!(MAX_WS_MESSAGE, 64 * KIB);
+        assert_eq!(MAX_IPC_MESSAGE, 8 * MIB);
+        assert_eq!(AUDIT_OUTPUT_CAP, MIB);
+    }
+}

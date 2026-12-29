@@ -329,4 +329,21 @@ mod tests {
     fn json_string(text: &str) -> String {
         format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
     }
+
+    /// The other side of everything that is left out: text with nothing to
+    /// hide is shown as it was written, behind its marker.
+    #[test]
+    fn ordinary_text_is_shown_as_it_is() {
+        static MARKERS: Markers = Markers {
+            line: "> ",
+            wrapped: ">+",
+            returned: ">^",
+            exact: true,
+            name: false,
+        };
+        let text = Utf8::default().decode("ls -l 'e\u{301}'\n".as_bytes());
+        let mut out = String::new();
+        Block::new(&MARKERS).push(&mut out, &text);
+        assert_eq!(out, "> \u{2068}ls -l 'e\u{301}'\u{2069}\n");
+    }
 }

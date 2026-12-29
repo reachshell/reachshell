@@ -456,6 +456,36 @@ async fn a_reader_that_stops_holds_the_writer_back() {
     soon(writing).await.unwrap();
 }
 
+/// A flush that has returned leaves nothing behind, and one that cannot send
+/// what is left says so.
+#[tokio::test]
+async fn a_flush_waits_for_the_bytes_to_leave_and_fails_if_they_cannot() {
+    let (mut tunnel, server) = scripted_pair().await;
+    let chunk = vec![0; MAX_WS_MESSAGE];
+    soon(async {
+        loop {
+            // Never held back: the flush before has emptied the buffer.
+            timeout(Duration::from_secs(5), tunnel.write_all(&chunk))
+                .await
+                .expect("bytes were left behind by a flush")
+                .unwrap();
+            // A bounded wait to show absence: nothing is read, so once the
+            // socket is full the flush cannot end.
+            match timeout(Duration::from_millis(500), tunnel.flush()).await {
+                Ok(flushed) => flushed.unwrap(),
+                Err(_) => break,
+            }
+        }
+    })
+    .await;
+    // Closing with no linger resets the connection instead of ending it.
+    SockRef::from(server.get_ref())
+        .set_linger(Some(Duration::ZERO))
+        .unwrap();
+    drop(server);
+    assert!(soon(tunnel.flush()).await.is_err());
+}
+
 #[tokio::test]
 async fn text_after_pairing_is_invalid_data_for_good() {
     let (mut tunnel, mut server) = scripted_pair().await;
