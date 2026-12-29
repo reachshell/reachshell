@@ -57,7 +57,6 @@ pub(crate) struct Progress {
 impl Progress {
     /// The connection has moved.
     pub(crate) fn made(&self) {
-        reach_proto::diag!("host PROGRESS");
         self.moved.send_replace(());
     }
 
@@ -93,7 +92,6 @@ impl Progress {
                 // The sender is `self`, so this is a change or the limit.
                 waited = timeout(HELPER_SEND_TIMEOUT, moved.changed()) => {
                     if waited.is_err() {
-                        reach_proto::diag!("LIMIT host HELPER_SEND_TIMEOUT");
                         return None;
                     }
                 }

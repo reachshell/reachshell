@@ -617,7 +617,6 @@ where
             biased;
             ended = &mut self.session => {
                 let end = end_of(&ended, &self.closing);
-                reach_proto::diag!("host russh ended {ended:?} -> {end:?}");
                 self.ended = Some(end);
                 end
             }
@@ -642,7 +641,6 @@ where
             );
         };
         if timeout(SHUTDOWN_TIMEOUT, goodbye).await.is_err() {
-            reach_proto::diag!("LIMIT host SHUTDOWN");
             tracing::debug!("the peer did not take the goodbye in time");
         }
     }
@@ -712,7 +710,6 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
             Poll::Ready(Err(_)) => true,
             Poll::Pending => false,
         };
-        if let Poll::Ready(result) = &read { reach_proto::diag!("host read {} {result:?}", buf.filled().len() - before); }
         if ended && !self.closing.has_begun.load(Ordering::Relaxed) {
             self.closing.cut.store(true, Ordering::Relaxed);
         }
@@ -727,7 +724,6 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let taken = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(result) = &taken { reach_proto::diag!("host write {} {result:?}", buf.len()); }
         // By what was to be written and not by what was taken: a slow link takes
         // little of much at a time, and that is progress.
         if let Poll::Ready(Ok(bytes)) = taken

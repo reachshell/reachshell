@@ -78,10 +78,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Cut<S> {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         self.alive(cx)?;
-        let before = buf.filled().len();
-        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let Poll::Ready(result) = &read { reach_proto::diag!("helper read {} {result:?}", buf.filled().len() - before); }
-        read
+        Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -108,9 +105,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for Cut<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         self.alive(cx)?;
-        let wrote = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(result) = &wrote { reach_proto::diag!("helper write {} {result:?}", buf.len()); }
-        wrote
+        Pin::new(&mut self.inner).poll_write(cx, buf)
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {

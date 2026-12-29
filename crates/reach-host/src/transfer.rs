@@ -323,7 +323,7 @@ pub(crate) async fn on_disk<T: Send + 'static>(
     };
     match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
-        Err(_) => { reach_proto::diag!("LIMIT host disk TRANSFER_IDLE"); Err(Failure::Stalled) }
+        Err(_) => Err(Failure::Stalled),
     }
 }
 
@@ -335,7 +335,7 @@ async fn moving<T>(wire: &mut Wire, step: impl Future<Output = T>) -> Result<T, 
         _ = wire.ending.wait_for(|&ending| ending) => Err(CUT_SHORT),
         // Signalled, or closed, which drops the sender.
         _ = wire.cancelled.wait_for(|&signalled| signalled) => Err(CUT_SHORT),
-        moved = timeout(TRANSFER_IDLE_LIMIT, step) => moved.map_err(|_| { reach_proto::diag!("LIMIT host moving TRANSFER_IDLE"); Failure::Stalled }),
+        moved = timeout(TRANSFER_IDLE_LIMIT, step) => moved.map_err(|_| Failure::Stalled),
     }
 }
 
