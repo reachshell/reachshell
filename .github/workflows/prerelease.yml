@@ -189,6 +189,42 @@ jobs:
             echo "bundle=unpacked/$name/reachshell.app"
             echo "version=$(cargo pkgid -p reach-gui | sed 's/.*[#@]//')"
           } >> "$GITHUB_OUTPUT"
+      - name: Build
+        run: cargo build -p reach-gui --release --locked --target "$TARGET"
+      - name: Pack, and unpack for the checks
+        env:
+          NAME: ${{ steps.name.outputs.name }}
+          ARCHIVE: ${{ steps.name.outputs.archive }}
+          VERSION: ${{ steps.name.outputs.version }}
+        run: |
+          built="target/$TARGET/release/reachshell-app"
+          mkdir "$NAME" unpacked
+          cp LICENSE "$NAME/"
+          case "$RUNNER_OS" in
+            Windows)
+              cp "$built.exe" "$NAME/"
+              7z a "$ARCHIVE" "$NAME"
+              7z x -ounpacked "$ARCHIVE"
+              ;;
+            macOS)
+              contents="$NAME/reachshell.app/Contents"
+              mkdir -p "$contents/MacOS" "$contents/Resources"
+              cp "$built" "$contents/MacOS/"
+              cp assets/reachshell.icns "$contents/Resources/"
+              sed -e "s/@VERSION@/$VERSION/" -e "s/@MINIMUM_SYSTEM@/$MACOSX_DEPLOYMENT_TARGET/" \
+                packaging/macos/Info.plist.in > "$contents/Info.plist"
+              # Ad hoc, by nobody: it only makes the parts of the bundle agree.
+              codesign --force --sign - "$NAME/reachshell.app"
+              ditto -c -k --keepParent "$NAME" "$ARCHIVE"
+              ditto -x -k "$ARCHIVE" unpacked
+              ;;
+            Linux)
+              cp "$built" "$NAME/"
+              tar -czf "$ARCHIVE" "$NAME"
+              tar -xzf "$ARCHIVE" -C unpacked
+              ;;
+          esac
+          ls -l "$ARCHIVE"
       # From here on the checks, all of what comes out of the packed archive.
       - name: The app starts and knows its version
         # One that opened its window instead would never end.

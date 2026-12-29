@@ -73,7 +73,7 @@ Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden
 
 Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
 
-Every push to main also builds the unsigned pre-release programs (`prerelease.yml`), starts each once, and checks that the Linux one is static and that the Windows one needs no Visual C++ runtime.
+Every push to main also builds the unsigned pre-release command-line programs (`prerelease.yml`), starts each once, and checks that the Linux one is static and that the Windows one needs no Visual C++ runtime. It also builds and packs the app, and checks what comes out of each archive: it says its version; on Windows it is a window program that loads libraries from the system directory only; on macOS the bundle is signed (ad hoc) as a whole and has no key that would hide the app; on Linux it needs no glibc above 2.35.
 
 ## Outside automated tests
 
