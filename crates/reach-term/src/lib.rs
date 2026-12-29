@@ -37,7 +37,7 @@ use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 use crate::input::Lines;
 use crate::screen::{Overfull, Taken, ToScreen, stalled, write_out};
 
-pub use sanitize::{escape_json, in_line};
+pub use sanitize::{escape_json, in_line, name_in_line};
 pub use tty::{
     MIN_COLUMNS, NotInteractive, TooNarrow, check_terminal, require_interactive, require_width,
 };

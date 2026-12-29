@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use reach_client::ipc::frame::{ErrorKind, Reply, Request};
 use reach_proto::limits::{EXIT_TRANSFER_FAILED, MAX_TRANSFER_PATH_LEN};
-use reach_term::{in_line, readable_size};
+use reach_term::{name_in_line, readable_size};
 
 use crate::cli::{PullArgs, PushArgs};
 use crate::output;
@@ -17,7 +17,11 @@ pub(crate) fn push(args: PushArgs) -> ExitCode {
         Ok(local) => local,
         Err(why) => return output::fail(why),
     };
-    let done = format!("sent {} to {}", shown(&args.local), in_line(&args.remote));
+    let done = format!(
+        "sent {} to {}",
+        shown(&args.local),
+        name_in_line(&args.remote)
+    );
     let request = Request::Push {
         local,
         remote: args.remote,
@@ -33,7 +37,7 @@ pub(crate) fn pull(args: PullArgs) -> ExitCode {
     };
     let done = format!(
         "received {} as {}",
-        in_line(&args.remote),
+        name_in_line(&args.remote),
         shown(&args.local)
     );
     let request = Request::Pull {
@@ -45,9 +49,9 @@ pub(crate) fn pull(args: PullArgs) -> ExitCode {
 }
 
 /// A path of this computer as it was given, with nothing in it that steers a
-/// terminal.
+/// terminal or hides what is there.
 fn shown(path: &Path) -> String {
-    in_line(&path.to_string_lossy())
+    name_in_line(&path.to_string_lossy())
 }
 
 /// The local path as the session process takes it, which has a directory of its

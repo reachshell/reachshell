@@ -1547,7 +1547,10 @@ fn a_path_with_control_characters_is_echoed_visibly() {
         replaced: false,
     };
     let (local, remote) = ("lo\u{1b}\ncal", "re\u{202e}\rmote");
-    let (shown_local, shown_remote) = ("lo\u{fffd}\u{fffd}cal", "re\u{fffd}\u{fffd}mote");
+    let (shown_local, shown_remote) = (
+        "lo\u{fffd}\u{fffd}cal",
+        "\u{2068}re\u{fffd}\u{fffd}mote\u{2069}",
+    );
     answering(&world, done());
     assert_eq!(
         said(&world.run(&["push", "-s", "fake", local, remote])),
@@ -1557,6 +1560,44 @@ fn a_path_with_control_characters_is_echoed_visibly() {
     assert_eq!(
         said(&world.run(&["pull", "-s", "fake", remote, local])),
         format!("received {shown_remote} as {shown_local} (3 B, SHA-256 {ABC_HASH})")
+    );
+}
+
+/// As strict as the live view of the host: a blank that makes it another name
+/// leaves a sign, and right-to-left letters turn nothing round outside the path.
+#[cfg(unix)]
+#[test]
+fn a_path_that_ends_in_a_space_or_reads_from_the_right_is_echoed_as_the_live_view_shows_it() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let done = || Reply::Transferred {
+        size: 3,
+        sha256: ABC_HASH.to_owned(),
+        replaced: false,
+    };
+    for (path, shown) in [
+        ("there ", "there\u{fffd}"),
+        ("the re  ", "the re\u{fffd}\u{fffd}"),
+        ("there\u{a0}x", "\u{2068}there\u{fffd}x\u{2069}"),
+        ("\u{5d0}\u{5d1}", "\u{2068}\u{5d0}\u{5d1}\u{2069}"),
+    ] {
+        answering(&world, done());
+        assert_eq!(
+            said(&world.run(&["push", "-s", "fake", "x", path])),
+            format!("sent x to {shown} (3 B, SHA-256 {ABC_HASH})")
+        );
+        answering(&world, done());
+        assert_eq!(
+            said(&world.run(&["pull", "-s", "fake", path, "x"])),
+            format!("received {shown} as x (3 B, SHA-256 {ABC_HASH})")
+        );
+    }
+    // The local one too.
+    answering(&world, done());
+    assert_eq!(
+        said(&world.run(&["pull", "-s", "fake", "there", "\u{5d0} "])),
+        format!("received there as \u{2068}\u{5d0}\u{fffd}\u{2069} (3 B, SHA-256 {ABC_HASH})")
     );
 }
 
