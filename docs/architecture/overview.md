@@ -50,7 +50,7 @@ A missing exit status is never silent. The host gives a helper up only when its 
 
 ### One transfer on the wire
 
-One file on a session channel of its own, which takes a place among the 8 and the next number like a command.
+One file on a session channel of its own, which takes a place among the 8 and the next number like a command. The framing is the project's own and not SFTP ([ADR 0009](../adr/0009-own-transfer-framing-not-sftp.md)).
 
 1. The helper sends `exec` with a JSON header of at most 32 KiB that has an `op`: `{op: "push", seq, path, size, force}` for a file to the host, `{op: "pull", seq, path}` for one from it. The path is 1 to 4096 bytes of UTF-8 without NUL; a relative one is under the directory commands start in, and nothing in it is expanded. The size is at most 512 MiB. A header that is not accepted, or data ahead of it, is answered as for a command: failure, a line that starts with `reachshell:`, exit status 125.
 2. The sender sends the content and then the 32 bytes of its SHA-256. For a pull the host sends 8 bytes of size (big-endian) before that. For a push the size is in the header, and the helper ends the stream with end of file; without that nothing is committed.
@@ -175,7 +175,7 @@ A command is executed by the command runner of the host core: it writes the comm
 
 ## Audit log
 
-One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-host.jsonl`, created when the session becomes active, never over an existing file, readable by its owner only. The helper's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-helper.jsonl`, created once the session is approved, and closed by `disconnect`. The helper cannot know whether the host runs elevated and records `null`, unknown; the host's log has `true` or `false`. A log written before `null` existed, with `false` on the helper's side, still verifies. A command that itself exits with 124 or 125 is, on the helper's side, recorded as timed out or killed. Every record contains the SHA-256 of the previous record's bytes. Records: session opened (fingerprints, verification code, helper label, relay, privilege level, versions), command started, command finished (exit code, output, output hash), transfer started (number, direction, path, whether it may replace a file), transfer finished (number; done, replaced, or failed with the reason; size and hash of the content, of a failed one those of what had arrived or been sent), information sent (number), session closed (reason). Both sides write all of them.
+One file per session on each side, JSON Lines. The host's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-host.jsonl`, created when the session becomes active, never over an existing file, readable by its owner only. The helper's is `<audit dir>/<UTC time>-<first 8 characters of the session ID>-helper.jsonl`, created once the session is approved, and closed by `disconnect`. The helper cannot know whether the host runs elevated and records `null`, unknown; the host's log has `true` or `false`. A log written before `null` existed, with `false` on the helper's side, still verifies. A command that itself exits with 124 or 125 is, on the helper's side, recorded as timed out or killed. Every record contains the SHA-256 of the previous record's bytes. Records: session opened (fingerprints, verification code, helper label, relay, privilege level, versions), command started, command finished (exit code, output, output hash), transfer started (number, direction, path, whether it may replace a file), transfer finished (number; done, replaced, or failed with the reason; size and hash of the content, of a failed one those of what had arrived or been sent), information sent (number; it records that the helper asked, on both sides before any answer, and not that one was given or what it said), session closed (reason). Both sides write all of them.
 
 The two logs are independent and not byte-identical: clocks, local paths, arrival order of concurrent commands, and the amount of output received before a drop all differ. They are matched by content. The helper numbers each command and transfer; both sides record that number with the hash of the command text and of the output, so the two files can be lined up record by record. `reachshell audit verify` checks one file's chain; `reachshell audit compare` checks both chains and then lines the two files up.
 
@@ -301,9 +301,11 @@ Dependency direction, top to bottom:
 - `reach-relay` → `reach-proto` only
 - `reach-tunnel`, `reach-audit`, `reach-transfer` → `reach-proto`
 
-Nothing depends on `reachshell`, `reach-gui` or `reach-term`. `reach-host` and `reach-client` do not depend on each other; they meet only in `reach-e2e`.
+This is what is built into the program. Nothing depends on `reachshell` or `reach-gui`, and only `reachshell` depends on `reach-term`. `reach-host` and `reach-client` do not depend on each other.
 
-Platform-specific code sits in a `platform` module inside the crate that needs it, behind a trait with one implementation per OS.
+Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` drive it with `reach-client`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
+
+Platform-specific code sits in a `platform` module inside the crate that needs it, with one file per operating system; the one for the system is chosen when the crate is built, and the rest of the crate sees the same names whichever it is. In the runner of `reach-host` those names are a trait that each file implements; in `reach-transfer`, `reach-client`, `reach-audit` and the rest of `reach-host` each file has types and functions of the same names, which the module re-exports.
 
 ## Repository layout
 

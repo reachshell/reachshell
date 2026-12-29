@@ -86,7 +86,10 @@ pub enum Record {
         /// Hash of those bytes.
         sha256: String,
     },
-    /// The host answered a request for information about itself.
+    /// The helper asked the host for information about itself. It records the
+    /// request, on both sides before anything is answered: whether an answer
+    /// came, and what it said, is not in the log. The name is older than this
+    /// meaning and stays, since logs have it.
     InfoSent {
         /// Number the helper gave the request.
         seq: u64,

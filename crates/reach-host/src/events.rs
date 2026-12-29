@@ -135,7 +135,8 @@ pub enum HostEvent {
         /// Hash of those bytes, in lower-case hex.
         sha256: String,
     },
-    /// The helper asked what this computer is, and is told.
+    /// The helper asked what this computer is. The answer follows; this says
+    /// that it was asked for, not that it was given.
     InfoSent {
         /// Number of the request.
         seq: u64,
