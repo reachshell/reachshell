@@ -7,9 +7,9 @@ name: Pre-release
 on:
   push:
     branches: [main]
-  # Tests this workflow when it changes.
+  # Tests this workflow when it or what it packs changes.
   pull_request:
-    paths: [.github/workflows/prerelease.yml, 'packaging/**']
+    paths: [.github/workflows/prerelease.yml, 'packaging/**', 'assets/**']
   workflow_dispatch:
 
 permissions:
@@ -267,6 +267,11 @@ jobs:
             exit 1
           fi
           codesign --verify --strict --verbose=2 "$BUNDLE"
+          # The oldest macOS that the bundle names is the one it was linked for.
+          linked="$(vtool -show-build "$BUNDLE/Contents/MacOS/reachshell-app" | awk '$1 == "minos" { print $2 }')"
+          named="$(plutil -extract LSMinimumSystemVersion raw "$BUNDLE/Contents/Info.plist")"
+          echo "linked for macOS $linked, the bundle names $named"
+          [ "$linked" = "$named" ]
       - name: The Linux app needs no glibc above 2.35
         if: runner.os == 'Linux'
         env:
