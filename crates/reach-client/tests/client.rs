@@ -30,9 +30,9 @@ use reach_host::{
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT,
-    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, HELPER_SEND_TIMEOUT,
+    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE,
+    OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
@@ -3287,6 +3287,125 @@ async fn a_header_that_does_not_leave_is_lost() {
     let last = finished(2, TransferResult::Failed(Failure::Mismatch), b"");
     assert_eq!(helper_records(&dir).last(), Some(&last));
     first.abort();
+}
+
+/// The helper reads ahead, but that is no way for a host to be held up for
+/// longer: once nothing of the helper's gets through any more, its answers
+/// among it, the host has only what the windows leave it to send, and gives the
+/// helper up after the time it always had.
+#[tokio::test]
+async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
+    const PIPE: usize = 1024;
+    // Both transfers are well under way by then.
+    const HEARD: usize = 4 * 1024 * 1024;
+    let mut rig = Rig::new().await;
+    let (near, helper_end) = tokio::io::duplex(PIPE);
+    let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
+    let (mut from_host, mut to_host) = tokio::io::split(rig.dial().await);
+    // From when the last byte of the helper's is handed to the host, only the
+    // test moves the clock: a blocking task keeps tokio from it.
+    let (stop, mut stopped) = watch::channel(None);
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let to_the_host = async move {
+        let (mut buffer, mut heard) = ([0; PIPE], 0);
+        while heard < HEARD {
+            let read = from_helper.read(&mut buffer).await.unwrap();
+            to_host.write_all(&buffer[..read]).await.unwrap();
+            heard += read;
+        }
+        tokio::time::pause();
+        tokio::task::spawn_blocking(move || held.recv());
+        stop.send_replace(Some(Instant::now()));
+        // Open, and never read again.
+        std::future::pending::<()>().await;
+    };
+    // What the helper has taken before and after that.
+    let taken = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+    let (counts, is_stopped) = (taken.clone(), stopped.clone());
+    let to_the_helper = async move {
+        let mut buffer = [0; PIPE];
+        while let Ok(read @ 1..) = from_host.read(&mut buffer).await {
+            if to_helper.write_all(&buffer[..read]).await.is_err() {
+                break;
+            }
+            let after = usize::from(is_stopped.borrow().is_some());
+            counts[after].fetch_add(read, Ordering::SeqCst);
+        }
+    };
+    // The host leaving closes both ways, as at the relay.
+    tokio::spawn(async move {
+        tokio::select! {
+            () = to_the_host => {}
+            () = to_the_helper => {}
+        }
+    });
+
+    let session = rig.active_over(near).await;
+    let (mine, theirs) = (rig.dir.path().join("mine"), rig.dir.path().join("theirs"));
+    bulk(&mine, "mine");
+    bulk(&theirs, "theirs");
+    let (pushed, pulled) = (rig.dir.path().join("pushed"), rig.dir.path().join("pulled"));
+    let (target, source) = (text(&pushed), text(&theirs));
+    let transfers = async {
+        tokio::join!(
+            session.push(&mine, &target, false),
+            session.pull(&source, &pulled, false),
+        )
+    };
+    let ending = async {
+        let last = timeout(PATIENCE, stopped.wait_for(Option::is_some))
+            .await
+            .expect("the helper is heard")
+            .unwrap()
+            .unwrap();
+        // What the windows leave the host to send goes through first.
+        let mut count = 0;
+        let mut since = std::time::Instant::now();
+        while since.elapsed() < Duration::from_secs(1) {
+            rest().await;
+            let now = taken[1].load(Ordering::SeqCst);
+            if now != count {
+                (count, since) = (now, std::time::Instant::now());
+            }
+        }
+        // The clock of tokio goes in milliseconds.
+        let bound = HELPER_SEND_TIMEOUT + Duration::from_millis(10);
+        let mut at_bound = None;
+        let reason = loop {
+            rest().await;
+            match rig.events.try_recv() {
+                Ok(HostEvent::SessionEnded { reason }) => break reason,
+                Ok(_) => continue,
+                Err(_) => {}
+            }
+            let left = bound.saturating_sub(last.elapsed());
+            if left.is_zero() {
+                // What remains to be done takes real time.
+                let since = at_bound.get_or_insert_with(std::time::Instant::now);
+                assert!(since.elapsed() < PATIENCE, "not given up in {bound:?}");
+            } else {
+                tokio::time::advance(left.min(Duration::from_secs(1))).await;
+            }
+        };
+        drop(release);
+        tokio::time::resume();
+        reason
+    };
+    let ((push, pull), reason) = tokio::join!(transfers, ending);
+    assert_eq!(reason, EndReason::HelperStalled);
+    assert_eq!(push, Err(TransferError::Lost));
+    assert_eq!(pull, Err(TransferError::Lost));
+    let [before, since] = [0, 1].map(|at: usize| taken[at].load(Ordering::SeqCst));
+    assert!(before > TRANSFER_BLOCK, "the pull was not under way");
+    assert!(since <= READ_AHEAD_LIMIT + PIPE, "{since}");
+}
+
+/// Lets every task do what it can, in real time.
+async fn rest() {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_micros(200));
+    }
 }
 
 /// The connection waits for a reader who does not read, and notices nothing.

@@ -52,7 +52,7 @@ use reach_proto::limits::{
     OPEN_ANSWER_LIMIT, SHUTDOWN_TIMEOUT,
 };
 use reach_proto::transfer::{Request, encode_request};
-use reach_tunnel::TunnelError;
+use reach_tunnel::{ReadAhead, TunnelError};
 use russh::client::{self, AuthResult, Config, DisconnectReason, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{
@@ -442,7 +442,9 @@ where
         end: end.clone(),
     };
     // Dropping the cord, as on every early return, ends russh's task.
-    let (stream, cord) = Cut::new(stream);
+    // russh does not read while it writes: when the host does the same, one of
+    // the two has to.
+    let (stream, cord) = Cut::new(ReadAhead::new(stream));
     let mut handle = client::connect_stream(config(), stream, handler).await?;
 
     let public = PrivateKeyWithHashAlg::new(key.private_key(), None);
