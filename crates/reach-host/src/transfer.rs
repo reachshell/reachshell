@@ -255,15 +255,15 @@ impl Permits {
         })
     }
 
-    /// Waits until something may be sent, and takes the permission for at most a
-    /// block of it. Cancel safe.
+    /// Waits until something may be sent, and says how much: at most a block.
+    /// That is not yet counted as sent, see [`leaves`](Self::leaves). Cancel
+    /// safe.
     async fn next(&self) -> Result<usize, Failure> {
         loop {
             let mut most = 0;
             self.update(|credit| {
                 let allowed = usize::try_from(credit.may_send()).unwrap_or(TRANSFER_BLOCK);
                 most = allowed.min(TRANSFER_BLOCK);
-                credit.sent(most as u64);
                 Ok(())
             })?;
             if most > 0 {
@@ -271,6 +271,18 @@ impl Permits {
             }
             self.changed.notified().await;
         }
+    }
+
+    /// Counts what [`next`](Self::next) allowed as sent. To be called once the
+    /// bytes are read and before they are handed to the connection: from then
+    /// on the helper can have them, and an acknowledgement that came sooner was
+    /// for nothing. Counting only after the hand-over would refuse an honest
+    /// acknowledgement that is quicker than this task.
+    fn leaves(&self, bytes: usize) -> Result<(), Failure> {
+        self.update(|credit| {
+            credit.sent(bytes as u64);
+            Ok(())
+        })
     }
 }
 
@@ -573,6 +585,7 @@ impl Commands {
             })
             .await?;
             outgoing = rest;
+            permits.leaves(bytes.len())?;
             self.hand_on(wire, bytes.into()).await?;
             *moved = read;
         }
@@ -724,6 +737,17 @@ mod tests {
         assert_eq!(taken(&intake), [Ok(Arrival::End([7; TRANSFER_HASH_LEN]))]);
     }
 
+    /// Permission to send a block is not the block: while it is read from the
+    /// disk, nothing of it has left.
+    #[tokio::test]
+    async fn a_block_that_is_only_permitted_cannot_be_acknowledged() {
+        let permits = Permits::new();
+        permits.opened(2 * TRANSFER_BLOCK as u64).unwrap();
+        assert_eq!(permits.next().await, Ok(TRANSFER_BLOCK));
+        permits.data(&[ACK]);
+        assert_eq!(permits.kept(), Err(Failure::Mismatch));
+    }
+
     #[tokio::test]
     async fn nothing_may_be_acknowledged_before_it_was_sent() {
         let permits = Permits::new();
@@ -733,7 +757,9 @@ mod tests {
         let permits = Permits::new();
         permits.opened(TRANSFER_BLOCK as u64 + 1).unwrap();
         assert_eq!(permits.next().await, Ok(TRANSFER_BLOCK));
+        permits.leaves(TRANSFER_BLOCK).unwrap();
         assert_eq!(permits.next().await, Ok(1));
+        permits.leaves(1).unwrap();
         permits.data(&[ACK, ACK]);
         permits.data(&[]);
         permits.data(&[ACK]);

@@ -2995,6 +2995,55 @@ fn a_disk_that_stands_still_ends_a_pull() {
     });
 }
 
+/// A host acknowledges a block while the helper still reads it from the disk,
+/// on the one thread there is for that: nothing of the block has left, so the
+/// acknowledgement is one too many.
+#[test]
+fn a_block_that_has_not_left_cannot_be_acknowledged() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (go_on, held) = std::sync::mpsc::channel::<()>();
+        let held = Arc::new(std::sync::Mutex::new(Some(held)));
+        let (session, dir) = hostile(move |mut host| {
+            let held = held.lock().unwrap().take().unwrap();
+            async move {
+                let (busy, is_busy) = tokio::sync::oneshot::channel();
+                tokio::task::spawn_blocking(move || {
+                    let _ = busy.send(());
+                    let _ = held.recv();
+                });
+                is_busy.await.unwrap();
+                host.accept().await;
+                // By now the helper waits for the disk.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                host.say([ACK]).await;
+                // What a host that was believed would go on to get.
+                let rest = async {
+                    host.read(TRANSFER_BLOCK + 32).await;
+                    host.end(0).await;
+                };
+                let _ = timeout(Duration::from_secs(5), rest).await;
+            }
+        })
+        .await;
+        let source = dir.path().join("source");
+        std::fs::write(&source, content(TRANSFER_BLOCK)).unwrap();
+        let release = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            drop(go_on);
+        };
+        let push = session.push(&source, "theirs", false);
+        let (result, ()) = timeout(PATIENCE, async { tokio::join!(push, release) })
+            .await
+            .expect("an end");
+        assert_eq!(result, Err(TransferError::Local(Failure::Mismatch)));
+    });
+}
+
 /// The channel of the second transfer opens, but the first has filled the
 /// connection, and the queue in front of it, before the header is sent. The host
 /// never hears of the transfer, so nothing is waited for.

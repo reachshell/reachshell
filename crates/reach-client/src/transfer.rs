@@ -252,12 +252,20 @@ impl Acknowledged {
         }
     }
 
-    /// Takes the permission to send at most a block.
+    /// How much may be sent now: at most a block. It is not yet counted as
+    /// sent, see [`leaves`](Self::leaves).
     fn next(&mut self) -> Option<usize> {
         let allowed = usize::try_from(self.credit.may_send()).unwrap_or(TRANSFER_BLOCK);
         let most = allowed.min(TRANSFER_BLOCK);
-        self.credit.sent(most as u64);
         (most > 0).then_some(most)
+    }
+
+    /// Counts what [`next`](Self::next) allowed as sent. To be called once the
+    /// bytes are read and before they are handed to the connection: from then
+    /// on the host can have them, and an acknowledgement that came sooner was
+    /// for nothing.
+    fn leaves(&mut self, bytes: usize) {
+        self.credit.sent(bytes as u64);
     }
 
     /// Whether the host says it replaced a file, once it has said that the file
@@ -543,6 +551,7 @@ async fn send_file(
         });
         let (rest, bytes, so_far) = talk.during(read).await?;
         outgoing = rest;
+        talk.output.leaves(bytes.len());
         talk.must_send(write.data_bytes(bytes)).await?;
         *moved = so_far;
     }
