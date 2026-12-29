@@ -16,7 +16,8 @@
 //! let it go. russh writes what an adjustment lets go before it reads on, and it
 //! reads one message at a time: such a write comes between the adjustment and
 //! the next read of the stream, and an answer to the helper, or a keepalive,
-//! after that read.
+//! normally after that read. The few bytes that can slip in between, such as a
+//! keepalive that is due just then, follow something the helper did.
 //!
 //! Only when none of these happened for [`HELPER_SEND_TIMEOUT`] is the helper
 //! taken to accept nothing. A slow link is not cut off by that. The SSH window
@@ -60,7 +61,7 @@ impl Progress {
     }
 
     /// The helper has adjusted a window. What is written before the stream is
-    /// read again was let go by that.
+    /// read again was normally let go by that.
     pub(crate) fn adjusted(&self) {
         self.adjusted.store(true, Ordering::Relaxed);
     }
