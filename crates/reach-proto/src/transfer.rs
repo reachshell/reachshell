@@ -163,8 +163,12 @@ pub enum HeaderError {
 
 /// What the host says about itself. What a helper reads here comes from the
 /// host and is data, never instructions.
+///
+/// A field that is not one of these is left out when the answer is read, and
+/// not refused: a later host may say more, and a helper of today still has to
+/// read the rest. So nothing but these fields is ever passed on or printed.
+/// The fields themselves are read strictly.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct HostInfo {
     /// Version of reachshell on the host.
     pub version: String,
@@ -708,8 +712,10 @@ mod tests {
         }
     }
 
+    /// A later host may say more about itself. A helper that does not know a
+    /// field leaves it out; the ones it knows it takes as strictly as ever.
     #[test]
-    fn host_information_has_exactly_its_fields() {
+    fn host_information_needs_its_fields_and_leaves_out_others() {
         let info = HostInfo {
             version: "0.1.0".into(),
             os: "linux".into(),
@@ -723,9 +729,25 @@ mod tests {
         let json = r#"{"version":"0.1.0","os":"linux","arch":"x86_64","release":null,"user":"ada","elevated":false,"default_shell":"bash","shells":["sh","bash"]}"#;
         assert_eq!(serde_json::to_string(&info).unwrap(), json);
         assert_eq!(serde_json::from_str::<HostInfo>(json).unwrap(), info);
-        for bad in [
+        for more in [
             json.replacen('{', r#"{"host":"x","#, 1),
+            json.replacen('}', r#","cores":8,"disks":[{"name":"a","free":null}]}"#, 1),
+        ] {
+            let read = serde_json::from_str::<HostInfo>(&more).unwrap();
+            assert_eq!(read, info, "{more}");
+            // What is passed on or printed is made of the fields that are known.
+            assert_eq!(serde_json::to_string(&read).unwrap(), json);
+        }
+        for bad in [
             json.replacen(r#""release":null,"#, "", 1),
+            json.replacen(r#""elevated":false"#, r#""elevated":"no""#, 1),
+            json.replacen(
+                r#""elevated":false"#,
+                r#""elevated":false,"elevated":true"#,
+                1,
+            ),
+            json.replacen(r#""shells":["sh","bash"]"#, r#""shells":["sh","fish"]"#, 1),
+            json.replacen('{', r#"{"user":"eve","#, 1),
         ] {
             assert!(serde_json::from_str::<HostInfo>(&bad).is_err(), "{bad}");
         }

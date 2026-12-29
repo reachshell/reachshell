@@ -1,0 +1,1 @@
+{"ev":"info","info":{"version":"0.2.0","os":"linux","arch":"x86_64","release":"6.1","user":"anna","cores":8,"disks":[{"name":"a","free":null}],"elevated":false,"default_shell":"bash","shells":["bash","sh"]}}

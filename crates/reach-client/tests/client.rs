@@ -2798,7 +2798,14 @@ async fn an_answer_about_the_host_that_is_none_or_too_large_is_refused_and_the_s
         (spaces, "", 0, false),
         (String::new(), "", 0, false),
         ("hello".to_owned(), "", 0, false),
-        (good.replacen('{', r#"{"more":1,"#, 1), "", 0, false),
+        (good.replacen("null", "7", 1), "", 0, false),
+        // A field this helper does not know is left out, and the rest is taken.
+        (
+            good.replacen('{', r#"{"more":[1,{"a":"b"}],"#, 1),
+            "",
+            0,
+            true,
+        ),
         (good.clone(), "something\n", 0, false),
         (good.clone(), "", 1, false),
         (info(&"a".repeat(1024), 16), "", 0, true),
