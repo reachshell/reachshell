@@ -29,7 +29,7 @@ use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::AdmissionPolicy;
-use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
+use crate::progress::{OWN_MESSAGE_BYTES, Progress, STREAM_PROGRESS_BYTES};
 use crate::runner::{RunError, Runner};
 use crate::ssh::{Admitted, HostHandler};
 
@@ -692,7 +692,7 @@ struct Watched<S> {
     closing: Arc<Closing>,
     /// Told of the bytes the stream takes.
     progress: Progress,
-    /// Bytes taken since it was last told.
+    /// Bytes taken since it was last told, without the host's own small messages.
     written: usize,
 }
 
@@ -723,7 +723,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let taken = Pin::new(&mut self.inner).poll_write(cx, buf);
-        if let Poll::Ready(Ok(bytes)) = taken {
+        // By what was to be written and not by what was taken: a slow link takes
+        // little of much at a time, and that is progress.
+        if let Poll::Ready(Ok(bytes)) = taken
+            && buf.len() > OWN_MESSAGE_BYTES
+        {
             self.written = self.written.saturating_add(bytes);
             if self.written >= STREAM_PROGRESS_BYTES {
                 self.written = 0;
@@ -746,7 +750,11 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
+    use reach_proto::limits::{HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::time::sleep;
 
     use super::*;
 
@@ -835,7 +843,7 @@ mod tests {
         let waited = progress.awaiting(std::future::pending::<()>());
         tokio::pin!(waited);
         tokio::time::pause();
-        let half = reach_proto::limits::HELPER_SEND_TIMEOUT / 2;
+        let half = HELPER_SEND_TIMEOUT / 2;
         assert!(timeout(half, &mut waited).await.is_err());
         stream.write_all(&[0; STREAM_PROGRESS_BYTES]).await.unwrap();
         // Past the first limit: it was started again.
@@ -854,10 +862,10 @@ mod tests {
             .write_all(&[0; STREAM_PROGRESS_BYTES - 1])
             .await
             .unwrap();
-        let began = tokio::time::Instant::now();
+        let began = Instant::now();
         let keepalives = async {
             loop {
-                tokio::time::sleep(reach_proto::limits::KEEPALIVE_INTERVAL).await;
+                sleep(KEEPALIVE_INTERVAL).await;
                 stream.write_all(&[0; 52]).await.unwrap();
             }
         };
@@ -865,9 +873,123 @@ mod tests {
             waited = progress.awaiting(std::future::pending::<()>()) => assert!(waited.is_none()),
             () = keepalives => {}
         }
-        assert_eq!(
-            began.elapsed().as_secs(),
-            reach_proto::limits::HELPER_SEND_TIMEOUT.as_secs()
+        assert_eq!(began.elapsed().as_secs(), HELPER_SEND_TIMEOUT.as_secs());
+    }
+
+    /// What makes a write the host's own is what was to be written, not how much
+    /// of it a slow link took at a time.
+    #[tokio::test(start_paused = true)]
+    async fn little_taken_of_much_is_progress() {
+        const LATER: Duration = Duration::from_secs(20);
+        for (length, limit) in [
+            (OWN_MESSAGE_BYTES, HELPER_SEND_TIMEOUT),
+            (OWN_MESSAGE_BYTES + 1, LATER + HELPER_SEND_TIMEOUT),
+        ] {
+            // Has room for one byte of each write.
+            let (near, mut far) = tokio::io::duplex(1);
+            let (mut stream, _) = watched(near);
+            let progress = stream.progress.clone();
+            tokio::spawn(async move { while let Ok(1) = far.read(&mut [0]).await {} });
+            let began = Instant::now();
+            let writes = async {
+                sleep(LATER).await;
+                for _ in 0..STREAM_PROGRESS_BYTES {
+                    assert_eq!(stream.write(&vec![0; length]).await.unwrap(), 1);
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                waited = progress.awaiting(std::future::pending::<()>()) => {
+                    assert!(waited.is_none());
+                }
+                () = writes => {}
+            }
+            assert_eq!(began.elapsed().as_secs(), limit.as_secs(), "{length}");
+        }
+    }
+
+    /// The bound for the host's own messages holds for what russh really sends.
+    #[tokio::test(start_paused = true)]
+    async fn a_keepalive_of_russh_is_a_message_of_the_hosts_own() {
+        struct Recorded<S>(S, Arc<Mutex<Vec<usize>>>);
+        impl<S: AsyncRead + Unpin> AsyncRead for Recorded<S> {
+            fn poll_read(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &mut ReadBuf<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_read(cx, buf)
+            }
+        }
+        impl<S: AsyncWrite + Unpin> AsyncWrite for Recorded<S> {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.1.lock().unwrap().push(buf.len());
+                Pin::new(&mut self.0).poll_write(cx, buf)
+            }
+            fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<io::Result<()>> {
+                Pin::new(&mut self.0).poll_shutdown(cx)
+            }
+        }
+        struct Server;
+        impl russh::server::Handler for Server {
+            type Error = russh::Error;
+            async fn auth_none(&mut self, _: &str) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+        }
+        struct Client;
+        impl russh::client::Handler for Client {
+            type Error = russh::Error;
+            async fn check_server_key(
+                &mut self,
+                _: &russh::keys::PublicKeyOrCertificate,
+            ) -> Result<bool, Self::Error> {
+                Ok(true)
+            }
+        }
+
+        let key = russh::keys::PrivateKey::random(
+            &mut russh::keys::key::safe_rng(),
+            russh::keys::Algorithm::Ed25519,
+        )
+        .unwrap();
+        let mut config = Arc::into_inner(crate::ssh::server_config(key)).unwrap();
+        config.methods = russh::MethodSet::server_supported();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let stream = Recorded(near, writes.clone());
+        let server = tokio::spawn(async move {
+            russh::server::run_stream(Arc::new(config), stream, Server)
+                .await
+                .unwrap()
+                .await
+        });
+        let mut config = russh::client::Config::default();
+        config.preferred = crate::config::preferred();
+        let mut client = russh::client::connect_stream(Arc::new(config), far, Client)
+            .await
+            .unwrap();
+        assert!(client.authenticate_none("x").await.unwrap().success());
+        sleep(Duration::from_secs(1)).await;
+        writes.lock().unwrap().clear();
+        sleep(2 * KEEPALIVE_INTERVAL).await;
+        let writes = writes.lock().unwrap().clone();
+        assert!(!writes.is_empty(), "no keepalive");
+        assert!(
+            writes.iter().all(|&length| length <= OWN_MESSAGE_BYTES),
+            "{writes:?}"
         );
+        assert!(!server.is_finished());
+        drop(client);
     }
 }

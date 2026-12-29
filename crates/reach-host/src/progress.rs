@@ -6,7 +6,10 @@
 //! - the queue took a message of any command,
 //! - the helper adjusted a channel's window and some of it is still open after
 //!   what waited for it was sent,
-//! - another [`STREAM_PROGRESS_BYTES`] were written to the stream.
+//! - another [`STREAM_PROGRESS_BYTES`] were written to the stream. They may
+//!   come in little pieces over a long time, so a write of no more than
+//!   [`OWN_MESSAGE_BYTES`] is left out: a keepalive that happened to complete
+//!   them would give a helper that takes nothing its time once more.
 //!
 //! Only when none of these happened for [`HELPER_SEND_TIMEOUT`] is the helper
 //! taken to accept nothing. A slow link is not cut off by that. The SSH window
@@ -24,9 +27,15 @@ use reach_proto::limits::HELPER_SEND_TIMEOUT;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-/// Bytes written to the stream that count as progress: more than the keepalives
-/// and their answers amount to within the limit.
+/// Bytes written to the stream that count as progress.
 pub(crate) const STREAM_PROGRESS_BYTES: usize = 4 * 1024;
+
+/// The largest write that is taken for a message the SSH connection sends by
+/// itself, such as a keepalive (52 bytes, which russh writes alone), and not for
+/// progress. Little that a command or a transfer sends is still progress once the
+/// queue takes it. Only a helper that opens a used-up window by a few bytes at a
+/// time gets nothing but such writes, and is taken to accept nothing.
+pub(crate) const OWN_MESSAGE_BYTES: usize = 128;
 
 /// The signs of progress of one connection.
 #[derive(Clone, Default)]

@@ -1172,8 +1172,8 @@ async fn window_adjustments_that_add_nothing_are_no_progress() {
 
     let step = HELPER_SEND_TIMEOUT / 3;
     let mut gone = false;
-    // Far more than the limit: what was still on its way when the window ran
-    // out, and the bytes of the keepalives now and then, start it once more.
+    // Far more than the limit: what was still on its way when the window ran out
+    // starts it once more.
     for _ in 0..15 {
         tokio::time::pause();
         tokio::time::advance(step).await;
