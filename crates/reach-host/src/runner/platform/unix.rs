@@ -1,9 +1,9 @@
 //! Unix: every command leads a new session, and so a process group, which is
 //! killed with `SIGKILL`. A new session has no controlling terminal.
 
-use std::fs::{DirBuilder, Metadata};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -91,6 +91,16 @@ impl OperatingSystem for Os {
 
     fn owned_by_user(entry: &Metadata) -> bool {
         entry.uid() == rustix::process::geteuid().as_raw()
+    }
+
+    fn open_lock(path: &Path) -> io::Result<File> {
+        let no_link = rustix::fs::OFlags::NOFOLLOW.bits();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            // The flags of `open` are an `int` in C; none here is beyond one.
+            .custom_flags(no_link.cast_signed())
+            .open(path)
     }
 
     fn has_no_locks(_error: &io::Error) -> bool {

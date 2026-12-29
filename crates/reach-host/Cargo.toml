@@ -27,8 +27,8 @@ zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 process-wrap = { workspace = true }
-# `system` for the release of the system.
-rustix = { workspace = true, features = ["system"] }
+# `system` for the release of the system, `fs` for the flag that opens no link.
+rustix = { workspace = true, features = ["fs", "system"] }
 tokio = { workspace = true, features = ["signal"] }
 
 [target.'cfg(windows)'.dependencies]

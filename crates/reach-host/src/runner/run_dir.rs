@@ -21,7 +21,7 @@
 //! and nothing else is removed.
 
 use std::ffi::OsStr;
-use std::fs::{self, File, Metadata, OpenOptions, TryLockError};
+use std::fs::{self, File, Metadata, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -463,6 +463,8 @@ fn while_locked<T>(file: &File, work: impl FnOnce() -> T) -> Result<T, TryLockEr
     Ok(done)
 }
 
+const NO_LOCK: &str = "the lock is not a file of this user";
+
 /// Removes one run directory and its lock unless a living runner holds it.
 fn clear(
     dir: &Path,
@@ -473,7 +475,13 @@ fn clear(
 ) -> Result<(), Stays> {
     match fs::symlink_metadata(lock) {
         Ok(found) if usable(&found, owned) => {
-            let file = OpenOptions::new().read(true).write(true).open(lock)?;
+            // Something else can have that name by now, so the file that is
+            // locked is judged once more, as the one it is. No test comes
+            // here: the name would have to change between two lines.
+            let file = Os::open_lock(lock)?;
+            if !usable(&file.metadata()?, owned) {
+                return Err(Stays::Left(NO_LOCK));
+            }
             let cleared = while_locked(&file, || {
                 remove_dir(dir, deadline, allowed, owned).map_err(|stays| stays.of(dir))?;
                 Ok(fs::remove_file(lock)?)
@@ -485,7 +493,7 @@ fn clear(
             }
         }
         // Nobody is about to change that.
-        Ok(_) => Err(Stays::Left("the lock is not a file of this user")),
+        Ok(_) => Err(Stays::Left(NO_LOCK)),
         // The lock is made first and removed last: nobody has this one.
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             remove_dir(dir, deadline, allowed, owned)
@@ -555,6 +563,8 @@ fn remove_dir(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::OpenOptions;
+
     use super::*;
 
     /// Another user's directory cannot be made without root, so the decision is
@@ -594,6 +604,26 @@ mod tests {
 
     fn any_owner(_: &Metadata) -> bool {
         true
+    }
+
+    /// Between the look at a lock and its opening, a link can take its name.
+    /// That moment cannot be made in a test, so the opening is tested by
+    /// itself: it opens no link, and so locks and judges nothing but what has
+    /// the name. Windows needs a privilege to make a link to a file.
+    #[cfg(unix)]
+    #[test]
+    fn the_lock_is_opened_without_following_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let (file, link) = (dir.path().join("file"), dir.path().join("link"));
+        fs::write(&file, "").unwrap();
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(Os::open_lock(&file).is_ok());
+        let opened = Os::open_lock(&link);
+        assert!(opened.is_err(), "a link was followed");
+        let dangling = dir.path().join("dangling");
+        std::os::unix::fs::symlink(dir.path().join("none"), &dangling).unwrap();
+        assert!(Os::open_lock(&dangling).is_err());
+        assert!(!dir.path().join("none").exists());
     }
 
     /// A left-behind run directory with a file in it, and its lock.
