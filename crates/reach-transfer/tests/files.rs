@@ -285,6 +285,17 @@ fn force_keeps_the_group_of_the_replaced_file() {
     assert_eq!(metadata.mode() & 0o7777, 0o660);
 }
 
+#[test]
+fn force_onto_a_free_name_replaces_nothing_and_onto_a_file_replaces_it() {
+    let dir = temp();
+    let target = dir.path().join("file");
+    assert_eq!(commit(arrived(&target, true)), Ok(false));
+    fs::write(&target, "before").unwrap();
+    assert_eq!(commit(arrived(&target, true)), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(names(dir.path()), ["file"]);
+}
+
 /// With `force` and nothing at the target the name is taken as a free one, so
 /// that of transfers that arrive together exactly one finds nothing there.
 ///
