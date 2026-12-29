@@ -3587,7 +3587,7 @@ async fn a_host_that_floods_a_helper_whose_write_is_held_up_is_given_up() {
 #[tokio::test]
 async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
     const PIPE: usize = 1024;
-    // All three are well under way by then.
+    // Both transfers are well under way by then.
     const HEARD: usize = 4 * 1024 * 1024;
     let mut rig = Rig::new().await;
     let (near, helper_end) = tokio::io::duplex(PIPE);
@@ -3596,10 +3596,11 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
     // From when the last byte of the helper's is handed to the host, only the
     // test moves the clock: a blocking task keeps tokio from it.
     let (stop, mut stopped) = watch::channel(None);
+    let (writes, is_writing) = watch::channel(false);
     let (release, held) = std::sync::mpsc::channel::<()>();
     let to_the_host = async move {
         let (mut buffer, mut heard) = ([0; PIPE], 0);
-        while heard < HEARD {
+        while heard < HEARD || !*is_writing.borrow() {
             let read = from_helper.read(&mut buffer).await.unwrap();
             to_host.write_all(&buffer[..read]).await.unwrap();
             heard += read;
@@ -3633,19 +3634,27 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
 
     let session = rig.active_over(near).await;
     let (mine, theirs) = (rig.dir.path().join("mine"), rig.dir.path().join("theirs"));
-    bulk(&mine, "mine");
-    bulk(&theirs, "theirs");
+    // Neither can be done before the command writes.
+    for file in [&mine, &theirs] {
+        let file = std::fs::File::create(file).unwrap();
+        file.set_len(MAX_TRANSFER_SIZE).unwrap();
+    }
     let (pushed, pulled) = (rig.dir.path().join("pushed"), rig.dir.path().join("pulled"));
     let (target, source) = (text(&pushed), text(&theirs));
     // A pull alone may wait for the acknowledgement of its blocks when nothing is
-    // heard any more, and has then nothing to send. A command always has.
-    let (out, unwanted) = mpsc::channel(1);
-    drop(unwanted);
+    // heard any more, and has then nothing to send. A command always has, once it
+    // has begun to write, which a shell that starts slowly puts off.
+    let (out, mut output) = mpsc::channel(1);
+    let begins = async move {
+        output.recv().await.expect("the command writes");
+        writes.send_replace(true);
+    };
     let work = async {
         tokio::join!(
             session.push(&mine, &target, false),
             session.pull(&source, &pulled, false),
             session.exec(None, flood(), LIMIT, out),
+            begins,
         )
     };
     let ending = async {
@@ -3694,7 +3703,7 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
         tokio::time::resume();
         reason
     };
-    let ((push, pull, command), reason) = tokio::join!(work, ending);
+    let ((push, pull, command, ()), reason) = tokio::join!(work, ending);
     assert_eq!(reason, Some(EndReason::HelperStalled));
     assert_eq!(push, Err(TransferError::Lost));
     assert_eq!(pull, Err(TransferError::Lost));
