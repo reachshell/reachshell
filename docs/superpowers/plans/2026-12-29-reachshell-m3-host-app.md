@@ -1128,6 +1128,14 @@ Facts:
 - **`ViewportBuilder` has no `minimized`** (read, `egui` 0.38.1). A window can be minimised by a command only.
 - **Helper programs of tests.** Cargo 1.101 puts test programs in `target/debug/build/<package>/<hash>/out/`, so `../examples/` beside the test's own executable is not there; the directory is found from `CARGO_BIN_EXE_reachshell-app`. Only `cargo test` of the whole package builds the examples; `cargo test --test program` uses old ones.
 
+**Task 3** (2026-12-29; the pre-release workflow, run 52627271963 by dispatch on this branch, commit b4855bb).
+
+- **`eframe` builds on GitHub's Linux runner as it comes** (observed, image `ubuntu-22.04`, 20261213.390.1). The packages it needed: none, the job installs nothing. The image is not empty, though: it brings some development packages (`libgbm-dev`, `libmagickcore-dev`), so this run alone does not show that none is needed; Task 1's does. The finished program names glibc and libgcc only (`objdump -p`).
+- **The app needs glibc 2.35 when it is built on Ubuntu 22.04** (observed): the bound exactly, with nothing to spare. `ubuntu-latest` is Ubuntu 26.04 today; what is linked there may ask for a newer one.
+- **GitHub retires the `ubuntu-22.04` image on 17 April 2027** (read, actions/runner-images issue 14254), and jobs on it fail on purpose on 23 and 30 March and 6 and 13 April 2027. Before that the job needs another home, such as a container of Ubuntu 22.04 on a newer runner, or the app a newer minimum.
+- **`--version` of the packed Windows app reaches a pipe** (observed, `windows-latest`), though the program has no console. `dumpbin` shows `2 subsystem (Windows GUI)` and `0800 Dependent Load Flag`.
+- **A run by dispatch uploads** (observed). The workflow holds back only the uploads of pull requests from forks. So a dispatch on this branch does offer its half-built app for download, to whoever is logged in to GitHub, for 30 days; "Delivery" at the top says otherwise.
+
 **Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
 
 | Fact | Weakness | What firms it up |
