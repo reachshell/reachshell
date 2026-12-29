@@ -10,7 +10,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
@@ -24,7 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
-use tokio::time::{Instant, sleep, timeout};
+use tokio::time::{Instant, sleep, timeout, timeout_at};
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderMap};
@@ -41,7 +41,8 @@ use crate::table::{Join, Table, Ticket};
 
 const BEARER: &str = "Bearer ";
 const READ_BUFFER: usize = 16 * 1024;
-/// How long a peer gets to take a close frame and answer it.
+/// How long the end of a connection may take, from when a side is known to have
+/// left until the last peer has taken its close frame and answered it.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Pause after a failed `accept`, such as running out of file descriptors.
 const ACCEPT_RETRY: Duration = Duration::from_millis(100);
@@ -423,6 +424,7 @@ impl RelayCore {
         let limits = self.shared.limits;
         let started = Instant::now();
         let copied = AtomicU64::new(0);
+        let over_by = OnceLock::new();
         let pumping = async {
             let announced = timeout(limits.forward_send_timeout, async {
                 tokio::join!(
@@ -439,8 +441,8 @@ impl RelayCore {
             let (first_sink, first_stream) = (&mut first.ws).split();
             let (second_sink, second_stream) = (&mut second.ws).split();
             tokio::select! {
-                code = forward(first_stream, second_sink, &copied, limits) => code,
-                code = forward(second_stream, first_sink, &copied, limits) => code,
+                code = forward(first_stream, second_sink, &copied, limits, &over_by) => code,
+                code = forward(second_stream, first_sink, &copied, limits, &over_by) => code,
             }
         };
         let code = timeout(limits.max_session, pumping)
@@ -455,7 +457,11 @@ impl RelayCore {
         );
         // The session ID is free again before either side learns of the end.
         drop(slot);
-        tokio::join!(finish(first, code), finish(second, code));
+        let over_by = *over_by.get_or_init(|| Instant::now() + CLOSE_TIMEOUT);
+        tokio::join!(
+            finish_by(first, code, over_by),
+            finish_by(second, code, over_by)
+        );
     }
 }
 
@@ -463,7 +469,19 @@ impl RelayCore {
 ///
 /// While a send is blocked `from` is not read, so its peer leaving goes
 /// unnoticed: every send is therefore bounded.
-async fn forward<R, W>(mut from: R, mut to: W, copied: &AtomicU64, limits: RelayLimits) -> u16
+///
+/// If a send fails, the peer it was for has left, and what it said last may
+/// still be on its way in the other direction, which ends by itself after that.
+/// So this one waits, for as long as the end may take in all, which it notes in
+/// `over_by`. It goes on taking what `from` sends, and drops it: `from` may read
+/// nothing while it is held up in a write.
+async fn forward<R, W>(
+    mut from: R,
+    mut to: W,
+    copied: &AtomicU64,
+    limits: RelayLimits,
+    over_by: &OnceLock<Instant>,
+) -> u16
 where
     R: Stream<Item = Result<Message, Error>> + Unpin,
     W: Sink<Message> + Unpin,
@@ -481,8 +499,15 @@ where
                 }
                 let sending = to.send(Message::Binary(payload));
                 let sent = timeout(limits.forward_send_timeout, sending).await;
-                if !matches!(sent, Ok(Ok(()))) {
-                    break;
+                match sent {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => {
+                        let over_by = *over_by.get_or_init(|| Instant::now() + CLOSE_TIMEOUT);
+                        let _ = timeout_at(over_by, discard(from)).await;
+                        break;
+                    }
+                    // It is there and takes nothing: nobody waits for more of it.
+                    Err(_) => break,
                 }
             }
             Ok(Message::Ping(_) | Message::Pong(_)) => {}
@@ -494,26 +519,37 @@ where
     NORMAL
 }
 
+/// Takes what a peer still sends and drops it unseen, one message at a time,
+/// until it sends no more.
+async fn discard(mut from: impl Stream<Item = Result<Message, Error>> + Unpin) {
+    while let Some(Ok(_)) = from.next().await {}
+}
+
+/// Ends a connection that has not been told of its end yet.
+async fn finish(conn: Conn, code: u16) {
+    finish_by(conn, code, Instant::now() + CLOSE_TIMEOUT).await;
+}
+
 /// Closes with `code` and no reason text: a stranger is told nothing more.
 ///
 /// A peer that is held up in a write may read nothing before it is through, not
-/// even the close. So what it still sends is taken from the start and dropped
-/// unseen, one message at a time: there is nobody left to get it. Of a peer that
-/// broke the protocol nothing more can be read, and it may learn of it late.
-async fn finish(mut conn: Conn, code: u16) {
+/// even the close. So what it still sends is taken from the start and dropped:
+/// there is nobody left to get it. Of a peer that broke the protocol nothing more
+/// can be read, and it may learn of the end late.
+async fn finish_by(mut conn: Conn, code: u16, over_by: Instant) {
     let frame = CloseFrame {
         code: code.into(),
         reason: Utf8Bytes::from_static(""),
     };
-    let (mut sink, mut stream) = (&mut conn.ws).split();
+    let (mut sink, stream) = (&mut conn.ws).split();
     let closing = async {
         tokio::join!(
             // Fails if the peer closed first; reading completes its handshake.
             sink.send(Message::Close(Some(frame))),
-            async { while let Some(Ok(_)) = stream.next().await {} },
+            discard(stream),
         )
     };
-    let _ = timeout(CLOSE_TIMEOUT, closing).await;
+    let _ = timeout_at(over_by, closing).await;
 }
 
 /// The token of the one well-formed `Authorization: Bearer` header.
