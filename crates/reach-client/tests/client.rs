@@ -2378,9 +2378,15 @@ async fn a_block_is_acknowledged_only_once_it_is_on_the_disk() {
             assert_eq!(beside(&here), Some(0));
             host.say((sent.len() as u64).to_be_bytes()).await;
             for (n, block) in (1..).zip(sent.chunks(TRANSFER_BLOCK)) {
-                // Not for a part of a block.
+                // Not for a part of a block, however long the helper has had
+                // it: a look at once would find nothing either way.
                 host.say(&block[..TRANSFER_BLOCK - 1]).await;
-                assert_eq!(host.got.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+                let early = timeout(Duration::from_millis(300), async {
+                    // That the helper took it is no acknowledgement.
+                    while let Some(Got::Taken { .. }) = host.got.recv().await {}
+                })
+                .await;
+                assert!(early.is_err(), "acknowledged a part of block {n}");
                 host.say(&block[TRANSFER_BLOCK - 1..]).await;
                 assert_eq!(host.read(1).await, [ACK]);
                 let written = beside(&here);

@@ -60,11 +60,16 @@ fn info_header(seq: u64) -> Vec<u8> {
     encode_request(&Request::Info(InfoHeader { seq }))
 }
 
-/// Content in which no two blocks are the same.
+/// Content in which no two blocks are the same: each begins with its number.
 fn content(size: usize) -> Vec<u8> {
-    (0..size)
-        .map(|at| (at / TRANSFER_BLOCK + at * 7) as u8)
-        .collect()
+    let byte = |at: usize| {
+        let (block, within) = (at / TRANSFER_BLOCK, at % TRANSFER_BLOCK);
+        match (block as u64).to_be_bytes().get(within) {
+            Some(&of_the_number) => of_the_number,
+            None => (block + at * 7) as u8,
+        }
+    };
+    (0..size).map(byte).collect()
 }
 
 fn sha256(content: &[u8]) -> [u8; 32] {
