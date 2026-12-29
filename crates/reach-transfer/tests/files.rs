@@ -590,12 +590,35 @@ fn a_name_that_ends_in_a_dot_is_the_one_windows_makes_of_it() {
 #[test]
 fn a_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
     let dir = temp();
-    for name in ["new/", "new/.", "new/..", ".", ".."] {
+    let mut only_directories = vec!["new/", "new/.", "new/..", ".", ".."];
+    if cfg!(windows) {
+        // Windows leaves out dots and spaces at the end of a path, and with them
+        // the word that this is no file.
+        only_directories.extend(["new\\. ", "new/ ", "new\\...", "new\\. .", "new/.  "]);
+    }
+    for name in only_directories {
         // `join` keeps these as they are written.
         let target = dir.path().join(name);
-        assert_eq!(refused(&target, false), Failure::IsADirectory, "{name}");
+        for force in [false, true] {
+            assert_eq!(
+                refused(&target, force),
+                Failure::IsADirectory,
+                "{name:?} {force}"
+            );
+        }
     }
     assert_eq!(names(dir.path()), [""; 0]);
+}
+
+/// Unix only: there a dot and a space are a name like any other.
+#[cfg(unix)]
+#[test]
+fn a_name_of_dots_and_spaces_is_a_name() {
+    let dir = temp();
+    for name in [". ", " ", "..."] {
+        assert_eq!(commit(arrived(&dir.path().join(name), false)), Ok(false));
+    }
+    assert_eq!(names(dir.path()), [" ", ". ", "..."]);
 }
 
 #[test]
@@ -996,6 +1019,25 @@ fn a_device_name_is_refused_before_anything_is_created() {
         r"\\.\COM1",
         r"\\.\CON",
         r"\\.\pipe\reachshell-none",
+        // Verbatim, and what the system makes that of.
+        r"\\?\NUL",
+        r"\\?\COM1",
+        r"\\?\pipe\reachshell-none",
+        r"\\?\C:",
+        r"\\?\C:name",
+        r"\\?\Volume{00000000-0000-0000-0000-000000000000}",
+        r"\\?\GLOBALROOT\Device\Null",
+        r"\\?\GLOBALROOT\Device\NamedPipe\reachshell-none",
+        "//?/NUL",
+        "//?/COM1",
+        "//?/pipe/reachshell-none",
+        r"\\?/NUL",
+        "//./NUL",
+        // A pipe by way of the network, also of this computer.
+        r"\\localhost\pipe\reachshell-none",
+        r"\\localhost\PIPE\reachshell-none",
+        r"\\?\UNC\localhost\pipe\reachshell-none",
+        "//localhost/mailslot/reachshell-none",
     ] {
         for force in [false, true] {
             assert_eq!(pushed(Path::new(path), force), Err(Failure::NotAFile));
@@ -1018,6 +1060,68 @@ fn a_device_name_is_refused_before_anything_is_created() {
         let mut outgoing = Outgoing::open(&path).unwrap();
         assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT, "{name}");
     }
+}
+
+/// Windows only: a verbatim path of a pipe. Refused by the path alone, so whoever
+/// serves the pipe sees nobody come.
+#[cfg(windows)]
+#[test]
+fn a_pipe_named_by_a_verbatim_path_is_not_even_opened() {
+    let name = format!("reachshell-test-{}", std::process::id());
+    // Says "ready" once the pipe is there, and then who came within two seconds.
+    let script = format!(
+        "$p = New-Object System.IO.Pipes.NamedPipeServerStream('{name}', 'InOut', 1, 'Byte', \
+         'Asynchronous'); $w = $p.WaitForConnectionAsync(); Write-Output ready; \
+         if ($w.Wait(2000)) {{ Write-Output opened }} else {{ Write-Output nobody }}"
+    );
+    for form in [r"\\?\pipe\", "//?/pipe/", r"\\localhost\pipe\"] {
+        let mut server = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut said =
+            std::io::BufRead::lines(std::io::BufReader::new(server.stdout.take().unwrap()));
+        assert_eq!(said.next().unwrap().unwrap(), "ready");
+        let path = format!("{form}{name}");
+        let ended = [
+            Outgoing::open(Path::new(&path)).err(),
+            pushed(Path::new(&path), true).err(),
+        ];
+        assert_eq!(said.next().unwrap().unwrap(), "nobody", "{path}");
+        assert_eq!(ended, [Some(Failure::NotAFile); 2], "{path}");
+        server.wait().unwrap();
+    }
+}
+
+/// Windows only: verbatim paths of files go on working.
+#[cfg(windows)]
+#[test]
+fn a_file_named_by_a_verbatim_path_is_written_and_read() {
+    let dir = temp();
+    let verbatim = fs::canonicalize(dir.path()).unwrap();
+    // The volume by its name instead of its drive.
+    let drive = format!("{}\\", drive(dir.path()));
+    let output = std::process::Command::new("mountvol")
+        .args([&drive, "/L"])
+        .output()
+        .unwrap();
+    let volume = String::from_utf8(output.stdout).unwrap().trim().to_owned();
+    assert!(volume.starts_with(r"\\?\Volume{"), "{volume}");
+    let on_volume = volume + dir.path().to_str().unwrap().strip_prefix(&drive).unwrap();
+    let slashes = format!("//?/{}", dir.path().display()).replace('\\', "/");
+    for (name, parent) in [
+        ("one", verbatim.to_str().unwrap()),
+        ("two", on_volume.as_str()),
+        ("three", slashes.as_str()),
+    ] {
+        let separator = if name == "three" { '/' } else { '\\' };
+        let path = PathBuf::from(format!("{parent}{separator}{name}"));
+        assert_eq!(pushed(&path, false), Ok(false), "{}", path.display());
+        let mut outgoing = Outgoing::open(&path).unwrap();
+        assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT);
+    }
+    assert_eq!(names(dir.path()), ["one", "three", "two"]);
 }
 
 /// Runs `icacls` on `path`, which sets who may do what with it.

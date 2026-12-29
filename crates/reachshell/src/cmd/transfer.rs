@@ -10,6 +10,7 @@ use reach_term::{in_line, readable_size};
 
 use crate::cli::{PullArgs, PushArgs};
 use crate::output;
+use crate::platform::without_no_name;
 
 pub(crate) fn push(args: PushArgs) -> ExitCode {
     let local = match prepare(&args.local, &args.remote) {
@@ -76,11 +77,10 @@ fn prepare(given: &Path, remote: &str) -> Result<PathBuf, String> {
 }
 
 /// Whether a path ends in a separator, or in a separator and `.`: then it names
-/// a directory or nothing, never a file.
+/// a directory or nothing, never a file. On Windows also with more dots and
+/// spaces behind the separator, all of which the system leaves out.
 fn can_only_be_a_directory(path: &Path) -> bool {
-    let bytes = path.as_os_str().as_encoded_bytes();
-    let before_dot = bytes.strip_suffix(b".").unwrap_or(bytes);
-    before_dot
+    without_no_name(path.as_os_str().as_encoded_bytes())
         .last()
         .is_some_and(|last| std::path::is_separator(char::from(*last)))
 }
@@ -166,6 +166,17 @@ mod tests {
         }
         assert_eq!(can_only_be_a_directory(Path::new("a\\")), cfg!(windows));
         assert_eq!(can_only_be_a_directory(Path::new("a\\.")), cfg!(windows));
+        // Elsewhere these are names.
+        for path in ["a/. ", "a/ ", "a/...", "a/. .", "a\\. ", "a\\ "] {
+            assert_eq!(
+                can_only_be_a_directory(Path::new(path)),
+                cfg!(windows),
+                "{path:?}"
+            );
+        }
+        for path in ["a. ", "a ", "a/b. ", "a/b ..", " a"] {
+            assert!(!can_only_be_a_directory(Path::new(path)), "{path:?}");
+        }
     }
 
     /// Only Linux lets a test make such a current directory.

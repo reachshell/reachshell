@@ -13,9 +13,13 @@ mod handle_list;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{Signals, config_dir, keep_notes, spawn_detached, state_dir};
+pub(crate) use unix::{
+    Signals, config_dir, keep_notes, spawn_detached, state_dir, without_no_name,
+};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{Signals, config_dir, keep_notes, spawn_detached, state_dir};
+pub(crate) use windows::{
+    Signals, config_dir, keep_notes, spawn_detached, state_dir, without_no_name,
+};

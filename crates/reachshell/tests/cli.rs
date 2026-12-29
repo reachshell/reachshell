@@ -1236,7 +1236,8 @@ fn a_local_path_that_can_only_be_a_directory_is_not_shortened_to_a_file() {
     std::fs::write(&there, "abc").unwrap();
     std::fs::write(&here, "old").unwrap();
     let endings: &[&str] = if cfg!(windows) {
-        &["/.", "/", "\\.", "\\"]
+        // The system leaves out dots and spaces at the end of a path.
+        &["/.", "/", "\\.", "\\", "\\. ", "\\ ", "/...", "/. ."]
     } else {
         &["/.", "/"]
     };

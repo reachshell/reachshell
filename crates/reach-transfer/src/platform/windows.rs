@@ -44,9 +44,12 @@
 //! it leads, for the moment until that is noticed.
 //!
 //! Names that mean a device wherever they are (`NUL`, `CON`, `COM1`, also as
-//! `con.txt`), paths in the device namespace (`\\.\…`) and, for a target, a last
-//! name with a colon (a stream of another file, or `C:name`, which is a path of
-//! its own) are refused before anything is opened.
+//! `con.txt`), paths in the device namespace (`\\.\…`), verbatim paths of anything
+//! but a file on a drive, a named volume or a share (`\\?\NUL`, `\\?\pipe\…`), the
+//! pipes of a computer in the network and, for a target, a last name with a
+//! colon (a stream of another file, or `C:name`, which is a path of its own) are
+//! refused before anything is opened. It is the path as the system reads it that
+//! is judged and then opened.
 //!
 //! A socket file (`AF_UNIX`) cannot be told from a regular file here, so replacing
 //! takes it for one. Pipes and devices have no entry in a directory, so
@@ -119,17 +122,54 @@ fn is_device_name(name: &OsStr) -> bool {
     })
 }
 
-/// Refuses a path that names a device: by a name that means one in any
-/// directory, or in the namespace of devices.
+/// Refuses a path that names a device, by the path alone: by a name that means
+/// one in any directory, or by where it begins. It takes the path as [`meant`]
+/// gives it.
 fn refuse_device(path: &Path) -> Result<(), Failure> {
-    let in_device_namespace = matches!(
-        path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_))
-    );
-    if in_device_namespace || path.file_name().is_some_and(is_device_name) {
+    let mut components = path.components();
+    let begins_at_a_device = if let Some(Component::Prefix(prefix)) = components.next() {
+        // Without it `\\?\C:` is the drive itself with all that is on it.
+        let has_root = matches!(components.next(), Some(Component::RootDir));
+        match prefix.kind() {
+            Prefix::DeviceNS(_) => true,
+            // `NUL`, `pipe`, and `GLOBALROOT`, which leads to every device.
+            Prefix::Verbatim(name) => !(has_root && is_volume_name(name)),
+            Prefix::VerbatimDisk(_) => !has_root,
+            Prefix::VerbatimUNC(_, share) | Prefix::UNC(_, share) => is_no_share_of_files(share),
+            Prefix::Disk(_) => false,
+        }
+    } else {
+        false
+    };
+    if begins_at_a_device || path.file_name().is_some_and(is_device_name) {
         return Err(Failure::NotAFile);
     }
     Ok(())
+}
+
+/// `Volume{…}`, by which a volume can be named that has no drive.
+fn is_volume_name(name: &OsStr) -> bool {
+    let name = name.to_string_lossy().to_ascii_lowercase();
+    name.strip_prefix("volume{")
+        .is_some_and(|rest| rest.ends_with('}'))
+}
+
+/// The names under which a computer in the network, or this one, has pipes and
+/// mailslots.
+fn is_no_share_of_files(share: &OsStr) -> bool {
+    ["pipe", "mailslot", "ipc$"]
+        .iter()
+        .any(|name| share.eq_ignore_ascii_case(name))
+}
+
+/// The path that the system would make of `path`, unless that names a device:
+/// absolute, with `\\?\` for `//?/`, and with nothing at the end of a name that it
+/// would leave out. A verbatim path stays as it is.
+fn meant(path: &Path) -> Result<PathBuf, Failure> {
+    refuse_drive_without_root(path)?;
+    let path = absolute(path).map_err(|error| failure(&error))?;
+    refuse_device(&path)?;
+    Ok(path)
 }
 
 /// Refuses a last name that the system would not take as one name in the
@@ -173,15 +213,12 @@ fn hold(parent: &Path) -> Result<File, Failure> {
 
 impl Target {
     pub(crate) fn find(target: &Path) -> Result<Self, Failure> {
-        refuse_drive_without_root(target)?;
-        // Before the system makes `\\.\NUL` of it, which has no name in a
-        // directory.
-        refuse_device(target)?;
-        split(target)?;
         // What Windows makes of the name, such as one that ends in a dot. A
         // resolved path would take it as it is written.
-        let target = absolute(target).map_err(|error| failure(&error))?;
-        let (parent, name) = split(&target)?;
+        let meant = meant(target)?;
+        // The path as it was given: the other has lost a separator and a dot.
+        split(target)?;
+        let (parent, name) = split(&meant)?;
         refuse_more_than_a_name(name)?;
         Self::within(hold(parent)?, name)
     }
@@ -218,22 +255,33 @@ impl Target {
     }
 
     pub(crate) fn create_beside(self) -> io::Result<(Beside, File)> {
+        self.create_beside_with(File::try_clone)
+    }
+
+    /// [`create_beside`](Self::create_beside) with the step that opens the file
+    /// once more, which a test lets fail.
+    fn create_beside_with(
+        self,
+        once_more: impl FnOnce(&File) -> io::Result<File>,
+    ) -> io::Result<(Beside, File)> {
         // Only the name is taken from `tempfile`, and a new one if it is in use:
         // it neither creates the file nor removes it.
         let (file, path) = beside_name()
             .disable_cleanup(true)
             .make_in(&self.directory, create_new)?
             .into_parts();
+        // Before anything that can fail: from here on dropping `beside` removes
+        // the file from where it is.
         let beside = Beside {
-            file: file.try_clone()?,
+            file,
             renamed: false,
             target: self,
         };
-        // From here on dropping `beside` removes the file from where it is.
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        if final_path(&file)? != beside.target.directory.join(name) {
+        if final_path(&beside.file)? != beside.target.directory.join(name) {
             return Err(io::Error::other("the directory became a junction"));
         }
+        let file = once_more(&beside.file)?;
         Ok((beside, file))
     }
 }
@@ -398,8 +446,7 @@ pub(crate) fn take_rights(_file: &File, _rights: &Rights) -> io::Result<()> {
 
 /// Opens a regular file to read.
 pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
-    refuse_drive_without_root(path)?;
-    refuse_device(path)?;
+    let path = &meant(path)?;
     // Without `FILE_FLAG_BACKUP_SEMANTICS`: with it an account that may back up
     // files reads what its access list refuses, and what another program holds
     // for itself.
@@ -416,7 +463,8 @@ pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
             }
             other => other,
         })?;
-    // To the standard library a pipe or a device is a file as well.
+    // To the standard library a pipe or a device is a file as well. The path has
+    // been judged; what a link leads to has not.
     if !is_on_disk(&file) || file.metadata().map_err(|error| failure(&error))?.is_dir() {
         return Err(Failure::NotAFile);
     }
@@ -503,6 +551,20 @@ mod tests {
         let target = Target::find(&deep.join("file")).unwrap();
         assert_eq!(target.directory, deep);
         target.create_beside().unwrap();
+    }
+
+    #[test]
+    fn a_file_beside_a_target_that_cannot_be_opened_once_more_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = Target::find(&dir.path().join("file")).unwrap();
+        let mut seen = Vec::new();
+        let failed = target.create_beside_with(|_| {
+            seen = names(dir.path());
+            Err(io::Error::other("no handle left"))
+        });
+        assert_eq!(seen.len(), 1, "there was no file to remove");
+        assert_eq!(failed.unwrap_err().to_string(), "no handle left");
+        assert_eq!(names(dir.path()), [""; 0]);
     }
 
     fn names(directory: &Path) -> Vec<OsString> {
