@@ -123,8 +123,10 @@ mod on_windows {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
                     directories.push(path);
-                } else if !path.ends_with("src/main.rs") {
-                    // The executable's own file is in no helper program.
+                } else if !path.ends_with("src/main.rs") && !path.ends_with("src/platform/unix.rs")
+                {
+                    // The executable's own file is in no helper program, and the
+                    // other systems' file is in no program for Windows.
                     let file = path.display();
                     assert!(
                         modified(&path) <= built,
