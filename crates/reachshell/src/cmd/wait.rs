@@ -9,7 +9,7 @@ pub(crate) fn run(session: &SessionArg) -> ExitCode {
     super::block_on(async {
         match super::ask(session.name.as_deref(), Request::Wait).await {
             Ok((name, reply)) => outcome(&name, reply),
-            Err(error) => output::fail(error),
+            Err(code) => code,
         }
     })
 }
@@ -32,6 +32,11 @@ fn outcome(name: &str, reply: Reply) -> ExitCode {
             ));
             ExitCode::from(1)
         }
+        // Says nothing about the host person, who may still approve.
+        Reply::Error {
+            kind: ErrorKind::Busy,
+            message,
+        } => output::fail(message),
         Reply::Error { message, .. } => output::fail(format_args!(
             "session \"{name}\" will not be approved: {message}"
         )),
@@ -52,6 +57,7 @@ mod tests {
         assert_eq!(outcome("a", Reply::Approved), ExitCode::SUCCESS);
         assert_eq!(outcome("a", error(ErrorKind::Refused)), ExitCode::from(1));
         for reply in [
+            error(ErrorKind::Busy),
             error(ErrorKind::Lost),
             error(ErrorKind::NotActive),
             error(ErrorKind::BadRequest),

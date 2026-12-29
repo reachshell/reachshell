@@ -27,6 +27,7 @@ futures-util = { workspace = true }
 getrandom = { workspace = true }
 reach-audit = { workspace = true }
 reach-proto = { workspace = true }
+reach-transfer = { workspace = true }
 reach-tunnel = { workspace = true }
 russh = { workspace = true }
 serde = { workspace = true }
@@ -38,8 +39,9 @@ tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync"
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# `system` for the machine's name.
-rustix = { workspace = true, features = ["system"] }
+# `system` for the machine's name, `fs` for opening a file without following a
+# link, `net` for a connect that does not wait.
+rustix = { workspace = true, features = ["fs", "net", "system"] }
 
 [target.'cfg(windows)'.dependencies]
 # Named pipes with a security descriptor, and who a process runs as.
@@ -50,10 +52,6 @@ sysinfo = { workspace = true }
 widestring = { workspace = true }
 # Who owns a pipe, and closing one without waiting for its client.
 windows-sys = { workspace = true }
-
-[target.'cfg(unix)'.dev-dependencies]
-# `net` for a socket file that nothing listens on.
-rustix = { workspace = true, features = ["net"] }
 
 [dev-dependencies]
 proptest = { workspace = true }

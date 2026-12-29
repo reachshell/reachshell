@@ -6,11 +6,12 @@
 
 use std::collections::BTreeMap;
 
-use reach_audit::Exit;
+use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
+use reach_proto::transfer::{Direction, Failure};
 
 use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, Marks, Utf8, columns, in_line};
 
@@ -32,18 +33,26 @@ const COMMAND_MARKERS: Markers = Markers {
     wrapped: ">+",
     returned: ">^",
     exact: true,
+    name: false,
+};
+/// A path is shown like a command's text, and as one name.
+const PATH_MARKERS: Markers = Markers {
+    name: true,
+    ..COMMAND_MARKERS
 };
 const STDOUT_MARKERS: Markers = Markers {
     line: "    ",
     wrapped: "   +",
     returned: "   ^",
     exact: false,
+    name: false,
 };
 const STDERR_MARKERS: Markers = Markers {
     line: "  ! ",
     wrapped: "  !+",
     returned: "  !^",
     exact: false,
+    name: false,
 };
 
 const WARNING: &str = "Only continue if you know the person helping you and asked for this help \
@@ -83,6 +92,18 @@ const KILLED: &str = "(command {command} was stopped)";
 const SKIPPED: &str =
     "(command {command}: {n} bytes of output are missing above, the screen could not keep up)";
 
+const TO_HOST: &str = "Transfer {command}, to this computer ({n}):";
+const TO_HOST_REPLACING: &str =
+    "Transfer {command}, to this computer ({n}), may replace a file that is there:";
+const FROM_HOST: &str = "Transfer {command}, from this computer:";
+const WRITTEN: &str = "(transfer {command} finished: written, SHA-256 {sha256})";
+const REPLACED: &str =
+    "(transfer {command} finished: replaced the file that was there, SHA-256 {sha256})";
+const SENT: &str = "(transfer {command} finished: sent {n}, SHA-256 {sha256})";
+const TRANSFER_FAILED: &str = "(transfer {command} failed: {n})";
+const CUT_SHORT: &str = "it was cut short, or the content is not what was announced";
+const INFO_SENT: &str = "The helper asked what kind of computer this is.";
+
 /// Said by a host program that will not start in this terminal.
 pub(crate) const NOT_INTERACTIVE: &str = "reachshell shows you everything the helper does and lets \
 you stop it. For that it must run in a terminal window, without input or output redirected.";
@@ -101,8 +122,15 @@ pub(crate) const TOO_MUCH: &str =
 
 const NO_CLEAN_UP: &str = "Files of earlier commands are not cleared away from {directory}: \
 the file system cannot lock files.";
-const LEFTOVERS_REMAIN: &str =
-    "Some files of earlier commands could not be removed; they are in {directory}.";
+/// The line about files of earlier commands that are still there. The three
+/// texts come from the file system: each is put in once and not read again, so
+/// a name that reads like a part to fill in stays what it is.
+fn leftovers_remain(directory: &str, entry: &str, reason: &str) -> String {
+    format!(
+        "Some files of earlier commands could not be removed; they are in {directory}. \
+         The first is {entry}: {reason}"
+    )
+}
 
 const RELAY_CONNECTING: &str =
     "Connecting to the relay {relay}. The invite is shown once it is reached.";
@@ -153,6 +181,8 @@ struct Open {
 #[derive(Default)]
 pub struct View {
     commands: BTreeMap<u64, Command>,
+    /// The transfers that are running, and which way each goes.
+    transfers: BTreeMap<u64, Direction>,
     open: Option<Open>,
     /// The command whose output was written last.
     last: Option<u64>,
@@ -178,6 +208,20 @@ fn line(out: &mut String, text: &str) {
 fn filled(text: &str, command: u64, n: impl std::fmt::Display) -> String {
     text.replace("{command}", &command.to_string())
         .replace("{n}", &n.to_string())
+}
+
+/// A size in the largest unit it reaches, the decimal cut off: rounded up it
+/// could read as 1024 of a unit. The form of every size this program shows.
+#[must_use]
+pub fn readable_size(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * KIB;
+    let (unit, name) = match bytes {
+        0..KIB => return format!("{bytes} B"),
+        KIB..MIB => (KIB, "KiB"),
+        _ => (MIB, "MiB"),
+    };
+    format!("{}.{} {name}", bytes / unit, bytes % unit * 10 / unit)
 }
 
 impl View {
@@ -231,6 +275,25 @@ impl View {
                 }
                 line(&mut out, &how);
             }
+            HostEvent::TransferStarted {
+                seq,
+                direction,
+                path,
+                size,
+                force,
+            } => self.transfer_started(&mut out, *seq, *direction, path, *size, *force),
+            HostEvent::TransferFinished {
+                seq,
+                result,
+                size,
+                sha256,
+            } => {
+                self.transfer_finished(&mut out, *seq, result, *size, sha256);
+            }
+            HostEvent::InfoSent { .. } => {
+                line(&mut out, INFO_SENT);
+                self.last = None;
+            }
             HostEvent::RelayConnecting { relay } => {
                 self.uninvited = true;
                 line(
@@ -247,12 +310,17 @@ impl View {
                 let directory = in_line(&directory.display().to_string());
                 line(&mut out, &NO_CLEAN_UP.replace("{directory}", &directory));
             }
-            HostEvent::LeftoversRemain { directory } => {
-                let directory = in_line(&directory.display().to_string());
-                line(
-                    &mut out,
-                    &LEFTOVERS_REMAIN.replace("{directory}", &directory),
+            HostEvent::LeftoversRemain {
+                directory,
+                entry,
+                reason,
+            } => {
+                let text = leftovers_remain(
+                    &in_line(&directory.display().to_string()),
+                    &in_line(&entry.display().to_string()),
+                    &in_line(reason),
                 );
+                line(&mut out, &text);
             }
             HostEvent::RelayFailed { error } => relay_failed(&mut out, error),
             HostEvent::SessionEnded { reason } => {
@@ -313,6 +381,55 @@ impl View {
         }
         self.commands.insert(seq, Command::default());
         self.last = Some(seq);
+    }
+
+    /// The path is the helper's, so it is shown under the rules of a command's
+    /// text, and with every blank that could pass for none or for another.
+    fn transfer_started(
+        &mut self,
+        out: &mut String,
+        seq: u64,
+        direction: Direction,
+        path: &str,
+        size: Option<u64>,
+        force: bool,
+    ) {
+        let intro = match direction {
+            Direction::ToHost => {
+                let intro = if force { TO_HOST_REPLACING } else { TO_HOST };
+                filled(intro, seq, readable_size(size.unwrap_or_default()))
+            }
+            Direction::FromHost => filled(FROM_HOST, seq, 0),
+        };
+        line(out, &intro);
+        Block::new(&PATH_MARKERS).push_name(out, path);
+        self.transfers.insert(seq, direction);
+        // Output that follows says again whose it is.
+        self.last = None;
+    }
+
+    fn transfer_finished(
+        &mut self,
+        out: &mut String,
+        seq: u64,
+        result: &TransferResult,
+        size: u64,
+        sha256: &str,
+    ) {
+        let direction = self.transfers.remove(&seq);
+        let how = match *result {
+            TransferResult::Done if direction == Some(Direction::FromHost) => {
+                filled(SENT, seq, readable_size(size))
+            }
+            TransferResult::Done => filled(WRITTEN, seq, 0),
+            TransferResult::Replaced => filled(REPLACED, seq, 0),
+            // How a transfer is recorded that ended with its session, which is
+            // the usual way to come by this reason.
+            TransferResult::Failed(Failure::Mismatch) => filled(TRANSFER_FAILED, seq, CUT_SHORT),
+            TransferResult::Failed(failure) => filled(TRANSFER_FAILED, seq, failure.line()),
+        };
+        line(out, &how.replace("{sha256}", sha256));
+        self.last = None;
     }
 
     fn output(&mut self, out: &mut String, seq: u64, stderr: bool, bytes: &[u8]) {

@@ -13,7 +13,7 @@ pub(crate) fn run(session: &SessionArg) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Ok(_) => output::fail("the session process gave an unexpected answer"),
-            Err(error) => output::fail(error),
+            Err(code) => code,
         }
     })
 }

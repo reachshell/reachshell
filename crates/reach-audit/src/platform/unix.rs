@@ -1,11 +1,97 @@
-use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+//! Unix: a log is made inside a directory that is held open and has been looked
+//! at while open, so that nobody can swap it in between.
+//!
+//! Not guaranteed: anything about the directories above it. Whoever can write in
+//! one of those can give the name to another directory, which has to pass the
+//! same look, and a log that is being written notices.
 
-/// A file created with these options is readable and writable by its owner only.
-pub(crate) fn restrict(options: &mut OpenOptions) {
-    options.mode(0o600);
+use std::fs::{self, DirBuilder, File};
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+use std::path::{Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags, fstat, open, openat};
+
+fn effective_user() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Opens a directory of `user` that nobody else can write in, and no link to
+/// one. Others may be able to read it. The error says what is wrong with it.
+///
+/// `refusal` in the Unix module of `reach-host` says the same of the directories
+/// of a host, about a link, a type and an owner in the same words: change both.
+/// Its words for the mode are others, because most of those directories have to
+/// be closed to others altogether.
+///
+/// `directory` has no separator at its end: with one, a link would be followed.
+fn open_directory(directory: &Path, user: u32) -> io::Result<OwnedFd> {
+    // The system refuses a link and what is no directory.
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let opened = open(directory, flags, Mode::empty())
+        .map_err(|error| reason(directory).unwrap_or_else(|| error.into()))?;
+    let found = fstat(&opened)?;
+    if found.st_uid != user {
+        let owner = found.st_uid;
+        return Err(io::Error::other(format!(
+            "it belongs to user {owner}, and this program runs as user {user}"
+        )));
+    }
+    let mode = Mode::from_raw_mode(found.st_mode);
+    // The sticky bit helps nothing: anyone may still make a file there.
+    if mode.intersects(Mode::WGRP | Mode::WOTH) {
+        return Err(io::Error::other(format!(
+            "others can write in it (mode {:o})",
+            mode.as_raw_mode() & 0o777
+        )));
+    }
+    Ok(opened)
+}
+
+/// Why something that could not be opened is no directory, for the message
+/// only: each system has another error for it.
+fn reason(directory: &Path) -> Option<io::Error> {
+    let found = fs::symlink_metadata(directory).ok()?;
+    if found.is_symlink() {
+        Some(io::Error::other("it is a link"))
+    } else if !found.is_dir() {
+        Some(io::Error::other("it is not a directory"))
+    } else {
+        None
+    }
+}
+
+/// Creates the directory, and any parent that is missing, for this user only.
+/// Fails, also for one that exists, unless [`open_directory`] takes it.
+pub(crate) fn prepare_directory(directory: &Path) -> io::Result<()> {
+    // Which leaves out a separator at the end.
+    let directory: PathBuf = directory.components().collect();
+    // What is there already is judged by the look, not by this.
+    let made = DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&directory);
+    match open_directory(&directory, effective_user()) {
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Err(made.err().unwrap_or(error)),
+        Err(error) => Err(error),
+    }
+}
+
+/// Creates a log, readable and writable by its owner only, in a directory that
+/// [`open_directory`] takes.
+pub(crate) fn create_log(path: &Path) -> io::Result<File> {
+    let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    // It has no separator at its end, however the path was put together.
+    let directory = match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    let directory = open_directory(directory, effective_user())?;
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+    let file = openat(&directory, name, flags, Mode::RUSR | Mode::WUSR)?;
+    Ok(file.into())
 }
 
 /// Fails unless `path` still names the open `file`. Nothing keeps a Unix file
@@ -20,5 +106,115 @@ pub(crate) fn still_named(file: &File, path: &Path) -> io::Result<()> {
         Err(io::Error::other(
             "another file has the name of the audit log",
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    use super::*;
+
+    fn mode(path: &Path, mode: u32) {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// A directory of this user's, closed to others, in one that is removed.
+    fn private() -> (tempfile::TempDir, PathBuf) {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("audit");
+        fs::create_dir(&directory).unwrap();
+        mode(&directory, 0o700);
+        (temp, directory)
+    }
+
+    /// What is said of `directory` when it is made ready, and again when a log
+    /// is made in it, which is what counts: it can change in between.
+    fn refused(directory: &Path) -> String {
+        let said = prepare_directory(directory).unwrap_err().to_string();
+        let log = create_log(&directory.join("log")).unwrap_err();
+        assert_eq!(log.to_string(), said);
+        assert!(!directory.join("log").exists());
+        said
+    }
+
+    #[test]
+    fn an_audit_directory_others_can_write_in_is_refused_for_a_user_too() {
+        let (_temp, directory) = private();
+        for open in [0o720, 0o702, 0o775, 0o777, 0o1777] {
+            mode(&directory, open);
+            let shown = format!("(mode {:o})", open & 0o777);
+            let said = refused(&directory);
+            assert_eq!(said, format!("others can write in it {shown}"));
+        }
+    }
+
+    /// Another user cannot be had in a test, so the look is asked for one.
+    #[test]
+    fn one_of_another_owner_or_a_link_is_refused() {
+        let (temp, directory) = private();
+        let me = effective_user();
+        let said = open_directory(&directory, me + 1).unwrap_err().to_string();
+        let owner = format!(
+            "it belongs to user {me}, and this program runs as user {}",
+            me + 1
+        );
+        assert_eq!(said, owner);
+
+        let link = temp.path().join("link");
+        symlink(&directory, &link).unwrap();
+        assert_eq!(refused(&link), "it is a link");
+        // With a separator the system itself would follow it.
+        for followed in ["link/", "link//", "link/."] {
+            assert_eq!(refused(&temp.path().join(followed)), "it is a link");
+            let log = format!("{}/{followed}/log", temp.path().display());
+            assert!(create_log(Path::new(&log)).is_err(), "{log}");
+        }
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
+
+        let dangling = temp.path().join("dangling");
+        symlink(temp.path().join("nothing"), &dangling).unwrap();
+        assert_eq!(refused(&dangling), "it is a link");
+        assert_eq!(refused(&temp.path().join("dangling/")), "it is a link");
+        assert!(!temp.path().join("nothing").exists());
+
+        let file = temp.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert_eq!(refused(&file), "it is not a directory");
+    }
+
+    #[test]
+    fn a_private_one_is_used() {
+        let (temp, directory) = private();
+        // Others may read: the log in it is closed to them all the same.
+        for readable in [0o700, 0o750, 0o755] {
+            mode(&directory, readable);
+            prepare_directory(&directory).unwrap();
+            let log = directory.join(format!("{readable:o}"));
+            let made = create_log(&log).unwrap().metadata().unwrap();
+            assert_eq!(made.mode() & 0o777, 0o600);
+            assert_eq!(made.ino(), fs::metadata(&log).unwrap().ino());
+        }
+        // One that is missing is made, with what is above it.
+        let missing = temp.path().join("state/reachshell/audit");
+        prepare_directory(&missing).unwrap();
+        for made in missing.ancestors().take(3) {
+            let made = fs::metadata(made).unwrap();
+            assert_eq!(made.mode() & 0o777, 0o700);
+        }
+        create_log(&missing.join("log")).unwrap();
+    }
+
+    /// The reason is that of the step that failed, not that nothing is there.
+    #[test]
+    fn one_that_cannot_be_made_is_refused_with_the_reason() {
+        let (temp, _) = private();
+        fs::write(temp.path().join("file"), "").unwrap();
+        let below = prepare_directory(&temp.path().join("file/audit")).unwrap_err();
+        assert_eq!(below.kind(), io::ErrorKind::NotADirectory);
+        if effective_user() != 0 {
+            let error = prepare_directory(Path::new("/reachshell-test/audit")).unwrap_err();
+            assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
+        }
     }
 }

@@ -13,26 +13,27 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use data_encoding::BASE64;
-use futures_util::StreamExt;
-use reach_client::ipc::LocalSockets;
+use data_encoding::{BASE64, HEXLOWER};
+use reach_audit::{Note, Record, TransferResult, compare};
 use reach_client::ipc::frame::{Reply, Request, State};
-use reach_client::{ConnectError, DaemonArgs, ExecError, Exit, open};
+use reach_client::{ActiveSession, ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
-    AuthReply, Direction, Family, LABEL, Leg, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Wire, exec,
-    native, process, within,
+    AuthReply, Direction, Family, LABEL, Leg, Mitm, PATIENCE, RawSsh, Rig, SessionProcess,
+    SshMessage, Wire, beside_files, content, exec, native, only_log, process, pull_header,
+    push_header, whole, within,
 };
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
     HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN,
-    MAX_EXEC_HEADER_LEN,
+    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
+    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
+use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{self, Auth};
-use tokio::sync::oneshot;
 use tokio::time::Instant;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -487,18 +488,12 @@ async fn cut_at(rig: &mut Rig, cut: Cut) -> Vec<u32> {
     raw.command_text(theirs, process::family().as_bytes())
         .await
         .unwrap();
-    let mut said = Vec::new();
-    within("the processes", async {
-        while process::named(&said).len() < process::FAMILY {
-            match raw.message().await {
-                SshMessage::Data(_, bytes) => said.extend(bytes),
-                SshMessage::Gone => panic!("the host ended the connection"),
-                _ => {}
-            }
-        }
+    let pids = process::family_named(async || match raw.message().await {
+        SshMessage::Data(_, bytes) => Some(bytes),
+        SshMessage::Gone => None,
+        _ => Some(Vec::new()),
     })
     .await;
-    let pids = process::named(&said);
     assert!(pids.iter().all(|pid| process::alive(*pid)));
     pids
 }
@@ -549,6 +544,467 @@ async fn drop_at_each_step() {
             );
         }
         assert_eq!(rig.no_stream().await, TunnelError::NoHost, "{cut:?}");
+    }
+}
+
+/// How the first transfer of a log ended, if it says so.
+fn end_of_transfer(records: &[(u64, Record)]) -> Option<&TransferResult> {
+    records.iter().find_map(|(_, record)| match record {
+        Record::TransferFinished { seq: 1, result, .. } => Some(result),
+        _ => None,
+    })
+}
+
+/// How far a push has got when its connection is dropped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PushStep {
+    Requested,
+    FirstBlockWritten,
+    ContentSent,
+    HashSent,
+    Ended,
+}
+
+/// The steps of a push, one by one, by a client that knows where it is.
+async fn push_dropped_after(step: PushStep) {
+    let mut rig = Rig::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    let content = content(2 * TRANSFER_BLOCK);
+    let stream = whole(&content);
+    let mut raw = rig.raw_session().await;
+    raw.request(1, &push_header(1, &target, content.len(), false))
+        .await;
+    raw.until(1, |said| said.accepted).await;
+    if step != PushStep::Requested {
+        raw.data(1, &stream[..TRANSFER_BLOCK]).await;
+        raw.until(1, |said| said.stdout == [ACK]).await;
+        assert_eq!(beside_files(dir.path()).len(), 1);
+    }
+    if !matches!(step, PushStep::Requested | PushStep::FirstBlockWritten) {
+        raw.data(1, &stream[TRANSFER_BLOCK..content.len()]).await;
+        raw.until(1, |said| said.stdout == [ACK; 2]).await;
+    }
+    if matches!(step, PushStep::HashSent | PushStep::Ended) {
+        raw.data(1, &stream[content.len()..]).await;
+    }
+    if step == PushStep::HashSent {
+        // Everything is there but the word that this was all, and the host waits
+        // for it: a push that begins later comes to its end first.
+        let later = dir.path().join("later");
+        raw.request(2, &push_header(2, &later, content.len(), false))
+            .await;
+        raw.data(2, &stream).await;
+        raw.eof(2).await;
+        assert_eq!(raw.end(2).await.exit, Some(0));
+        assert!(!target.exists());
+        assert_eq!(beside_files(dir.path()).len(), 1);
+    }
+    if step == PushStep::Ended {
+        raw.eof(1).await;
+    }
+    drop(raw);
+    rig.spent().await;
+
+    let log = only_log(&rig.host_logs());
+    let arrived = end_of_transfer(&log.records) == Some(&TransferResult::Done);
+    // Only what was complete may still have arrived.
+    assert!(!arrived || step == PushStep::Ended, "{step:?}");
+    assert_eq!(target.exists(), arrived, "{step:?}");
+    if arrived {
+        assert!(std::fs::read(&target).unwrap() == content);
+    }
+    assert_eq!(beside_files(dir.path()).len(), 0, "{step:?}");
+}
+
+/// A transfer between the true host and the true helper whose connection is
+/// dropped to the byte, `after` bytes in `way`. Returns whether the helper has
+/// it as done.
+async fn transfer_cut(to_host: bool, way: Direction, after: usize) -> bool {
+    let at = format!("to the host: {to_host}, cut {after} bytes {way:?}");
+    eprintln!("{at}");
+    let mut mitm = Mitm::start().await;
+    let mut rig = Rig::at(&mitm.url, None).await;
+    let (wire, session) = tokio::join!(mitm.wire(), rig.session());
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("in")).unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("in").join("to"));
+    let content = content(20 * TRANSFER_BLOCK);
+    std::fs::write(&from, &content).unwrap();
+    wire.cut_after(way, after);
+    let ended = within("the transfer", async {
+        if to_host {
+            session.push(&from, to.to_str().unwrap(), false).await
+        } else {
+            session.pull(from.to_str().unwrap(), &to, false).await
+        }
+    })
+    .await;
+    within("disconnect", session.disconnect()).await;
+    rig.spent().await;
+
+    let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
+    let there = to.exists();
+    if there {
+        assert!(std::fs::read(&to).unwrap() == content, "{at}");
+    }
+    assert!(beside_files(to.parent().unwrap()).is_empty(), "{at}");
+    // The side that writes the file says truly whether it is there, and what the
+    // helper has as done is there.
+    let writer = if to_host { &host } else { &helper };
+    let kept = end_of_transfer(&writer.records) == Some(&TransferResult::Done);
+    assert_eq!(kept, there, "{at}");
+    match &ended {
+        Ok(_) => assert!(there, "{at}"),
+        // To the host it may have arrived all the same: that is what lost means.
+        Err(error) => {
+            // A channel that was never opened is refused, not lost.
+            let known = [TransferError::Lost, TransferError::Refused];
+            assert!(known.contains(error), "{at}: {error:?}");
+            assert!(to_host || !there, "{at}");
+        }
+    }
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!(found.differences, [], "{at}");
+    ended.is_ok()
+}
+
+/// The file is in place and the connection is dropped before the helper learns
+/// it: how the transfer ended is unknown to it, which is what it says.
+async fn push_whose_result_is_lost() {
+    let mut mitm = Mitm::start().await;
+    let mut rig = Rig::at(&mitm.url, None).await;
+    let (wire, session) = tokio::join!(mitm.wire(), rig.session());
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    // Few enough blocks to be sent without an acknowledgement.
+    let content = content(8 * TRANSFER_BLOCK);
+    std::fs::write(&from, &content).unwrap();
+    // Enough for the answers to the opening of the channel and to the request,
+    // and not for all acknowledgements and the result.
+    wire.slow(Direction::ToHelper);
+    wire.allow(300);
+    let push = session.push(&from, to.to_str().unwrap(), false);
+    let drop_it = async {
+        loop {
+            if let HostEvent::TransferFinished { result, .. } = rig.event().await {
+                assert_eq!(result, TransferResult::Done);
+                break;
+            }
+        }
+        wire.cut();
+    };
+    let (ended, ()) = within("the push", async { tokio::join!(push, drop_it) }).await;
+    assert_eq!(ended, Err(TransferError::Lost));
+    assert!(std::fs::read(&to).unwrap() == content);
+    within("disconnect", session.disconnect()).await;
+    rig.spent().await;
+    let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!(found.differences, []);
+    assert_eq!(found.notes, [Note::EndUnseen { seq: 1 }]);
+}
+
+#[tokio::test]
+async fn a_transfer_survives_or_fails_cleanly_at_each_drop_point() {
+    for step in [
+        PushStep::Requested,
+        PushStep::FirstBlockWritten,
+        PushStep::ContentSent,
+        PushStep::HashSent,
+        PushStep::Ended,
+    ] {
+        eprintln!("push dropped after: {step:?}");
+        push_dropped_after(step).await;
+    }
+    push_whose_result_is_lost().await;
+    // The content is 1.3 MB, more than may be on the way at once; the
+    // acknowledgements and the result are about a kilobyte.
+    const CONTENT: usize = 20 * TRANSFER_BLOCK;
+    for to_host in [true, false] {
+        let (with_content, back) = if to_host {
+            (Direction::ToHost, Direction::ToHelper)
+        } else {
+            (Direction::ToHelper, Direction::ToHost)
+        };
+        // In opening the channel, in the request, in the content.
+        for after in [0, 100, CONTENT / 2, CONTENT] {
+            assert!(!transfer_cut(to_host, with_content, after).await);
+        }
+        for after in [100, 500] {
+            assert!(!transfer_cut(to_host, back, after).await);
+        }
+        // Behind everything: nothing is cut, and the transfer is done.
+        assert!(transfer_cut(to_host, with_content, usize::MAX - 1).await);
+    }
+}
+
+/// The places of a session are for transfers and commands together. A transfer
+/// more than there are is refused at once, takes nothing from the others, and
+/// has its place once one of them is done.
+#[tokio::test]
+async fn eight_transfers_at_once_and_the_ninth_is_refused() {
+    const EIGHT: u32 = MAX_CONCURRENT_COMMANDS as u32;
+    let mut rig = Rig::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    // The host cannot send all of it before the first acknowledgement.
+    let sent = content((MAX_UNACKED_BLOCKS + 1) * TRANSFER_BLOCK);
+    std::fs::write(&source, &sent).unwrap();
+    let pushed = content(TRANSFER_BLOCK + 1);
+    let target = |n: u32| dir.path().join(format!("target {n}"));
+    let mut raw = rig.raw_session().await;
+    // Half to the host and half from it, each held in its middle until the test
+    // goes on with it.
+    for n in 1..=EIGHT {
+        if n % 2 == 0 {
+            raw.request(n, &pull_header(n, &source)).await;
+            let most = 8 + MAX_UNACKED_BLOCKS * TRANSFER_BLOCK;
+            raw.until(n, |said| said.stdout.len() == most).await;
+        } else {
+            raw.request(n, &push_header(n, &target(n), pushed.len(), false))
+                .await;
+            raw.data(n, &pushed[..TRANSFER_BLOCK]).await;
+            raw.until(n, |said| said.stdout == [ACK]).await;
+        }
+    }
+    for again in 0..3 {
+        assert!(!raw.open(100 + again).await, "a ninth was let in");
+    }
+    // The first gives its place to another.
+    raw.data(1, &whole(&pushed)[TRANSFER_BLOCK..]).await;
+    raw.eof(1).await;
+    assert_eq!(raw.end(1).await.exit, Some(0));
+    raw.request(9, &push_header(9, &target(9), pushed.len(), false))
+        .await;
+    raw.data(9, &pushed[..TRANSFER_BLOCK]).await;
+    raw.until(9, |said| said.stdout == [ACK]).await;
+    assert!(!raw.open(110).await, "a ninth was let in");
+    // All the others come to their end, whole.
+    for n in 2..=EIGHT + 1 {
+        if n % 2 == 0 {
+            raw.data(n, &[ACK; MAX_UNACKED_BLOCKS]).await;
+            let said = raw.end(n).await;
+            assert_eq!(said.exit, Some(0), "{n}");
+            assert!(said.stdout[8..] == whole(&sent), "{n}");
+        } else {
+            raw.data(n, &whole(&pushed)[TRANSFER_BLOCK..]).await;
+            raw.eof(n).await;
+            assert_eq!(raw.end(n).await.exit, Some(0), "{n}");
+            assert!(std::fs::read(target(n)).unwrap() == pushed, "{n}");
+        }
+    }
+    drop(raw);
+    rig.spent().await;
+
+    // The true helper is told that the transfer was not accepted; it is in
+    // neither log and leaves nothing behind. Commands hold the places here, since
+    // they can be made to wait for the test: a transfer of the true helper goes
+    // on by itself.
+    let mut rig = Rig::start().await;
+    let session = Arc::new(rig.session().await);
+    let go_on = dir.path().join("go on");
+    let waits = native(
+        format!("while [ ! -e '{}' ]; do sleep 0.1; done", go_on.display()),
+        format!(
+            "while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 100 }}",
+            go_on.display()
+        ),
+    );
+    let mut running = Vec::new();
+    for _ in 1..=EIGHT {
+        let (session, waits) = (Arc::clone(&session), waits.clone());
+        running.push(tokio::spawn(async move {
+            exec(&session, &waits, Duration::from_secs(300)).await
+        }));
+        while !matches!(rig.event().await, HostEvent::CommandStarted { .. }) {}
+    }
+    let arrived = tempfile::tempdir().unwrap();
+    let (from, fetched) = (source.to_str().unwrap(), arrived.path().join("fetched"));
+    let pushed = arrived.path().join("pushed");
+    let push = session.push(&source, pushed.to_str().unwrap(), false);
+    let refused = Err(TransferError::Refused);
+    assert_eq!(within("the refusal of a push", push).await, refused);
+    let pull = session.pull(from, &fetched, false);
+    assert_eq!(within("the refusal of a pull", pull).await, refused);
+    assert_eq!(std::fs::read_dir(arrived.path()).unwrap().count(), 0);
+    // It took nothing from the others, and there is room again after them.
+    std::fs::write(&go_on, "").unwrap();
+    for command in running {
+        assert_eq!(command.await.unwrap().ended, Ok(Exit::Code(0)));
+    }
+    let pull = session.pull(from, &fetched, false);
+    within("the pull", pull).await.unwrap();
+    assert!(std::fs::read(&fetched).unwrap() == sent);
+    within("disconnect", session.disconnect()).await;
+    rig.spent().await;
+    let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
+    let started = |(_, record): &&(u64, Record)| matches!(record, Record::TransferStarted { .. });
+    assert_eq!(helper.records.iter().filter(started).count(), 1);
+    let found = compare(&helper, &host).unwrap();
+    assert_eq!((found.differences, found.notes), (vec![], vec![]));
+}
+
+/// As many transfers of the true helper as a session has places, half of them
+/// in each direction, all under way when the helper disconnects: each ends as
+/// lost, no file beside a target stays on either computer, no target has
+/// appeared, and the two logs have all eight and do not contradict each other.
+#[tokio::test]
+async fn eight_transfers_under_way_end_with_the_session_and_leave_nothing() {
+    const EIGHT: usize = MAX_CONCURRENT_COMMANDS;
+    let mut rig = Rig::start().await;
+    let session = Arc::new(rig.session().await);
+    let dir = tempfile::tempdir().unwrap();
+    // None of them can end before the last has begun: the largest file there is,
+    // which takes thousands of round trips. It takes no room on the disk.
+    let large = dir.path().join("large");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(MAX_TRANSFER_SIZE)
+        .unwrap();
+    let (fetched, pushed) = (dir.path().join("fetched"), dir.path().join("pushed"));
+    std::fs::create_dir(&fetched).unwrap();
+    std::fs::create_dir(&pushed).unwrap();
+    let mut running = Vec::new();
+    for n in 0..EIGHT {
+        let (session, large) = (Arc::clone(&session), large.clone());
+        let (fetched, pushed) = (fetched.join(n.to_string()), pushed.join(n.to_string()));
+        running.push(tokio::spawn(async move {
+            if n % 2 == 0 {
+                session.pull(large.to_str().unwrap(), &fetched, false).await
+            } else {
+                session.push(&large, pushed.to_str().unwrap(), false).await
+            }
+        }));
+        while !matches!(rig.event().await, HostEvent::TransferStarted { .. }) {}
+    }
+    assert!(running.iter().all(|transfer| !transfer.is_finished()));
+    within("disconnect", session.disconnect()).await;
+    for transfer in running {
+        assert_eq!(transfer.await.unwrap(), Err(TransferError::Lost));
+    }
+    rig.spent().await;
+    // The host removes a file beside a target once the step on the disk that it
+    // was in has returned, which can be a moment after the end.
+    within("the files beside the targets to go", async {
+        while std::fs::read_dir(&pushed).unwrap().count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(std::fs::read_dir(&fetched).unwrap().count(), 0);
+    let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
+    let started = |(_, record): &&(u64, Record)| matches!(record, Record::TransferStarted { .. });
+    assert_eq!(helper.records.iter().filter(started).count(), EIGHT);
+    assert_eq!(host.records.iter().filter(started).count(), EIGHT);
+    assert_eq!(compare(&helper, &host).unwrap().differences, []);
+}
+
+/// The clock of the test, which nothing but [`Clock::advance`] moves: tokio
+/// moves a paused one by itself, but not while a blocking task runs.
+struct Clock(Option<std::sync::mpsc::Sender<()>>);
+
+impl Clock {
+    fn stop() -> Self {
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        tokio::time::pause();
+        tokio::task::spawn_blocking(move || held.recv());
+        Self(Some(release))
+    }
+
+    async fn advance(&self, by: Duration) {
+        tokio::time::advance(by).await;
+    }
+}
+
+impl Drop for Clock {
+    fn drop(&mut self) {
+        self.0 = None;
+        if !std::thread::panicking() {
+            tokio::time::resume();
+        }
+    }
+}
+
+/// Sends a file one way or the other over a link that lets two blocks through
+/// every ten seconds. Returns how long that took by the clock.
+async fn over_a_slow_link(to_host: bool) -> Duration {
+    const STEP: Duration = Duration::from_secs(10);
+    // Two blocks and what SSH puts around them, so that at least one more
+    // becomes whole with every step.
+    const PASSES: usize = 2 * TRANSFER_BLOCK + 4096;
+    let mut mitm = Mitm::start().await;
+    let mut rig = Rig::at(&mitm.url, None).await;
+    let (wire, session) = tokio::join!(mitm.wire(), rig.session());
+    let session: Arc<ActiveSession> = Arc::new(session);
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join("in")).unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("in").join("to"));
+    let content = content(40 * TRANSFER_BLOCK);
+    std::fs::write(&from, &content).unwrap();
+
+    let clock = Clock::stop();
+    let began = Instant::now();
+    wire.slow(if to_host {
+        Direction::ToHost
+    } else {
+        Direction::ToHelper
+    });
+    // The request, or the answer to it.
+    wire.allow(PASSES);
+    let transfer = tokio::spawn({
+        let (session, from, to) = (Arc::clone(&session), from.clone(), to.clone());
+        async move {
+            if to_host {
+                session.push(&from, to.to_str().unwrap(), false).await
+            } else {
+                session.pull(from.to_str().unwrap(), &to, false).await
+            }
+        }
+    });
+    // What is on the disk of the receiving side.
+    let written = || {
+        beside_files(to.parent().unwrap())
+            .first()
+            .and_then(|file| std::fs::metadata(file).ok())
+            .map_or(0, |file| file.len())
+    };
+    let mut before = 0;
+    loop {
+        // The clock stands still until something has moved, however long this
+        // machine takes for it.
+        let since = std::time::Instant::now();
+        while !transfer.is_finished() && written() <= before {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_micros(200));
+            assert!(since.elapsed() < PATIENCE, "nothing moves after {before}");
+        }
+        if transfer.is_finished() {
+            break;
+        }
+        before = written();
+        clock.advance(STEP).await;
+        wire.allow(PASSES);
+    }
+    let took = began.elapsed();
+    let ended = transfer.await.unwrap();
+    assert!(ended.is_ok(), "to the host: {to_host}, {took:?}: {ended:?}");
+    assert!(std::fs::read(&to).unwrap() == content);
+    drop(clock);
+    wire.allow(1 << 24);
+    within("disconnect", session.disconnect()).await;
+    rig.spent().await;
+    took
+}
+
+/// The limit of a transfer is on standing still. While bytes move it takes as
+/// long as it takes, and the session with it.
+#[tokio::test]
+async fn a_transfer_through_a_slow_link_finishes() {
+    for to_host in [true, false] {
+        let took = over_a_slow_link(to_host).await;
+        eprintln!("to the host: {to_host}, took {took:?}");
+        assert!(took > TRANSFER_IDLE_LIMIT * 2, "not slow: {took:?}");
     }
 }
 
@@ -857,51 +1313,23 @@ fn emit(stdout: &[u8], stderr: &[u8]) -> String {
 #[tokio::test]
 async fn hostile_output_is_delivered_as_bytes() {
     let mut rig = Rig::start().await;
-    let sockets = LocalSockets::at(&rig.dir.path().join("run"));
-    let daemon = LocalSockets::at(&rig.dir.path().join("run"));
-    let args = DaemonArgs {
-        name: "hostile".to_owned(),
-        label: LABEL.to_owned(),
-        audit_dir: rig.helper_logs(),
-    };
-    let invite = reach_proto::invite::Invite::decode(&rig.invite_text).unwrap();
-    let key = rig.key("device_key");
-    let stream = rig.tunnel().await;
-    let (told, hears) = oneshot::channel();
-    tokio::spawn(async move {
-        daemon
-            .serve(args, invite, key, async { Ok(stream) }, |ready| {
-                let _ = told.send(ready.map_err(|error| error.to_string()));
-            })
-            .await
-    });
-    let verification = within("the code", hears).await.unwrap().unwrap();
+    let (process, verification) = rig.session_process("hostile").await;
     rig.approve(verification).await;
-
-    let ask = async |request: Request| {
-        let replies = within("the session process", sockets.request("hostile", request))
-            .await
-            .unwrap();
-        within("the replies", replies.collect::<Vec<_>>()).await
-    };
-    let waited = ask(Request::Wait).await;
-    assert!(
-        matches!(waited.as_slice(), [Ok(Reply::Approved)]),
-        "{waited:?}"
-    );
+    assert_eq!(process.ask(Request::Wait).await, [Reply::Approved]);
 
     let (stdout, stderr) = (forged("out"), forged("err"));
-    let replies = ask(Request::Exec {
-        shell: None,
-        text: emit(&stdout, &stderr),
-        timeout_secs: 30,
-    })
-    .await;
+    let replies = process
+        .ask(Request::Exec {
+            shell: None,
+            text: emit(&stdout, &stderr),
+            timeout_secs: 30,
+        })
+        .await;
     let (mut got_stdout, mut got_stderr) = (Vec::new(), Vec::new());
     let (last, output) = replies.split_last().expect("replies");
     for reply in output {
         match reply {
-            Ok(Reply::Out { stderr, data }) => {
+            Reply::Out { stderr, data } => {
                 let bytes = BASE64.decode(data.as_bytes()).unwrap();
                 if *stderr {
                     got_stderr.extend(bytes);
@@ -915,27 +1343,83 @@ async fn hostile_output_is_delivered_as_bytes() {
     assert!(
         matches!(
             last,
-            Ok(Reply::Exit {
+            Reply::Exit {
                 exit: Exit::Code(7)
-            })
+            }
         ),
         "{last:?}"
     );
     assert_eq!(got_stdout, stdout);
     assert_eq!(got_stderr, stderr);
 
-    // Nothing of it was taken for a word of the session process or the host.
-    let status = ask(Request::Status).await;
+    still_active(&process).await;
+}
+
+/// Nothing of what went through was taken for a word of the session process or
+/// the host.
+async fn still_active(process: &SessionProcess) {
+    let status = process.ask(Request::Status).await;
     assert!(
         matches!(
             status.as_slice(),
-            [Ok(Reply::Status {
+            [Reply::Status {
                 state: State::Active,
                 ..
-            })]
+            }]
         ),
         "{status:?}"
     );
-    let done = ask(Request::Disconnect).await;
-    assert!(matches!(done.as_slice(), [Ok(Reply::Done)]), "{done:?}");
+    assert_eq!(process.ask(Request::Disconnect).await, [Reply::Done]);
+}
+
+/// The content of a file is data in every byte: neither the words and signs of a
+/// transfer itself, nor terminal sequences and the frames of the local protocol
+/// end it, change it or are answered.
+#[tokio::test]
+async fn hostile_file_content_is_delivered_as_bytes() {
+    let mut rig = Rig::start().await;
+    let (process, verification) = rig.session_process("hostile").await;
+    rig.approve(verification).await;
+    assert_eq!(process.ask(Request::Wait).await, [Reply::Approved]);
+
+    let mut content = forged("file");
+    for failure in Failure::ALL {
+        content.extend(format!("{}\n", failure.line()).bytes());
+    }
+    content.extend(format!("{REPLACED_LINE}\n../../elsewhere\0").bytes());
+    content.extend([ACK; 100]);
+    content.extend(u64::MAX.to_be_bytes());
+    // Every line end and code page there is to translate.
+    content.extend((0..=u8::MAX).flat_map(|byte| [b'\r', b'\n', byte]));
+    // Also where a block begins and ends.
+    let once = content.clone();
+    while content.len() < 3 * TRANSFER_BLOCK {
+        content.extend(&once);
+    }
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, &content);
+
+    let place = |name: &str| rig.dir.path().join(name);
+    let (local, there, back) = (place("local"), place("there"), place("back"));
+    std::fs::write(&local, &content).unwrap();
+    let remote = there.to_str().unwrap().to_owned();
+    let arrived = [Reply::Transferred {
+        size: content.len() as u64,
+        sha256: HEXLOWER.encode(digest.as_ref()),
+        replaced: false,
+    }];
+    let push = Request::Push {
+        local,
+        remote: remote.clone(),
+        force: false,
+    };
+    assert_eq!(process.ask(push).await, arrived);
+    assert!(std::fs::read(&there).unwrap() == content);
+    let pull = Request::Pull {
+        remote,
+        local: back.clone(),
+        force: false,
+    };
+    assert_eq!(process.ask(pull).await, arrived);
+    assert!(std::fs::read(&back).unwrap() == content);
+    still_active(&process).await;
 }

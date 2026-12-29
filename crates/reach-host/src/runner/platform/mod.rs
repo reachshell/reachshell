@@ -51,12 +51,23 @@ pub(super) trait OperatingSystem {
     /// Windows cannot tell; there the parent is what keeps others out.
     fn owned_by_user(entry: &std::fs::Metadata) -> bool;
 
+    /// Opens the lock of a run directory to read and write, and no link to
+    /// anything: what is opened is what has that name.
+    fn open_lock(path: &Path) -> io::Result<std::fs::File>;
+
     /// Whether the error of taking a lock says that the file system has none,
     /// beyond what the standard library calls unsupported.
     fn has_no_locks(error: &io::Error) -> bool;
 
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
+
+    /// The release of the system, if it gives one without elevated calls.
+    fn release() -> Option<String>;
+
+    /// The name of the user this process runs as. For people to read: it comes
+    /// from the environment, but for root's.
+    fn user_name() -> Option<String>;
 }
 
 /// A shell that was started in a kill group of its own.

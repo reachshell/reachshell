@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -14,6 +15,9 @@ use process_wrap::tokio::{
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use tokio::process::{ChildStderr, ChildStdout, Command};
+
+/// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened as itself.
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 use super::super::shell;
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
@@ -93,6 +97,14 @@ impl OperatingSystem for Os {
         true
     }
 
+    fn open_lock(path: &Path) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+    }
+
     fn has_no_locks(error: &io::Error) -> bool {
         // `ERROR_INVALID_FUNCTION`: what a driver without byte-range locks
         // answers.
@@ -101,6 +113,14 @@ impl OperatingSystem for Os {
 
     fn is_elevated() -> bool {
         privilege::is_elevated().unwrap_or(true)
+    }
+
+    fn release() -> Option<String> {
+        None
+    }
+
+    fn user_name() -> Option<String> {
+        std::env::var("USERNAME").ok()
     }
 }
 

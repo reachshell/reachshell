@@ -89,7 +89,8 @@ pub(crate) fn not_read() -> Option<String> {
     ignored_note(system_directories().is_some(), &named)
 }
 
-/// What root is told to use has to be its alone. Others are not checked here.
+/// What root is told to use has to be its alone, with everything above it. The
+/// directory itself is checked for every user by the host and helper cores.
 fn chosen(directory: PathBuf) -> io::Result<PathBuf> {
     if system_directories().is_some() {
         prepare_chosen_directory(&directory)?;
@@ -104,7 +105,8 @@ pub(crate) fn sockets() -> Result<LocalSockets, IpcError> {
         // Checked like the usual one before it is used.
         Source::Chosen(directory) => LocalSockets::at(&directory),
         Source::System(run) => LocalSockets::at(&prepare_system_directory(&run, "sessions")?),
-        Source::User => LocalSockets::user()?,
+        // Sockets in a directory that was named have their place for notes.
+        Source::User => platform::keep_notes(LocalSockets::user()?, device_key),
     })
 }
 

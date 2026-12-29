@@ -45,7 +45,6 @@ use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
 use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
-use crate::platform::create_private_dir;
 use crate::policy::{AdmissionPolicy, InvitePolicy};
 use crate::runner::{RunError, Runner, is_elevated};
 use crate::ssh::server_config;
@@ -247,10 +246,13 @@ pub(crate) async fn launch<C: Connector>(
     // The channel is new and empty.
     if let Some(directory) = runner.not_cleared() {
         let directory = directory.to_owned();
-        let _ = events.try_send(if runner.cannot_lock() {
-            HostEvent::CleanUpUnavailable { directory }
-        } else {
-            HostEvent::LeftoversRemain { directory }
+        let _ = events.try_send(match runner.leftover() {
+            Some(left) => HostEvent::LeftoversRemain {
+                directory,
+                entry: left.path.clone(),
+                reason: left.reason.clone(),
+            },
+            None => HostEvent::CleanUpUnavailable { directory },
         });
     }
     if let Some(relay) = connector.place() {
@@ -285,8 +287,12 @@ pub(crate) async fn launch<C: Connector>(
 /// Creates the folder of the audit logs and shows that a file can be written
 /// there, so that a host whose sessions could not be recorded shows no invite.
 fn prepare_audit_dir(directory: &std::path::Path) -> std::io::Result<()> {
-    create_private_dir(directory)?;
-    // A new file under a random name, removed again: no log is touched.
+    reach_audit::prepare_directory(directory)?;
+    // A new file under a random name, removed again: no log is touched. It is made
+    // by path, so not surely in the directory that was looked at. Whoever could
+    // swap that in between gains an empty file, closed to others, in another of
+    // this user's directories for a moment. The log itself is made inside a
+    // directory that is held open and looked at then (`reach_audit::AuditWriter`).
     tempfile::Builder::new()
         .prefix(".probe-")
         .tempfile_in(directory)?

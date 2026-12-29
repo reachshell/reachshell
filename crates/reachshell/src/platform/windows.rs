@@ -6,6 +6,7 @@ use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::task::Poll;
 
+use reach_client::ipc::LocalSockets;
 use tokio::signal::windows::{
     CtrlBreak, CtrlC, CtrlClose, CtrlLogoff, CtrlShutdown, ctrl_break, ctrl_c, ctrl_close,
     ctrl_logoff, ctrl_shutdown,
@@ -17,6 +18,15 @@ fn absolute(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
+}
+
+/// The notes of ended sessions go to `sessions`, beside the device key at
+/// `key`: named pipes are in no directory. Without that place none is kept.
+pub(crate) fn keep_notes(sockets: LocalSockets, key: fn() -> io::Result<PathBuf>) -> LocalSockets {
+    match key().ok().as_deref().and_then(Path::parent) {
+        Some(directory) => sockets.notes_in(&directory.join("sessions")),
+        None => sockets,
+    }
 }
 
 /// Not the roaming profile: a device key identifies one installation.

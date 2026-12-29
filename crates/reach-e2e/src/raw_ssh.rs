@@ -3,6 +3,7 @@
 //! naming a channel that does not exist or leaving in the middle of anything.
 //! It trusts any host key.
 
+use std::collections::HashMap;
 use std::io;
 
 use aws_lc_rs::aead::chacha20_poly1305_openssh::{OpeningKey, SealingKey, TAG_LEN};
@@ -11,6 +12,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::kem::{Ciphertext, DecapsulationKey, ML_KEM_768};
 use aws_lc_rs::signature::{Ed25519KeyPair, KeyPair};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+
+use crate::rig::within;
 
 const CLIENT_ID: &str = "SSH-2.0-reach_e2e";
 const MLKEM_CIPHERTEXT: usize = 1088;
@@ -394,15 +397,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawSsh<S> {
 
     /// The command text, in pieces, and its end of file.
     pub async fn command_text(&mut self, theirs: u32, text: &[u8]) -> io::Result<()> {
-        for piece in text.chunks(16 * 1024) {
+        self.data(theirs, text).await?;
+        self.eof(theirs).await
+    }
+
+    /// Data for the channel the host numbers `theirs`, in pieces.
+    pub async fn data(&mut self, theirs: u32, bytes: &[u8]) -> io::Result<()> {
+        for piece in bytes.chunks(16 * 1024) {
             let mut data = vec![94];
             number(&mut data, theirs);
             string(&mut data, piece);
             self.send(&data).await?;
         }
+        Ok(())
+    }
+
+    /// The end of file of the channel the host numbers `theirs`.
+    pub async fn eof(&mut self, theirs: u32) -> io::Result<()> {
         let mut eof = vec![96];
         number(&mut eof, theirs);
         self.send(&eof).await
+    }
+
+    /// Ends the connection as a client does that leaves in order.
+    pub async fn goodbye(&mut self) -> io::Result<()> {
+        let mut goodbye = vec![DISCONNECT];
+        // By application, without a word and a language.
+        number(&mut goodbye, 11);
+        string(&mut goodbye, b"");
+        string(&mut goodbye, b"");
+        self.send(&goodbye).await
     }
 
     /// Asks the host for an answer. Once [`SshMessage::Pong`] is back, the host
@@ -463,5 +487,112 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawSsh<S> {
                 other => SshMessage::Other(other),
             };
         }
+    }
+}
+
+/// What the host has said on one channel so far.
+#[derive(Clone, Debug, Default)]
+pub struct Said {
+    /// The number the host gave the channel.
+    theirs: Option<u32>,
+    /// The host refused to open it.
+    pub refused: bool,
+    /// The host took the request.
+    pub accepted: bool,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub exit: Option<u32>,
+    pub closed: bool,
+}
+
+fn on(all: &mut HashMap<u32, Said>, channel: u32) -> &mut Said {
+    all.entry(channel).or_default()
+}
+
+/// An approved session of a raw client, with what the host says on each of its
+/// channels kept apart.
+pub struct RawSession<S> {
+    raw: RawSsh<S>,
+    said: HashMap<u32, Said>,
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> RawSession<S> {
+    pub fn new(raw: RawSsh<S>) -> Self {
+        Self {
+            raw,
+            said: HashMap::new(),
+        }
+    }
+
+    /// Reads until `done` says that enough was said on `channel`.
+    pub async fn until(&mut self, channel: u32, done: impl Fn(&Said) -> bool) -> &Said {
+        while !done(on(&mut self.said, channel)) {
+            self.next().await;
+        }
+        &self.said[&channel]
+    }
+
+    /// Files the next message under its channel.
+    async fn next(&mut self) {
+        let message = within("the host to say more", self.raw.message()).await;
+        let all = &mut self.said;
+        match message {
+            SshMessage::Opened { channel, theirs } => on(all, channel).theirs = Some(theirs),
+            SshMessage::OpenRefused(channel) => on(all, channel).refused = true,
+            SshMessage::Success(channel) => on(all, channel).accepted = true,
+            SshMessage::Data(channel, bytes) => {
+                let said = on(all, channel);
+                if let (Some(theirs), Ok(room)) = (said.theirs, bytes.len().try_into()) {
+                    // Taken, so there is room again. The host may be gone.
+                    let _ = self.raw.adjust_window(theirs, room).await;
+                }
+                said.stdout.extend(bytes);
+            }
+            SshMessage::Stderr(channel, bytes) => on(all, channel).stderr.extend(bytes),
+            SshMessage::ExitStatus(channel, status) => on(all, channel).exit = Some(status),
+            SshMessage::Close(channel) => on(all, channel).closed = true,
+            SshMessage::Gone => panic!("the host ended the connection: {all:?}"),
+            _ => {}
+        }
+    }
+
+    /// Everything the host says on `channel` before it closes it.
+    pub async fn end(&mut self, channel: u32) -> Said {
+        self.until(channel, |said| said.closed).await.clone()
+    }
+
+    /// Opens `channel`, which must be a new number. False if the host refuses.
+    pub async fn open(&mut self, channel: u32) -> bool {
+        self.raw.open_session(channel).await.unwrap();
+        let answered = |said: &Said| said.refused || said.theirs.is_some();
+        !self.until(channel, answered).await.refused
+    }
+
+    /// Opens `channel` and sends the request `header` on it.
+    pub async fn request(&mut self, channel: u32, header: &[u8]) {
+        assert!(self.open(channel).await, "no channel");
+        let theirs = self.theirs(channel);
+        self.raw.request_exec(theirs, header).await.unwrap();
+    }
+
+    /// Sends data on `channel`. The host may have closed it, which is no error.
+    pub async fn data(&mut self, channel: u32, bytes: &[u8]) {
+        let theirs = self.theirs(channel);
+        self.raw.data(theirs, bytes).await.unwrap();
+    }
+
+    /// Ends what is sent on `channel`.
+    pub async fn eof(&mut self, channel: u32) {
+        let theirs = self.theirs(channel);
+        self.raw.eof(theirs).await.unwrap();
+    }
+
+    /// See [`RawSsh::goodbye`].
+    pub async fn goodbye(&mut self) {
+        self.raw.goodbye().await.unwrap();
+    }
+
+    fn theirs(&self, channel: u32) -> u32 {
+        self.said[&channel].theirs.expect("an open channel")
     }
 }

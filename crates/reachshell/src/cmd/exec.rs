@@ -12,7 +12,7 @@ use reach_client::ipc::frame::{ErrorKind, Reply, Request};
 use reach_proto::limits::{EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, MAX_COMMAND_LEN};
 
 use crate::cli::ExecArgs;
-use crate::{output, paths};
+use crate::output;
 
 /// Passed on for a status that is not 0 to 255.
 const OUT_OF_RANGE: u8 = 255;
@@ -53,15 +53,9 @@ fn read_command(input: impl Read) -> Result<String, String> {
 }
 
 async fn execute(name: Option<&str>, request: Request) -> ExitCode {
-    let started = async {
-        let sockets = paths::sockets()?;
-        let name = sockets.resolve(name)?;
-        let replies = sockets.request(&name, request).await?;
-        Ok::<_, IpcError>((name, replies))
-    };
-    let (name, mut replies) = match started.await {
-        Ok(started) => started,
-        Err(error) => return output::fail(error),
+    let (name, mut replies) = match super::reach(name, request).await {
+        Ok(reached) => reached,
+        Err(code) => return code,
     };
     let (mut stdout, mut stderr) = (io::stdout().lock(), io::stderr().lock());
     while let Some(reply) = replies.next().await {
@@ -78,7 +72,7 @@ async fn execute(name: Option<&str>, request: Request) -> ExitCode {
             }
             Ok(Reply::Exit { exit }) => return status(exit),
             Ok(Reply::Error { kind, message }) => {
-                return output::fail(explain(&name, kind, &message));
+                return output::fail(explain(&name, kind, &message).await);
             }
             Ok(_) => return output::fail("the session process gave an unexpected answer"),
             Err(error) => return output::fail(error),
@@ -135,13 +129,11 @@ fn judge(exit: Exit) -> (u8, Option<String>) {
     }
 }
 
-fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
+async fn explain(name: &str, kind: ErrorKind, message: &str) -> String {
     match kind {
-        ErrorKind::NotActive => format!(
-            "session \"{name}\" is not active: {message}; wait for approval with `reachshell wait \
-             -s {name}`, or connect with a new invite"
-        ),
+        ErrorKind::NotActive => super::not_active(name, message).await,
         ErrorKind::Refused => format!("the command did not run: {message}"),
+        ErrorKind::Busy => format!("the command was not sent: {message}"),
         ErrorKind::Lost => format!("{message}; check on the host before running it again"),
         ErrorKind::BadRequest => format!("the session process refused the request: {message}"),
     }

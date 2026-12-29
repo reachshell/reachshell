@@ -16,7 +16,6 @@ use tokio::time::timeout;
 
 use crate::ipc::server::{self, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
-use crate::platform;
 use crate::session::Phase;
 use crate::{ConnectError, DeviceKey, open};
 
@@ -160,6 +159,21 @@ impl LocalSockets {
                 () = bound.lost() => {}
             }
         });
+        // What the last session of this name left says nothing of this one. On a
+        // thread of its own: this one is the only one that looks whether it is
+        // told to stop, and the disk may stand still.
+        let (sockets, name) = (self.clone(), args.name.clone());
+        let cleared = tokio::task::spawn_blocking(move || drop(sockets.take_note(&name)));
+        let stopped = tokio::select! {
+            biased;
+            () = &mut told_to_stop => true,
+            _ = cleared => false,
+        };
+        if stopped {
+            drop(listener);
+            ready(Err(DaemonError::Stopped));
+            return fail;
+        }
         let connected = async {
             let stream = dial.await.map_err(ConnectError::from)?;
             open(stream, &invite, &key, &args.label).await
@@ -194,6 +208,7 @@ impl LocalSockets {
             released,
             request_timeout: self.request_timeout,
             stall_limit: self.stall_limit,
+            others: server::others(),
         };
         let server = tokio::spawn(server::serve(listener, shared, release, async {
             let _ = shutdown.await;
@@ -206,27 +221,52 @@ impl LocalSockets {
                     let active = Arc::new(active);
                     phase.send_replace(Phase::Active(active.clone()));
                     active.closed().await;
-                    None
+                    if active.log_failed() {
+                        Phase::not_recorded()
+                    } else if active.host_ended() {
+                        Phase::host_ended()
+                    } else {
+                        Phase::lost()
+                    }
                 }
-                Err(error) => Some(Phase::not_approved(&error)),
+                Err(error) => Phase::not_approved(&error),
             }
         };
-        let ended = tokio::select! {
-            ended = session => ended,
+        // Why it is over, and whether the helper has yet to hear of it.
+        let (ended, unasked) = tokio::select! {
+            ended = session => (ended, true),
             // Ends the wait for approval, and with it the connection.
-            _ = stopped.recv() => Some(Phase::disconnected()),
-            () = &mut told_to_stop => Some(Phase::disconnected()),
+            _ = stopped.recv() => (Phase::disconnected(), false),
+            () = &mut told_to_stop => (Phase::stopped(), true),
         };
         let closing = async {
             let active = match &*phase.borrow() {
                 Phase::Active(active) => Some(active.clone()),
                 _ => None,
             };
-            if let Some(active) = &active {
-                // Also after the host has ended it: this closes the log.
-                active.disconnect().await;
-            }
-            phase.send_replace(ended.unwrap_or_else(Phase::disconnected));
+            // Before the goodbye, so that whoever asks meanwhile is told why.
+            phase.send_replace(ended.clone());
+            // Begun before the goodbye, which may take long, and done before the
+            // name is given up, so that whoever finds no session finds the note.
+            // No test sees the order: the moment between the two is too short.
+            // On a thread of its own: on this one, the only one, a disk that
+            // stands still would stop the goodbye and the limit of all this.
+            let note = async {
+                if unasked && let Phase::Ended(kind, why) = &ended {
+                    let (sockets, name) = (self.clone(), args.name.clone());
+                    let (kind, why) = (*kind, why.clone());
+                    // Nobody is left to tell if it cannot be written.
+                    let written = move || drop(sockets.leave_note(&name, kind, &why));
+                    let _ = tokio::task::spawn_blocking(written).await;
+                }
+            };
+            let goodbye = async {
+                if let Some(active) = &active {
+                    // Also after the host has ended it: this closes the log.
+                    active.disconnect().await;
+                }
+            };
+            tokio::join!(note, goodbye);
             let _ = shut.send(());
             let _ = server.await;
         };
@@ -236,16 +276,22 @@ impl LocalSockets {
     }
 }
 
-/// Creates the directory of the audit logs and shows that a file there takes
-/// bytes: an empty one can be made where the disk is full or a quota used up.
-/// The error names the directory and the reason.
+/// Creates the directory of the audit logs if need be, checks that it is one
+/// for them (Unix: that only this user can write in it) and shows that a file
+/// there takes bytes: an empty one can be made where the disk is full or a quota
+/// used up. The error names the directory and the reason.
 async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
     use std::io::Write as _;
 
     let at = directory.to_owned();
     tokio::task::spawn_blocking(move || {
-        platform::create_private_dir(&at)?;
-        // A new file under a random name, removed again: no log is touched.
+        reach_audit::prepare_directory(&at)?;
+        // A new file under a random name, removed again: no log is touched. It is
+        // made by path, so not surely in the directory that was looked at. Whoever
+        // could swap that in between gains a file of zeros, closed to others, in
+        // another of this user's directories for a moment. The log itself is made
+        // inside a directory that is held open and looked at then
+        // (`reach_audit::AuditWriter`).
         let mut probe = tempfile::Builder::new()
             .prefix(".probe-")
             .tempfile_in(&at)?;

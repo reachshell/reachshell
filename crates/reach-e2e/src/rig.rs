@@ -1,11 +1,18 @@
 //! The honest set-up: relay, host core, host person and helpers.
 
+use std::collections::BTreeMap;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use reach_client::{ActiveSession, Chunk, DeviceKey, ExecError, Exit, PendingSession, open};
+use futures_util::StreamExt;
+use reach_audit::Verified;
+use reach_client::ipc::LocalSockets;
+use reach_client::ipc::frame::{Reply, Request};
+use reach_client::{
+    ActiveSession, Chunk, DaemonArgs, DeviceKey, ExecError, Exit, PendingSession, open,
+};
 use reach_host::{
     Decision, EndReason, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
 };
@@ -17,12 +24,12 @@ use reach_proto::relay::Role;
 use reach_relay::{Admission, OpenAdmission, Relay, RelayLimits, TokenAdmission};
 use reach_tunnel::{TunnelError, TunnelStream};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
-use tokio::task::JoinHandle;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::timeout;
 
-use crate::process::{self, FAMILY};
-use crate::raw_ssh::RawSsh;
+use crate::process;
+use crate::raw_ssh::{AuthReply, RawSession, RawSsh};
 
 /// Longest a test waits for anything before it counts as hung.
 pub const PATIENCE: Duration = Duration::from_secs(60);
@@ -38,6 +45,13 @@ pub fn native<T>(unix: T, powershell: T) -> T {
     if cfg!(windows) { powershell } else { unix }
 }
 
+/// Says that this system cannot do a part of a test, past the capture of the
+/// test runner, which shows nothing of a test that passes.
+pub fn skipped_in_part(why: &str) {
+    let line = format!("SKIPPED in part: {why}\n");
+    let _ = std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes());
+}
+
 /// The result of a future that must not take longer than [`PATIENCE`].
 pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
     timeout(PATIENCE, future)
@@ -47,6 +61,12 @@ pub async fn within<T>(what: &str, future: impl Future<Output = T>) -> T {
 
 /// A relay in this process on a port of the system's choice. Returns its URL.
 pub async fn start_relay(token: Option<&str>) -> String {
+    start_relay_to_kill(token).await.0
+}
+
+/// [`start_relay`], and what kills that relay: it then drops every connection
+/// without a word to either side, as a relay does whose process is killed.
+pub async fn start_relay_to_kill(token: Option<&str>) -> (String, AbortHandle) {
     let admission: Arc<dyn Admission> = match token {
         Some(token) => Arc::new(TokenAdmission(AccessToken::parse(token).unwrap())),
         None => Arc::new(OpenAdmission),
@@ -59,8 +79,8 @@ pub async fn start_relay(token: Option<&str>) -> String {
         .await
         .unwrap();
     let url = format!("ws://{}", relay.local_addr());
-    tokio::spawn(relay.run(std::future::pending()));
-    url
+    let running = tokio::spawn(relay.run(std::future::pending()));
+    (url, running.abort_handle())
 }
 
 /// A host core at a relay, the person in front of it, and what its helpers
@@ -169,6 +189,48 @@ impl Rig {
             .expect("a key exchange")
     }
 
+    /// An approved session of a raw SSH client.
+    pub async fn raw_session(&mut self) -> RawSession<TunnelStream> {
+        let code: VerificationCode = "483921".parse().unwrap();
+        let mut raw = self.raw().await;
+        within("the key", raw.prove_key(LABEL)).await.unwrap();
+        let password = self.password(code);
+        let admitted = within("the secret", raw.password(LABEL, &password)).await;
+        assert_eq!(admitted.unwrap(), AuthReply::Success);
+        self.approve(code).await;
+        RawSession::new(raw)
+    }
+
+    /// A session process under `name`, whose session waits for approval, and its
+    /// verification code.
+    pub async fn session_process(&self, name: &str) -> (SessionProcess, VerificationCode) {
+        let place = self.dir.path().join("run");
+        let args = DaemonArgs {
+            name: name.to_owned(),
+            label: LABEL.to_owned(),
+            audit_dir: self.helper_logs(),
+        };
+        let invite = Invite::decode(&self.invite_text).unwrap();
+        let key = self.key("device_key");
+        let stream = self.tunnel().await;
+        let (told, hears) = oneshot::channel();
+        let serving = LocalSockets::at(&place);
+        let task = tokio::spawn(async move {
+            let _ = serving
+                .serve(args, invite, key, async { Ok(stream) }, |ready| {
+                    let _ = told.send(ready.map_err(|error| error.to_string()));
+                })
+                .await;
+        });
+        let code = within("the code", hears).await.unwrap().unwrap();
+        let process = SessionProcess {
+            name: name.to_owned(),
+            sockets: LocalSockets::at(&place),
+            task,
+        };
+        (process, code)
+    }
+
     /// The authentication password of this invite with `code`.
     pub fn password(&self, code: VerificationCode) -> String {
         AuthPassword {
@@ -254,6 +316,103 @@ impl Rig {
     }
 }
 
+/// A session process in this process, and the local clients that ask it.
+pub struct SessionProcess {
+    pub name: String,
+    pub sockets: LocalSockets,
+    task: JoinHandle<()>,
+}
+
+impl SessionProcess {
+    /// All replies to one request.
+    pub async fn ask(&self, request: Request) -> Vec<Reply> {
+        let asked = self.sockets.request(&self.name, request);
+        let mut replies = within("the session process", asked).await.unwrap();
+        within("the replies", async {
+            let mut all = Vec::new();
+            while let Some(reply) = replies.next().await {
+                all.push(reply.unwrap());
+            }
+            all
+        })
+        .await
+    }
+
+    /// Waits until it has ended by itself.
+    pub async fn over(self) {
+        within("the session process to end", self.task)
+            .await
+            .unwrap();
+    }
+}
+
+/// The one log in `dir`, its chain checked.
+pub fn only_log(dir: &Path) -> Verified {
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    reach_audit::verify(&files.pop().unwrap()).expect("the chain holds")
+}
+
+/// What has a name in a directory.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Found {
+    Directory,
+    /// Where it leads.
+    Link(PathBuf),
+    File(Vec<u8>),
+}
+
+impl std::fmt::Debug for Found {
+    /// Short, whatever the content is.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Directory => write!(f, "a directory"),
+            Self::Link(to) => write!(f, "a link to {}", to.display()),
+            Self::File(content) => {
+                let start = content.get(..40).unwrap_or(content).escape_ascii();
+                write!(f, "a file of {} bytes: {start}", content.len())
+            }
+        }
+    }
+}
+
+/// Everything below `dir`, no link followed. Two that are equal say that nothing
+/// was made, changed or removed in between.
+pub fn everything_in(dir: &Path) -> BTreeMap<PathBuf, Found> {
+    let mut all = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+        let found = if kind.is_symlink() {
+            Found::Link(std::fs::read_link(&path).unwrap())
+        } else if kind.is_dir() {
+            all.append(&mut everything_in(&path));
+            Found::Directory
+        } else {
+            Found::File(std::fs::read(&path).unwrap())
+        };
+        all.insert(path, found);
+    }
+    all
+}
+
+/// The files beside a target that `dir` holds, which are there only while a
+/// transfer runs.
+pub fn beside_files(dir: &Path) -> Vec<PathBuf> {
+    let is_one = |path: &PathBuf| {
+        let name = path.file_name().unwrap().to_string_lossy();
+        name.starts_with(".reachshell-") && name.ends_with(".part")
+    };
+    let entries = std::fs::read_dir(dir).unwrap();
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(is_one)
+        .collect()
+}
+
 /// How a command ended and what it wrote, as the helper got it.
 #[derive(Debug)]
 pub struct Output {
@@ -300,22 +459,11 @@ impl Family {
         let session = Arc::clone(session);
         let command =
             tokio::spawn(async move { session.exec(None, process::family(), limit, out).await });
-        let mut said = Vec::new();
-        let pids = within("the processes to start", async {
-            loop {
-                match chunks.recv().await {
-                    Some(Chunk::Stdout(bytes)) => said.extend_from_slice(&bytes),
-                    Some(Chunk::Stderr(_)) => {}
-                    None => panic!(
-                        "the command ended early: {:?}",
-                        String::from_utf8_lossy(&said)
-                    ),
-                }
-                let pids = process::named(&said);
-                if pids.len() >= FAMILY {
-                    return pids;
-                }
-            }
+        let pids = process::family_named(async || {
+            Some(match chunks.recv().await? {
+                Chunk::Stdout(bytes) => bytes.to_vec(),
+                Chunk::Stderr(_) => Vec::new(),
+            })
         })
         .await;
         // So that "gone" later means something.

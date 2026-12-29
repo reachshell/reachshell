@@ -1,6 +1,6 @@
 //! Appending to an audit log.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -8,6 +8,21 @@ use data_encoding::HEXLOWER;
 use sha2::{Digest, Sha256};
 
 use crate::{AuditError, Line, MAX_LINE_LEN, Record, platform};
+
+/// Makes `directory` ready for audit logs, creating it and what is missing above
+/// it if need be.
+///
+/// On Unix a new one is this user's alone, and one that exists has to be a
+/// directory of this user's that nobody else can write in, and no link: whoever
+/// can write there can put another file in the place of a log. Others may be
+/// able to read it. On Windows the access list it inherits is what protects it.
+///
+/// # Errors
+///
+/// Says what is wrong, without the name of the directory.
+pub fn prepare_directory(directory: &Path) -> io::Result<()> {
+    platform::prepare_directory(directory)
+}
 
 /// Writes the audit log of one session.
 pub struct AuditWriter {
@@ -24,15 +39,15 @@ pub struct AuditWriter {
 impl AuditWriter {
     /// Creates the log. Fails if the file exists.
     ///
-    /// On Unix only the owner can read or write it, from the moment it exists.
+    /// On Unix only the owner can read or write it, from the moment it exists,
+    /// and it fails unless the directory is one that [`prepare_directory`]
+    /// takes: looked at while it is open, and the log made in what was looked
+    /// at.
     /// On Windows it inherits the access list of its directory, so the caller
     /// chooses a directory private to the user; and for as long as the writer
     /// lives the file cannot be removed, renamed or opened to write.
     pub fn create(path: &Path) -> Result<Self, AuditError> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        platform::restrict(&mut options);
-        let file = options.open(path).map_err(|error| match error.kind() {
+        let file = platform::create_log(path).map_err(|error| match error.kind() {
             io::ErrorKind::AlreadyExists => AuditError::AlreadyExists,
             _ => AuditError::Io(error),
         })?;

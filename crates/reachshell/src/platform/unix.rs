@@ -4,6 +4,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use reach_client::ipc::LocalSockets;
 use rustix::fs::{Dir, Mode, OFlags};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
@@ -16,6 +17,12 @@ fn absolute(variable: &str) -> Option<PathBuf> {
     std::env::var_os(variable)
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute())
+}
+
+/// The notes of ended sessions are with the sockets, so `key`, the path of the
+/// device key, is not asked for.
+pub(crate) fn keep_notes(sockets: LocalSockets, _key: fn() -> io::Result<PathBuf>) -> LocalSockets {
+    sockets
 }
 
 pub(crate) fn config_dir() -> Option<PathBuf> {

@@ -4,10 +4,13 @@
 //! Both directions are input from outside: a length over [`MAX_IPC_MESSAGE`]
 //! is refused before anything is allocated for it.
 
+use std::path::PathBuf;
+
 use reach_proto::exec::Shell;
-use reach_proto::limits::MAX_IPC_MESSAGE;
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use reach_proto::limits::{MAX_IPC_MESSAGE, TRANSFER_HASH_LEN};
+use reach_proto::transfer::{Failure, HostInfo};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::IpcError;
@@ -34,6 +37,27 @@ pub enum Request {
         /// How long the command may run, in seconds.
         timeout_secs: u32,
     },
+    /// Send a file to the host. Its content does not pass through the socket:
+    /// the session process opens it.
+    Push {
+        /// The file on this computer, as an absolute path.
+        local: PathBuf,
+        /// Where it goes on the host.
+        remote: String,
+        /// Whether a file that is there is replaced.
+        force: bool,
+    },
+    /// Fetch a file from the host.
+    Pull {
+        /// The file on the host.
+        remote: String,
+        /// Where it goes on this computer, as an absolute path.
+        local: PathBuf,
+        /// Whether a file that is there is replaced.
+        force: bool,
+    },
+    /// Ask the host what it is.
+    Info,
     /// End the session and the session process.
     Disconnect,
 }
@@ -50,6 +74,17 @@ enum WireRequest {
         text: String,
         timeout_secs: u32,
     },
+    Push {
+        local: PathBuf,
+        remote: String,
+        force: bool,
+    },
+    Pull {
+        remote: String,
+        local: PathBuf,
+        force: bool,
+    },
+    Info {},
     Disconnect {},
 }
 
@@ -67,6 +102,25 @@ impl From<WireRequest> for Request {
                 text,
                 timeout_secs,
             },
+            WireRequest::Push {
+                local,
+                remote,
+                force,
+            } => Self::Push {
+                local,
+                remote,
+                force,
+            },
+            WireRequest::Pull {
+                remote,
+                local,
+                force,
+            } => Self::Pull {
+                remote,
+                local,
+                force,
+            },
+            WireRequest::Info {} => Self::Info,
             WireRequest::Disconnect {} => Self::Disconnect,
         }
     }
@@ -90,9 +144,13 @@ pub enum State {
 pub enum ErrorKind {
     /// No session is active.
     NotActive,
-    /// The host did not approve the session, or the command was not taken and
-    /// did not run.
+    /// The host did not approve the session, the command was not taken and did
+    /// not run, or the host's answer about itself is none. The session, if there
+    /// is one, goes on.
     Refused,
+    /// The session process serves as many requests as it can. Nothing was asked
+    /// of the host, and the request can be sent again later.
+    Busy,
     /// The connection to the host was lost; the outcome is unknown.
     Lost,
     /// The request could not be understood.
@@ -127,6 +185,29 @@ pub enum Reply {
         /// What the host reported.
         exit: Exit,
     },
+    /// The file was transferred.
+    Transferred {
+        /// Bytes of content.
+        size: u64,
+        /// Their SHA-256, in lowercase hex. A reply with anything else here is
+        /// not read.
+        #[serde(deserialize_with = "digest")]
+        sha256: String,
+        /// Whether a file that was there was replaced.
+        replaced: bool,
+    },
+    /// The file was not transferred, for this reason.
+    Failed {
+        /// Whether this side found it, rather than the host.
+        local: bool,
+        /// The reason.
+        reason: Failure,
+    },
+    /// What the host says it is: untrusted data.
+    Info {
+        /// The host's answer.
+        info: HostInfo,
+    },
     /// There is no result.
     Error {
         /// What a program can act on.
@@ -136,6 +217,17 @@ pub enum Reply {
     },
     /// The session is over and its name is free.
     Done,
+}
+
+/// A SHA-256 as 64 digits of lowercase hex, and nothing else: it is printed.
+fn digest<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let text = String::deserialize(from)?;
+    let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    if text.len() == 2 * TRANSFER_HASH_LEN && text.bytes().all(digit) {
+        Ok(text)
+    } else {
+        Err(D::Error::custom("not a SHA-256 in lowercase hex"))
+    }
 }
 
 impl Reply {

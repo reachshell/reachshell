@@ -71,6 +71,14 @@ pub(crate) enum Command {
     Wait(SessionArg),
     /// Run a command on the host.
     Exec(ExecArgs),
+    /// Copy one file to the host.
+    Push(PushArgs),
+    /// Copy one file from the host.
+    Pull(PullArgs),
+    /// Ask the host what kind of computer it is.
+    Info(InfoArgs),
+    /// List your sessions and their state.
+    Sessions(SessionsArgs),
     /// End the session.
     Disconnect(SessionArg),
     /// Work with audit logs.
@@ -101,10 +109,12 @@ pub(crate) struct HostArgs {
     )]
     pub(crate) relay_token: Option<Secret>,
     /// Where the audit logs are written [default: REACHSHELL_AUDIT_DIR, or
-    /// reachshell/audit in the per-user state directory]. A host run by root
-    /// keeps them in /var/lib/reachshell/audit (macOS: /private/var/db/...) unless
-    /// named here; it does not read the variable. A directory named to root has
-    /// to be root's, with everything above it.
+    /// reachshell/audit in the per-user state directory]. On Unix it has to be a
+    /// directory of yours that nobody else can write in, and no link; it is made
+    /// if it is missing. A host run by root keeps them in
+    /// /var/lib/reachshell/audit (macOS: /private/var/db/...) unless named here;
+    /// it does not read the variable. A directory named to root has to be root's,
+    /// with everything above it.
     #[arg(long, value_name = "DIR")]
     pub(crate) audit_dir: Option<PathBuf>,
 }
@@ -209,6 +219,69 @@ pub(crate) struct ExecArgs {
     pub(crate) command: Vec<String>,
 }
 
+/// What `push` and `pull` have to say about themselves.
+const TRANSFER_HELP: &str =
+    "One regular file, at most 512 MiB. A file that is at the target stays \
+unless --force is given. On Unix a new file is its owner's alone and one that replaces a file takes \
+over that file's permission bits and group; on Windows the file has what its directory hands down. \
+The path on the host is taken as it is, a relative one from the directory commands start in.
+
+Exit status: 0 done; 1 not transferred, with the reason on standard error; 125 for no result (no \
+session, session lost, busy) and for a wrong command line.";
+
+#[derive(Debug, Args)]
+#[command(after_help = TRANSFER_HELP)]
+pub(crate) struct PushArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Replace a file that is on the host already.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// The file on this computer.
+    #[arg(value_name = "LOCAL")]
+    pub(crate) local: PathBuf,
+    /// Where it goes on the host.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: String,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = TRANSFER_HELP)]
+pub(crate) struct PullArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// Replace a file that is on this computer already.
+    #[arg(long)]
+    pub(crate) force: bool,
+    /// The file on the host.
+    #[arg(value_name = "REMOTE")]
+    pub(crate) remote: String,
+    /// Where it goes on this computer.
+    #[arg(value_name = "LOCAL")]
+    pub(crate) local: PathBuf,
+}
+
+#[derive(Debug, Args)]
+#[command(after_help = "All of it is said by the host: untrusted data about that machine.")]
+pub(crate) struct InfoArgs {
+    #[command(flatten)]
+    pub(crate) session: SessionArg,
+    /// One JSON object on one line.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "A session that ended without a `disconnect` is shown once, with the \
+reason. The `<name>.lock` files in the directory of the sessions are kept on purpose."
+)]
+pub(crate) struct SessionsArgs {
+    /// One JSON array on one line.
+    #[arg(long)]
+    pub(crate) json: bool,
+}
+
 fn default_timeout() -> u32 {
     u32::try_from(DEFAULT_COMMAND_TIMEOUT.as_secs()).unwrap_or(u32::MAX)
 }
@@ -224,6 +297,18 @@ pub(crate) enum AuditCommand {
     Verify {
         /// The log file.
         file: PathBuf,
+    },
+    /// Check two logs and compare them: the helper's and the host's of one
+    /// session, in either order. Exit 0 if they agree, with a note for what they
+    /// leave open; 1 with a line for each difference; 2 if a file is not a usable
+    /// log or the two are not the two sides of one session.
+    Compare {
+        /// Your own log.
+        #[arg(value_name = "MINE")]
+        mine: PathBuf,
+        /// The log of the other side.
+        #[arg(value_name = "THEIRS")]
+        theirs: PathBuf,
     },
 }
 
@@ -284,19 +369,25 @@ fn own_names(error: &clap::Error) -> String {
     }
 }
 
+/// The subcommands an error message may name.
+const KNOWN: [&str; 11] = [
+    "host",
+    "relay",
+    "connect",
+    "wait",
+    "exec",
+    "push",
+    "pull",
+    "info",
+    "sessions",
+    "disconnect",
+    "audit",
+];
+
 /// The subcommand that was typed, if it is one.
 fn subcommand() -> String {
     let typed = std::env::args_os().nth(1);
-    let known = [
-        "host",
-        "relay",
-        "connect",
-        "wait",
-        "exec",
-        "disconnect",
-        "audit",
-    ];
-    known
+    KNOWN
         .into_iter()
         .find(|name| typed.as_deref().is_some_and(|typed| typed == *name))
         .map_or_else(String::new, |name| format!(" {name}"))
@@ -311,6 +402,17 @@ mod tests {
     #[test]
     fn the_command_line_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn every_command_that_is_shown_is_known_to_an_error_message() {
+        let command = Cli::command();
+        let shown: Vec<_> = command
+            .get_subcommands()
+            .filter(|command| !command.is_hide_set())
+            .map(clap::Command::get_name)
+            .collect();
+        assert_eq!(shown, KNOWN);
     }
 
     #[test]

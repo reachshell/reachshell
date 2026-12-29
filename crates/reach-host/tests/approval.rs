@@ -438,19 +438,22 @@ async fn the_helper_leaving_while_pending_voids_the_request() {
             ..
         } = conn;
         drop(client);
-        assert!(matches!(
-            timeout(SOON, events.recv()).await.unwrap(),
-            Some(HostEvent::SessionEnded {
-                reason: EndReason::HelperDisconnected
-            })
-        ));
+        // A stream that just ends is not the helper's goodbye: the relay or the
+        // network can end it too.
+        let reason = if goodbye {
+            EndReason::HelperDisconnected
+        } else {
+            EndReason::ConnectionLost
+        };
+        let ended = timeout(SOON, events.recv()).await.unwrap();
+        assert!(
+            matches!(ended, Some(HostEvent::SessionEnded { reason: said }) if said == reason),
+            "{ended:?}, not {reason:?}"
+        );
         // Too late: there is nothing to approve.
         let _ = decisions.send(Decision::Pick(code())).await;
         assert!(events.recv().await.is_none());
-        assert_eq!(
-            server.await.unwrap().unwrap(),
-            EndReason::HelperDisconnected
-        );
+        assert_eq!(server.await.unwrap().unwrap(), reason);
         assert_eq!(host.spent(), Some(SpendReason::SessionEnded));
     }
 }

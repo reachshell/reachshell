@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use futures_util::{Stream, stream};
-use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, MAX_COMMAND_LEN};
+use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, IPC_INFO_TIMEOUT, MAX_COMMAND_LEN};
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
@@ -18,11 +18,14 @@ pub type Replies = Pin<Box<dyn Stream<Item = Result<Reply, IpcError>> + Send>>;
 impl LocalSockets {
     /// Sends `request` to the session process `name`.
     ///
-    /// [`Request::Status`] and [`Request::Disconnect`] are answered within a
-    /// time limit. [`Request::Wait`] and [`Request::Exec`] take as long as the
-    /// approval or the command does.
+    /// [`Request::Status`], [`Request::Disconnect`] and [`Request::Info`] are
+    /// answered within a time limit, after which the replies end with
+    /// [`IpcError::Lost`]. The others take as long as the approval, the command
+    /// or the transfer does: a transfer has a limit for each of its steps in the
+    /// session process and none for the whole, so its reply has none here, and
+    /// the wait for it ends with the connection to the session process.
     ///
-    /// Dropping the replies of a command leaves it running on the host.
+    /// Dropping the replies of a command or transfer leaves it running.
     ///
     /// # Errors
     ///
@@ -39,7 +42,10 @@ impl LocalSockets {
         let limit: Option<Duration> = match request {
             Request::Status => Some(self.request_timeout),
             Request::Disconnect => Some(IPC_DISCONNECT_TIMEOUT),
-            Request::Wait | Request::Exec { .. } => None,
+            Request::Info => Some(IPC_INFO_TIMEOUT),
+            Request::Wait | Request::Exec { .. } | Request::Push { .. } | Request::Pull { .. } => {
+                None
+            }
         };
         let connection = timeout(self.request_timeout, async {
             let mut connection = self.place.connect(name).await?;

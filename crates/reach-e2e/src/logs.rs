@@ -1,6 +1,7 @@
 //! Everything the process logs, at every level, through `tracing` (the crates
 //! of this workspace) and through `log` (russh and tungstenite), in one place.
 
+use std::cell::Cell;
 use std::fmt::{self, Write as _};
 use std::sync::{Mutex, OnceLock};
 
@@ -9,6 +10,28 @@ use tracing::span::{Attributes, Id, Record};
 use tracing::{Event, Metadata, Subscriber};
 
 static LINES: Mutex<Vec<Line>> = Mutex::new(Vec::new());
+
+thread_local! {
+    static LEFT_OUT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, nothing is captured of its thread.
+pub struct LeftOut(());
+
+/// For a test that moves much data and does not look at the log: at trace level
+/// the libraries write every byte on the connection, and a test beside it that
+/// searches the log would search all of that. A `#[tokio::test]` runs its tasks
+/// on its own thread, so no other test loses a line.
+pub fn leave_out() -> LeftOut {
+    LEFT_OUT.set(true);
+    LeftOut(())
+}
+
+impl Drop for LeftOut {
+    fn drop(&mut self) {
+        LEFT_OUT.set(false);
+    }
+}
 
 /// One event or span, whoever wrote it.
 #[derive(Clone, Debug)]
@@ -36,12 +59,16 @@ pub fn capture() {
     });
 }
 
-/// What has been captured so far, from every test of this process.
+/// What has been captured so far, from every test of this process that is not
+/// left out.
 pub fn lines() -> Vec<Line> {
     LINES.lock().unwrap().clone()
 }
 
 fn push(target: &str, level: &str, text: String) {
+    if LEFT_OUT.get() {
+        return;
+    }
     LINES.lock().unwrap().push(Line {
         target: target.to_owned(),
         level: level.to_owned(),
@@ -103,4 +130,29 @@ impl log::Log for Everything {
     }
 
     fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_what_is_left_out_is_missing() {
+        capture();
+        tracing::info!("before");
+        let left_out = leave_out();
+        tracing::info!("during");
+        std::thread::spawn(|| tracing::info!("elsewhere"))
+            .join()
+            .unwrap();
+        drop(left_out);
+        tracing::info!("after");
+        let texts: Vec<_> = lines()
+            .into_iter()
+            .filter(|line| line.target.ends_with("logs::tests"))
+            .map(|line| line.text)
+            .collect();
+        assert_eq!(texts.len(), 3, "{texts:?}");
+        assert!(!texts.iter().any(|text| text.contains("during")));
+    }
 }

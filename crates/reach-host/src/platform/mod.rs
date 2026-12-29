@@ -12,13 +12,11 @@ pub struct SystemDirectories {
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{create_private_dir, private_directory};
+pub(crate) use unix::private_directory;
 #[cfg(unix)]
 pub use unix::{prepare_chosen_directory, prepare_system_directory, system_directories};
 
 #[cfg(windows)]
 mod windows;
-#[cfg(windows)]
-pub(crate) use windows::create_private_dir;
 #[cfg(windows)]
 pub use windows::{prepare_chosen_directory, prepare_system_directory, system_directories};

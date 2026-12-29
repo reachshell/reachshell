@@ -6,12 +6,13 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use reach_client::ipc::LocalSockets;
 use reach_host::{Decision, Host, HostConfig, HostEvent, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
-use reach_relay::{OpenAdmission, Relay, RelayLimits};
+use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
 
@@ -57,6 +58,7 @@ pub fn text(bytes: &[u8]) -> String {
 pub struct World {
     pub runtime: Runtime,
     pub relay: String,
+    relay_core: RelayCore,
     pub dir: TempDir,
     sessions: Arc<Mutex<Vec<String>>>,
 }
@@ -92,7 +94,7 @@ impl World {
             .enable_all()
             .build()
             .unwrap();
-        let relay = runtime.block_on(async {
+        let (relay, relay_core) = runtime.block_on(async {
             let relay = Relay::bind(
                 "127.0.0.1:0".parse().unwrap(),
                 Arc::new(OpenAdmission),
@@ -101,14 +103,51 @@ impl World {
             .await
             .unwrap();
             let url = format!("ws://{}", relay.local_addr());
+            let core = relay.core();
             tokio::spawn(relay.run(std::future::pending()));
-            url
+            (url, core)
         });
         Self {
             runtime,
             relay,
+            relay_core,
             dir: tempfile::tempdir().unwrap(),
             sessions: Arc::default(),
+        }
+    }
+
+    /// The sessions of this world as its `reachshell` sees them, notes
+    /// included.
+    pub fn sockets(&self) -> LocalSockets {
+        LocalSockets::at(&self.dir.path().join("run"))
+    }
+
+    /// The file of the note of the session `name`.
+    pub fn note_file(&self, name: &str) -> PathBuf {
+        let directory = if cfg!(windows) { "run/sessions" } else { "run" };
+        self.dir
+            .path()
+            .join(directory)
+            .join(format!("{name}.ended"))
+    }
+
+    /// Waits until no session process serves `name` any more.
+    pub fn until_over(&self, name: &str) {
+        let sockets = self.sockets();
+        let deadline = Instant::now() + PATIENCE;
+        while sockets.list_sessions().unwrap().iter().any(|n| n == name) {
+            assert!(Instant::now() < deadline, "session {name} is still served");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Waits until the world's relay holds no session. A host that has ended
+    /// has closed its connection, which the relay learns a moment later.
+    pub fn until_the_relay_holds_nothing(&self) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.relay_core.usage().slots > 0 {
+            assert!(Instant::now() < deadline, "the relay still holds a session");
+            thread::sleep(Duration::from_millis(10));
         }
     }
 
@@ -213,6 +252,56 @@ impl Drop for World {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let _ = spawn(&mut command).wait();
+        }
+    }
+}
+
+/// What can stand where the audit logs go and is refused.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug)]
+pub enum Unfit {
+    /// A link to a directory that would do.
+    Link,
+    File,
+    /// This user's directory, with a mode.
+    Open(u32),
+}
+
+/// Each with what the refusal says.
+#[cfg(unix)]
+pub const UNFIT: [(Unfit, &str); 5] = [
+    (Unfit::Link, "it is a link"),
+    (Unfit::File, "it is not a directory"),
+    (Unfit::Open(0o720), "others can write in it (mode 720)"),
+    (Unfit::Open(0o702), "others can write in it (mode 702)"),
+    // Only the owner of a file may remove it there; anyone may still make one.
+    (Unfit::Open(0o1777), "others can write in it (mode 777)"),
+];
+
+#[cfg(unix)]
+impl Unfit {
+    /// Puts it at `place`, in a directory of this user's that is made if need
+    /// be.
+    pub fn put(self, place: &std::path::Path) {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::create_dir_all(place.parent().unwrap()).unwrap();
+        let mode = |at: &std::path::Path, mode| {
+            fs::set_permissions(at, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        match self {
+            Self::Link => {
+                let real = place.with_extension("real");
+                fs::create_dir(&real).unwrap();
+                mode(&real, 0o700);
+                std::os::unix::fs::symlink(&real, place).unwrap();
+            }
+            Self::File => fs::write(place, "").unwrap(),
+            Self::Open(open) => {
+                fs::create_dir(place).unwrap();
+                mode(place, open);
+            }
         }
     }
 }

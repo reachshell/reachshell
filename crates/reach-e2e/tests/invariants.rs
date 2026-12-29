@@ -8,28 +8,32 @@
 )]
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
-use reach_client::{ConnectError, ExecError, Exit, open};
+use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
-    AuthReply, Direction, Family, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal, exec,
-    find_private_key, logs, native, process, start_relay, within,
+    AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal,
+    beside_files, content, everything_in, exec, find_private_key, logs, native, process,
+    push_header, start_relay, whole, with_hostile_host, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, RelayUrl};
 use reach_proto::invite::Invite;
+use reach_proto::limits::{MAX_TRANSFER_SIZE, TRANSFER_BLOCK, TRANSFER_HASH_LEN};
 use reach_proto::relay::Role;
+use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_term::require_interactive;
 use russh::keys::key::safe_rng;
 use russh::keys::ssh_key::private::KeypairData;
 use russh::keys::{Algorithm, PrivateKey, PublicKeyOrCertificate};
 use russh::{Preferred, client, kex, server};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::{Notify, mpsc};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -594,6 +598,22 @@ async fn invariant_7_no_secret_in_any_log() {
     )
     .await;
     assert_eq!(said.ended, Ok(Exit::Code(0)));
+    // Files both ways, and one that is not there. Their paths and content have the
+    // marker that the diagnostic log must not have.
+    let place = |name: &str| rig.dir.path().join(name);
+    let (local, there) = (place("marker-in-local-path"), place("marker-in-path"));
+    std::fs::write(&local, "marker-in-content").unwrap();
+    let on_host = there.to_str().unwrap();
+    let sent = within("the push", session.push(&local, on_host, false)).await;
+    assert_eq!(sent.unwrap().size, 17);
+    let back = place("marker-in-fetched-path");
+    let fetched = within("the pull", session.pull(on_host, &back, false)).await;
+    assert_eq!(fetched.unwrap().size, 17);
+    let (missing, nothing) = (place("marker-in-missing-path"), place("nothing"));
+    let failed = session.pull(missing.to_str().unwrap(), &nothing, false);
+    let failed = within("the pull", failed).await.unwrap_err();
+    assert_eq!(failed, TransferError::Remote(Failure::NotFound));
+    described(&mut errors, failed);
     let refused = exec(&session, "a\0b", LIMIT).await;
     errors.push(format!("{refused:?}"));
     errors.push(String::from_utf8_lossy(&refused.stderr).into_owned());
@@ -670,6 +690,16 @@ async fn invariant_7_no_secret_in_any_log() {
             "{wanted:?} was not captured"
         );
     }
+    // The transfers are in it, by number and kind of failure.
+    for wanted in ["transfer seq=2", "transfer failed seq=4 failure=NotFound"] {
+        let wanted: Vec<_> = wanted.split(' ').collect();
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.is_ours() && wanted.iter().all(|word| line.text.contains(word))),
+            "{wanted:?} was not captured"
+        );
+    }
     for library in ["russh", "tungstenite"] {
         assert!(
             lines
@@ -709,6 +739,8 @@ async fn invariant_7_no_secret_in_any_log() {
     for log in &audit {
         assert!(log.contains(&verification.to_string()), "{log}");
         assert!(log.contains("marker-in-output"), "{log}");
+        assert!(log.contains("marker-in-path"), "{log}");
+        assert!(!log.contains("marker-in-content"), "{log}");
         for secret in never.iter().chain([&token]) {
             assert!(
                 !secret.found_in(log),
@@ -849,4 +881,384 @@ fn invariant_8_relay_has_no_ssh_dependency() {
         received.unwrap();
         assert!(arrived == bytes, "the relay changed the bytes");
     });
+}
+
+const BEFORE: &[u8] = b"what was there before";
+
+/// More than a block, and not whole blocks.
+const SIZE: usize = 2 * TRANSFER_BLOCK + 9;
+
+/// What can be wrong with the stream of a file of which the sender says that it
+/// is [`content`] of [`SIZE`]: each with a name.
+fn wrong_streams() -> Vec<(&'static str, Vec<u8>)> {
+    let right = content(SIZE);
+    let size = right.len();
+    let mut altered = whole(&right);
+    altered[TRANSFER_BLOCK + 1] ^= 1;
+    let mut wrong_hash = whole(&right);
+    wrong_hash[size] ^= 1;
+    vec![
+        ("nothing", Vec::new()),
+        ("cut short", right[..size - 9].to_vec()),
+        ("cut short, with its hash", whole(&right[..size - 9])),
+        ("no hash", right.clone()),
+        (
+            "half a hash",
+            whole(&right)[..size + TRANSFER_HASH_LEN / 2].to_vec(),
+        ),
+        ("one byte altered", altered),
+        ("longer, with its hash", whole(&[&right[..], b"!"].concat())),
+        ("one byte behind", [&whole(&right)[..], b"!"].concat()),
+        ("another hash", wrong_hash),
+    ]
+}
+
+/// A directory with a target, and things around it that no transfer to that
+/// target may touch.
+struct Place {
+    dir: tempfile::TempDir,
+    target: PathBuf,
+}
+
+impl Place {
+    /// With something at the target, or nothing.
+    fn new(occupied: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("inside").join("target");
+        for directory in ["inside", "elsewhere"] {
+            std::fs::create_dir(dir.path().join(directory)).unwrap();
+        }
+        for file in ["neighbour", "inside/neighbour", "elsewhere/pointee"] {
+            std::fs::write(dir.path().join(file), file).unwrap();
+        }
+        if occupied {
+            std::fs::write(&target, BEFORE).unwrap();
+        }
+        Self { dir, target }
+    }
+
+    fn everything(&self) -> BTreeMap<PathBuf, Found> {
+        everything_in(self.dir.path())
+    }
+
+    /// The same as `before`, with `content` in a file at the target.
+    fn has_only_gained(&self, mut before: BTreeMap<PathBuf, Found>, content: &[u8]) {
+        before.insert(self.target.clone(), Found::File(content.to_vec()));
+        assert!(self.everything() == before, "{:?}", self.everything());
+    }
+
+    /// A transfer has written something and has not ended.
+    fn is_under_way(&self) {
+        assert_eq!(beside_files(&self.dir.path().join("inside")).len(), 1);
+    }
+
+    /// Puts a link at the target, to a file beside the directory. False if this
+    /// account cannot make one.
+    fn plant(&self) -> bool {
+        link(&self.dir.path().join("elsewhere/pointee"), &self.target)
+    }
+}
+
+#[cfg(unix)]
+fn link(to: &Path, at: &Path) -> bool {
+    std::os::unix::fs::symlink(to, at).unwrap();
+    true
+}
+
+/// Windows lets only some accounts make symbolic links. Where this one may not,
+/// the test says that it did not run that case.
+#[cfg(windows)]
+fn link(to: &Path, at: &Path) -> bool {
+    let made = std::os::windows::fs::symlink_file(to, at).is_ok();
+    if !made {
+        reach_e2e::skipped_in_part("this account cannot make a symbolic link");
+    }
+    made
+}
+
+/// A helper that breaks the rules of a push, against the host.
+async fn a_push_that_is_not_whole() {
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw_session().await;
+    let mut seq = 0;
+    for (wrong, stream) in wrong_streams() {
+        for occupied in [false, true] {
+            eprintln!("to the host: {wrong}, over a file: {occupied}");
+            seq += 1;
+            let place = Place::new(occupied);
+            let before = place.everything();
+            raw.request(seq, &push_header(seq, &place.target, SIZE, occupied))
+                .await;
+            raw.data(seq, &stream).await;
+            raw.eof(seq).await;
+            let said = raw.end(seq).await;
+            assert_eq!(said.exit, Some(1), "{said:?}");
+            let line = format!("{}\n", Failure::Mismatch.line());
+            assert_eq!(said.stderr, line.as_bytes());
+            assert_eq!(place.everything(), before);
+        }
+    }
+    // And the one that is right, which makes the others mean something.
+    let place = Place::new(true);
+    let before = place.everything();
+    raw.request(100, &push_header(100, &place.target, SIZE, true))
+        .await;
+    raw.data(100, &whole(&content(SIZE))).await;
+    raw.eof(100).await;
+    assert_eq!(raw.end(100).await.exit, Some(0));
+    place.has_only_gained(before, &content(SIZE));
+}
+
+/// A link appears at the target of a push once its first block is on the disk.
+async fn a_link_planted_during_a_push() {
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw_session().await;
+    for (seq, force) in [(1, false), (2, true)] {
+        let place = Place::new(false);
+        let stream = whole(&content(SIZE));
+        let (first, rest) = stream.split_at(TRANSFER_BLOCK);
+        raw.request(seq, &push_header(seq, &place.target, SIZE, force))
+            .await;
+        raw.data(seq, first).await;
+        raw.until(seq, |said| said.stdout == [ACK]).await;
+        place.is_under_way();
+        if !place.plant() {
+            return;
+        }
+        let mut before = place.everything();
+        before.retain(|path, _| !beside_files(path.parent().unwrap()).contains(path));
+        raw.data(seq, rest).await;
+        raw.eof(seq).await;
+        let said = raw.end(seq).await;
+        if force {
+            assert_eq!(said.exit, Some(0), "{said:?}");
+            let replaced = format!("{REPLACED_LINE}\n");
+            assert!(said.stdout.ends_with(replaced.as_bytes()), "{said:?}");
+            place.has_only_gained(before, &content(SIZE));
+        } else {
+            let line = format!("{}\n", Failure::Exists.line());
+            assert_eq!((said.exit, said.stderr), (Some(1), line.into_bytes()));
+            assert_eq!(place.everything(), before);
+        }
+    }
+}
+
+/// Which side ends the session in the middle of a transfer, and how.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaving {
+    Host,
+    Helper,
+    HelperWithoutAWord,
+}
+
+async fn a_session_that_ends_in_a_push(leaving: Leaving, occupied: bool) {
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw_session().await;
+    let place = Place::new(occupied);
+    let before = place.everything();
+    raw.request(1, &push_header(1, &place.target, SIZE, occupied))
+        .await;
+    raw.data(1, &content(SIZE)[..TRANSFER_BLOCK]).await;
+    raw.until(1, |said| said.stdout == [ACK]).await;
+    place.is_under_way();
+    match leaving {
+        Leaving::Host => within("disconnect", rig.handle.disconnect()).await,
+        Leaving::Helper => raw.goodbye().await,
+        Leaving::HelperWithoutAWord => drop(raw),
+    }
+    rig.spent().await;
+    assert_eq!(place.everything(), before, "{leaving:?}");
+}
+
+/// What a hostile host says to a pull, and how the helper ends it.
+struct Answer {
+    name: &'static str,
+    stream: Vec<u8>,
+    complaint: &'static str,
+    status: u32,
+    ended: TransferError,
+}
+
+/// The size, and what follows it.
+fn sized(size: u64, rest: &[u8]) -> Vec<u8> {
+    [&size.to_be_bytes(), rest].concat()
+}
+
+fn hostile_answers() -> Vec<Answer> {
+    const PATH: &str = "../elsewhere/pointee";
+    let size = SIZE as u64;
+    let right = sized(size, &whole(&content(SIZE)));
+    let local = |name, stream, failure| Answer {
+        name,
+        stream,
+        complaint: "",
+        status: 0,
+        ended: TransferError::Local(failure),
+    };
+    let mut answers: Vec<_> = wrong_streams()
+        .into_iter()
+        .map(|(name, stream)| local(name, sized(size, &stream), Failure::Mismatch))
+        .collect();
+    let named = [PATH.as_bytes(), b"\n", &right].concat();
+    let behind = [&right[..], PATH.as_bytes()].concat();
+    let over = sized(MAX_TRANSFER_SIZE + 1, &whole(&content(SIZE)));
+    answers.extend([
+        local("over the limit", over, Failure::TooLarge),
+        // The first eight bytes are the size, whatever they are meant as.
+        local("a name before the file", named, Failure::TooLarge),
+        local("a name behind the file", behind, Failure::Mismatch),
+        Answer {
+            name: "a name as the reason",
+            stream: right,
+            complaint: PATH,
+            status: 1,
+            ended: TransferError::Remote(Failure::Io),
+        },
+    ]);
+    answers
+}
+
+/// A host that breaks the rules of a pull, or names a file, against the helper.
+async fn a_pull_that_is_not_whole_or_names_another_file() {
+    let (session, _dir) = with_hostile_host(|asked| async move {
+        // The path that is asked for says which answer it is.
+        let wanted = asked.header["path"].as_str().unwrap();
+        match hostile_answers().iter().find(|one| one.name == wanted) {
+            Some(answer) => {
+                asked.say(answer.stream.clone()).await;
+                if !answer.complaint.is_empty() {
+                    asked.complain(answer.complaint).await;
+                }
+                asked.end(answer.status).await;
+            }
+            None => {
+                let size = SIZE as u64;
+                asked.say(sized(size, &whole(&content(SIZE)))).await;
+                asked.end(0).await;
+            }
+        }
+    })
+    .await;
+    for answer in hostile_answers() {
+        for occupied in [false, true] {
+            eprintln!("from the host: {}, over a file: {occupied}", answer.name);
+            let place = Place::new(occupied);
+            let before = place.everything();
+            let pull = session.pull(answer.name, &place.target, occupied);
+            assert_eq!(within("the pull", pull).await, Err(answer.ended));
+            assert_eq!(place.everything(), before);
+        }
+    }
+    // One that is right arrives at the path the helper named for itself, and the
+    // name it has on the host leads nowhere here.
+    let place = Place::new(true);
+    let before = place.everything();
+    let pull = session.pull("../elsewhere/pointee", &place.target, true);
+    assert!(within("the pull", pull).await.unwrap().replaced);
+    place.has_only_gained(before, &content(SIZE));
+}
+
+/// A host that sends the first block of a file, says so on the channel, and goes
+/// on when it is told to: with the rest, or by ending the session.
+async fn halfway(
+    host_leaves: bool,
+) -> (
+    Arc<reach_client::ActiveSession>,
+    mpsc::Receiver<()>,
+    Arc<Notify>,
+    tempfile::TempDir,
+) {
+    let (reached, is_reached) = mpsc::channel(1);
+    let go_on = Arc::new(Notify::new());
+    let told = Arc::clone(&go_on);
+    let (session, dir) = with_hostile_host(move |mut asked| {
+        let (reached, told) = (reached.clone(), Arc::clone(&told));
+        async move {
+            let stream = sized(SIZE as u64, &whole(&content(SIZE)));
+            let (first, rest) = stream.split_at(8 + TRANSFER_BLOCK);
+            asked.say(first).await;
+            // The block is on the disk.
+            assert_eq!(asked.read(1).await, [ACK]);
+            reached.send(()).await.unwrap();
+            told.notified().await;
+            if host_leaves {
+                asked.disconnect().await;
+            } else {
+                asked.say(rest).await;
+                asked.end(0).await;
+            }
+        }
+    })
+    .await;
+    (Arc::new(session), is_reached, go_on, dir)
+}
+
+/// A link appears at the target of a pull once its first block is on the disk.
+async fn a_link_planted_during_a_pull() {
+    let (session, mut is_reached, go_on, _dir) = halfway(false).await;
+    for force in [false, true] {
+        let place = Place::new(false);
+        let pull = session.pull("theirs", &place.target, force);
+        let plant = async {
+            within("a block", is_reached.recv()).await.unwrap();
+            place.is_under_way();
+            let planted = place.plant();
+            let mut before = place.everything();
+            before.retain(|path, _| !beside_files(path.parent().unwrap()).contains(path));
+            go_on.notify_one();
+            planted.then_some(before)
+        };
+        let (ended, before) = within("the pull", async { tokio::join!(pull, plant) }).await;
+        let Some(before) = before else {
+            return;
+        };
+        if force {
+            assert!(ended.unwrap().replaced);
+            place.has_only_gained(before, &content(SIZE));
+        } else {
+            assert_eq!(ended, Err(TransferError::Local(Failure::Exists)));
+            assert_eq!(place.everything(), before);
+        }
+    }
+}
+
+async fn a_session_that_ends_in_a_pull(leaving: Leaving, occupied: bool) {
+    let (session, mut is_reached, go_on, _dir) = halfway(leaving == Leaving::Host).await;
+    let place = Place::new(occupied);
+    let before = place.everything();
+    let pull = session.pull("theirs", &place.target, occupied);
+    let end = async {
+        within("a block", is_reached.recv()).await.unwrap();
+        place.is_under_way();
+        match leaving {
+            Leaving::Host => go_on.notify_one(),
+            _ => within("disconnect", session.disconnect()).await,
+        }
+    };
+    let (ended, ()) = within("the pull", async { tokio::join!(pull, end) }).await;
+    assert_eq!(ended, Err(TransferError::Lost), "{leaving:?}");
+    assert_eq!(place.everything(), before, "{leaving:?}");
+}
+
+/// Nothing but the target is ever made, changed or removed, and that only when
+/// the whole content is there: whatever the other side sends, whatever appears
+/// at the target meanwhile and whoever leaves. A byte that is altered on the way
+/// ends the SSH connection (`relay_that_flips_a_byte_…` in `adversarial.rs`), so
+/// here the sender alters it.
+#[tokio::test]
+async fn invariant_9_a_transfer_writes_only_its_named_path_and_only_whole() {
+    // Megabytes in the trace of the libraries, which invariant 7 searches.
+    let _left_out = logs::leave_out();
+    a_push_that_is_not_whole().await;
+    a_link_planted_during_a_push().await;
+    a_pull_that_is_not_whole_or_names_another_file().await;
+    a_link_planted_during_a_pull().await;
+    for occupied in [false, true] {
+        for leaving in [Leaving::Host, Leaving::Helper, Leaving::HelperWithoutAWord] {
+            a_session_that_ends_in_a_push(leaving, occupied).await;
+        }
+        for leaving in [Leaving::Host, Leaving::Helper] {
+            a_session_that_ends_in_a_pull(leaving, occupied).await;
+        }
+    }
 }

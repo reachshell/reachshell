@@ -51,6 +51,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
 use platform::{Group as _, OperatingSystem as _, Os, Process, Spawned as _};
+pub use run_dir::Leftover;
 use run_dir::RunDir;
 
 /// Most bytes of output in one [`Chunk`].
@@ -125,6 +126,30 @@ pub fn is_elevated() -> bool {
     Os::is_elevated()
 }
 
+/// The shells a command can name on this computer.
+pub(crate) fn shells() -> Vec<Shell> {
+    [
+        Shell::Sh,
+        Shell::Bash,
+        Shell::Pwsh,
+        Shell::Powershell,
+        Shell::Cmd,
+    ]
+    .into_iter()
+    .filter(|&shell| Os::executable(shell).is_some())
+    .collect()
+}
+
+/// The release of the operating system, where it says so.
+pub(crate) fn release() -> Option<String> {
+    Os::release()
+}
+
+/// The name of the user this process runs as.
+pub(crate) fn user_name() -> Option<String> {
+    Os::user_name()
+}
+
 /// The groups of the running commands.
 #[derive(Default)]
 struct Groups {
@@ -143,6 +168,8 @@ pub struct Runner {
     /// The parent of the run directories, if something left behind in it could
     /// not be removed.
     not_cleared: Option<PathBuf>,
+    /// See [`Runner::leftover`].
+    leftover: Option<Leftover>,
     /// See [`Runner::cannot_lock`].
     cannot_lock: bool,
 }
@@ -183,13 +210,17 @@ impl Runner {
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();
         let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
-        let cleared =
-            !cannot_lock && run_dir::clear_left_behind(parent, deadline, Os::owned_by_user);
+        let leftover = if cannot_lock {
+            None
+        } else {
+            run_dir::clear_left_behind(parent, deadline, Os::owned_by_user).err()
+        };
         Ok(Self {
             groups: Mutex::default(),
             closed: watch::Sender::new(false),
             scripts,
-            not_cleared: (!cleared).then(|| parent.to_owned()),
+            not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
+            leftover,
             cannot_lock,
         })
     }
@@ -198,6 +229,12 @@ impl Runner {
     /// removed, if anywhere.
     pub fn not_cleared(&self) -> Option<&Path> {
         self.not_cleared.as_deref()
+    }
+
+    /// What is left there, the first of it, and why. None also if nothing was
+    /// looked at, because the file system cannot lock.
+    pub fn leftover(&self) -> Option<&Leftover> {
+        self.leftover.as_ref()
     }
 
     /// Whether the file system of the command files cannot lock files, so that
@@ -435,7 +472,9 @@ impl Script {
     }
 }
 
-fn working_directory() -> PathBuf {
+/// Where commands start, and what a relative path of a transfer is under: the
+/// home directory of the user, or the temporary one without it.
+pub(crate) fn working_directory() -> PathBuf {
     std::env::home_dir()
         .filter(|home| home.is_absolute() && home.is_dir())
         .unwrap_or_else(std::env::temp_dir)

@@ -3,9 +3,9 @@
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{restrict, still_named};
+pub(crate) use unix::{create_log, prepare_directory, still_named};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{restrict, still_named};
+pub(crate) use windows::{create_log, prepare_directory, still_named};

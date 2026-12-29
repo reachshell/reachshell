@@ -8,6 +8,8 @@
 //! right-to-left letters stay inside it, and a character carries at most
 //! [`MAX_MARKS`] combining marks.
 
+use std::fmt::Write;
+
 /// Widest line of a block in columns, marker included. A terminal of at least
 /// 80 columns then never wraps one by itself.
 pub(crate) const BLOCK_WIDTH: usize = 78;
@@ -111,10 +113,30 @@ impl Marks {
     }
 }
 
-/// One line of the program's own that quotes a foreign text.
-pub(crate) fn in_line(text: &str) -> String {
+/// A foreign text as it can stand in one line of the program's own.
+#[must_use]
+pub fn in_line(text: &str) -> String {
     let mut marks = Marks::default();
     text.chars().map(|c| marks.show(c)).collect()
+}
+
+/// A JSON document on one line, as a serializer writes it, with every character
+/// that is not [`printable`] written as an escape. It says the same: such a
+/// character can only be inside a string.
+#[must_use]
+pub fn escape_json(json: &str) -> String {
+    let mut out = String::with_capacity(json.len());
+    for c in json.chars() {
+        if printable(c) {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                // Writing to a `String` cannot fail.
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    out
 }
 
 /// How the lines of a block start: all three are of the same width.
@@ -128,6 +150,10 @@ pub(crate) struct Markers {
     /// The block is shell input, and what it shows has to be what runs: every
     /// carriage return and every [`odd_space`] leaves a sign.
     pub(crate) exact: bool,
+    /// The block is one name, in which every blank can make it another one's:
+    /// every tab and newline leaves a sign, and so does every space at its end
+    /// (see [`Block::push_name`]).
+    pub(crate) name: bool,
 }
 
 /// A block of untrusted lines that is being written, piece by piece.
@@ -168,7 +194,11 @@ impl Block {
                 self.next = self.markers.returned;
             }
             match c {
+                '\t' if self.markers.name => self.put(out, REPLACEMENT),
                 '\n' => {
+                    if self.markers.name {
+                        self.put(out, REPLACEMENT);
+                    }
                     self.open(out);
                     self.close(out);
                     self.next = self.markers.line;
@@ -184,6 +214,20 @@ impl Block {
                 c => self.put(out, c),
             }
         }
+    }
+
+    /// Writes a whole [name](Markers::name) and ends the block. A newline at
+    /// its end is followed by an empty line, which tells it from a space
+    /// there.
+    pub(crate) fn push_name(&mut self, out: &mut String, name: &str) {
+        let body = name.trim_end_matches(' ');
+        self.push(out, body);
+        // A tab leaves the sign that a space at the end has to leave.
+        self.push(out, &"\t".repeat(name.len() - body.len()));
+        if name.ends_with('\n') {
+            self.open(out);
+        }
+        self.close(out);
     }
 
     /// Ends the open line, if there is one.
@@ -270,6 +314,22 @@ impl Utf8 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn escaped_json_says_the_same_with_nothing_that_is_not_printable() {
+        let text = "a\u{7f}\u{9b}\u{202e}\u{2028}\u{e0041} é \\ \" 王";
+        let json = json_string(text);
+        let escaped = escape_json(&json);
+        assert_eq!(
+            escaped,
+            "\"a\\u007f\\u009b\\u202e\\u2028\\udb40\\udc41 é \\\\ \\\" 王\""
+        );
+    }
+
+    /// The JSON string of `text`, which has no C0 control here.
+    fn json_string(text: &str) -> String {
+        format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+
     /// The other side of everything that is left out: text with nothing to
     /// hide is shown as it was written, behind its marker.
     #[test]
@@ -279,6 +339,7 @@ mod tests {
             wrapped: ">+",
             returned: ">^",
             exact: true,
+            name: false,
         };
         let text = Utf8::default().decode("ls -l 'e\u{301}'\n".as_bytes());
         let mut out = String::new();

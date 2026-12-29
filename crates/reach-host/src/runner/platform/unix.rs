@@ -1,9 +1,9 @@
 //! Unix: every command leads a new session, and so a process group, which is
 //! killed with `SIGKILL`. A new session has no controlling terminal.
 
-use std::fs::{DirBuilder, Metadata};
+use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 
@@ -93,6 +93,16 @@ impl OperatingSystem for Os {
         entry.uid() == rustix::process::geteuid().as_raw()
     }
 
+    fn open_lock(path: &Path) -> io::Result<File> {
+        let no_link = rustix::fs::OFlags::NOFOLLOW.bits();
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            // The flags of `open` are an `int` in C; none here is beyond one.
+            .custom_flags(no_link.cast_signed())
+            .open(path)
+    }
+
     fn has_no_locks(_error: &io::Error) -> bool {
         // The standard library calls every such answer of `flock` unsupported,
         // on macOS too.
@@ -101,6 +111,23 @@ impl OperatingSystem for Os {
 
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
+    }
+
+    fn release() -> Option<String> {
+        let name = rustix::system::uname();
+        name.release().to_str().ok().map(str::to_owned)
+    }
+
+    fn user_name() -> Option<String> {
+        let user = rustix::process::geteuid();
+        // `sudo` may have kept the environment of the person who called it.
+        if user.is_root() {
+            return Some("root".to_owned());
+        }
+        std::env::var("USER")
+            .or_else(|_| std::env::var("LOGNAME"))
+            .ok()
+            .or_else(|| Some(user.as_raw().to_string()))
     }
 }
 

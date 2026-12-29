@@ -21,7 +21,9 @@ jobs:
           - audit_log
           - relay_headers
           - exec_header
+          - request_header
           - helper_label
+          - ended_note
     # libFuzzer is at home on Linux.
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -78,6 +80,7 @@ jobs:
           - reach-audit
           - reach-relay
           - reach-tunnel
+          - reach-transfer
           - reach-host
           - reach-client
           - reach-term

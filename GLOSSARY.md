@@ -48,6 +48,10 @@ _Avoid_: connection, call, tunnel
 A host that permanently trusts one device key and needs no approval per session. Not part of v1.
 _Avoid_: unattended host, managed device, trusted device
 
+**Note**:
+What a session process leaves on the helper's computer when its session ends without a disconnect: which session, and why. It is shown once.
+_Avoid_: marker, tombstone, status file
+
 ### During a session
 
 **Command**:
@@ -59,7 +63,7 @@ The set of processes the commands of one session started, which ending the sessi
 _Avoid_: process tree, sandbox
 
 **Transfer**:
-One file copied to or from the host.
+One file copied to or from the host, written whole or not at all.
 _Avoid_: upload, download, copy
 
 **Live view**:
@@ -69,3 +73,11 @@ _Avoid_: monitor, console, terminal
 **Audit log**:
 The tamper-evident record of one session that each side keeps locally.
 _Avoid_: history, transcript, debug log
+
+**Difference**:
+A point where the two audit logs of one session contradict each other in a way two honest logs do not.
+_Avoid_: mismatch, conflict, error
+
+**Comparison note**:
+Something the two audit logs of an honest session can leave open, such as the end of a command that was cut short. Not the note of an ended session.
+_Avoid_: warning

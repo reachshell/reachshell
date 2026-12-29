@@ -13,9 +13,11 @@ use std::sync::OnceLock;
 use data_encoding::{BASE64, HEXLOWER};
 use proptest::prelude::*;
 use reach_audit::{
-    AuditError, AuditWriter, Exit, MAX_LINE_LEN, OutputDigest, Record, Side, Verified, verify,
+    AuditError, AuditWriter, Exit, MAX_LINE_LEN, OutputDigest, Record, Side, TransferResult,
+    Verified, verify,
 };
-use reach_proto::limits::{AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN};
+use reach_proto::limits::{AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN, MAX_TRANSFER_PATH_LEN};
+use reach_proto::transfer::{Direction, Failure};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -33,7 +35,7 @@ fn opened() -> Record {
         helper_label: "Dana \"d\" \u{e9}\n".into(),
         verification_code: "123456".into(),
         relay: "wss://relay.example".into(),
-        elevated: false,
+        elevated: Some(false),
         version: "0.1.0".into(),
     }
 }
@@ -218,6 +220,25 @@ fn longest_command_text_can_be_logged() {
 
 /// The on-disk format, byte for byte. A change here breaks existing logs.
 const GOLDEN: &str = concat!(
+    r#"{"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":1000,"record":{"type":"session_opened","side":"helper","session_id":"00112233445566778899aabbccddeeff","host_key":"SHA256:host","device_key":"SHA256:device","helper_label":"Dana","verification_code":"123456","relay":"wss://relay.example","elevated":null,"version":"0.1.0"}}"#,
+    "\n",
+    r#"{"prev":"4161593eae1a168e2e40d398221b17bae41d523189d5c493a3d9a9f119fe8007","time":1001,"record":{"type":"command_started","seq":1,"shell":"sh","text":"echo hi","text_sha256":"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"}}"#,
+    "\n",
+    r#"{"prev":"015bf715cc888a9ad0066a85f4ece1da6889012063f2fd980131469fd686ca77","time":1002,"record":{"type":"command_finished","seq":1,"exit":{"code":3},"stdout_sha256":"2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e2e","stderr_sha256":"3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d3d","stdout":"aGkK","stderr":"","truncated":false}}"#,
+    "\n",
+    r#"{"prev":"6b963607f45e1549869875f1b94e81a99255f2a5147a505446b80ed1ffc3808d","time":1003,"record":{"type":"transfer_started","seq":2,"direction":"to_host","path":"notes/a b.txt","force":true}}"#,
+    "\n",
+    r#"{"prev":"9a6cfde5857e4c42535c5e43bb7f59993d471a3034ab282dfa229315e50178a8","time":1004,"record":{"type":"transfer_finished","seq":2,"result":"replaced","size":3,"sha256":"4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c4c"}}"#,
+    "\n",
+    r#"{"prev":"30782b33cc514e3c878ad1c10270209d7ac21ec7b5eb082f22be000146e33bbb","time":1005,"record":{"type":"info_sent","seq":3}}"#,
+    "\n",
+    r#"{"prev":"056bf1a08bec99060e17a0e3900458ce92da0c91c11aae4f995da9d2d37bf283","time":1006,"record":{"type":"session_closed","reason":"host disconnected"}}"#,
+    "\n",
+);
+
+/// The golden log as it was while `elevated` was always a boolean. Logs like it
+/// are on disk; never changed.
+const BOOLEAN_GOLDEN: &str = concat!(
     r#"{"prev":"0000000000000000000000000000000000000000000000000000000000000000","time":1000,"record":{"type":"session_opened","side":"helper","session_id":"00112233445566778899aabbccddeeff","host_key":"SHA256:host","device_key":"SHA256:device","helper_label":"Dana","verification_code":"123456","relay":"wss://relay.example","elevated":true,"version":"0.1.0"}}"#,
     "\n",
     r#"{"prev":"d0d3f4ebb24696d98841b51a6c8984b2b1f23f320d8e2c615d6a4e0a1402441d","time":1001,"record":{"type":"command_started","seq":1,"shell":"sh","text":"echo hi","text_sha256":"1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f1f"}}"#,
@@ -238,7 +259,7 @@ fn golden_records() -> Vec<Record> {
             helper_label: "Dana".into(),
             verification_code: "123456".into(),
             relay: "wss://relay.example".into(),
-            elevated: true,
+            elevated: None,
             version: "0.1.0".into(),
         },
         Record::CommandStarted {
@@ -256,6 +277,19 @@ fn golden_records() -> Vec<Record> {
             stderr: String::new(),
             truncated: false,
         },
+        Record::TransferStarted {
+            seq: 2,
+            direction: Direction::ToHost,
+            path: "notes/a b.txt".into(),
+            force: true,
+        },
+        Record::TransferFinished {
+            seq: 2,
+            result: TransferResult::Replaced,
+            size: 3,
+            sha256: "4c".repeat(32),
+        },
+        Record::InfoSent { seq: 3 },
         Record::SessionClosed {
             reason: "host disconnected".into(),
         },
@@ -272,6 +306,89 @@ fn golden_log_is_read_and_reproduced_byte_for_byte() {
     let path = dir.path().join("log");
     write_log(&path, &golden_records());
     assert_eq!(fs::read_to_string(&path).unwrap(), GOLDEN);
+}
+
+#[test]
+fn a_log_from_before_this_change_with_a_boolean_still_verifies() {
+    for (written, elevated) in [("true", true), ("false", false)] {
+        // Each line carries the hash of the one before it. Changing the flag in
+        // the first line would break the chain at the second, so the log with
+        // `false` is the first line alone.
+        let log = if elevated {
+            BOOLEAN_GOLDEN.to_owned()
+        } else {
+            let first = BOOLEAN_GOLDEN.lines().next().unwrap();
+            first.replace(r#""elevated":true"#, r#""elevated":false"#) + "\n"
+        };
+        assert!(log.contains(&format!(r#""elevated":{written}"#)));
+        let verified = verify_bytes(log.as_bytes()).unwrap();
+        assert!(matches!(
+            verified.records[0].1,
+            Record::SessionOpened { elevated: Some(read), .. } if read == elevated
+        ));
+    }
+    // Unknown is written as `null`, never left out.
+    let without = BOOLEAN_GOLDEN
+        .lines()
+        .next()
+        .unwrap()
+        .replace(r#""elevated":true,"#, "");
+    assert!(matches!(
+        verify_bytes((without + "\n").as_bytes()),
+        Err(AuditError::Malformed { line: 1 })
+    ));
+}
+
+#[test]
+fn a_transfer_and_information_are_recorded_and_verify() {
+    let finished = |seq, result| Record::TransferFinished {
+        seq,
+        result,
+        size: u64::MAX,
+        sha256: hex_sha256(b"abc"),
+    };
+    let records = vec![
+        opened(),
+        Record::TransferStarted {
+            seq: 1,
+            direction: Direction::FromHost,
+            // The longest path, of bytes that JSON writes as six.
+            path: "\u{1}".repeat(MAX_TRANSFER_PATH_LEN),
+            force: false,
+        },
+        finished(1, TransferResult::Done),
+        finished(2, TransferResult::Replaced),
+        finished(3, TransferResult::Failed(Failure::NotFound)),
+        Record::InfoSent { seq: 4 },
+        closed(),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("log");
+    write_log(&path, &records);
+    let expected: Vec<(u64, Record)> = (1_000..).zip(records).collect();
+    assert_eq!(verify(&path).unwrap().records, expected);
+
+    let written = fs::read_to_string(&path).unwrap();
+    for part in [
+        r#""direction":"from_host""#,
+        r#""result":"done""#,
+        r#""result":"replaced""#,
+        r#""result":{"failed":"not_found"}"#,
+        r#"{"type":"info_sent","seq":4}"#,
+    ] {
+        assert!(written.contains(part), "{part}");
+    }
+}
+
+/// The results and reasons are closed sets.
+#[test]
+fn an_unknown_transfer_result_is_refused() {
+    for json in [r#""failed""#, r#""ok""#, r#"{"failed":"because"}"#] {
+        assert!(
+            serde_json::from_str::<TransferResult>(json).is_err(),
+            "{json}"
+        );
+    }
 }
 
 #[test]

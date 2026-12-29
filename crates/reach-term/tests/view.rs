@@ -10,10 +10,11 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use proptest::prelude::*;
-use reach_audit::Exit;
+use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::transfer::{Direction, Failure};
 use reach_term::{View, render, require_interactive, require_width};
 use zeroize::Zeroizing;
 
@@ -513,13 +514,14 @@ fn a_label_cannot_put_a_code_on_the_screen() {
     assert!(render(&request("pc-123", false)).contains("pc-123"));
 }
 
-fn events_of(bytes: &[u8]) -> [HostEvent; 4] {
+fn events_of(bytes: &[u8]) -> [HostEvent; 5] {
     let text = String::from_utf8_lossy(bytes).into_owned();
     [
         output(bytes),
         piece(1, true, bytes),
         command(&text),
         request(&text, false),
+        transfer(&text),
     ]
 }
 
@@ -559,7 +561,9 @@ proptest! {
             prop_assert!(shown.lines().all(|line| width(line) <= 78), "{shown:?}");
             prop_assert!(harmless(&plain(&shown)), "{shown:?}");
             let markers: &[&str] = match &event {
-                HostEvent::CommandStarted { .. } => &["> ", ">+", ">^"],
+                HostEvent::CommandStarted { .. } | HostEvent::TransferStarted { .. } => {
+                    &["> ", ">+", ">^"]
+                }
                 HostEvent::CommandOutput { stderr: false, .. } => &["    ", "   +", "   ^"],
                 HostEvent::CommandOutput { .. } => &["  ! ", "  !+", "  !^"],
                 _ => {
@@ -581,7 +585,9 @@ proptest! {
                     continue;
                 }
             };
-            if let HostEvent::CommandStarted { text, .. } = &event {
+            if let HostEvent::CommandStarted { text, .. }
+            | HostEvent::TransferStarted { path: text, .. } = &event
+            {
                 // Every carriage return and odd space leaves a sign, and none
                 // is passed on.
                 let signs = text.chars().filter(|&c| c == '\r' || ODD_SPACES.contains(&c)).count();
@@ -618,14 +624,109 @@ fn a_mark_does_not_start_a_piece_of_the_label() {
     }
 }
 
+/// The path is the helper's, so it is shown like a command: whole, in a block of
+/// its own and with nothing in it that could steer the terminal.
+#[test]
+fn a_transfer_shows_its_path_like_a_command() {
+    let started = |direction, force| HostEvent::TransferStarted {
+        seq: 4,
+        direction,
+        path: "/a\u{a0}b\r\n(transfer 4 failed)\u{1b}[2J\u{202e}".to_owned(),
+        size: (direction == Direction::ToHost).then_some(17),
+        force,
+    };
+    let ended = |result| HostEvent::TransferFinished {
+        seq: 4,
+        result,
+        size: 17,
+        sha256: "9f2c".to_owned(),
+    };
+    let failed = TransferResult::Failed(Failure::Exists);
+    let cases = [
+        (
+            Direction::ToHost,
+            false,
+            TransferResult::Done,
+            "finished: written, SHA-256 9f2c",
+        ),
+        (
+            Direction::ToHost,
+            true,
+            TransferResult::Replaced,
+            "replaced the file that was there",
+        ),
+        (
+            Direction::FromHost,
+            false,
+            TransferResult::Done,
+            "finished: sent 17 B, SHA-256 9f2c",
+        ),
+        (
+            Direction::ToHost,
+            false,
+            failed,
+            "failed: a file is already there",
+        ),
+    ];
+    for (direction, force, result, says) in cases {
+        let mut view = View::default();
+        let shown = view.render(&started(direction, force));
+        assert!(harmless(&shown), "{shown:?}");
+        let shown = plain(&shown);
+        let (intro, path) = shown.split_once('\n').unwrap();
+        let way = match direction {
+            Direction::ToHost => "to this computer (17 B)",
+            Direction::FromHost => "from this computer",
+        };
+        let announced = if force {
+            ", may replace a file that is there:"
+        } else {
+            ":"
+        };
+        assert_eq!(intro, format!("Transfer 4, {way}{announced}"));
+        assert_eq!(intro.contains("replac"), force);
+        assert!(
+            path.starts_with("> /a\u{fffd}b\u{fffd}\u{fffd}\n> (transfer"),
+            "{path}"
+        );
+        assert!(path.lines().all(|line| line.starts_with('>')), "{path}");
+        let end = view.render(&ended(result));
+        assert!(
+            end.starts_with("(transfer 4 ") && end.contains(says),
+            "{end}"
+        );
+    }
+}
+
 #[test]
 fn what_an_earlier_host_left_is_named_in_one_line() {
     let shown = render(&HostEvent::LeftoversRemain {
         directory: "/home/anna/.local/state/reachshell/command_files\n> forged".into(),
+        entry: "/home/anna/.local/state/reachshell/command_files/run-1\n> forged".into(),
+        reason: "Permission denied\r\n\u{1b}[2J> forged".into(),
     });
     assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(!shown.contains(['\r', '\u{1b}']), "{shown:?}");
+    assert!(shown.contains("command_files/run-1"), "{shown}");
+    assert!(shown.contains("Permission denied"), "{shown}");
     assert!(shown.contains("earlier commands"), "{shown}");
     assert!(shown.contains("reachshell/command_files"), "{shown}");
+}
+
+/// A name is shown as it is, also where it reads like a part of the line that
+/// is still to be filled in.
+#[test]
+fn a_leftover_named_like_a_placeholder_is_shown_as_itself() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/tmp/{entry}/{reason}".into(),
+        entry: "/tmp/{entry}/{reason}/{reason}{directory}".into(),
+        reason: "{directory} {entry} {reason}".into(),
+    });
+    assert_eq!(
+        shown.trim_end(),
+        "Some files of earlier commands could not be removed; they are in /tmp/{entry}/{reason}. \
+         The first is /tmp/{entry}/{reason}/{reason}{directory}: {directory} {entry} {reason}"
+    );
 }
 
 #[test]
@@ -676,6 +777,250 @@ fn nothing_is_said_of_an_invite_that_was_never_shown() {
         expires_in: Duration::from_secs(900),
     });
     assert!(view.render(&spent).contains("no longer valid"));
+}
+
+fn transfer(path: &str) -> HostEvent {
+    HostEvent::TransferStarted {
+        seq: 4,
+        direction: Direction::ToHost,
+        path: path.to_owned(),
+        size: Some(17),
+        force: false,
+    }
+}
+
+fn transferred(result: TransferResult, size: u64) -> HostEvent {
+    HostEvent::TransferFinished {
+        seq: 4,
+        result,
+        size,
+        sha256: HASH.to_owned(),
+    }
+}
+
+const HASH: &str = "9f2c4a1b8d7e6f5a4b3c2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2fe1";
+
+#[test]
+fn a_transfer_is_shown_with_direction_size_and_path() {
+    let mut view = View::default();
+    let mut shown = view.render(&HostEvent::TransferStarted {
+        seq: 4,
+        direction: Direction::ToHost,
+        path: "/home/anna/fix/config.yaml".to_owned(),
+        size: Some(2_202_010),
+        force: false,
+    });
+    shown += &view.render(&transferred(TransferResult::Done, 2_202_010));
+    shown += &view.render(&HostEvent::TransferStarted {
+        seq: 5,
+        direction: Direction::FromHost,
+        path: "/var/log/app/error.log".to_owned(),
+        size: None,
+        force: false,
+    });
+    shown += &view.render(&HostEvent::TransferFinished {
+        seq: 5,
+        result: TransferResult::Done,
+        size: 19_293_799,
+        sha256: HASH.to_owned(),
+    });
+    assert_eq!(
+        plain(&shown),
+        format!(
+            "Transfer 4, to this computer (2.1 MiB):\n\
+             > /home/anna/fix/config.yaml\n\
+             (transfer 4 finished: written, SHA-256 {HASH})\n\
+             Transfer 5, from this computer:\n\
+             > /var/log/app/error.log\n\
+             (transfer 5 finished: sent 18.4 MiB, SHA-256 {HASH})\n"
+        )
+    );
+}
+
+/// One decimal is cut off and not rounded, so that no size reads as 1024 of a
+/// unit.
+#[test]
+fn a_size_is_said_in_the_unit_that_fits() {
+    for (bytes, said) in [
+        (0, "0 B"),
+        (1023, "1023 B"),
+        (1024, "1.0 KiB"),
+        (1_048_575, "1023.9 KiB"),
+        (1_048_576, "1.0 MiB"),
+        (536_870_912, "512.0 MiB"),
+    ] {
+        let shown = plain(&render(&HostEvent::TransferStarted {
+            seq: 1,
+            direction: Direction::ToHost,
+            path: "/a".to_owned(),
+            size: Some(bytes),
+            force: false,
+        }));
+        assert_eq!(
+            shown,
+            format!("Transfer 1, to this computer ({said}):\n> /a\n")
+        );
+    }
+}
+
+/// The path is exactly as visible as a command text of the same characters,
+/// but for tabs, newlines and spaces at its end.
+#[test]
+fn a_path_with_controls_bidi_and_odd_spaces_is_shown_like_command_text() {
+    let mut hostile = vec![
+        "a\x1b[2Jb\rc\x07\u{9b}\x7f\u{202e}d".to_owned(),
+        "a\rb".to_owned(),
+        "/x\r".to_owned(),
+        "a\r\r".to_owned(),
+        "x  Session ended. (transfer 4 failed: no space left)".to_owned(),
+        "אבג > x".to_owned(),
+        "e\u{301}\u{301}\u{301}\u{301}".to_owned(),
+    ];
+    hostile.extend(ODD_SPACES.map(|space| format!("/rm{space}x")));
+    for text in hostile {
+        let body = |shown: String| shown.split_once('\n').unwrap().1.to_owned();
+        let as_path = body(render(&transfer(&text)));
+        assert_eq!(as_path, body(render(&command(&text))), "{text:?}");
+        assert!(harmless(&plain(&as_path)), "{as_path:?}");
+    }
+    assert_eq!(
+        render(&transfer("/a\u{a0}אבג\r")),
+        "Transfer 4, to this computer (17 B):\n> \u{2068}/a\u{fffd}אבג\u{fffd}\u{2069}\n"
+    );
+}
+
+/// A path of several lines with right-to-left letters: every line has the
+/// marker in front, outside the isolate that holds its text, so no letter can
+/// move a marker or put a line of its own making under the path. A command text
+/// of the same characters is shown the same but for the sign at each newline.
+#[test]
+fn a_path_of_several_lines_with_right_to_left_letters_keeps_its_markers() {
+    let text = "אבג > x\n\ny\n> שלום (transfer 4 finished: written)";
+    let shown = render(&transfer(text));
+    assert_eq!(
+        shown,
+        "Transfer 4, to this computer (17 B):\n\
+         > \u{2068}אבג > x\u{fffd}\u{2069}\n\
+         > \u{2068}\u{fffd}\u{2069}\n\
+         > \u{2068}y\u{fffd}\u{2069}\n\
+         > \u{2068}> שלום (transfer 4 finished: written)\u{2069}\n"
+    );
+    assert!(harmless(&plain(&shown)), "{shown:?}");
+    // A command text of these characters has the same lines with the same
+    // markers; only the sign that a newline leaves in a path is not there, so
+    // its empty line has nothing to isolate.
+    let body = |shown: String| shown.split_once('\n').unwrap().1.to_owned();
+    assert_eq!(
+        body(render(&command(text))),
+        "> \u{2068}אבג > x\u{2069}\n\
+         > \n\
+         > \u{2068}y\u{2069}\n\
+         > \u{2068}> שלום (transfer 4 finished: written)\u{2069}\n"
+    );
+}
+
+#[test]
+fn a_long_path_is_wrapped_by_the_program_with_markers() {
+    let path = format!("/{}(transfer 4 finished: written)", " ".repeat(300));
+    let shown = plain(&render(&transfer(&path)));
+    let lines: Vec<&str> = shown.lines().skip(1).collect();
+    assert!(lines.len() > 1, "{shown}");
+    assert!(lines[0].starts_with("> /"), "{shown}");
+    assert!(
+        lines[1..].iter().all(|line| line.starts_with(">+")),
+        "{shown}"
+    );
+    assert!(lines.iter().all(|line| width(line) <= 78), "{shown}");
+    let whole: String = lines.iter().map(|line| &line[2..]).collect();
+    assert_eq!(whole, path);
+}
+
+#[test]
+fn a_replaced_file_is_said_to_be_replaced() {
+    assert_eq!(
+        render(&transferred(TransferResult::Replaced, 17)),
+        format!("(transfer 4 finished: replaced the file that was there, SHA-256 {HASH})\n")
+    );
+}
+
+/// A transfer that ends with its session, by either side or the connection, is
+/// recorded like one whose content was wrong. The line names the common case
+/// first, so that the end of a session does not read like tampering.
+#[test]
+fn a_transfer_that_was_cut_short_is_not_said_to_have_wrong_content_only() {
+    assert_eq!(
+        render(&transferred(TransferResult::Failed(Failure::Mismatch), 17)),
+        "(transfer 4 failed: it was cut short, or the content is not what was announced)\n"
+    );
+}
+
+#[test]
+fn a_failed_transfer_names_its_reason() {
+    for failure in [Failure::Exists, Failure::NoSpace, Failure::Stalled] {
+        assert_eq!(
+            render(&transferred(TransferResult::Failed(failure), 17)),
+            format!("(transfer 4 failed: {})\n", failure.line())
+        );
+    }
+}
+
+#[test]
+fn a_request_for_information_is_one_line() {
+    assert_eq!(
+        render(&HostEvent::InfoSent { seq: 6 }),
+        "The helper asked what kind of computer this is.\n"
+    );
+}
+
+/// A command can choose the name of a file it leaves behind.
+#[test]
+fn a_hostile_name_of_a_file_that_stays_is_harmless() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/run/command_files".into(),
+        entry: "/run/command_files/a\x1b[2J\u{202e}b\r\u{9b}c".into(),
+        reason: "Permission denied".into(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(harmless(&shown), "{shown:?}");
+    assert!(shown.contains("a\u{fffd}[2J\u{fffd}b"), "{shown:?}");
+}
+
+/// Each of these is the name of another file, so no two may look the same.
+#[test]
+fn paths_that_differ_only_in_blanks_are_shown_differently() {
+    let cases = [
+        ("/a", "> /a\n"),
+        ("/a\n", "> /a\u{fffd}\n> \n"),
+        ("/a ", "> /a\u{fffd}\n"),
+        ("/a  ", "> /a\u{fffd}\u{fffd}\n"),
+        ("/a\tb", "> /a\u{fffd}b\n"),
+        ("/a    b", "> /a    b\n"),
+        ("/a\nb", "> /a\u{fffd}\n> b\n"),
+        ("/a\n\n", "> /a\u{fffd}\n> \u{fffd}\n> \n"),
+        ("/a\r\n", "> /a\u{fffd}\u{fffd}\n> \n"),
+        ("/a\n ", "> /a\u{fffd}\n> \u{fffd}\n"),
+        ("/a\r ", "> /a\u{fffd}\n>^\u{fffd}\n"),
+        (
+            "/a\n(transfer 4 failed)",
+            "> /a\u{fffd}\n> (transfer 4 failed)\n",
+        ),
+    ];
+    let mut seen = Vec::new();
+    for (path, lines) in cases {
+        let shown = plain(&render(&transfer(path)));
+        let (_, block) = shown.split_once('\n').unwrap();
+        assert_eq!(block, lines, "{path:?}");
+        assert!(!seen.contains(&shown), "{path:?}: {shown:?}");
+        seen.push(shown);
+    }
+    // The mark at the end of a full line is wrapped like any character.
+    let full = plain(&render(&transfer(&format!("/{} ", "a".repeat(75)))));
+    assert!(full.ends_with("a\n>+\u{fffd}\n"), "{full:?}");
+    // What a command's text shows stays as it was.
+    assert_eq!(
+        plain(&render(&command("a\tb \n"))),
+        "Command 1 (sh):\n> a    b \n"
+    );
 }
 
 #[test]

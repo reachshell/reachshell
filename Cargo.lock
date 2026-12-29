@@ -1239,6 +1239,7 @@ dependencies = [
  "data-encoding",
  "proptest",
  "reach-proto",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -1260,6 +1261,7 @@ dependencies = [
  "reach-audit",
  "reach-host",
  "reach-proto",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",
@@ -1311,6 +1313,7 @@ dependencies = [
  "reach-audit",
  "reach-proto",
  "reach-relay",
+ "reach-transfer",
  "reach-tunnel",
  "russh",
  "rustix",
@@ -1366,6 +1369,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "reach-transfer"
+version = "0.1.0"
+dependencies = [
+ "reach-proto",
+ "rustix",
+ "sha2",
+ "tempfile",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "reach-tunnel"
 version = "0.1.0"
 dependencies = [
@@ -1399,6 +1413,7 @@ dependencies = [
  "reach-term",
  "reach-tunnel",
  "rustix",
+ "serde_json",
  "sysinfo",
  "tempfile",
  "terminal_size",

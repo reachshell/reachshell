@@ -41,16 +41,17 @@ use reach_audit::{Exit, OutputDigest, Record};
 use reach_proto::exec::{ExecHeader, Shell};
 use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_SEND_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT,
-    HELPER_NOTICE_TIMEOUT, MAX_COMMAND_TIMEOUT, MAX_EXEC_HEADER_LEN, OUTPUT_EVENT_RESERVE,
+    HELPER_NOTICE_TIMEOUT, OUTPUT_EVENT_RESERVE,
 };
+use reach_proto::transfer::{self, HeaderError, parse_request};
 use russh::ChannelId;
 use russh::server::{Handle, Session};
 use sha2::{Digest, Sha256};
-use tokio::sync::{OwnedSemaphorePermit, mpsc, watch};
+use tokio::sync::{OwnedSemaphorePermit, mpsc, oneshot, watch};
 use tokio::time::timeout;
 
 use crate::audit::AuditLog;
-use crate::channels::{Channels, Request};
+use crate::channels::{Channels, Request, Work};
 use crate::events::{Backlog, HostEvent};
 use crate::progress::Progress;
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
@@ -62,44 +63,48 @@ const STDERR: u32 = 1;
 /// Pieces of output between the runner and the place that hands them on.
 const CHUNK_QUEUE: usize = 4;
 
-/// Why a command was not run. The helper reads the text on standard error;
-/// every one is fixed here.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Refusal {
-    BadHeader,
-    OldNumber,
-    TextTooEarly,
-    TooLong,
-    TextTimedOut,
-    NotUtf8,
-    AuditFailed,
-    NulByte,
-    ShellNotFound,
-    NotStarted,
-    NoLiveView,
-    Busy,
+/// Writes [`Refusal`] and what it says, so that no reason can be missing in the
+/// list the test goes through.
+macro_rules! refusals {
+    ($($name:ident => $message:literal,)+) => {
+        /// Why a command was not run, or a request was not accepted. The helper
+        /// reads the text on standard error; every one is fixed here.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum Refusal {
+            $($name,)+
+        }
+
+        impl Refusal {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$name),+];
+
+            fn message(self) -> &'static str {
+                match self {
+                    $(Self::$name => $message,)+
+                }
+            }
+        }
+    };
+}
+
+refusals! {
+    BadHeader => "reachshell: the command request is not valid\n",
+    OldNumber => "reachshell: the command number must be higher than the one before\n",
+    TextTooEarly => "reachshell: command text came before its request\n",
+    TooLong => "reachshell: the command is too long\n",
+    TextTimedOut => "reachshell: the command text did not arrive in time\n",
+    NotUtf8 => "reachshell: the command text is not UTF-8\n",
+    AuditFailed => "reachshell: the host cannot write its audit log\n",
+    NulByte => "reachshell: the command contains a NUL byte\n",
+    ShellNotFound => "reachshell: that shell is not available on the host\n",
+    NotStarted => "reachshell: the host could not run the command\n",
+    NoLiveView => "reachshell: the host cannot show the command\n",
+    Busy => "reachshell: too many commands at once\n",
+    BadPath => "reachshell: the path is not valid\n",
+    FileTooLarge => "reachshell: the file is larger than 512 MiB\n",
 }
 
 impl Refusal {
-    fn message(self) -> &'static str {
-        match self {
-            Self::BadHeader => "reachshell: the command request is not valid\n",
-            Self::OldNumber => {
-                "reachshell: the command number must be higher than the one before\n"
-            }
-            Self::TextTooEarly => "reachshell: command text came before its request\n",
-            Self::TooLong => "reachshell: the command is too long\n",
-            Self::TextTimedOut => "reachshell: the command text did not arrive in time\n",
-            Self::NotUtf8 => "reachshell: the command text is not UTF-8\n",
-            Self::AuditFailed => "reachshell: the host cannot write its audit log\n",
-            Self::NulByte => "reachshell: the command contains a NUL byte\n",
-            Self::ShellNotFound => "reachshell: that shell is not available on the host\n",
-            Self::NotStarted => "reachshell: the host could not run the command\n",
-            Self::NoLiveView => "reachshell: the host cannot show the command\n",
-            Self::Busy => "reachshell: too many commands at once\n",
-        }
-    }
-
     fn of(error: &RunError) -> Self {
         match error {
             RunError::ShellNotFound(_) => Self::ShellNotFound,
@@ -112,33 +117,28 @@ impl Refusal {
     }
 }
 
-/// Reads the payload of an `exec` request: exactly an [`ExecHeader`] as a JSON
-/// object, with a number of 1 or more and a timeout within its range.
-pub(crate) fn parse_header(payload: &[u8]) -> Result<ExecHeader, Refusal> {
-    // The length first: nothing longer is looked at.
-    if payload.len() > MAX_EXEC_HEADER_LEN {
-        return Err(Refusal::BadHeader);
-    }
-    // serde would also take the fields as a JSON array.
-    if payload.first() != Some(&b'{') {
-        return Err(Refusal::BadHeader);
-    }
-    let header: ExecHeader = serde_json::from_slice(payload).map_err(|_| Refusal::BadHeader)?;
-    let longest = MAX_COMMAND_TIMEOUT.as_secs();
-    if header.seq == 0 || header.timeout_secs == 0 || u64::from(header.timeout_secs) > longest {
-        return Err(Refusal::BadHeader);
-    }
-    Ok(header)
+/// Reads the payload of an `exec` request.
+pub(crate) fn parse_header(payload: &[u8]) -> Result<transfer::Request, Refusal> {
+    parse_request(payload).map_err(|error| match error {
+        HeaderError::BadPath => Refusal::BadPath,
+        HeaderError::TooLarge => Refusal::FileTooLarge,
+        HeaderError::TooLong
+        | HeaderError::NotJson
+        | HeaderError::UnknownOp
+        | HeaderError::Malformed
+        | HeaderError::BadSeq
+        | HeaderError::BadTimeout => Refusal::BadHeader,
+    })
 }
 
-/// Refuses a channel's command from inside the SSH handler: the reason, exit
+/// Refuses a channel's request from inside the SSH handler: the reason, exit
 /// status 125, and the channel is closed.
 pub(crate) fn refuse_now(
     session: &mut Session,
     channel: ChannelId,
     refusal: Refusal,
 ) -> Result<(), russh::Error> {
-    tracing::info!(?refusal, "command refused");
+    tracing::info!(?refusal, "request refused");
     session.extended_data(channel, STDERR, refusal.message())?;
     session.exit_status_request(channel, u32::from(EXIT_REACHSHELL_ERROR))?;
     session.eof(channel)?;
@@ -172,7 +172,8 @@ impl Drop for LiveTask {
     }
 }
 
-/// What every command of one session shares.
+/// What every command, transfer and request for information of one session
+/// shares.
 #[derive(Clone)]
 pub(crate) struct Commands {
     pub(crate) runner: Arc<Runner>,
@@ -184,16 +185,18 @@ pub(crate) struct Commands {
     /// True once the session is ending: nothing more is sent to the helper then,
     /// but for the notice of a fault.
     pub(crate) ending: watch::Receiver<bool>,
+    /// Whether this program has elevated privileges.
+    pub(crate) elevated: bool,
     /// Holds the first fault; later ones add nothing.
     pub(crate) fault: mpsc::Sender<Fault>,
-    /// The command tasks that exist.
+    /// The tasks that exist.
     pub(crate) live: Arc<AtomicUsize>,
 }
 
 /// A piece of output on its way to the helper.
-type Piece = (bool, Bytes);
+pub(crate) type Piece = (bool, Bytes);
 
-async fn send(handle: &Handle, channel: ChannelId, (stderr, bytes): Piece) -> bool {
+pub(crate) async fn send(handle: &Handle, channel: ChannelId, (stderr, bytes): Piece) -> bool {
     if stderr {
         handle.extended_data(channel, STDERR, bytes).await.is_ok()
     } else {
@@ -209,14 +212,14 @@ async fn send(handle: &Handle, channel: ChannelId, (stderr, bytes): Piece) -> bo
 /// connection has stopped moving (see [`crate::progress`]). What the helper was
 /// to get is delivered or the session ends; a command is never left without its
 /// end while the connection stays.
-struct Wire {
-    handle: Handle,
-    channel: ChannelId,
-    progress: Progress,
-    ending: watch::Receiver<bool>,
-    cancelled: watch::Receiver<bool>,
+pub(crate) struct Wire {
+    pub(crate) handle: Handle,
+    pub(crate) channel: ChannelId,
+    pub(crate) progress: Progress,
+    pub(crate) ending: watch::Receiver<bool>,
+    pub(crate) cancelled: watch::Receiver<bool>,
     /// Set once nothing more can or should reach the helper.
-    gone: bool,
+    pub(crate) gone: bool,
 }
 
 /// What a send of output came to.
@@ -384,24 +387,24 @@ impl Output {
 }
 
 /// The reason of a refusal, as the helper reads it on standard error.
-fn reason(refusal: Refusal) -> Piece {
+pub(crate) fn reason(refusal: Refusal) -> Piece {
     (true, Bytes::from_static(refusal.message().as_bytes()))
 }
 
 impl Commands {
-    fn fault(&self, fault: Fault) {
+    pub(crate) fn fault(&self, fault: Fault) {
         // Full means a fault is already on its way.
         let _ = self.fault.try_send(fault);
     }
 
     /// Waits for the front end to take an event that must not be lost.
-    async fn tell(&self, event: HostEvent) -> bool {
+    pub(crate) async fn tell(&self, event: HostEvent) -> bool {
         timeout(EVENT_SEND_TIMEOUT, self.backlog.send(&self.events, event))
             .await
             .unwrap_or(false)
     }
 
-    /// The command's task, counted from here to its end.
+    /// The task of a request, counted from here to its end.
     pub(crate) fn task(self, request: Request) -> impl Future<Output = ()> + Send + 'static {
         let live = LiveTask::new(self.live.clone());
         async move {
@@ -410,18 +413,18 @@ impl Commands {
         }
     }
 
-    /// Runs one command to its end. Dropping the future kills the command.
+    /// Does what the request asks for, to its end. Dropping the future kills a
+    /// command and ends a transfer.
     async fn run(self, request: Request) {
         // Only an approved connection can make a request.
         let Request {
             approval: _approval,
             channel,
-            header,
-            text,
+            work,
             cancelled,
             permit,
         } = request;
-        let mut wire = Wire {
+        let wire = Wire {
             handle: self.handle.clone(),
             channel,
             progress: self.channels.progress.clone(),
@@ -429,6 +432,21 @@ impl Commands {
             cancelled,
             gone: false,
         };
+        match work {
+            Work::Command { header, text } => self.command(header, text, wire, permit).await,
+            Work::Transfer(transfer) => self.transfer(transfer, wire, permit).await,
+            Work::Info(header) => self.inform(header, wire, permit).await,
+        }
+    }
+
+    async fn command(
+        &self,
+        header: ExecHeader,
+        text: oneshot::Receiver<Vec<u8>>,
+        mut wire: Wire,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) {
+        let channel = wire.channel;
         let mut ending = self.ending.clone();
         let received = tokio::select! {
             biased;
@@ -530,7 +548,7 @@ impl Commands {
     /// long as this waits for the connection, which bounds the tasks. The close
     /// is the last thing queued and the place is free in the same step, before
     /// the helper can have seen it.
-    async fn end(
+    pub(crate) async fn end(
         &self,
         wire: Wire,
         rest: Vec<Piece>,
@@ -540,7 +558,7 @@ impl Commands {
     ) {
         let channel = wire.channel;
         if !wire.finish(rest, status, faulted).await {
-            tracing::warn!("the helper did not take the end of a command, the session ends");
+            tracing::warn!("the helper did not take the end of a channel, the session ends");
             self.fault(Fault::HelperStalled);
         }
         self.channels.remove(channel);
@@ -626,6 +644,8 @@ fn started(seq: u64, shell: Shell, text: &str) -> Record {
 
 #[cfg(test)]
 mod tests {
+    use reach_proto::limits::{MAX_EXEC_HEADER_LEN, MAX_REFUSAL_LEN};
+
     use super::*;
 
     #[test]
@@ -642,8 +662,12 @@ mod tests {
             ),
         ];
         for (payload, shell) in accepted {
-            let header = parse_header(payload.as_bytes()).expect(payload);
-            assert_eq!(header.shell, shell, "{payload}");
+            match parse_header(payload.as_bytes()) {
+                Ok(transfer::Request::Command(header)) => {
+                    assert_eq!(header.shell, shell, "{payload}");
+                }
+                other => panic!("{payload}: {other:?}"),
+            }
         }
 
         let ok = r#"{"seq":1,"shell":null,"timeout_secs":5}"#;
@@ -677,6 +701,36 @@ mod tests {
                 "{:?}",
                 String::from_utf8_lossy(payload)
             );
+        }
+    }
+
+    /// `reach_audit::compare` knows a refusal by this form.
+    #[test]
+    fn a_refusal_is_one_short_line_of_the_program() {
+        for refusal in Refusal::ALL {
+            let said = refusal.message();
+            assert!(said.starts_with("reachshell: "), "{said:?}");
+            assert_eq!(said.find('\n'), Some(said.len() - 1), "{said:?}");
+            assert!(said.len() <= MAX_REFUSAL_LEN, "{said:?}");
+        }
+    }
+
+    #[test]
+    fn what_is_wrong_with_a_transfer_is_said() {
+        for (payload, refusal) in [
+            (r#"{"op":"pull","seq":1,"path":""}"#, Refusal::BadPath),
+            (
+                r#"{"op":"pull","seq":1,"path":"a\u0000"}"#,
+                Refusal::BadPath,
+            ),
+            (
+                r#"{"op":"push","seq":1,"path":"a","size":536870913,"force":false}"#,
+                Refusal::FileTooLarge,
+            ),
+            (r#"{"op":"pull","seq":0,"path":"a"}"#, Refusal::BadHeader),
+            (r#"{"op":"sftp","seq":1}"#, Refusal::BadHeader),
+        ] {
+            assert_eq!(parse_header(payload.as_bytes()), Err(refusal), "{payload}");
         }
     }
 }

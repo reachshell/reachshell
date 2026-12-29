@@ -2,6 +2,7 @@
 
 use data_encoding::{BASE64, HEXLOWER};
 use reach_proto::limits::AUDIT_OUTPUT_CAP;
+use reach_proto::transfer::{Direction, Failure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,8 +28,10 @@ pub enum Record {
         verification_code: String,
         /// Relay the session ran through.
         relay: String,
-        /// Whether commands run with elevated privileges.
-        elevated: bool,
+        /// Whether commands run with elevated privileges; `null` where the
+        /// side that writes the log does not know. Never left out: `verify`
+        /// refuses a line that is not what would be written.
+        elevated: Option<bool>,
         /// Version of the program that wrote the log.
         version: String,
     },
@@ -60,6 +63,37 @@ pub enum Record {
         /// Whether either stream was longer than what is kept.
         truncated: bool,
     },
+    /// A transfer of one file began.
+    TransferStarted {
+        /// Number the helper gave the transfer.
+        seq: u64,
+        /// Which way the file goes.
+        direction: Direction,
+        /// The path on the host, as the helper named it.
+        path: String,
+        /// Whether a file that is there is replaced.
+        force: bool,
+    },
+    /// A transfer ended.
+    TransferFinished {
+        /// Number the helper gave the transfer.
+        seq: u64,
+        /// How it ended.
+        result: TransferResult,
+        /// Bytes of content; of a failed transfer, those received or sent
+        /// until then.
+        size: u64,
+        /// Hash of those bytes.
+        sha256: String,
+    },
+    /// The helper asked the host for information about itself. It records the
+    /// request, on both sides before anything is answered: whether an answer
+    /// came, and what it said, is not in the log. The name is older than this
+    /// meaning and stays, since logs have it.
+    InfoSent {
+        /// Number the helper gave the request.
+        seq: u64,
+    },
     /// The session ended.
     SessionClosed {
         /// Why it ended.
@@ -87,6 +121,19 @@ pub enum Exit {
     TimedOut,
     /// It was killed.
     Killed,
+}
+
+/// How a transfer ended: `"done"`, `"replaced"` or `{"failed":"<reason>"}` on
+/// disk.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransferResult {
+    /// The file is at its new place; nothing was there before.
+    Done,
+    /// The file has replaced the one that was there.
+    Replaced,
+    /// The file did not arrive.
+    Failed(Failure),
 }
 
 /// Hashes one output stream as it arrives and keeps at most

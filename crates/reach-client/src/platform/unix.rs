@@ -1,11 +1,11 @@
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use reach_proto::limits::SESSION_SOCKET_CHECK_INTERVAL;
+use rustix::fs::OFlags;
 use tokio::net::{UnixListener, UnixStream};
 use tokio::time::sleep;
 
@@ -36,6 +36,28 @@ pub(crate) fn machine_name() -> Option<String> {
     name.nodename().to_str().ok().map(str::to_owned)
 }
 
+/// Opens a file to read that only this user can have written: a regular one,
+/// their own and closed to others, and no link to one.
+pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
+    // Without blocking: opening a pipe would wait for a writer.
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(flags.bits().cast_signed())
+        .open(path)?;
+    // Of the file that is open, so that it cannot be swapped in between.
+    if written_only_by(&file.metadata()?, rustix::process::geteuid().as_raw()) {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+/// Whether it is a regular file that only `user`, or root, can have written.
+fn written_only_by(found: &Metadata, user: u32) -> bool {
+    found.is_file() && found.uid() == user && !open_to_others(found)
+}
+
 /// The directory of the local sockets.
 #[derive(Clone, Debug)]
 pub(crate) struct Place(PathBuf);
@@ -49,6 +71,27 @@ fn check_private(dir: &Path) -> Result<(), IpcError> {
         Ok(())
     } else {
         Err(IpcError::UnsafeDirectory)
+    }
+}
+
+/// Finds out whether something listens on the socket at `path`, without waiting
+/// for it: an ordinary connect waits, for as long as it takes, where as many
+/// connections wait to be taken as the listener lets wait. Such a socket counts
+/// as listened on, where the system tells it from one that nothing listens on
+/// (Linux does; macOS refuses both alike).
+fn knock(path: &Path) -> io::Result<()> {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    let address = SocketAddrUnix::new(path)?;
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    // Not every system makes a socket that way from the start. It is closed
+    // again before this returns.
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&socket, true)?;
+    match rustix::net::connect(&socket, &address) {
+        Ok(()) | Err(Errno::AGAIN) => Ok(()),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -88,6 +131,21 @@ impl Place {
         }
     }
 
+    /// The directory of the notes of ended sessions: that of the sockets.
+    ///
+    /// It is made either way, as it is for the sockets.
+    pub(crate) fn note_dir(&self, _make: bool) -> Result<PathBuf, IpcError> {
+        // A relative one is another in every directory a command is run in.
+        if !self.0.is_absolute() {
+            return Err(IpcError::UnsafeDirectory);
+        }
+        self.prepare()
+    }
+
+    /// Nothing: the notes are with the sockets.
+    #[allow(clippy::unused_self)]
+    pub(crate) fn keep_notes_in(&mut self, _directory: &Path) {}
+
     pub(crate) fn endpoint(&self, name: &str) -> Result<String, IpcError> {
         Ok(self.0.join(name).display().to_string())
     }
@@ -103,7 +161,7 @@ impl Place {
             };
             if validate_name(&name).is_ok()
                 && entry.file_type()?.is_socket()
-                && StdUnixStream::connect(entry.path()).is_ok()
+                && knock(&entry.path()).is_ok()
             {
                 names.push(name);
             }
@@ -152,9 +210,9 @@ impl Place {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         let path = self.0.join(name);
-        match StdUnixStream::connect(&path) {
+        match knock(&path) {
             // Something listens, whatever it is: it is left alone.
-            Ok(_) => return Err(IpcError::NameInUse),
+            Ok(()) => return Err(IpcError::NameInUse),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             // Left behind by a session process that did not end in order.
             Err(error)
@@ -354,6 +412,23 @@ mod tests {
         let parent = dir.path().join("p");
         create_private_dir(&parent).unwrap();
         (dir, parent)
+    }
+
+    /// Another user cannot be had in a test, so the check is asked for one.
+    #[test]
+    fn only_a_private_regular_file_of_the_user_is_their_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let found = fs::metadata(&path).unwrap();
+        let user = found.uid();
+        assert!(written_only_by(&found, user));
+        assert!(!written_only_by(&found, user.wrapping_add(1)));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o620)).unwrap();
+        assert!(!written_only_by(&fs::metadata(&path).unwrap(), user));
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(!written_only_by(&fs::metadata(dir.path()).unwrap(), user));
     }
 
     #[tokio::test(start_paused = true)]

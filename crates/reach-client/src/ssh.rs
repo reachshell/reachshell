@@ -1,5 +1,5 @@
 //! The SSH client role: connecting, authenticating, waiting for approval and
-//! running commands.
+//! running commands. Transfers are in `transfer`.
 //!
 //! # Never a wrong result
 //!
@@ -22,7 +22,10 @@
 //! The host runs eight commands at once, and a channel holds one of those places
 //! from its open to its close. So a channel open is never abandoned: it is
 //! waited for in a task of its own, and a channel nobody waits for any more is
-//! closed when it arrives.
+//! closed when it arrives. No more opens wait than the host has places. When
+//! every one of them has waited for longer than its caller does, the host
+//! answers nothing and nothing more could be asked of it: the connection is
+//! given up as lost, at that moment or with the next request.
 //!
 //! # Audit first
 //!
@@ -45,8 +48,9 @@ use reach_proto::invite::Invite;
 use reach_proto::limits::{
     APPROVAL_TIMEOUT, AUTH_TIMEOUT, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT,
     EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX,
-    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, SHUTDOWN_TIMEOUT,
+    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, SHUTDOWN_TIMEOUT,
 };
+use reach_proto::transfer::{Request, encode_request};
 use reach_tunnel::TunnelError;
 use russh::client::{self, AuthResult, Config, DisconnectReason, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -90,7 +94,7 @@ const KEX: &[kex::Name] = &[
 const CHANNEL_WINDOW: u32 = 256 * 1024;
 
 /// The extended data type of standard error (RFC 4254).
-const STDERR: u32 = 1;
+pub(crate) const STDERR: u32 = 1;
 
 /// Draws of four random bytes for one verification code. A redraw is rare, so
 /// a source that wants more is broken.
@@ -166,7 +170,10 @@ pub enum ExecError {
     /// the result and all of the output were here. The command may have run,
     /// completely or in part. (A command whose channel the host does not open
     /// in time was not sent and is [`Refused`](Self::Refused), not this.)
-    #[error("the connection to the host was lost; how the command ended is unknown")]
+    #[error(
+        "the session ended or the connection to the host was lost before the result was here; \
+         how the command ended is unknown"
+    )]
     Lost,
     /// The command was not taken and did not run: too long, a timeout out of
     /// range, too many at once, a channel the host did not open in time, or a
@@ -177,6 +184,10 @@ pub enum ExecError {
     /// recorded was not sent.
     #[error("the audit log cannot be written")]
     AuditLog,
+    /// What the host said about itself is no answer. Only
+    /// [`ActiveSession::info`] says this; the session goes on.
+    #[error("the host's answer could not be understood")]
+    BadAnswer,
 }
 
 /// A piece of a command's output. Untrusted data from the host.
@@ -243,10 +254,12 @@ impl Drop for Pinned {
 }
 
 /// An authenticated connection. Dropping it cuts it off.
-struct Link {
+pub(crate) struct Link {
     /// Shared with the tasks that wait for a channel to open.
     handle: Arc<client::Handle<Pinned>>,
     end: watch::Receiver<Option<End>>,
+    /// The sender of `end`, for a connection that is given up as lost.
+    give_up: watch::Sender<Option<End>>,
     /// Taken to cut the connection off.
     cord: StdMutex<Option<Cord>>,
     /// True once this side has cut the connection off. Its end may never be
@@ -276,8 +289,21 @@ impl Link {
         );
     }
 
+    /// Gives the connection up as lost, unless it has ended already, and cuts it
+    /// off: the host answers nothing any more.
+    fn lose(&self) {
+        // A goodbye that came first stays the reason. No test comes here with
+        // one: a connection that has ended answers its opens with an error.
+        self.give_up.send_if_modified(|end| {
+            let unsaid = end.is_none();
+            end.get_or_insert(End::Lost);
+            unsaid
+        });
+        self.cut();
+    }
+
     /// Resolves once this side has cut the connection off.
-    async fn severed(&self) {
+    pub(crate) async fn severed(&self) {
         // The sender lives as long as `self`.
         let _ = self.severed.subscribe().wait_for(|&severed| severed).await;
     }
@@ -289,6 +315,52 @@ impl Link {
             _ = end.wait_for(Option::is_some) => {}
             () = self.severed() => {}
         }
+    }
+}
+
+/// The channel opens that wait for the host's answer, each with the time it was
+/// asked at: as many as the host has places for commands, and no more.
+#[derive(Default)]
+struct Opens(StdMutex<Vec<Arc<Instant>>>);
+
+/// One of [`Opens`], until it is dropped.
+struct Waiting {
+    opens: Arc<Opens>,
+    since: Arc<Instant>,
+}
+
+impl Opens {
+    fn all(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Instant>>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A place among them, if one is left.
+    fn wait(opens: &Arc<Self>) -> Option<Waiting> {
+        let mut all = opens.all();
+        if all.len() >= MAX_CONCURRENT_COMMANDS {
+            return None;
+        }
+        let since = Arc::new(Instant::now());
+        all.push(since.clone());
+        Some(Waiting {
+            opens: opens.clone(),
+            since,
+        })
+    }
+
+    /// Whether every place is taken by an open that has waited for as long as
+    /// its caller does, or longer.
+    fn unanswered(&self) -> bool {
+        let all = self.all();
+        all.len() >= MAX_CONCURRENT_COMMANDS
+            && all.iter().all(|since| since.elapsed() >= CONNECT_TIMEOUT)
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        let mut all = self.opens.all();
+        all.retain(|since| !Arc::ptr_eq(since, &self.since));
     }
 }
 
@@ -308,16 +380,21 @@ pub struct PendingSession {
     opened: Opened,
 }
 
-/// An approved session. Only this can run commands.
+/// An approved session. Only this can run commands and transfer files.
 pub struct ActiveSession {
-    link: Link,
+    pub(crate) link: Link,
     log: AuditLog,
-    /// The number of the last command. Held while a command is announced, so
+    /// True once a record could not be written, which ends the session.
+    log_failed: watch::Sender<bool>,
+    /// The channel opens that wait for the host. A host that never answers must
+    /// not collect more and more of them.
+    opening: Arc<Opens>,
+    /// The number of the last command or transfer. Held while one is announced, so
     /// that the host sees the numbers rise.
     last_seq: Mutex<u64>,
     /// Read-held by every running command, so that the log is closed after the
     /// last of their records.
-    commands: RwLock<()>,
+    pub(crate) commands: RwLock<()>,
 }
 
 /// The label of this helper, as `<user>@<machine>`.
@@ -371,7 +448,7 @@ where
     let (end, ended) = watch::channel(None);
     let handler = Pinned {
         host_key: invite.host_key,
-        end,
+        end: end.clone(),
     };
     // Dropping the cord, as on every early return, ends russh's task.
     let (stream, cord) = Cut::new(stream);
@@ -402,6 +479,7 @@ where
         link: Link {
             handle: Arc::new(handle),
             end: ended,
+            give_up: end,
             cord: StdMutex::new(Some(cord)),
             severed: watch::Sender::new(false),
         },
@@ -456,7 +534,7 @@ impl PendingSession {
         let PendingSession { link, code, opened } = self;
         // Before the wait, so that a hopeless folder costs no approval.
         let directory = audit_dir.to_owned();
-        tokio::task::spawn_blocking(move || platform::create_private_dir(&directory))
+        tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
             .await
             .ok()
             .and_then(Result::ok)
@@ -498,7 +576,7 @@ impl PendingSession {
             verification_code: code.to_string(),
             relay: opened.relay,
             // The host does not tell; its log has it.
-            elevated: false,
+            elevated: None,
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await
@@ -506,6 +584,8 @@ impl PendingSession {
         Ok(ActiveSession {
             link,
             log,
+            log_failed: watch::Sender::new(false),
+            opening: Arc::default(),
             last_seq: Mutex::new(0),
             commands: RwLock::new(()),
         })
@@ -550,9 +630,9 @@ async fn close(channel: Channel<Msg>) {
     let _ = write.close().await;
 }
 
-/// Closes the channel of a command that nobody waits for any more, which makes
-/// the host kill it.
-struct Abandon(Option<Arc<ChannelWriteHalf<Msg>>>);
+/// Closes the channel of a command or transfer that nobody waits for any more,
+/// which makes the host end it.
+pub(crate) struct Abandon(pub(crate) Option<Arc<ChannelWriteHalf<Msg>>>);
 
 impl Drop for Abandon {
     fn drop(&mut self) {
@@ -611,14 +691,26 @@ impl ActiveSession {
         }
         let timeout_secs = u32::try_from(timeout_secs).map_err(|_| ExecError::Refused)?;
         let _running = self.commands.read().await;
-        if self.link.is_over() {
-            return Err(ExecError::Lost);
-        }
+        self.usable()?;
         let (mut read, write) = self.open_channel().await?.split();
         let write = Arc::new(write);
         let mut abandon = Abandon(Some(write.clone()));
 
-        let (seq, sent) = self.announce(&write, shell, text, timeout_secs).await?;
+        let announced = self.announce(&write, |seq| {
+            let record = Record::CommandStarted {
+                seq,
+                shell: shell.map_or_else(|| "default".to_owned(), |shell| shell.to_string()),
+                text: text.to_owned(),
+                text_sha256: HEXLOWER.encode(&Sha256::digest(text.as_bytes())),
+            };
+            let header = ExecHeader {
+                seq,
+                shell,
+                timeout_secs,
+            };
+            (record, encode_request(&Request::Command(header)))
+        });
+        let (seq, sent) = announced.await?;
         let reply = if sent {
             let send = async {
                 // Either fails if the host has refused already; the reply says.
@@ -663,18 +755,16 @@ impl ActiveSession {
         };
         let (stdout_sha256, stdout, stdout_cut) = reply.stdout.finish();
         let (stderr_sha256, stderr, stderr_cut) = reply.stderr.finish();
-        self.log
-            .append(Record::CommandFinished {
-                seq,
-                exit,
-                stdout_sha256,
-                stderr_sha256,
-                stdout,
-                stderr,
-                truncated: stdout_cut || stderr_cut,
-            })
-            .await
-            .map_err(|_| ExecError::AuditLog)?;
+        self.record(Record::CommandFinished {
+            seq,
+            exit,
+            stdout_sha256,
+            stderr_sha256,
+            stdout,
+            stderr,
+            truncated: stdout_cut || stderr_cut,
+        })
+        .await?;
         // A result without all of its output would be a wrong one.
         if reply.undelivered {
             return result.and(Err(ExecError::Lost));
@@ -682,14 +772,53 @@ impl ActiveSession {
         result
     }
 
-    /// Opens the channel of one command.
-    async fn open_channel(&self) -> Result<Channel<Msg>, ExecError> {
+    /// Whether anything can still be asked of the host.
+    pub(crate) fn usable(&self) -> Result<(), ExecError> {
+        if self.log_failed() {
+            return Err(ExecError::AuditLog);
+        }
+        if self.link.is_over() {
+            return Err(ExecError::Lost);
+        }
+        Ok(())
+    }
+
+    /// Whether the host has said goodbye, rather than the connection being
+    /// gone.
+    pub(crate) fn host_ended(&self) -> bool {
+        self.link.ended() == Some(End::Goodbye)
+    }
+
+    /// Whether the session is over because the audit log could not be written.
+    pub fn log_failed(&self) -> bool {
+        *self.log_failed.borrow()
+    }
+
+    /// Writes a record. A failure ends the session: see [`closed`](Self::closed).
+    pub(crate) async fn record(&self, record: Record) -> Result<(), ExecError> {
+        self.log.append(record).await.map_err(|_| {
+            self.log_failed.send_replace(true);
+            ExecError::AuditLog
+        })
+    }
+
+    /// Opens the channel of one command or transfer.
+    pub(crate) async fn open_channel(&self) -> Result<Channel<Msg>, ExecError> {
+        // The host would run no more than these.
+        let Some(waiting) = Opens::wait(&self.opening) else {
+            // Nothing of the command has been sent.
+            return Err(match self.given_up() {
+                true => ExecError::Lost,
+                false => ExecError::Refused,
+            });
+        };
         let handle = self.link.handle.clone();
         let (answer, answered) = oneshot::channel();
         // Not given up with its caller: the host takes a place when it gets the
         // request. The task ends with the connection at the latest.
         tokio::spawn(async move {
             let opened = handle.channel_open_session().await;
+            drop(waiting);
             // With nobody waiting, the channel is dropped here and so closed.
             let _ = answer.send(opened.map(|channel| Unclaimed(Some(channel))));
         });
@@ -699,43 +828,44 @@ impl ActiveSession {
         };
         match answered {
             // Nothing of the command has been sent.
-            Err(_) => Err(ExecError::Refused),
+            Err(_) => {
+                self.given_up();
+                Err(ExecError::Refused)
+            }
             Ok(Ok(Ok(mut unclaimed))) => unclaimed.0.take().ok_or(ExecError::Lost),
             Ok(Ok(Err(russh::Error::ChannelOpenFailure(_)))) => Err(ExecError::Refused),
             Ok(_) => Err(ExecError::Lost),
         }
     }
 
-    /// Numbers the command, records it and sends its `exec` request. Returns
-    /// the number and whether the request left.
-    async fn announce(
+    /// Gives the connection up as lost if the host has answered none of as many
+    /// channel opens as it has places, each for longer than its caller waits:
+    /// nothing more could be asked of it, for as long as it stays that way.
+    /// Says whether it was given up.
+    fn given_up(&self) -> bool {
+        let unanswered = self.opening.unanswered();
+        if unanswered {
+            self.link.lose();
+        }
+        unanswered
+    }
+
+    /// Numbers a command or transfer, writes the record that `begin` makes of the
+    /// number and sends its header. Returns the number and whether the header
+    /// left.
+    pub(crate) async fn announce(
         &self,
         write: &ChannelWriteHalf<Msg>,
-        shell: Option<Shell>,
-        text: &str,
-        timeout_secs: u32,
+        begin: impl FnOnce(u64) -> (Record, Vec<u8>),
     ) -> Result<(u64, bool), ExecError> {
         let mut last_seq = self.last_seq.lock().await;
         let seq = last_seq.saturating_add(1);
-        let header = serde_json::to_vec(&ExecHeader {
-            seq,
-            shell,
-            timeout_secs,
-        })
-        .map_err(|_| ExecError::Refused)?;
+        let (record, header) = begin(seq);
         // Taken before the record is written: a command that is abandoned
         // while it is written must not share its number with the next.
         *last_seq = seq;
         // Audit first: without this record nothing is sent.
-        self.log
-            .append(Record::CommandStarted {
-                seq,
-                shell: shell.map_or_else(|| "default".to_owned(), |shell| shell.to_string()),
-                text: text.to_owned(),
-                text_sha256: HEXLOWER.encode(&Sha256::digest(text.as_bytes())),
-            })
-            .await
-            .map_err(|_| ExecError::AuditLog)?;
+        self.record(record).await?;
         let sent = tokio::select! {
             () = self.link.severed() => false,
             sent = tokio::time::timeout(CONNECT_TIMEOUT, write.exec(true, header)) => {
@@ -745,15 +875,22 @@ impl ActiveSession {
         Ok((seq, sent))
     }
 
-    /// Resolves once the connection has ended, for whatever reason, or
-    /// [`disconnect`](Self::disconnect) has cut it off.
+    /// Resolves once the connection has ended, for whatever reason,
+    /// [`disconnect`](Self::disconnect) has cut it off, or the audit log could
+    /// not be written ([`log_failed`](Self::log_failed)). In the last case the
+    /// caller has to disconnect: without a log there is no session.
     ///
     /// One case keeps the end from being noticed: a host that sends a command
     /// more separate messages than are queued for it (an honest one does not),
     /// while the caller of that command takes no output. It lasts until that
     /// caller takes output, drops the command, or calls `disconnect`.
     pub async fn closed(&self) {
-        self.link.closed().await;
+        let mut log_failed = self.log_failed.subscribe();
+        tokio::select! {
+            () = self.link.closed() => {}
+            // The sender lives as long as `self`.
+            _ = log_failed.wait_for(|&failed| failed) => {}
+        }
     }
 
     /// Ends the session: says goodbye, cuts the connection off if the host

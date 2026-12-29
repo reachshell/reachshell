@@ -12,6 +12,7 @@
 
 mod client;
 pub mod frame;
+mod note;
 mod path;
 pub(crate) mod server;
 
@@ -20,6 +21,7 @@ use std::io;
 use reach_proto::limits::MAX_COMMAND_LEN;
 
 pub use client::{Replies, request};
+pub use note::parse_note;
 pub use path::{LocalSockets, list_sessions, resolve, runtime_dir, validate_name};
 
 /// Why the session process could not be reached, or could not serve.

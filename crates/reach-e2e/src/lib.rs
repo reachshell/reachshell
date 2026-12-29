@@ -5,7 +5,10 @@
 //! - [`Rig`]: a relay, a host core with a scripted host person, and helpers
 //!   that come through the real tunnel.
 //! - [`Mitm`]: a relay that is hostile.
-//! - [`RawSsh`]: an SSH client that sends what it is told to.
+//! - [`RawSsh`]: an SSH client that sends what it is told to, and [`RawSession`],
+//!   one with an approved session.
+//! - [`with_hostile_host`]: a host that is hostile.
+//! - [`content`], [`whole`] and the headers: a transfer made by hand.
 //! - [`find_private_key`]: the host's key, which no test is told, in a text.
 //! - [`Terminal`]: the host person at the real terminal front end.
 //! - [`logs`], [`process`]: what was logged, and what still runs.
@@ -17,6 +20,7 @@
     clippy::indexing_slicing
 )]
 
+mod hostile;
 mod keys;
 pub mod logs;
 mod mitm;
@@ -24,9 +28,15 @@ pub mod process;
 mod raw_ssh;
 mod rig;
 mod terminal;
+mod transfer;
 
+pub use hostile::{Asked, with_hostile_host};
 pub use keys::find_private_key;
 pub use mitm::{Direction, Leg, Mitm, Wire};
-pub use raw_ssh::{AuthReply, RawSsh, SshMessage};
-pub use rig::{Family, LABEL, Output, PATIENCE, Rig, exec, native, start_relay, within};
+pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
+pub use rig::{
+    Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
+    native, only_log, skipped_in_part, start_relay, start_relay_to_kill, within,
+};
 pub use terminal::Terminal;
+pub use transfer::{content, pull_header, push_header, whole};
