@@ -1664,6 +1664,77 @@ async fn a_pull_writes_only_the_named_local_path() {
 }
 
 /// Only the helper knows whether a pull may replace, and whether it did.
+/// What each side has to send in the tests of both directions at once: many
+/// times what the windows, the queues and the pipe hold.
+const BULK: u64 = 64 * 1024 * 1024;
+
+/// A file of [`BULK`] bytes that begins with `mark` and takes no room on the
+/// disk.
+fn bulk(path: &Path, mark: &str) {
+    let mut file = std::fs::File::create(path).unwrap();
+    io::Write::write_all(&mut file, mark.as_bytes()).unwrap();
+    file.set_len(BULK).unwrap();
+}
+
+/// The hash of a file, in hexadecimal.
+fn hash_of(path: &Path) -> String {
+    HEXLOWER.encode(&hash(&std::fs::read(path).unwrap()))
+}
+
+/// Checks that `source` arrived whole as `target`.
+fn arrived(moved: Result<Transferred, TransferError>, source: &Path, target: &Path) {
+    let moved = moved.expect("the transfer is done");
+    assert_eq!(moved.size, BULK);
+    assert_eq!(moved.sha256, hash_of(source));
+    assert_eq!(moved.sha256, hash_of(target));
+}
+
+/// Both sides have much to send at the same time, over a pipe that holds little.
+/// russh does not read while it writes, so without the read-ahead each waits for
+/// the other to read.
+#[tokio::test]
+async fn a_push_beside_a_pull_over_a_small_pipe_both_arrive() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let (mine, theirs) = (rig.dir.path().join("mine"), rig.dir.path().join("theirs"));
+    bulk(&mine, "mine");
+    bulk(&theirs, "theirs");
+    let (pushed, pulled) = (rig.dir.path().join("pushed"), rig.dir.path().join("pulled"));
+    let (target, source) = (text(&pushed), text(&theirs));
+    let (push, pull) = timeout(PATIENCE, async {
+        tokio::join!(
+            session.push(&mine, &target, false),
+            session.pull(&source, &pulled, false),
+        )
+    })
+    .await
+    .expect("both end");
+    arrived(push, &mine, &pushed);
+    arrived(pull, &theirs, &pulled);
+}
+
+/// As above, with the output of a command as what the host has to send.
+#[tokio::test]
+async fn a_push_beside_a_command_with_much_output_both_arrive() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let (mine, pushed) = (rig.dir.path().join("mine"), rig.dir.path().join("pushed"));
+    bulk(&mine, "mine");
+    let much = native(
+        "head -c 67108864 /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 65536; for ($i = 0; $i -lt 1024; $i++) { $o.Write($b,0,$b.Length) }",
+    );
+    let target = text(&pushed);
+    let (push, (ended, stdout, stderr)) = tokio::join!(
+        session.push(&mine, &target, false),
+        exec(&session, much, LIMIT),
+    );
+    assert_eq!(ended, Ok(Exit::Code(0)));
+    assert!(stderr.is_empty());
+    assert_eq!(stdout.len() as u64, BULK);
+    arrived(push, &mine, &pushed);
+}
+
 #[tokio::test]
 async fn a_pull_replaces_a_local_file_only_if_asked() {
     let mut rig = Rig::new().await;
