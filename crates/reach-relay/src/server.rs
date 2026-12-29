@@ -565,26 +565,7 @@ impl Relay {
     /// Serves connections until `shutdown` completes, then drops them all.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
         say_if_not_probed(probing_can_be_set(self.local_addr));
-        let mut shutdown = pin!(shutdown);
-        let mut connections = JoinSet::new();
-        loop {
-            tokio::select! {
-                () = &mut shutdown => break,
-                Some(_) = connections.join_next() => {}
-                accepted = self.accept() => match accepted {
-                    Ok(None) => {}
-                    Ok(Some((stream, peer))) => {
-                        let core = self.core.clone();
-                        connections.spawn(async move { core.serve(stream, peer).await });
-                    }
-                    Err(error) => {
-                        warn!(%error, "accept failed");
-                        sleep(ACCEPT_RETRY).await;
-                    }
-                },
-            }
-        }
-        connections.shutdown().await;
+        serve_each(&self.core, || self.accept(), shutdown).await;
         Ok(())
     }
 
@@ -596,6 +577,38 @@ impl Relay {
         let prepared = prepare(&stream);
         Ok(usable(prepared).then(|| (stream, peer.ip())))
     }
+}
+
+/// Serves what `accept` gives until `shutdown` completes, then drops it all. One
+/// `accept` that fails ends neither the relay nor the connections there are.
+async fn serve_each<S, A>(
+    core: &RelayCore,
+    mut accept: impl FnMut() -> A,
+    shutdown: impl Future<Output = ()>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    A: Future<Output = io::Result<Option<(S, IpAddr)>>>,
+{
+    let mut shutdown = pin!(shutdown);
+    let mut connections = JoinSet::new();
+    loop {
+        tokio::select! {
+            () = &mut shutdown => break,
+            Some(_) = connections.join_next() => {}
+            accepted = accept() => match accepted {
+                Ok(None) => {}
+                Ok(Some((stream, peer))) => {
+                    let core = core.clone();
+                    connections.spawn(async move { core.serve(stream, peer).await });
+                }
+                Err(error) => {
+                    warn!(%error, "accept failed");
+                    sleep(ACCEPT_RETRY).await;
+                }
+            },
+        }
+    }
+    connections.shutdown().await;
 }
 
 /// Whether a connection can be served after it was set up with this result. One
@@ -793,6 +806,53 @@ mod tests {
         let line = lock(&captured.0).clone();
         assert!(line.contains("connection dropped"), "{line}");
         assert!(line.contains("no such luck"), "{line}");
+    }
+
+    /// No system fails to accept when it is asked to, so what comes is handed in:
+    /// a failure is followed by a pause, a connection that was dropped is not, and
+    /// the next one is served.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_accept_does_not_end_the_relay() {
+        let core = RelayCore::new(Arc::new(OpenAdmission), RelayLimits::default());
+        let peer = IpAddr::from([192, 0, 2, 1]);
+        let (ours, theirs) = duplex(4096);
+        let mut coming = vec![
+            Ok(Some((theirs, peer))),
+            Ok(None),
+            Err(io::Error::other("no such luck")),
+        ];
+        let (began, mut asked) = (Instant::now(), Vec::new());
+        let accept = || {
+            asked.push(began.elapsed());
+            let next = coming.pop();
+            async move {
+                match next {
+                    Some(next) => next,
+                    None => std::future::pending().await,
+                }
+            }
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let captured = Captured::default();
+        let _capturing = tracing::subscriber::set_default(captured.clone());
+        let url = format!(
+            "ws://relay.test{}",
+            relay_path(&SessionId::from_bytes([1; 16]), Role::Host)
+        );
+        let visiting = async {
+            let (host, _) = client_async(url, ours).await.unwrap();
+            assert_eq!(core.usage().connections, 1);
+            stop.send(()).unwrap();
+            host
+        };
+        let serving = serve_each(&core, accept, async { stopped.await.unwrap() });
+        let both = async { tokio::join!(serving, visiting) };
+        let ((), _host) = timeout(CONNECT_TIMEOUT, both).await.expect("it is served");
+        assert_eq!(core.usage().connections, 0, "dropped at the end");
+        assert_eq!(asked[..3], [Duration::ZERO, ACCEPT_RETRY, ACCEPT_RETRY]);
+        let said = lock(&captured.0).clone();
+        assert_eq!(said.matches("accept failed").count(), 1, "{said}");
+        assert!(said.contains("no such luck"), "{said}");
     }
 
     /// The waiter's deadline passes after the partner has joined the table but
