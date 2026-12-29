@@ -1034,7 +1034,6 @@ dependencies = [
  "futures-util",
  "getrandom 0.4.4",
  "interprocess",
- "privilege",
  "reach-audit",
  "reach-proto",
  "reach-transfer",
