@@ -63,6 +63,8 @@ A transfer in which nothing moves for 60 seconds fails: the helper gives no whol
 
 A transfer that fails is shown and logged and does not count as refused; a header that is not accepted does.
 
+**The rights of a file that arrived**, on the host for a push and on the helper's computer for a pull. Unix: a new file is its owner's alone (0600), whatever the umask; one that replaces a regular file takes over that file's nine permission bits and its group (the owner's bits only, if the group cannot be given), never setuid, setgid or sticky, and belongs to the user who receives. Windows: the file has what its directory hands down, and a replaced file's own access list is lost. Access lists on Unix are under invariant 9 of the [threat model](threat-model.md).
+
 **A request for information** (`{op: "info", seq}`, at most 1024 bytes) is recorded and shown, and then answered with one line of JSON on standard output (`reach_proto::transfer::HostInfo`): version, operating system, architecture, release (Unix), user name, whether the host is elevated, the default shell and the shells it finds. The exit status is 0. The search for shells is on the disk and has the 60 seconds of a step of a transfer; after them the answer is a line that starts with `reachshell:` and exit status 125.
 
 Nothing that protects the host person waits for the helper: ending the session, killing, the audit records and the events come first, and what is still meant for the helper is sent afterwards, within a time limit.

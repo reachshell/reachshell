@@ -7,6 +7,11 @@
 //! the last look at it and a rename with `force` is replaced: no rename spares
 //! only those.
 //!
+//! Access lists: on Linux the one a directory hands down is removed from a file
+//! that takes over the rights of a replaced one (`take_rights`). That of the
+//! replaced file is not read: its group bits are then the mask of its list. On
+//! macOS none is looked at.
+//!
 //! A known limit: exFAT on macOS has neither a rename that does not replace nor a
 //! second name for a file. A transfer onto it without `force` fails with
 //! [`Failure::Io`], and only once all content has arrived.
@@ -169,12 +174,39 @@ impl Drop for Beside {
 /// may not, only the owner's bits stay, so that nobody gains access: the group's
 /// were not meant for the group the file has, and members of the old group, whom
 /// the old bits may have shut out, are now among the others.
+///
+/// Linux: an access list that the directory handed down to the new file is
+/// removed first. The mode for its owner only masked it; with the group's bits
+/// of another file the users and groups it names would get in. If it cannot be
+/// removed, only the owner's bits stay as well.
 pub(crate) fn take_rights(file: &File, rights: &Rights) -> io::Result<()> {
-    let mode = match fchown(file, None, Some(rights.group)) {
-        Ok(()) => rights.mode,
-        Err(_) => rights.mode & Mode::RWXU,
+    let group_given = fchown(file, None, Some(rights.group)).is_ok();
+    let mode = if group_given && without_access_list(file) {
+        rights.mode
+    } else {
+        rights.mode & Mode::RWXU
     };
     Ok(fchmod(file, mode)?)
+}
+
+/// Removes the access list of an open file, so that its permission bits are all
+/// that counts. Whether the file is now without one.
+#[cfg(target_os = "linux")]
+fn without_access_list(file: &File) -> bool {
+    match rustix::fs::fremovexattr(file, "system.posix_acl_access") {
+        // `NODATA`: it has none. `NOTSUP`: the file system knows none.
+        Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => true,
+        // No test comes here: the owner of a file may always remove its list.
+        Err(_) => false,
+    }
+}
+
+/// Elsewhere nothing is looked at: an access list of macOS grants what it
+/// grants whatever the permission bits are, before the rights are taken as
+/// after.
+#[cfg(not(target_os = "linux"))]
+fn without_access_list(_file: &File) -> bool {
+    true
 }
 
 /// Opens a regular file to read.

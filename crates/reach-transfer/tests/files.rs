@@ -317,6 +317,78 @@ fn of_transfers_that_arrive_together_one_replaces_nothing() {
     assert_eq!(names(dir.path()).len(), 40);
 }
 
+/// Linux only: an access list that the directory hands down to new files. The
+/// mode of a file for its owner only masks it; the mode of a replaced file,
+/// given to the new one, would open it to whom the list names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_replaced_files_bits_do_not_open_an_inherited_access_list() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use rustix::fs::{XattrFlags, getxattr, setxattr};
+    use rustix::io::Errno;
+
+    const ACCESS: &str = "system.posix_acl_access";
+    // Version 2, then entries of a kind, the rights and an ID, all little-endian:
+    // owner rwx, the named user 65534 r-x, group r-x, mask r-x, others none.
+    let mut list = 2_u32.to_le_bytes().to_vec();
+    for (kind, rights, id) in [
+        (0x01_u16, 7_u16, u32::MAX),
+        (0x02, 5, 65534),
+        (0x04, 5, u32::MAX),
+        (0x10, 5, u32::MAX),
+        (0x20, 0, u32::MAX),
+    ] {
+        list.extend(kind.to_le_bytes());
+        list.extend(rights.to_le_bytes());
+        list.extend(id.to_le_bytes());
+    }
+    let dir = temp();
+    match setxattr(
+        dir.path(),
+        "system.posix_acl_default",
+        &list,
+        XattrFlags::empty(),
+    ) {
+        Ok(()) => {}
+        Err(Errno::NOTSUP) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: the file system of the temporary directory has no access lists"
+            );
+            return;
+        }
+        Err(error) => panic!("{error}"),
+    }
+    let has_list = |path: &Path| match getxattr(path, ACCESS, &mut [0_u8; 256]) {
+        Ok(_) => true,
+        Err(Errno::NODATA) => false,
+        Err(error) => panic!("{error}"),
+    };
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+    let target = dir.path().join("file");
+    fs::write(&target, BEFORE).unwrap();
+    // The file that is replaced has no list: its group may read, nobody else.
+    rustix::fs::removexattr(&target, ACCESS).unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    assert!(!has_list(&target));
+
+    let incoming = arrived(&target, true);
+    let beside = dir.path().join(&names(dir.path())[0]);
+    assert!(has_list(&beside), "the directory handed nothing down");
+    assert_eq!(mode(&beside), 0o600);
+    assert_eq!(commit(incoming), Ok(true));
+    assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    assert_eq!(mode(&target), 0o640);
+    assert!(!has_list(&target), "the named user of the list may read it");
+
+    // A new file keeps the list, which its mode masks: it is its owner's only.
+    let new = dir.path().join("new");
+    assert_eq!(commit(arrived(&new, true)), Ok(false));
+    assert_eq!(mode(&new), 0o600);
+}
+
 #[test]
 fn force_replaces_a_link_and_leaves_what_it_pointed_to() {
     let dir = temp();
