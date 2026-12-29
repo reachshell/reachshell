@@ -9,7 +9,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [old, new, newsuite, real]
+        mode: [new, new2, newsuite]
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
