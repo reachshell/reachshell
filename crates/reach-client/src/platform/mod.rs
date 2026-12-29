@@ -7,17 +7,13 @@ pub(crate) use unix::{
     Listener, Place, create_private_dir, machine_name, open_own_file, open_to_others, user_name,
 };
 
-/// The Administrators group, which owns what an elevated process creates if
-/// the system is set up so.
-#[cfg(any(windows, test))]
-const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
-
 /// Whether a named pipe owned by `owner` was made by somebody the process of
-/// `user` may trust: that user, or for an elevated process the Administrators,
-/// who can act as it anyway.
+/// `user` may trust: that user and nobody else. A session process names the user
+/// as the owner of its pipe also where the system would make it the
+/// Administrators group, so an elevated process needs no exception.
 #[cfg(any(windows, test))]
-fn pipe_owner_is_trusted(owner: &str, user: &str, elevated: bool) -> bool {
-    owner == user || (elevated && owner == ADMINISTRATORS_SID)
+fn pipe_owner_is_trusted(owner: &str, user: &str) -> bool {
+    owner == user
 }
 
 #[cfg(windows)]
@@ -40,21 +36,15 @@ mod tests {
 
     #[test]
     fn a_pipe_is_trusted_by_its_owner() {
-        for (owner, elevated, trusted) in [
-            (USER, false, true),
-            (USER, true, true),
-            (OTHER, false, false),
-            (OTHER, true, false),
-            (ADMINISTRATORS, false, false),
-            (ADMINISTRATORS, true, true),
-            ("", false, false),
-            ("", true, false),
+        for (owner, trusted) in [
+            (USER, true),
+            (OTHER, false),
+            // What an elevated process creates belongs to this group if nobody
+            // says otherwise; a session process does.
+            (ADMINISTRATORS, false),
+            ("", false),
         ] {
-            assert_eq!(
-                pipe_owner_is_trusted(owner, USER, elevated),
-                trusted,
-                "{owner} {elevated}"
-            );
+            assert_eq!(pipe_owner_is_trusted(owner, USER), trusted, "{owner}");
         }
     }
 }

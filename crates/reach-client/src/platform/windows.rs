@@ -378,10 +378,8 @@ impl Place {
                 Err(error) => return Err(error.into()),
             }
         };
-        // Elevation that cannot be told is none: that trusts less.
-        let elevated = privilege::is_elevated().unwrap_or(false);
-        let trusted = owner_of(file.as_handle())
-            .is_ok_and(|owner| pipe_owner_is_trusted(&owner, &sid, elevated));
+        let trusted =
+            owner_of(file.as_handle()).is_ok_and(|owner| pipe_owner_is_trusted(&owner, &sid));
         if !trusted {
             return Err(IpcError::Untrusted);
         }
@@ -455,12 +453,7 @@ mod tests {
         let client = client.unwrap();
         let owner = owner_of(client.0.as_handle()).unwrap();
         let sid = own_sid().unwrap();
-        let elevated = privilege::is_elevated().unwrap();
-        assert!(
-            pipe_owner_is_trusted(&owner, &sid, elevated),
-            "owner {owner}, user {sid}, elevated {elevated}"
-        );
-        // Not the group of administrators, whoever that would let in.
+        // Not the group of administrators, also where this process is elevated.
         assert_eq!(owner, sid);
     }
 }
