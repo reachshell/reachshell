@@ -20,7 +20,12 @@ fn main() -> Result<(), Box<dyn Error>> {
 }
 
 /// Rights: those of whoever starts it. Naming a level also keeps Windows from
-/// guessing by the file name that this is an installer.
+/// guessing by the file name that this is an installer. That there is a manifest
+/// at all has a use too: by Microsoft's documentation Windows then ignores a file
+/// or directory `reachshell-app.exe.local` beside the program, which otherwise
+/// redirects libraries, those asked for by their path included. The link flag and
+/// the call in `platform` do not cover that. (A machine-wide setting,
+/// `DevOverrideEnable`, brings it back; only an administrator can make it.)
 #[cfg(windows)]
 const MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">

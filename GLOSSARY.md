@@ -23,7 +23,7 @@ The publicly reachable server that passes encrypted bytes between host and helpe
 _Avoid_: server, broker, backend, cloud
 
 **App**:
-The program with a window, `reachshell-app`, which a host person starts by double-click; `reachshell` is the command-line program.
+The program with a window, which a person starts by double-click; `reachshell` is the command-line program.
 _Avoid_: host app, GUI, client, desktop
 
 ### Connecting

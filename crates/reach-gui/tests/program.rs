@@ -100,14 +100,39 @@ mod on_windows {
     use super::*;
 
     /// A helper program of these tests, beside the app. Only a `cargo test` of
-    /// the whole package builds them: with `--test program` this is the one of the
-    /// last such run, and says nothing about a change made since.
+    /// the whole package builds them: with `--test program` it is the one of the
+    /// last such run, which says nothing about a change made since. So one that is
+    /// older than what it is made of is refused.
     fn example(name: &str) -> PathBuf {
         let path = Path::new(PROGRAM)
             .with_file_name("examples")
             .join(name)
             .with_extension("exe");
         assert!(path.exists(), "{} is not built", path.display());
+        let modified = |path: &Path| path.metadata().unwrap().modified().unwrap();
+        let built = modified(&path);
+        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let source = package.join("examples").join(name).with_extension("rs");
+        assert!(
+            modified(&source) <= built,
+            "{name} is old: test the package"
+        );
+        let mut directories = vec![package.join("src")];
+        while let Some(directory) = directories.pop() {
+            for entry in std::fs::read_dir(directory).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    directories.push(path);
+                } else if !path.ends_with("src/main.rs") {
+                    // The executable's own file is in no helper program.
+                    let file = path.display();
+                    assert!(
+                        modified(&path) <= built,
+                        "{name} is older than {file}: test the whole package"
+                    );
+                }
+            }
+        }
         path
     }
 
@@ -135,6 +160,9 @@ mod on_windows {
 
     #[test]
     fn the_environment_does_not_change_the_renderer_setup() {
+        // Each asks for something else than the code does: a field that is read
+        // from the environment has to show. A debug build has the two flags on.
+        let flag = if cfg!(debug_assertions) { "0" } else { "1" };
         let variables = [
             ("WGPU_DX12_AGILITY_SDK_PATH", r"C:\planted"),
             ("WGPU_DX12_AGILITY_SDK_VERSION", "619"),
@@ -143,9 +171,9 @@ mod on_windows {
             ("WGPU_DX12_PRESENTATION_SYSTEM", "visual"),
             ("WGPU_BACKEND", "vulkan"),
             ("WGPU_ADAPTER_NAME", "planted"),
-            ("WGPU_POWER_PREF", "low"),
-            ("WGPU_VALIDATION", "0"),
-            ("WGPU_DEBUG", "0"),
+            ("WGPU_POWER_PREF", "high"),
+            ("WGPU_VALIDATION", flag),
+            ("WGPU_DEBUG", flag),
         ];
         let print = |command: &mut Command| {
             let output = output(command);

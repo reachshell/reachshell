@@ -40,21 +40,20 @@ pub(crate) struct Window {
     shown: bool,
 }
 
-impl Window {
-    fn draw(&mut self, ui: &mut egui::Ui) {
+impl eframe::App for Window {
+    /// Runs before `ui`, and also where `ui` does not: in a window that counts as
+    /// minimised or covered, which is the one that has to be shown.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.shown {
             self.shown = true;
             for command in first_frame_commands() {
-                ui.ctx().send_viewport_cmd(command);
+                ctx.send_viewport_cmd(command);
             }
         }
-        ui.heading("What would you like to do?");
     }
-}
 
-impl eframe::App for Window {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.draw(ui);
+        ui.heading("What would you like to do?");
     }
 }
 
@@ -66,11 +65,48 @@ mod tests {
     fn invariant_5_the_window_is_built_visible_and_shows_itself() {
         let v = viewport();
         assert_ne!(v.visible, Some(false));
-        // The builder of egui 0.38 has no field for a minimised window. One that
-        // is placed off the screen would be as hidden.
-        assert_eq!(v.position, None);
         assert_ne!(v.taskbar, Some(false));
         assert_eq!(v.min_inner_size, Some(MIN_WINDOW.into()));
+        // Title, size and icon are all that is asked for. Every field is named and
+        // none left to `..`: the builder of egui 0.38 cannot say "minimised", and
+        // with a version that can, or that adds another way to hide, this does not
+        // compile until somebody has looked at the new field.
+        let egui::ViewportBuilder {
+            title: Some(_),
+            min_inner_size: Some(_),
+            icon: Some(_),
+            app_id: None,
+            position: None,
+            inner_size: None,
+            max_inner_size: None,
+            clamp_size_to_monitor_size: None,
+            fullscreen: None,
+            maximized: None,
+            resizable: None,
+            transparent: None,
+            decorations: None,
+            active: None,
+            visible: None,
+            fullsize_content_view: None,
+            movable_by_window_background: None,
+            title_shown: None,
+            titlebar_buttons_shown: None,
+            titlebar_shown: None,
+            has_shadow: None,
+            drag_and_drop: None,
+            taskbar: None,
+            close_button: None,
+            minimize_button: None,
+            maximize_button: None,
+            window_level: None,
+            mouse_passthrough: None,
+            window_type: None,
+            override_redirect: None,
+            monitor: None,
+        } = v
+        else {
+            panic!("the window is asked for something else: {v:?}");
+        };
         assert!(matches!(
             first_frame_commands(),
             [
@@ -82,18 +118,29 @@ mod tests {
     }
 
     #[test]
+    fn invariant_5_the_toolkit_gets_the_window_as_it_is_built_here() {
+        let options = crate::platform::native_options(viewport());
+        assert_eq!(options.viewport, viewport());
+        // Either of these could change the window afterwards.
+        assert!(options.window_builder.is_none());
+        assert!(options.event_loop_builder.is_none());
+    }
+
+    #[test]
     fn invariant_5_the_first_frame_shows_the_window_and_later_ones_leave_it_alone() {
         let ctx = egui::Context::default();
         let mut window = Window::default();
+        // `logic` alone, as in a window that the system does not draw.
         let mut frame = || {
-            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| window.draw(ui));
-            // Nothing is painted here, and egui insists on being told so.
-            output.textures_delta.clear();
-            output.viewport_output[&egui::ViewportId::ROOT]
-                .commands
-                .clone()
+            let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+                eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            output
+                .viewport_commands
+                .get(&egui::ViewportId::ROOT)
+                .cloned()
+                .unwrap_or_default()
         };
-        // egui adds commands of its own, for the theme.
         let first = frame();
         let second = frame();
         for command in first_frame_commands() {

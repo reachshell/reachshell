@@ -38,6 +38,29 @@ fn the_window_names_no_host_event() {
     assert!(files > 1, "the source was not found");
 }
 
+/// Nothing runs before `run`, whose first statement counts (below).
+#[test]
+fn the_executable_is_run_and_nothing_else() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let code: Vec<&str> = source
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with("//"))
+        .collect();
+    assert_eq!(
+        code,
+        [
+            "#![forbid(unsafe_code)]",
+            "#![windows_subsystem = \"windows\"]",
+            "use std::process::ExitCode;",
+            "fn main() -> ExitCode {",
+            "reach_gui::run()",
+            "}",
+        ]
+    );
+}
+
 /// The tests on Windows show what the call does, in a program of their own. That
 /// the app makes it, and before anything can load a library, shows only here.
 #[test]

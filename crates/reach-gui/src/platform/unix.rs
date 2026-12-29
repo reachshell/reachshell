@@ -5,7 +5,9 @@
 pub(crate) fn search_system_libraries_only() {}
 
 /// Whether there is something to open a window on. Only Linux can lack it in a
-/// way that shows beforehand: neither X11 nor Wayland is named.
+/// way that shows beforehand: neither X11 nor Wayland is named. A connection that
+/// a parent hands over in `WAYLAND_SOCKET` alone does not count, though the
+/// toolkit would take it: the app then refuses to start, which is the safe side.
 pub(crate) fn has_display() -> bool {
     !cfg!(target_os = "linux")
         || ["DISPLAY", "WAYLAND_DISPLAY"]

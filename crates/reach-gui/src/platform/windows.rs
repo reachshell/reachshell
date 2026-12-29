@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetupCreateNew};
+use eframe::egui_wgpu::WgpuSetupCreateNew;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -30,20 +30,21 @@ pub(crate) fn has_display() -> bool {
     true
 }
 
-/// The toolkit's options around `viewport`, with the renderer set up here.
+/// The toolkit's options around `viewport`, with the renderer set up here. The
+/// toolkit's default makes a setup of its own first, which reads variables. That
+/// one loads nothing and is dropped here; everything else of the default stays.
 pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
-    eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport,
-        wgpu_options: WgpuConfiguration {
-            wgpu_setup: renderer_setup().into(),
-            ..Default::default()
-        },
         ..Default::default()
-    }
+    };
+    options.wgpu_options.wgpu_setup = renderer_setup().into();
+    options
 }
 
-/// Direct3D 12, with every field written out. The toolkit's own setup, and every
-/// constructor of it, reads `WGPU_` variables, among them
+/// Direct3D 12, made from nothing but this code and the plain `Default` of
+/// `wgpu`'s types, which reads no variable. The toolkit's own setup, and every
+/// constructor of it, reads `WGPU_` ones, among them
 /// `WGPU_DX12_AGILITY_SDK_PATH`: a directory for Direct3D to load its runtime
 /// from. A program without elevation can set that for an elevated app too, so no
 /// field here may come from the environment.
