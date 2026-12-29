@@ -113,7 +113,7 @@ What the two logs say of one transfer differs where only one side can know: of a
 
 A record that cannot be written ends the session: whoever holds it is told by `closed` and disconnects.
 
-`disconnect` can be called while commands or transfers run: it says goodbye, cuts the connection off if the host does not take that, lets the running commands end as lost and write their records, and then closes the log. This does not depend on the connection noticing that it was cut off.
+`disconnect` can be called while commands or transfers run: it says goodbye, reads and drops what still arrives until the other end closes, because a system resets a connection that is closed with something unread and the goodbye would be lost with it, cuts the connection off if all that takes longer than 5 seconds, lets the running commands end as lost and write their records, and then closes the log. This does not depend on the connection noticing that it was cut off.
 
 The device key is an unencrypted Ed25519 key in OpenSSH format, created on first use, readable by its owner only, never replaced. On Unix a key file with any access for group or others is refused; on Windows nothing is checked, and the access list the file inherits from the user's profile is what protects it. The label defaults to `<user>@<machine>`.
 
