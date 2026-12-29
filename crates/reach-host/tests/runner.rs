@@ -7,7 +7,8 @@
 //! The command runner against the real shells of the system it runs on.
 //!
 //! "Gone" is always asked of the operating system, by process ID; a command
-//! reports its processes as `pid:<number>` lines on standard output.
+//! reports its processes as `pid:<number>` lines, on standard output unless one
+//! of them writes there too.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -522,16 +523,19 @@ async fn a_consumer_that_goes_away_ends_the_command() {
 
 #[tokio::test]
 async fn a_background_process_does_not_outlive_its_command() {
-    // It keeps the output pipes open and, on Windows, keeps writing to them.
+    // It keeps the output pipes open and, on Windows, keeps writing to standard
+    // output. `ping` writes a line in pieces, and the report could come between
+    // two of them, so it goes to standard error, where `ping` writes nothing.
     let text = native(
-        "sleep 60 & echo pid:$!\n",
+        "sleep 60 & echo pid:$! >&2\n",
         "$c = Start-Process ping.exe -ArgumentList '-n','90','127.0.0.1' -NoNewWindow -PassThru\n\
-         [Console]::Out.WriteLine(\"pid:$($c.Id)\")\n",
+         [Console]::Error.WriteLine(\"pid:$($c.Id)\")\n",
     );
     let output = run(NATIVE, text).await;
     assert_eq!(output.exit.as_ref().unwrap(), &Exit::Code(0));
-    let found = pids(&output.stdout);
-    assert_eq!(found.len(), 1, "{}", output.text());
+    let found = pids(&output.stderr);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(found.len(), 1, "{said:?}, and {:?}", output.text());
     assert_gone(&found).await;
 }
 
