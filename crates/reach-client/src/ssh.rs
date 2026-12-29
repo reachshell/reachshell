@@ -46,10 +46,10 @@ use reach_proto::exec::{AuthPassword, ExecHeader, Shell};
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    APPROVAL_TIMEOUT, AUTH_TIMEOUT, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT,
-    EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX,
-    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, OPEN_ANSWER_LIMIT,
-    SHUTDOWN_TIMEOUT,
+    APPROVAL_TIMEOUT, AUTH_TIMEOUT, CHANNEL_WINDOW, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT,
+    CONNECT_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL,
+    KEEPALIVE_MAX, MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS,
+    OPEN_ANSWER_LIMIT, SHUTDOWN_TIMEOUT,
 };
 use reach_proto::transfer::{Request, encode_request};
 use reach_tunnel::TunnelError;
@@ -82,17 +82,6 @@ const KEX: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
-
-/// Bytes of output the host may send on one channel before this side has taken
-/// them.
-///
-/// The host gives a helper up when nothing moves for 30 seconds, and while a
-/// whole window is on its way the only sign of life is the adjustment, which
-/// russh sends once more than a sixteenth of the window has been read. 16 KiB
-/// in 30 seconds is within reach of any usable link. A small window also keeps
-/// the host from writing a backlog so long that it misses keepalive answers,
-/// as russh's default of 2 MiB would.
-const CHANNEL_WINDOW: u32 = 256 * 1024;
 
 /// The extended data type of standard error (RFC 4254).
 pub(crate) const STDERR: u32 = 1;

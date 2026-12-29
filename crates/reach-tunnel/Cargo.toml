@@ -26,4 +26,4 @@ zeroize = { workspace = true }
 rcgen = { workspace = true }
 reach-relay = { workspace = true }
 tokio-rustls = { workspace = true }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "sync"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "io-util", "sync", "test-util"] }

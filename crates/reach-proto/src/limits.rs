@@ -167,6 +167,21 @@ pub const OUTPUT_EVENT_RESERVE: usize = 32;
 /// session ends.
 pub const HELPER_SEND_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Bytes of output the host may send on one channel before the helper has taken
+/// them.
+///
+/// The host gives a helper up when nothing moves for [`HELPER_SEND_TIMEOUT`],
+/// and while a whole window is on its way the only sign of life is the
+/// adjustment, which russh sends once more than a sixteenth of the window has
+/// been read. 16 KiB in 30 seconds is within reach of any usable link. A small
+/// window also keeps the host from writing a backlog so long that it misses
+/// keepalive answers, as russh's default of 2 MiB would.
+pub const CHANNEL_WINDOW: u32 = 256 * 1024;
+
+/// Most bytes of the SSH connection that the helper reads ahead while a write of
+/// its own is held up. With this much waiting it reads no further.
+pub const READ_AHEAD_LIMIT: usize = 4 * 1024 * 1024;
+
 /// As [`HELPER_SEND_TIMEOUT`], for the message to a helper whose session is
 /// ending because of a fault.
 pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -275,6 +290,11 @@ pub const EXIT_TRANSFER_FAILED: u8 = 1;
 // has to fit its header together with the other fields.
 const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRANSFER_HEADER_LEN);
 
+// Every window an honest host can fill fits, and as much again for the packets
+// around the content.
+const _: () = assert!(READ_AHEAD_LIMIT >= 2 * MAX_CONCURRENT_COMMANDS * CHANNEL_WINDOW as usize);
+const _: () = assert!(READ_AHEAD_LIMIT >= MAX_WS_MESSAGE);
+
 // A host that is only slow must get further than the one caller it has kept
 // waiting.
 const _: () = assert!(OPEN_ANSWER_LIMIT.as_secs() > CONNECT_TIMEOUT.as_secs());
@@ -304,6 +324,8 @@ mod tests {
         assert_eq!(MAX_COMMAND_TIMEOUT, minutes(24 * 60));
         assert_eq!(MAX_COMMAND_LEN, MIB);
         assert_eq!(MAX_WS_MESSAGE, 64 * KIB);
+        assert_eq!(CHANNEL_WINDOW, 256 * 1024);
+        assert_eq!(READ_AHEAD_LIMIT, 4 * MIB);
         assert_eq!(MAX_IPC_MESSAGE, 8 * MIB);
         assert_eq!(AUDIT_OUTPUT_CAP, MIB);
     }
