@@ -25,6 +25,14 @@ const STEP: usize = 8 * 1024;
 /// and a failure to read keep their place behind the bytes before them, and
 /// neither is ever the result of a write.
 ///
+/// The end read ahead can make the writes after it fail, and `russh` reads no
+/// more once a write has failed: what came before the end, the goodbye of the
+/// other side perhaps, would be lost. So a write or a flush that fails while the
+/// reader still has something to get is said to be done, and so is every one
+/// after it until the reader has got all of it and the end; from then on they
+/// fail. The failure is that end if there was none. None of these waits, and
+/// none reaches the stream: nothing is written past the gap.
+///
 /// Reading and writing must be polled by one task, as `russh` does: a write that
 /// waits registers its waker for the read as well.
 pub struct ReadAhead<S> {
@@ -33,6 +41,11 @@ pub struct ReadAhead<S> {
     held: VecDeque<u8>,
     /// Why reading is over, once it is. The stream is not read after that.
     end: Option<End>,
+    /// Whether the reader knows of the end.
+    told: bool,
+    /// How a write failed, if that was held back. The stream is not written to
+    /// after that.
+    failed: Option<io::ErrorKind>,
 }
 
 enum End {
@@ -54,6 +67,8 @@ impl<S> ReadAhead<S> {
             inner,
             held: VecDeque::new(),
             end: None,
+            told: false,
+            failed: None,
         }
     }
 
@@ -73,6 +88,22 @@ impl<S> ReadAhead<S> {
                 .reserve_exact(capacity.saturating_sub(self.held.len()));
         }
         self.held.extend(bytes);
+    }
+
+    /// Whether the reader still has to get something that was read ahead.
+    fn owes(&self) -> bool {
+        !self.held.is_empty() || (self.end.is_some() && !self.told)
+    }
+
+    /// The result of a write or a flush once a failure was held back: `done` for
+    /// as long as it still is.
+    fn after_failure<T>(&self, done: T) -> Option<io::Result<T>> {
+        let kind = self.failed?;
+        Some(if self.owes() {
+            Ok(done)
+        } else {
+            Err(kind.into())
+        })
     }
 }
 
@@ -96,6 +127,29 @@ impl<S: AsyncRead + Unpin> ReadAhead<S> {
                 Poll::Ready(Ok(())) if step.filled().is_empty() => self.end = Some(End::Stream),
                 Poll::Ready(Ok(())) => self.hold(step.filled()),
             }
+        }
+    }
+
+    /// What a write or a flush says that the stream answered with `result`:
+    /// reads ahead if it waits, and holds a failure back, as `done`, while the
+    /// reader still has something to get.
+    fn answer<T>(
+        &mut self,
+        cx: &mut Context<'_>,
+        result: Poll<io::Result<T>>,
+        done: T,
+    ) -> Poll<io::Result<T>> {
+        match result {
+            Poll::Pending => {
+                self.read_ahead(cx);
+                Poll::Pending
+            }
+            Poll::Ready(Err(error)) if self.owes() => {
+                self.failed = Some(error.kind());
+                self.end.get_or_insert(End::Failed(error));
+                Poll::Ready(Ok(done))
+            }
+            result => result,
         }
     }
 }
@@ -134,16 +188,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for ReadAhead<S> {
             }
             return Poll::Ready(Ok(()));
         }
-        if let Some(end) = &mut self.end {
+        let this = &mut *self;
+        if let Some(end) = &mut this.end {
+            this.told = true;
             return Poll::Ready(end.result());
         }
         let before = buf.filled().len();
         ready!(Pin::new(&mut self.inner).poll_read(cx, buf)).map_err(|error| {
             self.end = Some(End::Failed(error.kind().into()));
+            self.told = true;
             error
         })?;
         if buf.filled().len() == before {
             self.end = Some(End::Stream);
+            self.told = true;
         }
         Poll::Ready(Ok(()))
     }
@@ -157,19 +215,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for ReadAhead<S> {
         cx: &mut Context<'_>,
         data: &[u8],
     ) -> Poll<io::Result<usize>> {
-        let taken = Pin::new(&mut self.inner).poll_write(cx, data);
-        if taken.is_pending() {
-            self.read_ahead(cx);
+        if let Some(result) = self.after_failure(data.len()) {
+            return Poll::Ready(result);
         }
-        taken
+        let taken = Pin::new(&mut self.inner).poll_write(cx, data);
+        self.answer(cx, taken, data.len())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
-        if flushed.is_pending() {
-            self.read_ahead(cx);
+        if let Some(result) = self.after_failure(()) {
+            return Poll::Ready(result);
         }
-        flushed
+        let flushed = Pin::new(&mut self.inner).poll_flush(cx);
+        self.answer(cx, flushed, ())
     }
 
     /// Reads nothing ahead: whoever closes does not ask for more.
@@ -194,12 +252,18 @@ mod tests {
         Fail(io::ErrorKind),
     }
 
-    /// Gives its steps to whoever reads, then nothing more. Takes bytes only
-    /// while it is open.
+    /// What a [`Played`] stream says to a write.
+    enum Writes {
+        Wait,
+        Taken,
+        Fail(io::ErrorKind),
+    }
+
+    /// Gives its steps to whoever reads, then nothing more.
     struct Played {
         steps: VecDeque<Step>,
         over: bool,
-        open: bool,
+        writes: Writes,
     }
 
     impl AsyncRead for Played {
@@ -224,10 +288,10 @@ mod tests {
 
     impl Played {
         fn taken<T>(&self, result: T) -> Poll<io::Result<T>> {
-            if self.open {
-                Poll::Ready(Ok(result))
-            } else {
-                Poll::Pending
+            match self.writes {
+                Writes::Wait => Poll::Pending,
+                Writes::Taken => Poll::Ready(Ok(result)),
+                Writes::Fail(kind) => Poll::Ready(Err(io::Error::new(kind, "not written"))),
             }
         }
     }
@@ -254,7 +318,7 @@ mod tests {
         ReadAhead::new(Played {
             steps: steps.into_iter().collect(),
             over: false,
-            open: false,
+            writes: Writes::Wait,
         })
     }
 
@@ -262,6 +326,26 @@ mod tests {
         stream: &mut ReadAhead<S>,
     ) -> Poll<io::Result<usize>> {
         Pin::new(stream).poll_write(&mut Context::from_waker(Waker::noop()), b"mine")
+    }
+
+    fn flush<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut ReadAhead<S>) -> Poll<io::Result<()>> {
+        Pin::new(stream).poll_flush(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// Checks that a write and a flush are both said to be done.
+    fn are_taken(stream: &mut ReadAhead<Played>) {
+        assert!(matches!(write(stream), Poll::Ready(Ok(4))));
+        assert!(matches!(flush(stream), Poll::Ready(Ok(()))));
+    }
+
+    /// Checks that a write and a flush both fail like this.
+    fn fail(stream: &mut ReadAhead<Played>, kind: io::ErrorKind) {
+        for result in [write(stream).map_ok(|_| ()), flush(stream)] {
+            match result {
+                Poll::Ready(Err(error)) => assert_eq!(error.kind(), kind),
+                other => panic!("expected {kind:?}, got {other:?}"),
+            }
+        }
     }
 
     /// What one read with room for `room` bytes gives.
@@ -293,8 +377,7 @@ mod tests {
         assert!(write(&mut stream).is_pending());
         assert_eq!(stream.held(), 6);
         let mut stream = played([Step::Bytes(b"one"), Step::Bytes(b"two")]);
-        let flush = Pin::new(&mut stream).poll_flush(&mut Context::from_waker(Waker::noop()));
-        assert!(flush.is_pending());
+        assert!(flush(&mut stream).is_pending());
         assert_eq!(stream.held(), 6);
         // A small reader gets it in pieces, and then what comes after.
         stream.inner.steps.push_back(Step::Bytes(b"three"));
@@ -314,10 +397,8 @@ mod tests {
         let shutdown = Pin::new(&mut stream).poll_shutdown(&mut Context::from_waker(Waker::noop()));
         assert!(shutdown.is_pending());
         assert_eq!(stream.held(), 0);
-        stream.inner.open = true;
-        assert!(matches!(write(&mut stream), Poll::Ready(Ok(4))));
-        let flush = Pin::new(&mut stream).poll_flush(&mut Context::from_waker(Waker::noop()));
-        assert!(matches!(flush, Poll::Ready(Ok(()))));
+        stream.inner.writes = Writes::Taken;
+        are_taken(&mut stream);
         assert_eq!(stream.held(), 0);
     }
 
@@ -384,11 +465,93 @@ mod tests {
     fn an_error_of_reading_fails_no_write() {
         let mut stream = played([Step::Fail(io::ErrorKind::ConnectionReset)]);
         assert!(write(&mut stream).is_pending());
-        stream.inner.open = true;
-        assert!(matches!(write(&mut stream), Poll::Ready(Ok(4))));
-        let flush = Pin::new(&mut stream).poll_flush(&mut Context::from_waker(Waker::noop()));
-        assert!(matches!(flush, Poll::Ready(Ok(()))));
+        stream.inner.writes = Writes::Taken;
+        are_taken(&mut stream);
         assert!(matches!(read(&mut stream, 9), Poll::Ready(Err(_))));
+    }
+
+    /// The close of the other end is read ahead, and from then on every write
+    /// fails. What came before it, a goodbye perhaps, still has to be read.
+    #[test]
+    fn a_failed_write_does_not_come_before_what_was_read_ahead() {
+        let kind = io::ErrorKind::BrokenPipe;
+        for flushes in [false, true] {
+            let mut stream = played([Step::Bytes(b"last"), Step::End]);
+            assert!(write(&mut stream).is_pending());
+            stream.inner.writes = Writes::Fail(kind);
+            if flushes {
+                assert!(matches!(flush(&mut stream), Poll::Ready(Ok(()))));
+            }
+            are_taken(&mut stream);
+            gives(&mut stream, 3, b"las");
+            are_taken(&mut stream);
+            gives(&mut stream, 3, b"t");
+            // The end is still to be told, and a read without room tells nothing.
+            are_taken(&mut stream);
+            gives(&mut stream, 0, b"");
+            are_taken(&mut stream);
+            gives(&mut stream, 3, b"");
+            fail(&mut stream, kind);
+            gives(&mut stream, 3, b"");
+        }
+    }
+
+    /// The reader then learns from the failure that nothing more comes, instead
+    /// of waiting for it.
+    #[test]
+    fn a_failed_write_is_the_end_if_there_was_none() {
+        let kind = io::ErrorKind::ConnectionReset;
+        let mut stream = played([Step::Bytes(b"last")]);
+        assert!(write(&mut stream).is_pending());
+        stream.inner.writes = Writes::Fail(kind);
+        are_taken(&mut stream);
+        gives(&mut stream, 9, b"last");
+        are_taken(&mut stream);
+        let Poll::Ready(Err(error)) = read(&mut stream, 9) else {
+            panic!("expected the error");
+        };
+        assert_eq!(
+            (error.kind(), error.to_string()),
+            (kind, "not written".into())
+        );
+        fail(&mut stream, kind);
+    }
+
+    /// Bytes were said to be taken that were not, so the other end must not get
+    /// any that come after them.
+    #[test]
+    fn nothing_is_written_after_a_failure_that_was_held_back() {
+        let kind = io::ErrorKind::BrokenPipe;
+        for later in [Writes::Taken, Writes::Wait] {
+            let mut stream = played([Step::End]);
+            assert!(write(&mut stream).is_pending());
+            stream.inner.writes = Writes::Fail(kind);
+            are_taken(&mut stream);
+            stream.inner.writes = later;
+            are_taken(&mut stream);
+            gives(&mut stream, 9, b"");
+            fail(&mut stream, kind);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_fails_at_once_if_nothing_was_read_ahead() {
+        let kind = io::ErrorKind::BrokenPipe;
+        // Never anything, or all of it read, or an end that the reader met.
+        let mut fresh = played([]);
+        let mut read_since = played([Step::Bytes(b"one")]);
+        assert!(write(&mut read_since).is_pending());
+        gives(&mut read_since, 9, b"one");
+        let mut over = played([Step::End]);
+        gives(&mut over, 9, b"");
+        for stream in [&mut fresh, &mut read_since, &mut over] {
+            stream.inner.writes = Writes::Fail(kind);
+            fail(stream, kind);
+        }
+        let mut failed = played([Step::Fail(io::ErrorKind::InvalidData)]);
+        assert!(matches!(read(&mut failed, 9), Poll::Ready(Err(_))));
+        failed.inner.writes = Writes::Fail(kind);
+        fail(&mut failed, kind);
     }
 
     /// A stream of which only reading works: every write waits for good.

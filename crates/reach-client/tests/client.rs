@@ -139,7 +139,10 @@ impl Rig {
         self.active_over(stream).await
     }
 
-    async fn active_over(&mut self, stream: DuplexStream) -> ActiveSession {
+    async fn active_over<S>(&mut self, stream: S) -> ActiveSession
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let pending = timeout(PATIENCE, open(stream, &self.invite, &self.key(), LABEL))
             .await
             .unwrap()
@@ -547,12 +550,16 @@ async fn served_with<H: Handler<Error = russh::Error> + Send + 'static>(
 
 /// [`served`] over a connection that is there already, by a host set up as
 /// `change` leaves it.
-async fn served_over<H: Handler<Error = russh::Error> + Send + 'static>(
+async fn served_over<H, S>(
     server: H,
-    near: DuplexStream,
+    near: S,
     far: DuplexStream,
     change: impl FnOnce(&mut russh::server::Config),
-) -> (ActiveSession, TempDir) {
+) -> (ActiveSession, TempDir)
+where
+    H: Handler<Error = russh::Error> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -3291,6 +3298,203 @@ async fn a_header_that_does_not_leave_is_lost() {
     let last = finished(2, TransferResult::Failed(Failure::Mismatch), b"");
     assert_eq!(helper_records(&dir).last(), Some(&last));
     first.abort();
+}
+
+/// The helper's end of a connection that is closed as a whole, like the tunnel:
+/// once the helper has read the end, its writes fail.
+struct Closing {
+    inner: DuplexStream,
+    /// Whether the last write had to wait.
+    waits: watch::Sender<bool>,
+    /// Whether the end was read.
+    ended: watch::Sender<bool>,
+}
+
+impl AsyncRead for Closing {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let read = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(read, Poll::Ready(Ok(()))) && buf.filled().len() == before {
+            self.ended.send_replace(true);
+        }
+        read
+    }
+}
+
+impl AsyncWrite for Closing {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let written = Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.waits.send_replace(written.is_pending());
+        if written.is_ready() && *self.ended.borrow() {
+            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        }
+        written
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Holds up what the helper writes, from when the test says so until the helper
+/// has read all that the host sent and the end of it.
+struct Hold {
+    hold: watch::Sender<bool>,
+    waits: watch::Receiver<bool>,
+}
+
+impl Hold {
+    /// What the pipe holds, in bytes.
+    const PIPE: usize = 1024;
+
+    /// A connection to a host that is at the other end of `host`, over a pipe
+    /// that holds little.
+    fn over(host: DuplexStream) -> (Closing, Self) {
+        let (inner, helper_end) = tokio::io::duplex(Self::PIPE);
+        let (waits, is_waiting) = watch::channel(false);
+        let (ended, mut has_ended) = watch::channel(false);
+        let (hold, mut held) = watch::channel(false);
+        let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
+        let (mut from_host, mut to_host) = tokio::io::split(host);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = held.wait_for(|&held| held) => {}
+                _ = tokio::io::copy(&mut from_helper, &mut to_host) => return,
+            }
+            if has_ended.wait_for(|&ended| ended).await.is_ok() {
+                let _ = tokio::io::copy(&mut from_helper, &mut tokio::io::sink()).await;
+            }
+        });
+        tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut from_host, &mut to_helper).await;
+            let _ = to_helper.shutdown().await;
+        });
+        let near = Closing {
+            inner,
+            waits,
+            ended,
+        };
+        let hold = Self {
+            hold,
+            waits: is_waiting,
+        };
+        (near, hold)
+    }
+
+    /// Returns once a write of the helper's is held up.
+    async fn start(&mut self) {
+        self.hold.send_replace(true);
+        // A write that waited before this may still go through.
+        rest().await;
+        timeout(PATIENCE, self.waits.wait_for(|&waits| waits))
+            .await
+            .expect("the helper has more to send")
+            .unwrap();
+    }
+}
+
+fn closing_reason(dir: &Path) -> String {
+    match records(dir, "-helper.jsonl").pop() {
+        Some(Record::SessionClosed { reason }) => reason,
+        other => panic!("expected the end of the log, got {other:?}"),
+    }
+}
+
+/// The host's goodbye and the close of the connection are read ahead, and then
+/// the write that was held up fails. That must not hide who ended the session.
+#[tokio::test]
+async fn a_disconnect_while_a_push_is_held_up_is_the_hosts() {
+    let mut rig = Rig::new().await;
+    let (near, mut held) = Hold::over(rig.dial().await);
+    let session = rig.active_over(near).await;
+    let mine = rig.dir.path().join("mine");
+    bulk(&mine, "mine");
+    let target = text(&rig.dir.path().join("pushed"));
+    let leaving = async {
+        assert!(matches!(
+            next(&mut rig.events).await,
+            HostEvent::TransferStarted { .. }
+        ));
+        held.start().await;
+        rig.handle.disconnect().await;
+        session.closed().await;
+        session.disconnect().await;
+    };
+    let (push, ()) = timeout(PATIENCE, async {
+        tokio::join!(session.push(&mine, &target, false), leaving)
+    })
+    .await
+    .expect("both end");
+    assert_eq!(push, Err(TransferError::Lost));
+    assert_eq!(closing_reason(&rig.helper_dir()), "host disconnected");
+}
+
+/// Nor may it lose the result of a command that had arrived by then.
+#[tokio::test]
+async fn a_result_that_arrived_while_a_write_was_held_up_is_kept() {
+    let (host, far) = tokio::io::duplex(64 * 1024);
+    let (near, mut held) = Hold::over(host);
+    let (finish, started) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (may_finish, has_started) = (finish.clone(), started.clone());
+    let server = Hostile {
+        play: Box::new(move |mut stage| {
+            let (finish, started) = (may_finish.clone(), has_started.clone());
+            Box::pin(async move {
+                // The text of a command comes only once this is said.
+                stage.accept().await;
+                started.notify_one();
+                if stage.header["seq"] != 1 {
+                    return std::future::pending().await;
+                }
+                finish.notified().await;
+                stage.say("done").await;
+                stage.end(3).await;
+                stage.vanish().await;
+            })
+        }),
+        channels: HashMap::new(),
+        stingy: false,
+        blocking: None,
+    };
+    let (session, dir) = served_over(server, near, far, |_| {}).await;
+    // Much more than the pipe holds.
+    let long = "x".repeat(MAX_COMMAND_LEN);
+    let (out, _unread) = mpsc::channel(1);
+    let ending = async {
+        started.notified().await;
+        let more = async {
+            started.notified().await;
+            held.start().await;
+            finish.notify_one();
+        };
+        tokio::join!(session.exec(None, &long, LIMIT, out), more)
+    };
+    let ((ended, stdout, _), (lost, ())) = timeout(PATIENCE, async {
+        tokio::join!(exec(&session, "anything", LIMIT), ending)
+    })
+    .await
+    .expect("both end");
+    assert_eq!(ended, Ok(Exit::Code(3)));
+    assert_eq!(stdout, b"done");
+    assert_eq!(lost, Err(ExecError::Lost));
+    session.disconnect().await;
+    assert_eq!(
+        closing_reason(&dir.path().join("helper")),
+        "host disconnected"
+    );
 }
 
 /// The helper reads ahead, but that is no way for a host to be held up for
