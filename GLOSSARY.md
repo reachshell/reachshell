@@ -22,6 +22,10 @@ _Avoid_: bot, AI, assistant
 The publicly reachable server that passes encrypted bytes between host and helper and can read none of them.
 _Avoid_: server, broker, backend, cloud
 
+**App**:
+The program with a window, `reachshell-app`, which a host person starts by double-click; `reachshell` is the command-line program.
+_Avoid_: host app, GUI, client, desktop
+
 ### Connecting
 
 **Invite**:

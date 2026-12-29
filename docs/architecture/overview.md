@@ -288,8 +288,9 @@ crates/
   reach-term      terminal front end over reach-host events (`host --no-gui`);
                its sanitiser and size form also serve what `reachshell` prints of
                a host.
-  reach-gui       egui front end over reach-host events; builds the host app
-               (milestone 3; a pinned toolkit and a probe so far).
+  reach-gui       the window of the app, drawn with egui; builds the executable
+               `reachshell-app`. A library with a thin `main.rs`, so that tests
+               reach it. So far it opens an empty window (milestone 3).
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
                that need all three roles.
@@ -298,7 +299,7 @@ crates/
 Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
-- `reach-gui` → `reach-host`
+- `reach-gui` → no other crate of the workspace yet; `reach-host` later in milestone 3, never `reach-term`
 - `reach-term` → `reach-host`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only
