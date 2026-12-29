@@ -891,6 +891,9 @@ mod tests {
             for piece in sent.chunks(cut) {
                 stream.take(piece).unwrap();
                 while let Some(block) = stream.block() {
+                    // Else one that is always there fills the memory of the
+                    // machine instead of failing here.
+                    assert!(!block.is_empty(), "an empty block, {cut}");
                     blocks.push(block);
                 }
             }

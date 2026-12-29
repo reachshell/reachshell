@@ -488,6 +488,24 @@ fn frame_over_limit_is_refused() {
     ));
 }
 
+#[test]
+fn a_frame_of_exactly_the_limit_is_taken_and_one_byte_more_is_not() {
+    // What is around the text, without the four bytes of the length.
+    let around = encode(&exec("")).unwrap().len() - 4;
+    let longest = exec(&"a".repeat(MAX_IPC_MESSAGE - around));
+    let frame = encode(&longest).unwrap();
+    assert_eq!(frame.len(), 4 + MAX_IPC_MESSAGE);
+    assert_eq!(decode(&frame).unwrap(), longest);
+    let over = exec(&"a".repeat(MAX_IPC_MESSAGE - around + 1));
+    assert!(matches!(encode(&over), Err(IpcError::TooLong)));
+    // The same from somebody who does not count.
+    let mut frame = serde_json::to_vec(&over).unwrap();
+    assert_eq!(frame.len(), MAX_IPC_MESSAGE + 1);
+    let length = u32::try_from(frame.len()).unwrap().to_be_bytes();
+    frame.splice(..0, length);
+    assert!(matches!(decode(&frame), Err(IpcError::TooLong)));
+}
+
 /// JSON writes a control character as six bytes, the most a command byte can
 /// become.
 #[test]

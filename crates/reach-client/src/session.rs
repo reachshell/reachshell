@@ -65,3 +65,26 @@ impl Phase {
         Self::Ended(kind, error.to_string())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A script tells by the kind whether another try is worth it.
+    #[test]
+    fn a_connection_lost_before_the_approval_is_no_refusal() {
+        for (error, expected) in [
+            (ConnectError::Refused, ErrorKind::Refused),
+            (ConnectError::Lost, ErrorKind::Lost),
+            (ConnectError::AuthenticationFailed, ErrorKind::NotActive),
+        ] {
+            match Phase::not_approved(&error) {
+                Phase::Ended(kind, said) => {
+                    assert_eq!(kind, expected);
+                    assert_eq!(said, error.to_string());
+                }
+                _ => panic!("{error} is an end"),
+            }
+        }
+    }
+}

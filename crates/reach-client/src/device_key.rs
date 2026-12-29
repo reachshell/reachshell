@@ -53,6 +53,17 @@ impl fmt::Debug for DeviceKey {
     }
 }
 
+/// The text of a key file, unless it is longer than one is.
+fn read_key_text(file: impl Read) -> Result<Zeroizing<Vec<u8>>, DeviceKeyError> {
+    // Sized once: a growing buffer would leave copies of the key behind.
+    let mut text = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE as usize + 1));
+    file.take(MAX_KEY_FILE + 1).read_to_end(&mut text)?;
+    if text.len() as u64 > MAX_KEY_FILE {
+        return Err(DeviceKeyError::Damaged);
+    }
+    Ok(text)
+}
+
 impl DeviceKey {
     /// Reads the key at `path`, or creates one there, readable by its owner
     /// only from the moment it exists. An existing file is never replaced.
@@ -104,12 +115,7 @@ impl DeviceKey {
         if platform::open_to_others(&file.metadata()?) {
             return Err(DeviceKeyError::OpenToOthers);
         }
-        // Sized once: a growing buffer would leave copies of the key behind.
-        let mut text = Zeroizing::new(Vec::with_capacity(MAX_KEY_FILE as usize + 1));
-        file.take(MAX_KEY_FILE + 1).read_to_end(&mut text)?;
-        if text.len() as u64 > MAX_KEY_FILE {
-            return Err(DeviceKeyError::Damaged);
-        }
+        let text = read_key_text(file)?;
         let key = PrivateKey::from_openssh(text.as_slice()).map_err(|_| DeviceKeyError::Damaged)?;
         Self::from_private(key)
     }
@@ -136,5 +142,44 @@ impl DeviceKey {
             Err(failed) if failed.error.kind() == io::ErrorKind::AlreadyExists => Self::load(path),
             Err(failed) => Err(failed.error.into()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_key_file_is_read_up_to_its_longest_and_no_longer() {
+        const LONGEST: usize = 16 * 1024;
+        let read = |length| read_key_text(vec![b'x'; length].as_slice());
+        assert_eq!(read(LONGEST).unwrap().len(), LONGEST);
+        assert!(matches!(read(LONGEST + 1), Err(DeviceKeyError::Damaged)));
+    }
+
+    /// The other of two processes that start at once has made its key between
+    /// the look for one and this.
+    #[test]
+    fn a_key_that_another_process_made_meanwhile_is_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("device_key");
+        let first = DeviceKey::create(&path).unwrap();
+        let second = DeviceKey::create(&path).unwrap();
+        assert_eq!(first.fingerprint(), second.fingerprint());
+    }
+
+    /// The host takes no other, and says only that it does not.
+    #[test]
+    fn a_key_of_another_kind_is_no_device_key() {
+        use russh::keys::ssh_key::private::{KeypairData, OpaqueKeypair};
+        use russh::keys::ssh_key::public::OpaquePublicKey;
+
+        let public = OpaquePublicKey::new(vec![7; 32], Algorithm::new("other@example").unwrap());
+        let other = KeypairData::Other(OpaqueKeypair::new(vec![7; 32], public));
+        let key = PrivateKey::try_from(other).unwrap();
+        assert!(matches!(
+            DeviceKey::from_private(key),
+            Err(DeviceKeyError::Damaged)
+        ));
     }
 }

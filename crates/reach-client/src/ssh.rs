@@ -95,10 +95,12 @@ fn config() -> Arc<Config> {
     config.preferred = Preferred {
         kex: Cow::Borrowed(KEX),
         key: Cow::Borrowed(&[Algorithm::Ed25519]),
-        // Authenticated encryption only, so no MAC is ever negotiated.
+        // Each field is named, so that none can fall back to a default unseen.
         cipher: Cow::Borrowed(&[cipher::CHACHA20_POLY1305]),
         compression: Cow::Borrowed(&[compression::NONE]),
-        ..Preferred::DEFAULT
+        // The cipher authenticates by itself: no MAC is ever negotiated.
+        mac: Preferred::DEFAULT.mac,
+        host_key_certificates: Cow::Borrowed(&[]),
     };
     config.window_size = CHANNEL_WINDOW;
     // A vanished network is noticed by the keepalives, or, while a write is
@@ -396,12 +398,14 @@ pub struct ActiveSession {
     pub(crate) commands: RwLock<()>,
 }
 
+/// What the system says, or a word for its saying nothing.
+fn known(name: Option<String>) -> String {
+    name.filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
 /// The label of this helper, as `<user>@<machine>`.
 pub fn default_label() -> String {
-    let known = |name: Option<String>| {
-        name.filter(|name| !name.is_empty())
-            .unwrap_or_else(|| "unknown".to_owned())
-    };
     format!(
         "{}@{}",
         known(platform::user_name()),
@@ -1168,8 +1172,10 @@ mod tests {
             .await;
 
         let (out, _chunks) = mpsc::channel(1);
-        let ended = session.exec(None, "id", Duration::from_secs(1), out).await;
-        assert_eq!(ended, Err(ExecError::AuditLog));
+        let ended = session.exec(None, "id", Duration::from_secs(1), out);
+        // One that is sent after all is never answered.
+        let ended = timeout(Duration::from_secs(10), ended).await;
+        assert_eq!(ended, Ok(Err(ExecError::AuditLog)));
         // Everything this side queued has arrived once the server is gone.
         session.disconnect().await;
         timeout(Duration::from_secs(60), server)
@@ -1201,5 +1207,52 @@ mod tests {
         );
         assert_eq!(config.preferred.compression.as_ref(), [compression::NONE]);
         assert!(config.window_size <= 256 * 1024);
+    }
+
+    /// Whoever asks for a session that is over learns it before anything is
+    /// sent, also while the connection has not reported its end.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_is_over_once_it_is_cut_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, _server, _) = counted(dir.path()).await;
+        assert!(!session.log_failed());
+        assert_eq!(session.usable(), Ok(()));
+        session.link.cut();
+        assert_eq!(session.link.ended(), None);
+        assert_eq!(session.usable(), Err(ExecError::Lost));
+    }
+
+    /// Every one that is answered makes room for one more, and no other does.
+    #[test]
+    fn an_answered_open_gives_back_its_own_place() {
+        let opens = Arc::new(Opens::default());
+        let mut waiting: Vec<Waiting> = (0..MAX_CONCURRENT_COMMANDS)
+            .map(|_| Opens::wait(&opens).expect("a place"))
+            .collect();
+        assert!(Opens::wait(&opens).is_none(), "one too many");
+        drop(waiting.pop());
+        assert_eq!(opens.all().len(), MAX_CONCURRENT_COMMANDS - 1);
+        waiting.push(Opens::wait(&opens).expect("the place that was given back"));
+        assert!(Opens::wait(&opens).is_none(), "one too many");
+    }
+
+    #[test]
+    fn a_connection_that_went_is_not_a_refusal_of_the_host() {
+        let refused = |methods: &[MethodKind]| AuthResult::Failure {
+            remaining_methods: MethodSet::from(methods),
+            partial_success: false,
+        };
+        assert!(matches!(not_admitted(&refused(&[])), ConnectError::Lost));
+        assert!(matches!(
+            not_admitted(&refused(&[MethodKind::Password])),
+            ConnectError::AuthenticationFailed
+        ));
+    }
+
+    #[test]
+    fn a_name_the_system_does_not_say_is_unknown() {
+        assert_eq!(known(Some("anna".to_owned())), "anna");
+        assert_eq!(known(Some(String::new())), "unknown");
+        assert_eq!(known(None), "unknown");
     }
 }
