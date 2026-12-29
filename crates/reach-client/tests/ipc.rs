@@ -26,8 +26,9 @@ use reach_proto::code::VerificationCode;
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN,
-    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN, SESSION_STOP_LIMIT,
+    IPC_INFO_TIMEOUT, MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS,
+    MAX_ENDED_NOTE_LEN, MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
+    SESSION_STOP_LIMIT,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use russh::keys::key::safe_rng;
@@ -875,6 +876,58 @@ async fn stale_socket_is_replaced() {
 
 /// A listener that does not hold the lock of the name is left alone too.
 #[cfg(unix)]
+/// A session process that takes a request and then says nothing: a question
+/// about the host has its time, a transfer waits for as long as the session
+/// process is there.
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
+    use tokio::io::AsyncReadExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = LocalSockets::at(&dir.path().join("run"));
+    let run = sockets.runtime_dir().unwrap();
+    let listener = tokio::net::UnixListener::bind(run.join("one")).unwrap();
+    let (leave, mut left) = mpsc::channel::<()>(1);
+    tokio::spawn(async move {
+        let mut taken = Vec::new();
+        loop {
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let (mut connection, _) = accepted.unwrap();
+                    let length = connection.read_u32().await.unwrap();
+                    let mut request = vec![0; usize::try_from(length).unwrap()];
+                    connection.read_exact(&mut request).await.unwrap();
+                    taken.push(connection);
+                }
+                _ = left.recv() => break,
+            }
+        }
+    });
+    let since = tokio::time::Instant::now();
+    let mut replies = sockets.request("one", Request::Info).await.unwrap();
+    let reply = timeout(MAX_COMMAND_TIMEOUT, replies.next())
+        .await
+        .expect("the wait for an answer about the host has an end");
+    assert!(matches!(reply, Some(Err(IpcError::Lost))), "{reply:?}");
+    assert_eq!(since.elapsed().as_secs(), IPC_INFO_TIMEOUT.as_secs());
+
+    let file = dir.path().join("file");
+    for request in [push(&file, "there", false), pull("there", &file, false)] {
+        let mut replies = sockets.request("one", request).await.unwrap();
+        let early = timeout(MAX_COMMAND_TIMEOUT, replies.next()).await;
+        assert!(early.is_err(), "{early:?}");
+    }
+    // The connection closing is the end of it.
+    let mut replies = sockets
+        .request("one", push(&file, "there", false))
+        .await
+        .unwrap();
+    drop(leave);
+    let reply = timeout(PATIENCE, replies.next()).await.unwrap();
+    assert!(matches!(reply, Some(Err(IpcError::Lost))), "{reply:?}");
+}
+
 /// A socket that something listens on without taking a connection, with as many
 /// waiting as it lets wait: connecting to it in the ordinary way waits too, for
 /// as long as that lasts. Looking which sessions there are must not.

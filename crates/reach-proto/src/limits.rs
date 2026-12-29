@@ -96,6 +96,12 @@ pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 /// before it drops the connection.
 pub const IPC_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a local client waits for the answer to `info`: the time the helper
+/// gives the channel and the request ([`CONNECT_TIMEOUT`] each), the time the
+/// host has to look for its shells and the time its answer has to arrive
+/// ([`TRANSFER_IDLE_LIMIT`] each).
+pub const IPC_INFO_TIMEOUT: Duration = Duration::from_secs(140);
+
 /// How long `disconnect` waits for the session process to say that the session
 /// is over. Longer than ending a session can take, which is
 /// [`SESSION_STOP_LIMIT`] at most.
@@ -267,6 +273,9 @@ const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRA
 // `disconnect` must not give up on a session process that is still ending in
 // order.
 const _: () = assert!(IPC_DISCONNECT_TIMEOUT.as_secs() >= SESSION_STOP_LIMIT.as_secs() + 10);
+const _: () = assert!(
+    IPC_INFO_TIMEOUT.as_secs() == 2 * CONNECT_TIMEOUT.as_secs() + 2 * TRANSFER_IDLE_LIMIT.as_secs()
+);
 
 #[cfg(test)]
 mod tests {
