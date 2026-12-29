@@ -46,9 +46,6 @@ pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
 pub use runner::{Chunk, CommandSpec, Leftover, RunError, Runner, is_elevated};
 pub use ssh::server_config;
 
-#[doc(hidden)]
-pub use transfer::before_every_step_on_the_disk;
-
 /// Parsers of what a helper sends, for their fuzz targets.
 #[doc(hidden)]
 pub mod fuzzing {

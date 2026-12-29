@@ -15,6 +15,8 @@ pub mod frame;
 mod note;
 mod path;
 pub(crate) mod server;
+#[cfg(test)]
+mod stuck_notes;
 
 use std::io;
 

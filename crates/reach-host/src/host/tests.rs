@@ -1,5 +1,6 @@
 //! What needs more control over the host than its public interface gives: a
-//! known host key, a fixed clock and an audit log on a failing disk.
+//! known host key, a fixed clock, an audit log on a failing disk and a disk that
+//! stands still.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -9,6 +10,7 @@
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+mod slow_disk;
 
 use crate::HostEvents;
 use std::fmt::Write as _;

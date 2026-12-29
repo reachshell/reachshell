@@ -1,30 +1,20 @@
 //! A session that ends while a step on the disk of a transfer does not return.
-//!
-//! In a file of its own: the slow disk is one for the whole process.
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
-
-mod common;
-#[path = "common/rig.rs"]
-mod rig;
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use common::PATIENCE;
 use reach_audit::Record;
-use reach_host::{EndReason, HostEvent, SpendReason, before_every_step_on_the_disk};
 use reach_proto::limits::{SESSION_END_TIMEOUT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT};
 use reach_proto::transfer::{ACK, PushHeader, Request, encode_request};
-use rig::Rig;
 use sha2::{Digest, Sha256};
 use tokio::time::{Instant, advance};
+
+use super::Rig;
+use super::common::PATIENCE;
+use crate::transfer::before_every_step_on_the_disk;
+use crate::{EndReason, HostEvent, SpendReason};
 
 /// A disk whose next step, once armed, does not return until it is let go.
 struct Disk {
@@ -97,7 +87,7 @@ enum Step {
 async fn a_session_ends_while_a_step_on_the_disk_stands_still() {
     for step in [Step::Create, Step::Write, Step::Sync] {
         let disk = Disk::new();
-        let mut rig = Rig::new().await;
+        let mut rig = Rig::new(None).await;
         let client = rig.session().await;
         let dir = tempfile::tempdir().unwrap();
         let target = dir.path().join("file");
@@ -179,7 +169,7 @@ async fn a_session_ends_while_a_step_on_the_disk_stands_still() {
         );
         // The host core stops, with the step still not back.
         tokio::select! {
-            () = rig.closed() => {}
+            () = rig.handle.closed() => {}
             () = come_to("the host core to stop", || false) => {}
         }
 
