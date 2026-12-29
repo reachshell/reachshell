@@ -575,6 +575,25 @@ async fn served_over<H: Handler<Error = russh::Error> + Send + 'static>(
     (session, dir)
 }
 
+/// [`served`] over a connection that ends, without a word of SSH, when `cut`
+/// turns true.
+async fn served_cut<H: Handler<Error = russh::Error> + Send + 'static>(
+    server: H,
+    mut cut: watch::Receiver<bool>,
+) -> (ActiveSession, TempDir) {
+    let (near, helper_side) = tokio::io::duplex(64 * 1024);
+    let (host_side, far) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(async move {
+        let (mut helper_side, mut host_side) = (helper_side, host_side);
+        tokio::select! {
+            _ = tokio::io::copy_bidirectional(&mut helper_side, &mut host_side) => {}
+            _ = cut.wait_for(|cut| *cut) => {}
+        }
+        // Both ends are dropped here.
+    });
+    served_over(server, near, far, |_| {}).await
+}
+
 /// Far beyond every limit of the client, in paused time.
 const FOREVER: Duration = Duration::from_secs(3600);
 
@@ -2128,6 +2147,165 @@ async fn a_whole_file_without_the_hosts_success_is_not_kept() {
     let result = session.pull("theirs", &here.join("mine"), false).await;
     assert_eq!(result, Err(TransferError::Remote(Failure::Denied)));
     assert_eq!(names(&here), [""; 0]);
+}
+
+const INFO: &str = r#"{"version":"1","os":"linux","arch":"x","release":null,"user":"anna","elevated":false,"default_shell":"sh","shells":["sh"]}"#;
+
+/// What a host says before the connection goes, when it says everything but
+/// the end of the channel.
+#[derive(Clone, Copy, Debug)]
+enum Unfinished {
+    /// The connection is closed with a goodbye.
+    Goodbye,
+    /// The stream under it ends.
+    Cut,
+}
+
+/// A status alone says nothing: only end of file or close after it makes it a
+/// result. A connection that goes after the status is neither.
+#[tokio::test]
+async fn a_status_and_then_no_connection_confirms_nothing() {
+    for how in [Unfinished::Goodbye, Unfinished::Cut] {
+        let (cut, is_cut) = watch::channel(false);
+        let cut = Arc::new(cut);
+        let stream = pulled(3, b"new", hash(b"new"));
+        let cutting = cut.clone();
+        let play = move |mut host: Stage| {
+            let (stream, cut) = (stream.clone(), cutting.clone());
+            async move {
+                match host.header["op"].as_str() {
+                    Some("pull") => host.say(stream).await,
+                    Some("push") => host.take(3).await,
+                    _ => host.say(INFO).await,
+                }
+                let _ = host.handle.exit_status_request(host.channel, 0).await;
+                match how {
+                    Unfinished::Goodbye => host.vanish().await,
+                    Unfinished::Cut => {
+                        // Once the status is with the helper, of which the
+                        // host hears nothing. Cut sooner, the transfer is lost
+                        // all the same and the test says less.
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        cut.send_replace(true);
+                    }
+                }
+                std::future::pending::<()>().await;
+            }
+        };
+        for op in ["pull", "push", "info"] {
+            let server = Hostile {
+                play: Box::new({
+                    let play = play.clone();
+                    move |stage| Box::pin(play(stage))
+                }),
+                channels: HashMap::new(),
+                stingy: false,
+                blocking: None,
+            };
+            let (session, dir) = served_cut(server, is_cut.clone()).await;
+            let here = directory(&dir, "here");
+            let mine = here.join("mine");
+            std::fs::write(&mine, "before").unwrap();
+            let source = dir.path().join("source");
+            std::fs::write(&source, b"new").unwrap();
+            match op {
+                "pull" => {
+                    let result = timeout(PATIENCE, session.pull("theirs", &mine, true)).await;
+                    assert_eq!(result.unwrap(), Err(TransferError::Lost), "{how:?}");
+                    assert_eq!(std::fs::read(&mine).unwrap(), b"before", "{how:?}");
+                    assert_eq!(names(&here), ["mine"], "{how:?}");
+                }
+                "push" => {
+                    let result = timeout(PATIENCE, session.push(&source, "theirs", true)).await;
+                    assert_eq!(result.unwrap(), Err(TransferError::Lost), "{how:?}");
+                }
+                _ => {
+                    let result = timeout(PATIENCE, session.info()).await;
+                    assert_eq!(result.unwrap(), Err(ExecError::Lost), "{how:?}");
+                }
+            }
+            cut.send_replace(false);
+        }
+    }
+}
+
+/// Success is only that of a host that took the header.
+#[tokio::test]
+async fn success_without_the_header_accepted_is_none() {
+    let stream = pulled(3, b"new", hash(b"new"));
+    let (session, dir) = hostile(move |mut host| {
+        let said = match host.header["op"].as_str() {
+            Some("pull") => stream.clone(),
+            _ => INFO.as_bytes().to_vec(),
+        };
+        async move {
+            // Not `say`, which accepts first.
+            let _ = host.handle.data(host.channel, said).await;
+            host.end(0).await;
+        }
+    })
+    .await;
+    let here = directory(&dir, "here");
+    let result = session.pull("theirs", &here.join("mine"), false).await;
+    assert_eq!(result, Err(TransferError::Local(Failure::Mismatch)));
+    assert_eq!(names(&here), [""; 0]);
+    assert_eq!(session.info().await, Err(ExecError::BadAnswer));
+}
+
+/// An honest host states one status. A second one, the same or another, makes
+/// neither of them a result.
+#[tokio::test]
+async fn two_statuses_are_no_result() {
+    for (first, second) in [(0, 1), (0, 0), (1, 0)] {
+        let stream = pulled(3, b"new", hash(b"new"));
+        let (session, dir) = hostile(move |mut host| {
+            let stream = stream.clone();
+            async move {
+                match host.header["op"].as_str() {
+                    Some("pull") => host.say(stream).await,
+                    Some("push") => host.take(3).await,
+                    _ => host.say(INFO).await,
+                }
+                let _ = host.handle.exit_status_request(host.channel, first).await;
+                host.end(second).await;
+            }
+        })
+        .await;
+        let here = directory(&dir, "here");
+        let result = session.pull("theirs", &here.join("mine"), false).await;
+        assert_eq!(result, BROKEN, "{first} {second}");
+        assert_eq!(names(&here), [""; 0]);
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"new").unwrap();
+        let result = session.push(&source, "theirs", false).await;
+        assert_eq!(result, BROKEN, "{first} {second}");
+        assert_eq!(session.info().await, Err(ExecError::BadAnswer));
+    }
+}
+
+/// A host that says it replaced a file was not asked to, unless it was.
+#[tokio::test]
+async fn a_push_that_may_not_replace_has_not_replaced() {
+    let (session, dir) = hostile(|mut host| async move {
+        host.take(3).await;
+        host.say(format!("{REPLACED_LINE}\n")).await;
+        host.end(0).await;
+    })
+    .await;
+    let source = dir.path().join("source");
+    std::fs::write(&source, b"new").unwrap();
+    assert_eq!(session.push(&source, "theirs", false).await, BROKEN);
+    let replaced = session.push(&source, "theirs", true).await;
+    assert_eq!(replaced, Ok(done(b"new", true)));
+    let finished: Vec<_> = helper_records(&dir)
+        .into_iter()
+        .filter_map(|record| match record {
+            Record::TransferFinished { result, .. } => Some(result),
+            _ => None,
+        })
+        .collect();
+    let mismatch = TransferResult::Failed(Failure::Mismatch);
+    assert_eq!(finished, [mismatch, TransferResult::Replaced]);
 }
 
 /// The disk stands still while the host sends 24 blocks. That the helper goes on

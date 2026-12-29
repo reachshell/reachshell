@@ -345,13 +345,22 @@ impl<O: Output> Talk<'_, O> {
                 }
             }
             Some(ChannelMsg::ExitStatus { exit_status }) => {
-                self.status.get_or_insert(exit_status);
+                // An honest host states one. Two, alike or not, are no result.
+                if self.status.replace(exit_status).is_some() {
+                    self.broken.get_or_insert(BROKEN);
+                }
             }
             Some(ChannelMsg::Eof) => self.ended |= self.status.is_some(),
             Some(ChannelMsg::Success) => self.accepted = true,
             Some(ChannelMsg::Failure) => self.refused = true,
-            Some(ChannelMsg::Close) | None => {
+            Some(ChannelMsg::Close) => {
                 self.ended |= self.status.is_some();
+                self.over = true;
+                self.abandon.0 = None;
+            }
+            // The channel is gone with the connection, which is no word of the
+            // host's: a status that nothing followed stays unconfirmed.
+            None => {
                 self.over = true;
                 self.abandon.0 = None;
             }
@@ -364,7 +373,8 @@ impl<O: Output> Talk<'_, O> {
         self.broken.is_some() || self.refused || self.ended || self.over
     }
 
-    /// How it was settled. Success is exit status 0 and no reason of a failure.
+    /// How it was settled. Success is exit status 0 from a host that took the
+    /// header, and no reason of a failure.
     fn outcome(&self) -> Result<(), TransferError> {
         if let Some(broken) = self.broken {
             return Err(broken);
@@ -374,7 +384,8 @@ impl<O: Output> Talk<'_, O> {
         }
         Err(match self.status.filter(|_| self.ended) {
             None => TransferError::Lost,
-            Some(0) if self.error.is_empty() => return Ok(()),
+            Some(0) if self.error.is_empty() && self.accepted => return Ok(()),
+            Some(0) => BROKEN,
             Some(status) if status == u32::from(EXIT_REACHSHELL_ERROR) => TransferError::Refused,
             Some(status) if status == u32::from(EXIT_TRANSFER_FAILED) => {
                 std::str::from_utf8(&self.error)
@@ -657,7 +668,11 @@ impl ActiveSession {
         };
         let (seq, mut talk) = self.begin(Acknowledged::new(size), begin).await?;
         let mut moved = nothing();
-        let result = send_file(&mut talk, outgoing, &mut moved).await;
+        let result = match send_file(&mut talk, outgoing, &mut moved).await {
+            // It was not asked to.
+            Ok(true) if !force => Err(BROKEN),
+            result => result,
+        };
         self.finish(seq, result, moved).await
     }
 
