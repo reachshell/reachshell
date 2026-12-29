@@ -7,7 +7,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::ptr::null_mut;
+use std::ptr::{NonNull, null_mut};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -27,15 +27,15 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACE_HEADER, ACL, GetAce, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-    PSID, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    ACL, GetAce, GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    Label, label_is_own, only_label, pipe_descriptor, pipe_is_elevated, pipe_owner_is_trusted,
+    Label, from_address, label_in_entry, label_is_own, last_number_of, only_label, pipe_descriptor,
+    pipe_is_elevated, pipe_owner_is_trusted,
 };
 use crate::ipc::{IpcError, validate_name};
 
@@ -95,8 +95,6 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `READ_CONTROL`: only to ask an object for its owner and label.
 const READ_CONTROL: u32 = 0x0002_0000;
-/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
-const LABEL_ENTRY: u8 = 17;
 /// Room for a label in the information of a token, in 8-byte words: a pointer,
 /// the attributes and a SID, which has at most 68 bytes.
 const TOKEN_LABEL_WORDS: usize = 16;
@@ -181,22 +179,6 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     Ok(unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy())
 }
 
-/// The last number of a SID, which in one of an integrity level is the level.
-///
-/// # Safety
-///
-/// `sid` points to a valid SID that stays allocated for the call.
-unsafe fn last_number_of(sid: PSID) -> io::Result<u32> {
-    // SAFETY: the caller vouches for the SID. The count is a part of it.
-    let count = unsafe { *GetSidSubAuthorityCount(sid) };
-    let last = count
-        .checked_sub(1)
-        .ok_or_else(|| io::Error::other("the integrity level has no number"))?;
-    // SAFETY: as above, and `last` is below the count, so that the pointer
-    // leads to a number inside the SID.
-    Ok(unsafe { *GetSidSubAuthority(sid, u32::from(last)) })
-}
-
 /// The integrity level in a token that was opened to query it.
 fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
     let mut room = [0_u64; TOKEN_LABEL_WORDS];
@@ -216,11 +198,21 @@ fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
     if read == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: on success `room` begins with this structure, for which it is large
-    // enough and, as 8-byte words, aligned.
-    let label = unsafe { room.as_ptr().cast::<TOKEN_MANDATORY_LABEL>().read() };
-    // SAFETY: the SID is a valid one inside `room`, which outlives the call.
-    unsafe { last_number_of(label.Label.Sid) }
+    let used = usize::try_from(used).map_err(io::Error::other)?;
+    let malformed = || io::Error::other("the integrity level of a token is malformed");
+    let start = room.as_ptr();
+    if used < size_of::<TOKEN_MANDATORY_LABEL>() || used > size_of_val(&room) {
+        return Err(malformed());
+    }
+    // SAFETY: `room` is larger than this structure, as was just checked, wholly
+    // initialised and, as 8-byte words, aligned for it. It is plain data, for
+    // which every pattern of bits is a value.
+    let label = unsafe { start.cast::<TOKEN_MANDATORY_LABEL>().read() };
+    // The SID is behind it in `room`. Its pointer is not followed, but tells where.
+    let bytes: Vec<u8> = room.iter().flat_map(|word| word.to_ne_bytes()).collect();
+    let bytes = bytes.get(..used).ok_or_else(malformed)?;
+    let sid = from_address(bytes, start.addr(), label.Label.Sid.addr()).ok_or_else(malformed)?;
+    last_number_of(sid)
 }
 
 /// The integrity level of this process.
@@ -231,7 +223,11 @@ fn own_level() -> io::Result<u32> {
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: the call above opened this handle, and nothing else owns it.
+    if token.is_null() {
+        return Err(io::Error::other("the token of this process has no handle"));
+    }
+    // SAFETY: the call above succeeded and set this handle, which is not null;
+    // nothing else owns it.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
     level_in(token.as_handle())
 }
@@ -266,35 +262,35 @@ fn labels_of(object: BorrowedHandle<'_>) -> io::Result<Vec<Label>> {
     }
     // `list` points into the descriptor, which lives to the end of this function.
     let _descriptor = Allocated(descriptor);
-    let mut labels = Vec::new();
-    if list.is_null() {
-        return Ok(labels);
+    // Without a list there is no label.
+    let Some(list) = NonNull::new(list) else {
+        return Ok(Vec::new());
+    };
+    // SAFETY: `list` was checked not to be null. The call that set it succeeded,
+    // and the descriptor it points into has not been freed. Its alignment is not
+    // relied on.
+    let header = unsafe { list.read_unaligned() };
+    let size = usize::from(header.AclSize);
+    if size < size_of::<ACL>() {
+        return Err(io::Error::other("the pipe's access list is malformed"));
     }
-    // SAFETY: `list` is not null, so it is the list the call above returned.
-    let count = unsafe { (*list).AceCount };
-    for index in 0..u32::from(count) {
+    // SAFETY: as above, and `size` is what the list itself gives as its length in
+    // bytes. Bytes need no alignment, and nothing writes to them while the slice
+    // is used.
+    let bytes = unsafe { std::slice::from_raw_parts(list.cast::<u8>().as_ptr(), size) };
+    let mut labels = Vec::new();
+    for index in 0..u32::from(header.AceCount) {
         let mut entry: *mut c_void = null_mut();
-        // SAFETY: the list is still allocated and `index` is below its count; the
-        // out pointer is to a local.
-        if unsafe { GetAce(list, index, &mut entry) } == 0 {
+        // SAFETY: the list is still allocated, and the out pointer is to a local.
+        // The call itself refuses an `index` that the list does not have.
+        if unsafe { GetAce(list.as_ptr(), index, &mut entry) } == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: every entry of a list begins with this header, and entries are
-        // aligned to four bytes, more than it needs.
-        let header = unsafe { entry.cast::<ACE_HEADER>().read() };
-        // An entry that is only handed down says nothing of the object itself.
-        if header.AceType != LABEL_ENTRY || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
-            continue;
-        }
-        let entry = entry.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
-        // SAFETY: an entry of this type has this layout, aligned to four bytes.
-        let mask = unsafe { (*entry).Mask };
-        // SAFETY: as above; only the address is taken, at which the SID begins.
-        let sid = unsafe { &raw mut (*entry).SidStart };
-        // SAFETY: the system hands out valid lists, so this is a valid SID, and
-        // the descriptor it is in is still allocated.
-        let level = unsafe { last_number_of(sid.cast()) }?;
-        labels.push(Label { level, mask });
+        // The pointer is not followed: it tells where in `bytes` the entry begins.
+        // One that is null or leads elsewhere is outside of them.
+        let rest = from_address(bytes, list.addr().get(), entry.addr())
+            .ok_or_else(|| io::Error::other("an entry is outside of the pipe's access list"))?;
+        labels.extend(label_in_entry(rest)?);
     }
     Ok(labels)
 }

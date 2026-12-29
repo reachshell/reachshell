@@ -1,5 +1,8 @@
 //! What differs between operating systems.
 
+#[cfg(any(windows, test))]
+use std::io;
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -42,6 +45,64 @@ struct Label {
 #[cfg(any(windows, test))]
 fn pipe_descriptor(sid: &str, level: u32) -> String {
     format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;S-1-16-{level})")
+}
+
+/// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
+#[cfg(any(windows, test))]
+const LABEL_ENTRY: u8 = 17;
+/// `INHERIT_ONLY_ACE`: the entry is only handed down.
+#[cfg(any(windows, test))]
+const INHERIT_ONLY: u8 = 0x8;
+/// `SID_REVISION`, the only one there is.
+#[cfg(any(windows, test))]
+const SID_REVISION: u8 = 1;
+/// `SID_MAX_SUB_AUTHORITIES`.
+#[cfg(any(windows, test))]
+const SID_MAX_NUMBERS: u8 = 15;
+
+/// What of `memory`, which begins at the address `start`, lies from the address
+/// `at` on; `None` if `at` is outside.
+#[cfg(any(windows, test))]
+fn from_address(memory: &[u8], start: usize, at: usize) -> Option<&[u8]> {
+    memory.get(at.checked_sub(start)?..)
+}
+
+/// The last number of the SID that `memory` begins with, which in one of an
+/// integrity level is the level. Nothing outside `memory` belongs to it.
+#[cfg(any(windows, test))]
+fn last_number_of(memory: &[u8]) -> io::Result<u32> {
+    let malformed = || io::Error::other("the SID of an integrity level is malformed");
+    // The revision, how many numbers there are, and six bytes of authority.
+    let (&[revision, count, ..], numbers) =
+        memory.split_first_chunk::<8>().ok_or_else(malformed)?;
+    if revision != SID_REVISION || count > SID_MAX_NUMBERS {
+        return Err(malformed());
+    }
+    let (numbers, _) = numbers.as_chunks::<4>();
+    let last = usize::from(count).checked_sub(1).ok_or_else(malformed)?;
+    let last = numbers.get(last).ok_or_else(malformed)?;
+    Ok(u32::from_le_bytes(*last))
+}
+
+/// The label in the entry of an access list that `rest` begins with; `rest` goes
+/// on to the end of the list. `None` for an entry that is no label of the object
+/// itself, and an error for one that does not hold what it says.
+#[cfg(any(windows, test))]
+fn label_in_entry(rest: &[u8]) -> io::Result<Option<Label>> {
+    let malformed = || io::Error::other("an entry of the pipe's access list is malformed");
+    let &[kind, flags, low, high] = rest.first_chunk::<4>().ok_or_else(malformed)?;
+    // The size counts these four bytes too.
+    let size = usize::from(u16::from_le_bytes([low, high]));
+    let body = rest.get(4..size).ok_or_else(malformed)?;
+    // An entry that is only handed down says nothing of the object itself.
+    if kind != LABEL_ENTRY || flags & INHERIT_ONLY != 0 {
+        return Ok(None);
+    }
+    let (mask, sid) = body.split_first_chunk::<4>().ok_or_else(malformed)?;
+    Ok(Some(Label {
+        level: last_number_of(sid)?,
+        mask: u32::from_le_bytes(*mask),
+    }))
 }
 
 /// The label of an object, of all those in its list that apply to it. Windows
@@ -144,6 +205,105 @@ mod tests {
             ),
         ] {
             assert_eq!(label_is_own(label, HIGH), served, "{label:?}");
+        }
+    }
+
+    /// A SID with these numbers, of the authority of integrity levels.
+    fn sid(numbers: &[u32]) -> Vec<u8> {
+        let mut sid = vec![1, u8::try_from(numbers.len()).unwrap(), 0, 0, 0, 0, 0, 16];
+        sid.extend(numbers.iter().flat_map(|number| number.to_le_bytes()));
+        sid
+    }
+
+    /// An entry of an access list with the size that it has.
+    fn entry(kind: u8, flags: u8, sid: &[u8]) -> Vec<u8> {
+        let size = u16::try_from(8 + sid.len()).unwrap().to_le_bytes();
+        let mut entry = vec![kind, flags, size[0], size[1]];
+        entry.extend(NO_WRITE_UP.to_le_bytes());
+        entry.extend(sid);
+        entry
+    }
+
+    #[test]
+    fn the_last_number_of_a_sid_is_read_from_inside_it() {
+        assert_eq!(last_number_of(&sid(&[HIGH])).unwrap(), HIGH);
+        assert_eq!(last_number_of(&sid(&[21, 7, 1001])).unwrap(), 1001);
+        assert_eq!(last_number_of(&sid(&[1; 15])).unwrap(), 1);
+        // What follows it is not a part of it.
+        let mut longer = sid(&[HIGH]);
+        longer.extend([0xff; 5]);
+        assert_eq!(last_number_of(&longer).unwrap(), HIGH);
+    }
+
+    #[test]
+    fn a_sid_that_does_not_hold_its_numbers_is_an_error() {
+        let whole = sid(&[21, HIGH]);
+        for length in 0..whole.len() {
+            let cut = &whole[..length];
+            assert!(last_number_of(cut).is_err(), "{length} bytes");
+        }
+        let mut other_revision = sid(&[HIGH]);
+        other_revision[0] = 2;
+        for (case, sid) in [
+            ("no number", sid(&[])),
+            ("more numbers than a SID may have", sid(&[HIGH; 16])),
+            ("another revision", other_revision),
+        ] {
+            assert!(last_number_of(&sid).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn invariant_10_a_label_is_read_from_its_entry() {
+        let high = entry(LABEL_ENTRY, 0, &sid(&[HIGH]));
+        assert_eq!(label_in_entry(&high).unwrap(), label(HIGH));
+        // The next entry of the list is not looked at.
+        let mut two = high;
+        two.extend(entry(LABEL_ENTRY, 0, &sid(&[MEDIUM])));
+        assert_eq!(label_in_entry(&two).unwrap(), label(HIGH));
+        // Handed down with the object, and to it.
+        let kept = entry(LABEL_ENTRY, 0x3, &sid(&[HIGH]));
+        assert_eq!(label_in_entry(&kept).unwrap(), label(HIGH));
+        for (kind, flags) in [(LABEL_ENTRY, INHERIT_ONLY), (0, 0), (2, 0)] {
+            let other = entry(kind, flags, &sid(&[HIGH]));
+            assert_eq!(label_in_entry(&other).unwrap(), None, "{kind} {flags}");
+        }
+    }
+
+    #[test]
+    fn invariant_10_an_entry_that_does_not_hold_its_label_is_an_error() {
+        let sized = |size: u16, mut entry: Vec<u8>| {
+            entry[2..4].copy_from_slice(&size.to_le_bytes());
+            // More of the list, where nothing of this entry may be read.
+            entry.extend([1; 64]);
+            entry
+        };
+        let high = || entry(LABEL_ENTRY, 0, &sid(&[HIGH]));
+        // A label with the smallest SID has 20 bytes.
+        assert_eq!(label_in_entry(&sized(20, high())).unwrap(), label(HIGH));
+        for size in 0..20 {
+            assert!(label_in_entry(&sized(size, high())).is_err(), "{size}");
+        }
+        // The SID says that it has two numbers, and the entry ends after one.
+        let mut claims = high();
+        claims[9] = 2;
+        assert!(label_in_entry(&sized(20, claims)).is_err());
+        // The entry says that it goes on after the end of the list.
+        let mut over = high();
+        over[2] = 24;
+        assert!(label_in_entry(&over).is_err());
+        // Nor is an entry of another kind passed over that has no end.
+        assert!(label_in_entry(&sized(3, entry(0, 0, &sid(&[HIGH])))).is_err());
+        assert!(label_in_entry(&[]).is_err());
+    }
+
+    #[test]
+    fn an_address_outside_of_the_memory_leads_nowhere() {
+        let memory = [1, 2, 3];
+        assert_eq!(from_address(&memory, 100, 100), Some(&memory[..]));
+        assert_eq!(from_address(&memory, 100, 102), Some(&[3][..]));
+        for at in [0, 99, 104, usize::MAX] {
+            assert_eq!(from_address(&memory, 100, at), None, "{at}");
         }
     }
 
