@@ -929,7 +929,8 @@ impl Drop for Clock {
 /// Sends a file one way or the other over a link that lets two blocks through
 /// every ten seconds. Returns how long that took by the clock.
 async fn over_a_slow_link(to_host: bool) -> Duration {
-    const STEP: Duration = Duration::from_secs(10);
+    let old = std::env::var_os("OLD").is_some();
+    let step = Duration::from_secs(if old { 10 } else { 7 });
     // Two blocks and what SSH puts around them, so that at least one more
     // becomes whole with every step.
     const PASSES: usize = 2 * TRANSFER_BLOCK + 4096;
@@ -975,7 +976,7 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
         // The clock stands still until something has moved, however long this
         // machine takes for it.
         let since = std::time::Instant::now();
-        while !transfer.is_finished() && written() <= before {
+        while !transfer.is_finished() && (written() <= before || (!old && !wire.is_held())) {
             tokio::task::yield_now().await;
             std::thread::sleep(Duration::from_micros(200));
             assert!(since.elapsed() < PATIENCE, "nothing moves after {before}");
@@ -985,7 +986,7 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
         }
         reach_proto::diag!("test step: written {} -> {} after {:?} real", before, written(), since.elapsed());
         before = written();
-        clock.advance(STEP).await;
+        clock.advance(step).await;
         wire.allow(PASSES);
     }
     reach_proto::diag!("test: transfer is finished, written {}", written());
@@ -1480,4 +1481,32 @@ async fn hostile_file_content_is_delivered_as_bytes() {
     assert_eq!(process.ask(pull).await, arrived);
     assert!(std::fs::read(&back).unwrap() == content);
     still_active(&process).await;
+}
+
+/// TEMPORARY: the same link in real time, without a stopped clock.
+#[tokio::test]
+#[ignore]
+async fn diag_real_time() {
+    let number = |name: &str| std::env::var(name).unwrap().parse::<usize>().unwrap();
+    let (blocks, passes, step) = (number("BLOCKS"), number("PASSES"), number("STEP"));
+    let mut mitm = Mitm::start().await;
+    let mut rig = Rig::at(&mitm.url, None).await;
+    let (wire, session) = tokio::join!(mitm.wire(), rig.session());
+    let dir = tempfile::tempdir().unwrap();
+    let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+    std::fs::write(&from, content(blocks * TRANSFER_BLOCK)).unwrap();
+    wire.slow(Direction::ToHelper);
+    wire.allow(passes);
+    reach_proto::diag!("REAL begins");
+    let began = std::time::Instant::now();
+    let pull = session.pull(from.to_str().unwrap(), &to, false);
+    tokio::pin!(pull);
+    let ended = loop {
+        tokio::select! {
+            ended = &mut pull => break ended,
+            () = tokio::time::sleep(Duration::from_secs(step as u64)) => wire.allow(passes),
+        }
+    };
+    reach_proto::diag!("REAL ended {ended:?} after {:?}", began.elapsed());
+    ended.unwrap();
 }

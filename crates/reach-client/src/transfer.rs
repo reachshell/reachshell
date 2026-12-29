@@ -356,6 +356,7 @@ impl<O: Output> Talk<'_, O> {
     fn apply(&mut self, message: Option<ChannelMsg>) {
         match message {
             Some(ChannelMsg::Data { data }) if self.broken.is_none() => {
+                reach_proto::diag!("helper TOOK {}", data.len());
                 self.broken = self.output.take(&data).err();
             }
             Some(ChannelMsg::ExtendedData { data, ext: STDERR }) if self.broken.is_none() => {

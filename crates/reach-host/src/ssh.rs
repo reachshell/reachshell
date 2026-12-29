@@ -357,6 +357,7 @@ impl Handler for HostHandler {
         // waited for it. An adjustment that leaves none open moved nothing by
         // itself, such as one of zero bytes; what it let go counts when it is
         // written to the stream, which is next.
+        reach_proto::diag!("host GOT ADJUST, left {new_size}");
         self.channels.progress.adjusted();
         if new_size > 0 {
             self.channels.progress.made();
@@ -372,6 +373,7 @@ impl Handler for HostHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        reach_proto::diag!("host GOT DATA {}", data.len());
         if self.channels.append(channel, data) == Appended::TooLong {
             self.channels.remove(channel);
             self.channels.refused();

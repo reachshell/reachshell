@@ -57,6 +57,7 @@ pub(crate) struct Progress {
 impl Progress {
     /// The connection has moved.
     pub(crate) fn made(&self) {
+        reach_proto::diag!("host PROGRESS");
         self.moved.send_replace(());
     }
 

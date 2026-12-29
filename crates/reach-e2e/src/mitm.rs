@@ -2,13 +2,14 @@
 //! leaves it to the test what each side is given: the other side's bytes,
 //! altered ones, recorded ones, none, or a server of its own.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
 use reach_proto::relay::{PAIRED, Role, parse_relay_path};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
@@ -189,6 +190,10 @@ struct Shared {
     recorded: Recording,
     /// The bytes that may pass in a slow direction.
     allowed: Arc<Semaphore>,
+    /// A message waits in the slow direction, as what may pass is used up.
+    held: Arc<AtomicBool>,
+    /// More may pass.
+    more: Arc<Notify>,
     /// Both connections are to be dropped.
     cut: Arc<watch::Sender<bool>>,
 }
@@ -201,6 +206,8 @@ impl Wire {
         let shared = Shared {
             recorded: Recording::default(),
             allowed: Arc::new(Semaphore::new(0)),
+            held: Arc::default(),
+            more: Arc::default(),
             cut: Arc::new(watch::channel(false).0),
         };
         let tasks = [
@@ -258,7 +265,15 @@ impl Wire {
     /// all of it.
     pub fn allow(&self, bytes: usize) {
         let allowed = &self.shared.allowed;
+        self.shared.held.store(false, Ordering::Relaxed);
         allowed.add_permits(bytes.saturating_sub(allowed.available_permits()));
+        self.shared.more.notify_one();
+    }
+
+    /// Whether the slow direction has used up what it was allowed, with more to
+    /// send: nothing more passes before the next [`allow`](Self::allow).
+    pub fn is_held(&self) -> bool {
+        self.shared.held.load(Ordering::Relaxed)
     }
 
     /// Drops both connections.
@@ -350,7 +365,11 @@ async fn pass(
         if now.slow == Some(direction) {
             let room = u32::try_from(bytes.len()).unwrap();
             reach_proto::diag!("link has {room}, room {}", shared.allowed.available_permits());
-            shared.allowed.acquire_many(room).await.unwrap().forget();
+            while shared.allowed.try_acquire_many(room).map(|p| p.forget()).is_err() {
+                shared.held.store(true, Ordering::Relaxed);
+                shared.more.notified().await;
+            }
+            shared.held.store(false, Ordering::Relaxed);
             reach_proto::diag!("link passes {room}, room {}", shared.allowed.available_permits());
         }
         if let Some((way, after)) = now.cut
