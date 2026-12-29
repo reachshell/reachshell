@@ -1,36 +1,75 @@
-//! Windows: files are renamed by their paths, so the path of the directory above
-//! the target has to keep meaning that directory.
+//! Windows: a transfer goes through two handles, and through the path of the
+//! directory only to create and to look.
 //!
-//! The directory is opened first and held without letting others delete it, and
-//! its path is then taken from the open handle, without a link or junction. On
-//! NTFS neither the directory nor one above it can be renamed or removed as long
-//! as it is held. While it is empty it can still be made a junction, so the file
-//! beside the target is asked where it is once it exists.
+//! **The directory above the target** is opened first and held to the end, for
+//! reading and without letting others delete it. On NTFS neither it nor one above
+//! it can be renamed or removed as long as it is held. Its path is then taken
+//! from the open handle, without a link or junction. This is the one open with
+//! `FILE_FLAG_BACKUP_SEMANTICS`, because no directory opens without it; nothing
+//! is read or written through that handle.
+//!
+//! **The file beside the target** is created by that path, new, with the rights
+//! to write and to delete, shared for reading only, and without backup
+//! semantics: the access list of the directory decides whether this account may
+//! add a file to it. As long as it is open nobody else can rename or remove it,
+//! so the directory is not empty and cannot be made a junction. Between the hold
+//! and the creation an empty directory can: so the new file is asked where it
+//! is, and removed again if that is not the directory that is held.
+//!
+//! **The rename** goes through the handle of that file (`NtSetInformationFile`
+//! with `FILE_RENAME_INFORMATION`), to a bare name without a root directory,
+//! which to the kernel means the directory the file is in, whatever a path means
+//! by now. (`SetFileInformationByHandle` would take the bare name as a path
+//! under the directory this process is in.) Without `ReplaceIfExists` it fails if
+//! anything has the name. With it the system replaces a file or a link to one,
+//! and refuses a directory, a file marked read-only, a file that somebody holds
+//! open without sharing it for delete, and a file this account may not remove.
+//!
+//! **The removal** of a file that did not take its name goes through the same
+//! handle (`FILE_DISPOSITION_INFO`), when it is dropped: the file goes when its
+//! last handle is closed.
+//!
+//! **A file to send** is opened for reading without backup semantics, so that the
+//! access list of the file and the way another program holds it decide, also for
+//! an account that may back up files. A directory then answers like a file that
+//! may not be read, and is told from one by a look at its attributes.
+//!
+//! `tempfile`, which did this by path before, also cleared the attribute
+//! "temporary" that it had given the file. Here the file never has it.
 //!
 //! Not guaranteed: the same on file systems and network shares that do not refuse
-//! such a rename; and, as on Unix, anything against somebody who may write in the
-//! directory. That person can move the file beside the target away, make the
-//! directory, empty again, a junction and so send the rename elsewhere.
+//! to rename a directory that is held, or do not keep others from a file that is
+//! open; and that nothing at all appears elsewhere: a directory made a junction
+//! between the hold and the creation gets an empty file beside the target where
+//! it leads, for the moment until that is noticed.
+//!
+//! Names that mean a device wherever they are (`NUL`, `CON`, `COM1`, also as
+//! `con.txt`), paths in the device namespace (`\\.\…`) and, for a target, a last
+//! name with a colon (a stream of another file, or `C:name`, which is a path of
+//! its own) are refused before anything is opened.
 //!
 //! A socket file (`AF_UNIX`) cannot be told from a regular file here, so replacing
 //! takes it for one. Pipes and devices have no entry in a directory, so
 //! [`Entry::Special`] is not expected on Windows.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::path::{Component, Path, PathBuf, absolute};
+use std::path::{Component, Path, PathBuf, Prefix, absolute};
 
 use reach_proto::transfer::Failure;
-use tempfile::TempPath;
+use windows_sys::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformationFile};
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, HANDLE, RtlNtStatusToDosError};
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileType, GetFinalPathNameByHandleW,
-    SECURITY_IDENTIFICATION, VOLUME_NAME_DOS,
+    DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_NAME_NORMALIZED, FILE_RENAME_INFO_0, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+    FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW, SECURITY_IDENTIFICATION,
+    SetFileInformationByHandle, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{Entry, beside_name, split};
 use crate::failure;
@@ -43,6 +82,8 @@ pub(crate) type Rights = ();
 pub(crate) struct Target {
     /// As the open directory says, without a link in it.
     directory: PathBuf,
+    /// The name in it: one that is no path of its own and no stream.
+    name: OsString,
     path: PathBuf,
     _held: File,
 }
@@ -57,9 +98,57 @@ fn refuse_drive_without_root(path: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
+/// Whether Windows takes a name for a device, in any directory: the part before
+/// the first dot or colon, without spaces at its end, is what counts. Windows 11
+/// makes ordinary files of some of these, which other programs then cannot
+/// handle; older versions open the device.
+fn is_device_name(name: &OsStr) -> bool {
+    let name = name.to_string_lossy();
+    let stem = name.split(['.', ':']).next().unwrap_or_default();
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str()) {
+        return true;
+    }
+    ["COM", "LPT"].iter().any(|port| {
+        let mut number = stem.strip_prefix(port).unwrap_or_default().chars();
+        let is_number = matches!(
+            number.next(),
+            Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}')
+        );
+        is_number && number.next().is_none()
+    })
+}
+
+/// Refuses a path that names a device: by a name that means one in any
+/// directory, or in the namespace of devices.
+fn refuse_device(path: &Path) -> Result<(), Failure> {
+    let in_device_namespace = matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::DeviceNS(_))
+    );
+    if in_device_namespace || path.file_name().is_some_and(is_device_name) {
+        return Err(Failure::NotAFile);
+    }
+    Ok(())
+}
+
+/// Refuses a last name that the system would not take as one name in the
+/// directory: with a colon it is a stream of another file, or (`C:name`) a
+/// path of its own, which replaces the directory when the two are joined.
+fn refuse_more_than_a_name(name: &OsStr) -> Result<(), Failure> {
+    let mut components = Path::new(name).components();
+    let is_one_name = matches!(components.next(), Some(Component::Normal(only)) if only == name)
+        && components.next().is_none();
+    if !is_one_name || name.encode_wide().any(|unit| unit == u16::from(b':')) {
+        return Err(Failure::NotAFile);
+    }
+    Ok(())
+}
+
 /// Opens the directory above a target, so that it keeps its name.
 fn hold(parent: &Path) -> Result<File, Failure> {
     let held = OpenOptions::new()
+        // Only an open that may read, write or delete counts for sharing.
         .read(true)
         // Not `FILE_SHARE_DELETE`, which a rename needs as well.
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
@@ -67,7 +156,9 @@ fn hold(parent: &Path) -> Result<File, Failure> {
         // it, not act as them. No test shows it: a server can only try once
         // something was written to it, and nothing is.
         .security_qos_flags(SECURITY_IDENTIFICATION)
-        // Without this no directory can be opened.
+        // Without this no directory can be opened. It also opens one for an
+        // account that may back up files and has no access otherwise: nothing is
+        // read through this handle, and the file in it is created without.
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(parent)
         .map_err(|error| match failure(&error) {
@@ -83,11 +174,15 @@ fn hold(parent: &Path) -> Result<File, Failure> {
 impl Target {
     pub(crate) fn find(target: &Path) -> Result<Self, Failure> {
         refuse_drive_without_root(target)?;
+        // Before the system makes `\\.\NUL` of it, which has no name in a
+        // directory.
+        refuse_device(target)?;
         split(target)?;
         // What Windows makes of the name, such as one that ends in a dot. A
         // resolved path would take it as it is written.
         let target = absolute(target).map_err(|error| failure(&error))?;
         let (parent, name) = split(&target)?;
+        refuse_more_than_a_name(name)?;
         Self::within(hold(parent)?, name)
     }
 
@@ -96,6 +191,7 @@ impl Target {
         let directory = final_path(&held).map_err(|error| failure(&error))?;
         Ok(Self {
             path: directory.join(name),
+            name: name.to_owned(),
             directory,
             _held: held,
         })
@@ -122,26 +218,49 @@ impl Target {
     }
 
     pub(crate) fn create_beside(self) -> io::Result<(Beside, File)> {
-        let (file, path) = beside_name().tempfile_in(&self.directory)?.into_parts();
-        // Dropping `path` removes the file from where it is.
-        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        if final_path(&file)? != self.directory.join(name) {
-            return Err(io::Error::other("the directory became a junction"));
-        }
+        // Only the name is taken from `tempfile`, and a new one if it is in use:
+        // it neither creates the file nor removes it.
+        let (file, path) = beside_name()
+            .disable_cleanup(true)
+            .make_in(&self.directory, create_new)?
+            .into_parts();
         let beside = Beside {
-            path: Some(path),
+            file: file.try_clone()?,
+            renamed: false,
             target: self,
         };
+        // From here on dropping `beside` removes the file from where it is.
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        if final_path(&file)? != beside.target.directory.join(name) {
+            return Err(io::Error::other("the directory became a junction"));
+        }
         Ok((beside, file))
     }
+}
+
+/// Creates a file that nobody else can rename or remove while it is open. Fails
+/// if anything has the name.
+fn create_new(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        // Which makes `create_new` valid; the access is the one below.
+        .write(true)
+        .create_new(true)
+        // To rename and to remove the file through this handle.
+        .access_mode(GENERIC_WRITE | DELETE)
+        // Not for writing, and above all not `FILE_SHARE_DELETE`.
+        .share_mode(FILE_SHARE_READ)
+        // As in `hold`.
+        .security_qos_flags(SECURITY_IDENTIFICATION)
+        .open(path)
 }
 
 /// The file beside a target.
 #[derive(Debug)]
 pub(crate) struct Beside {
-    // Before `target`, so that the file is removed while the directory is held.
-    /// Removes the file when dropped. `None` once it was renamed.
-    path: Option<TempPath>,
+    /// The open file once more: it is renamed and removed through this.
+    file: File,
+    renamed: bool,
+    // After `file`, so that the file goes while the directory is held.
     target: Target,
 }
 
@@ -152,17 +271,124 @@ impl Beside {
 
     /// Renames onto the target, and fails if anything is there.
     pub(crate) fn rename_to_free_name(&mut self) -> io::Result<()> {
-        let path = self.path.take().ok_or(io::ErrorKind::NotFound)?;
-        // `MoveFileExW` without `MOVEFILE_REPLACE_EXISTING`.
-        Ok(path.persist_noclobber(&self.target.path)?)
+        self.rename(false)
     }
 
     /// Renames onto the target, whatever is there. The system itself refuses a
     /// directory, a file that is read-only and one that is held open.
     pub(crate) fn rename_replacing(&mut self) -> io::Result<()> {
-        let path = self.path.take().ok_or(io::ErrorKind::NotFound)?;
-        Ok(path.persist(&self.target.path)?)
+        self.rename(true)
     }
+
+    fn rename(&mut self, replace: bool) -> io::Result<()> {
+        rename_in_place(&self.file, &self.target.name, replace)?;
+        self.renamed = true;
+        Ok(())
+    }
+}
+
+impl Drop for Beside {
+    fn drop(&mut self) {
+        if !self.renamed {
+            // Nobody is left to tell if this fails.
+            let _ = remove_when_closed(&self.file);
+        }
+    }
+}
+
+/// The units of the longest name a directory entry can have.
+const MAX_NAME_UNITS: usize = 255;
+
+/// `FILE_RENAME_INFORMATION` with room for a name, which that type has for one
+/// unit. The fields before the name are its fields, in its order.
+#[repr(C)]
+struct RenameInfo {
+    replace: FILE_RENAME_INFO_0,
+    root_directory: HANDLE,
+    /// In bytes, without an end.
+    name_length: u32,
+    name: [u16; MAX_NAME_UNITS + 1],
+}
+
+/// Gives an open file another name in the directory it is in.
+///
+/// By the call of the kernel: `SetFileInformationByHandle` takes a bare name as
+/// a path under the directory this process is in.
+#[allow(unsafe_code)]
+fn rename_in_place(file: &File, name: &OsStr, replace: bool) -> io::Result<()> {
+    let mut info = RenameInfo {
+        replace: FILE_RENAME_INFO_0 {
+            ReplaceIfExists: u8::from(replace),
+        },
+        // None, and a name without a separator: the directory of the file.
+        root_directory: std::ptr::null_mut(),
+        name_length: 0,
+        name: [0; MAX_NAME_UNITS + 1],
+    };
+    let mut units = name.encode_wide();
+    let mut length = 0_u32;
+    // The last unit stays 0.
+    for (place, unit) in info.name.iter_mut().take(MAX_NAME_UNITS).zip(&mut units) {
+        // With a separator it would be a path, with a colon at its start a
+        // stream of this file. `Target::find` lets neither through.
+        if b"\\/:".map(u16::from).contains(&unit) {
+            return Err(io::ErrorKind::InvalidFilename.into());
+        }
+        *place = unit;
+        length = length.saturating_add(2);
+    }
+    if units.next().is_some() || length == 0 {
+        return Err(io::ErrorKind::InvalidFilename.into());
+    }
+    info.name_length = length;
+    let size = u32::try_from(size_of::<RenameInfo>()).map_err(io::Error::other)?;
+    let mut done = IO_STATUS_BLOCK::default();
+    // SAFETY: the handle is open for as long as the file is borrowed, and was
+    // opened for calls that wait, as the standard library opens every file, so
+    // nothing of this call outlives it. `done` is a writable status block of this
+    // frame. The other pointer is to `size` readable bytes of `info`, which
+    // lives to the end of the call and which the call only reads: it is
+    // `repr(C)` with the fields of `FILE_RENAME_INFORMATION` followed by the
+    // name, a length in bytes that is within the array, and no root directory,
+    // so that the system reads no handle and no memory other than this.
+    let status = unsafe {
+        NtSetInformationFile(
+            file.as_raw_handle(),
+            &raw mut done,
+            (&raw const info).cast::<c_void>(),
+            size,
+            FileRenameInformation,
+        )
+    };
+    if status < 0 {
+        // SAFETY: the call takes a number and touches no memory.
+        let code = unsafe { RtlNtStatusToDosError(status) };
+        return Err(io::Error::from_raw_os_error(code.cast_signed()));
+    }
+    Ok(())
+}
+
+/// Marks an open file so that it is removed when its last handle is closed.
+#[allow(unsafe_code)]
+fn remove_when_closed(file: &File) -> io::Result<()> {
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let size = u32::try_from(size_of::<FILE_DISPOSITION_INFO>()).map_err(io::Error::other)?;
+    // SAFETY: the handle is open for as long as the file is borrowed. The
+    // pointer is to `size` readable bytes, the whole of the structure that this
+    // class takes, which lives to the end of the call and which the call only
+    // reads.
+    let done = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileDispositionInfo,
+            (&raw const info).cast::<c_void>(),
+            size,
+        )
+    };
+    if done == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// Nothing to do: see [`Rights`].
@@ -173,15 +399,23 @@ pub(crate) fn take_rights(_file: &File, _rights: &Rights) -> io::Result<()> {
 /// Opens a regular file to read.
 pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
     refuse_drive_without_root(path)?;
+    refuse_device(path)?;
+    // Without `FILE_FLAG_BACKUP_SEMANTICS`: with it an account that may back up
+    // files reads what its access list refuses, and what another program holds
+    // for itself.
     let file = OpenOptions::new()
         .read(true)
         // As in `hold`.
         .security_qos_flags(SECURITY_IDENTIFICATION)
-        // So that a directory is opened and can be told from a file that is not
-        // allowed to be read.
-        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
-        .map_err(|error| failure(&error))?;
+        .map_err(|error| match failure(&error) {
+            // What a directory answers too. Its attributes say which it is;
+            // nothing of it is read for that.
+            Failure::Denied if fs::metadata(path).is_ok_and(|metadata| metadata.is_dir()) => {
+                Failure::NotAFile
+            }
+            other => other,
+        })?;
     // To the standard library a pipe or a device is a file as well.
     if !is_on_disk(&file) || file.metadata().map_err(|error| failure(&error))?.is_dir() {
         return Err(Failure::NotAFile);
@@ -315,5 +549,71 @@ mod tests {
         assert!(fs::symlink_metadata(&parent).unwrap().is_symlink());
         assert!(target.create_beside().is_err());
         assert_eq!(names(&elsewhere), [""; 0]);
+    }
+
+    /// The kernel takes more than a name: a path under the directory, and with a
+    /// colon at its start a new name for the content of the file itself.
+    #[test]
+    fn only_a_bare_name_is_given_to_the_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("below")).unwrap();
+        let file = create_new(&dir.path().join("file")).unwrap();
+        for name in [r"below\file", "below/file", ":stream", "file:stream", ""] {
+            for replace in [false, true] {
+                let error = rename_in_place(&file, name.as_ref(), replace).unwrap_err();
+                assert_eq!(error.kind(), io::ErrorKind::InvalidFilename, "{name}");
+            }
+        }
+        let long = "n".repeat(MAX_NAME_UNITS + 1);
+        let error = rename_in_place(&file, long.as_ref(), false).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidFilename);
+        drop(file);
+        assert_eq!(names(dir.path()), ["below", "file"]);
+        assert_eq!(names(&dir.path().join("below")), [""; 0]);
+        assert_eq!(fs::read(dir.path().join("file")).unwrap(), b"");
+
+        let file = create_new(&dir.path().join("longest")).unwrap();
+        rename_in_place(&file, long[1..].as_ref(), false).unwrap();
+    }
+
+    /// What somebody who may write in the directory can try once the file beside
+    /// the target is there: move that file away, put one of the same name where a
+    /// junction will lead, and make the emptied directory that junction. Renaming
+    /// and removing by path would then act on the other directory.
+    #[test]
+    fn a_directory_swapped_once_the_beside_file_is_there_redirects_nothing() {
+        for ending in ["free name", "replacing", "dropped"] {
+            let dir = tempfile::tempdir().unwrap();
+            let [parent, elsewhere] = ["parent", "elsewhere"].map(|name| dir.path().join(name));
+            fs::create_dir(&parent).unwrap();
+            fs::create_dir(&elsewhere).unwrap();
+            let target = Target::find(&parent.join("file")).unwrap();
+            let (mut beside, file) = target.create_beside().unwrap();
+            let [name] = names(&parent).try_into().unwrap();
+
+            let _ = fs::rename(parent.join(&name), dir.path().join("moved"));
+            fs::write(elsewhere.join(&name), "of another").unwrap();
+            let script = "& { New-Item -Force -ItemType Junction -Path $args[0] -Target $args[1] }";
+            let _ = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-Command", script])
+                .args([&parent, &elsewhere])
+                .output()
+                .unwrap();
+
+            match ending {
+                "free name" => beside.rename_to_free_name().unwrap(),
+                "replacing" => beside.rename_replacing().unwrap(),
+                _ => {}
+            }
+            drop(file);
+            drop(beside);
+            assert_eq!(names(&elsewhere), std::slice::from_ref(&name), "{ending}");
+            let untouched = fs::read_to_string(elsewhere.join(&name)).unwrap();
+            assert_eq!(untouched, "of another", "{ending}");
+            assert!(!fs::symlink_metadata(&parent).unwrap().is_symlink());
+            let expected: &[&str] = if ending == "dropped" { &[] } else { &["file"] };
+            assert_eq!(names(&parent), expected, "{ending}");
+            assert_eq!(names(dir.path()), ["elsewhere", "parent"], "{ending}");
+        }
     }
 }

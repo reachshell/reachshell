@@ -30,5 +30,12 @@ tempfile = { workspace = true }
 rustix = { workspace = true, features = ["fs"] }
 
 [target.'cfg(windows)'.dependencies]
-# What kind of thing an open handle is, and where it is without links.
-windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
+# What kind of thing an open handle is, and where it is without links; and to
+# rename and remove a file through its handle. The rename is the kernel's own
+# call (`Wdk_…`, with `Win32_System_IO` for its status block): only that one
+# takes a bare name as one in the directory of the file.
+windows-sys = { workspace = true, features = [
+    "Wdk_Storage_FileSystem",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+] }

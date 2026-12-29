@@ -775,3 +775,313 @@ fn a_name_with_a_root_and_no_drive_is_on_the_drive_of_the_base() {
     assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT);
     assert_eq!(names(base.path()), [""; 0]);
 }
+
+/// A path of `name` in `parent` as it is written, which `join` would not make of
+/// a name that has a drive in it.
+#[cfg(windows)]
+fn written(parent: &Path, name: &str) -> PathBuf {
+    format!("{}\\{name}", parent.display()).into()
+}
+
+/// A file arriving at `target` and committed, or the first refusal.
+#[cfg(windows)]
+fn pushed(target: &Path, force: bool) -> Result<bool, Failure> {
+    let mut incoming = Incoming::create(target, force)?;
+    incoming.write(CONTENT)?;
+    commit(incoming)
+}
+
+/// Windows only: a last name such as `C:other` is a path of its own to the
+/// system, in whatever directory this process is in on that drive.
+#[cfg(windows)]
+#[test]
+fn a_last_name_with_a_drive_in_it_is_not_taken_for_a_path() {
+    let here = std::env::current_dir().unwrap();
+    let dir = temp();
+    // `\\?\C:\…`, in which only `\` separates and nothing is made of a name.
+    let verbatim = fs::canonicalize(dir.path()).unwrap();
+    assert!(verbatim.to_str().unwrap().starts_with(r"\\?\"));
+    let elsewhere = format!("reachshell-test-{}", std::process::id());
+    for name in [
+        format!("{}{elsewhere}", drive(&here)),
+        format!("{}{elsewhere}", drive(&here).to_lowercase()),
+        format!("file:{elsewhere}"),
+    ] {
+        for parent in [dir.path(), verbatim.as_path()] {
+            for force in [false, true] {
+                let target = written(parent, &name);
+                let result = pushed(&target, force);
+                let outside = here.join(&elsewhere);
+                let escaped = outside.exists();
+                let _ = fs::remove_file(&outside);
+                assert!(!escaped, "{} was written elsewhere", target.display());
+                assert_eq!(result, Err(Failure::NotAFile), "{}", target.display());
+                assert_eq!(names(dir.path()), [""; 0], "{}", target.display());
+            }
+        }
+    }
+}
+
+/// Windows only: names that mean a device wherever they are, with whatever is
+/// behind a dot.
+#[cfg(windows)]
+#[test]
+fn a_device_name_is_refused_before_anything_is_created() {
+    let dir = temp();
+    let verbatim = fs::canonicalize(dir.path()).unwrap();
+    for name in [
+        "CON",
+        "con",
+        "PRN",
+        "AUX",
+        "aux",
+        "NUL",
+        "nul",
+        "COM1",
+        "com9",
+        "COM0",
+        "LPT1",
+        "lpt9",
+        "COM\u{b9}",
+        "LPT\u{b3}",
+        "CONIN$",
+        "conout$",
+        "con.txt",
+        "NUL.tar.gz",
+        "aux.",
+        "aux ",
+        "COM1 .txt",
+        "nul:",
+    ] {
+        for parent in [dir.path(), verbatim.as_path()] {
+            let path = written(parent, name);
+            for force in [false, true] {
+                assert_eq!(pushed(&path, force), Err(Failure::NotAFile), "{name}");
+            }
+            assert_eq!(not_opened(&path), Failure::NotAFile, "{name}");
+            assert_eq!(names(dir.path()), [""; 0], "{name}");
+        }
+    }
+    for path in [
+        r"\\.\NUL",
+        r"\\.\COM1",
+        r"\\.\CON",
+        r"\\.\pipe\reachshell-none",
+    ] {
+        for force in [false, true] {
+            assert_eq!(pushed(Path::new(path), force), Err(Failure::NotAFile));
+        }
+        assert_eq!(not_opened(Path::new(path)), Failure::NotAFile, "{path}");
+    }
+    // Ordinary names that only begin or end like one.
+    for name in [
+        "console",
+        "com10",
+        "nul2",
+        "a.con",
+        "lpt",
+        "COM",
+        "con-1.txt",
+    ] {
+        let path = dir.path().join(name);
+        assert_eq!(pushed(&path, false), Ok(false), "{name}");
+        assert_eq!(pushed(&path, true), Ok(true), "{name}");
+        let mut outgoing = Outgoing::open(&path).unwrap();
+        assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT, "{name}");
+    }
+}
+
+/// Runs `icacls` on `path`, which sets who may do what with it.
+#[cfg(windows)]
+fn icacls(path: &Path, args: &[&str]) {
+    let output = std::process::Command::new("icacls")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}
+
+/// The account the tests run as, as `icacls` takes it.
+#[cfg(windows)]
+fn account() -> String {
+    let output = std::process::Command::new("whoami").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+/// Windows only: an account that may back up files can open any file for that,
+/// whatever its access list says. A transfer is no backup.
+#[cfg(windows)]
+#[test]
+fn a_file_the_account_may_not_read_is_not_sent() {
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, CONTENT).unwrap();
+    // Nobody but the system: the owner may still change the list, not read.
+    icacls(&file, &["/inheritance:r", "/grant:r", "*S-1-5-18:(F)"]);
+    if File::open(&file).is_ok() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: this account reads a file whose access list names only the system"
+        );
+        return;
+    }
+    assert_eq!(not_opened(&file), Failure::Denied);
+}
+
+/// Windows only: what another program opened for itself alone is not read past
+/// it, half written as it may be.
+#[cfg(windows)]
+#[test]
+fn a_file_that_another_holds_for_itself_is_not_sent() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, CONTENT).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file)
+        .unwrap();
+    assert_eq!(not_opened(&file), Failure::Io);
+    drop(held);
+    let mut outgoing = Outgoing::open(&file).unwrap();
+    assert_eq!(read_all(&mut outgoing).unwrap(), CONTENT);
+}
+
+/// Windows only: the counterpart for an account that may restore files.
+#[cfg(windows)]
+#[test]
+fn a_directory_the_account_may_not_write_in_takes_no_file() {
+    let dir = temp();
+    let closed = dir.path().join("closed");
+    fs::create_dir(&closed).unwrap();
+    let may_read = format!("{}:(OI)(CI)(RX)", account());
+    icacls(
+        &closed,
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)(F)",
+            "/grant:r",
+            &may_read,
+        ],
+    );
+    if File::create(closed.join("probe")).is_ok() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: this account writes in a directory that lets it only read"
+        );
+        return;
+    }
+    for force in [false, true] {
+        assert_eq!(pushed(&closed.join("file"), force), Err(Failure::Denied));
+    }
+    assert_eq!(names(&closed), [""; 0]);
+}
+
+/// Windows only: replacing removes a file, which the account has to be allowed.
+#[cfg(windows)]
+#[test]
+fn a_file_the_account_may_not_remove_is_not_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = temp();
+    let kept = dir.path().join("kept");
+    fs::create_dir(&kept).unwrap();
+    let file = kept.join("file");
+    fs::write(&file, BEFORE).unwrap();
+    // New files may be made in the directory, nothing in it removed; the file
+    // itself may only be read.
+    let may_add = format!("{}:(RX,WD,AD)", account());
+    icacls(
+        &kept,
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(OI)(CI)(F)",
+            "/grant:r",
+            &may_add,
+        ],
+    );
+    let may_read = format!("{}:(RX)", account());
+    icacls(
+        &file,
+        &[
+            "/inheritance:r",
+            "/grant:r",
+            "*S-1-5-18:(F)",
+            "/grant:r",
+            &may_read,
+        ],
+    );
+    // Asked without the flag for a backup, as a rename asks.
+    let may_remove = fs::OpenOptions::new().access_mode(0x0001_0000).open(&file);
+    if may_remove.is_ok() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: this account removes a file that it is only let read"
+        );
+        return;
+    }
+    assert_eq!(pushed(&file, true), Err(Failure::Denied));
+    assert_eq!(fs::read(&file).unwrap(), BEFORE);
+    assert_eq!(names(&kept), ["file"]);
+    // So that the directory of the test can go.
+    icacls(&kept, &["/reset", "/T"]);
+}
+
+/// Windows only: the system refuses to replace a file that a program holds open
+/// without letting it be removed, and one that is marked read-only.
+#[cfg(windows)]
+#[test]
+fn a_target_that_is_held_or_read_only_is_not_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let dir = temp();
+    let file = dir.path().join("file");
+    fs::write(&file, BEFORE).unwrap();
+    // Shared for reading and writing, not for removing.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(3)
+        .open(&file)
+        .unwrap();
+    assert_eq!(pushed(&file, true), Err(Failure::Denied));
+    drop(held);
+    assert_eq!(fs::read(&file).unwrap(), BEFORE);
+    assert_eq!(names(dir.path()), ["file"]);
+
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions.clone()).unwrap();
+    assert_eq!(pushed(&file, true), Err(Failure::Denied));
+    assert_eq!(fs::read(&file).unwrap(), BEFORE);
+    assert_eq!(names(dir.path()), ["file"]);
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    fs::set_permissions(&file, permissions).unwrap();
+    assert_eq!(pushed(&file, true), Ok(true));
+    assert_eq!(fs::read(&file).unwrap(), CONTENT);
+}
+
+/// Windows only: while a file arrives, the file beside the target can be neither
+/// moved away nor removed, so the directory is never empty and stays one.
+#[cfg(windows)]
+#[test]
+fn the_beside_file_cannot_be_moved_or_removed_during_a_transfer() {
+    let dir = temp();
+    let parent = dir.path().join("parent");
+    fs::create_dir(&parent).unwrap();
+    let incoming = arrived(&parent.join("file"), false);
+    let [beside] = names(&parent).try_into().unwrap();
+    fs::rename(parent.join(&beside), dir.path().join("moved")).unwrap_err();
+    fs::remove_file(parent.join(&beside)).unwrap_err();
+    assert_eq!(names(dir.path()), ["parent"]);
+    assert_eq!(names(&parent), [beside]);
+    commit(incoming).unwrap();
+    assert_eq!(names(&parent), ["file"]);
+    assert_eq!(fs::read(parent.join("file")).unwrap(), CONTENT);
+}
