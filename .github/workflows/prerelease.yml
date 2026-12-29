@@ -1,14 +1,15 @@
 name: Pre-release
 
-# Unsigned builds of the command-line program, for trying it without a Rust
-# toolchain. They exist as workflow artifacts only: no release, no tag.
+# Unsigned builds of the command-line program and of the app, for trying them
+# without a Rust toolchain. They exist as workflow artifacts only: no release, no
+# tag.
 
 on:
   push:
     branches: [main]
   # Tests this workflow when it changes.
   pull_request:
-    paths: [.github/workflows/prerelease.yml]
+    paths: [.github/workflows/prerelease.yml, 'packaging/**']
   workflow_dispatch:
 
 permissions:
@@ -129,5 +130,124 @@ jobs:
         with:
           name: ${{ steps.collect.outputs.artifact }}
           path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  app:
+    strategy:
+      fail-fast: false
+      matrix:
+        # As above: a system that can run it, and GitHub's own runners only.
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          # Not the latest: a program needs the glibc it was linked against, and
+          # this image has 2.35, the oldest that the app supports. GitHub retires
+          # it on 17 April 2027.
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # As above.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      # The oldest macOS that the app is for, read by the compiler and written
+      # into the bundle.
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - name: Name the download
+        id: name
+        run: |
+          sha="$(git rev-parse HEAD)"
+          name="reachshell-app-${sha:0:7}-$TARGET"
+          # Where the program is once the download is unpacked.
+          case "$RUNNER_OS" in
+            Windows) archive="$name.zip" program=reachshell-app.exe ;;
+            macOS) archive="$name.zip" program=reachshell.app/Contents/MacOS/reachshell-app ;;
+            Linux) archive="$name.tar.gz" program=reachshell-app ;;
+          esac
+          {
+            echo "name=$name"
+            echo "archive=$archive"
+            echo "program=unpacked/$name/$program"
+            echo "bundle=unpacked/$name/reachshell.app"
+            echo "version=$(cargo pkgid -p reach-gui | sed 's/.*[#@]//')"
+          } >> "$GITHUB_OUTPUT"
+      # From here on the checks, all of what comes out of the packed archive.
+      - name: The app starts and knows its version
+        # One that opened its window instead would never end.
+        timeout-minutes: 2
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+          VERSION: ${{ steps.name.outputs.version }}
+        run: |
+          # The Windows program has no console. It writes to the pipe it is given.
+          said="$("$PROGRAM" --version)"
+          echo "$said"
+          [ "$said" = "reachshell-app $VERSION" ]
+      - name: The Windows app opens no console and takes libraries from the system only
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          $subsystem = (& $dumpbin /headers $env:PROGRAM) -match 'subsystem \('
+          $subsystem
+          if (-not ($subsystem -match '^\s*2 subsystem \(Windows GUI\)')) { throw 'not a window program' }
+          $flag = (& $dumpbin /loadconfig $env:PROGRAM) -match 'Dependent Load Flag'
+          $flag
+          # LOAD_LIBRARY_SEARCH_SYSTEM32
+          if (-not ($flag -match '^\s*0*800 Dependent Load Flag')) { throw 'libraries beside the program would be loaded' }
+      - name: The macOS bundle is whole and does not hide
+        if: runner.os == 'macOS'
+        env:
+          BUNDLE: ${{ steps.name.outputs.bundle }}
+        run: |
+          plutil -lint "$BUNDLE/Contents/Info.plist"
+          plist="$(plutil -convert xml1 -o - "$BUNDLE/Contents/Info.plist")"
+          echo "$plist"
+          # Invariant 5: LSUIElement and LSBackgroundOnly, and their older names.
+          if grep -E 'UIElement|BackgroundOnly' <<< "$plist"; then
+            echo 'the bundle would run without a place in the Dock'
+            exit 1
+          fi
+          codesign --verify --strict --verbose=2 "$BUNDLE"
+      - name: The Linux app needs no glibc above 2.35
+        if: runner.os == 'Linux'
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+        run: |
+          # No such line means that the list was not read, and stops here too.
+          versions="$(readelf --version-info --wide "$PROGRAM" | grep -oE 'GLIBC_[0-9A-Za-z_.]+' | sort -uV)"
+          echo "$versions"
+          # A name that is no version, such as GLIBC_PRIVATE, sorts last and fails.
+          newest="$(printf '%s\n' "$versions" GLIBC_2.35 | sort -V | tail -n 1)"
+          [ "$newest" = GLIBC_2.35 ]
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # As above. The archive goes up as it is packed, since the artifact store
+        # keeps no permissions and would break the bundle.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: ${{ steps.name.outputs.name }}
+          path: ${{ steps.name.outputs.archive }}
           if-no-files-found: error
           retention-days: 30
