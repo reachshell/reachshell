@@ -498,7 +498,8 @@ where
 ///
 /// A peer that is held up in a write may read nothing before it is through, not
 /// even the close. So what it still sends is taken from the start and dropped
-/// unseen, one message at a time: there is nobody left to get it.
+/// unseen, one message at a time: there is nobody left to get it. Of a peer that
+/// broke the protocol nothing more can be read, and it may learn of it late.
 async fn finish(mut conn: Conn, code: u16) {
     let frame = CloseFrame {
         code: code.into(),
