@@ -121,8 +121,15 @@ pub(crate) const TOO_MUCH: &str =
 
 const NO_CLEAN_UP: &str = "Files of earlier commands are not cleared away from {directory}: \
 the file system cannot lock files.";
-const LEFTOVERS_REMAIN: &str = "Some files of earlier commands could not be removed; they are in {directory}. \
-The first is {entry}: {reason}";
+/// The line about files of earlier commands that are still there. The three
+/// texts come from the file system: each is put in once and not read again, so
+/// a name that reads like a part to fill in stays what it is.
+fn leftovers_remain(directory: &str, entry: &str, reason: &str) -> String {
+    format!(
+        "Some files of earlier commands could not be removed; they are in {directory}. \
+         The first is {entry}: {reason}"
+    )
+}
 
 const RELAY_CONNECTING: &str =
     "Connecting to the relay {relay}. The invite is shown once it is reached.";
@@ -307,10 +314,11 @@ impl View {
                 entry,
                 reason,
             } => {
-                let text = LEFTOVERS_REMAIN
-                    .replace("{directory}", &in_line(&directory.display().to_string()))
-                    .replace("{entry}", &in_line(&entry.display().to_string()))
-                    .replace("{reason}", &in_line(reason));
+                let text = leftovers_remain(
+                    &in_line(&directory.display().to_string()),
+                    &in_line(&entry.display().to_string()),
+                    &in_line(reason),
+                );
                 line(&mut out, &text);
             }
             HostEvent::RelayFailed { error } => relay_failed(&mut out, error),

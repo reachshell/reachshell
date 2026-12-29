@@ -713,6 +713,22 @@ fn what_an_earlier_host_left_is_named_in_one_line() {
     assert!(shown.contains("reachshell/command_files"), "{shown}");
 }
 
+/// A name is shown as it is, also where it reads like a part of the line that
+/// is still to be filled in.
+#[test]
+fn a_leftover_named_like_a_placeholder_is_shown_as_itself() {
+    let shown = render(&HostEvent::LeftoversRemain {
+        directory: "/tmp/{entry}/{reason}".into(),
+        entry: "/tmp/{entry}/{reason}/{reason}{directory}".into(),
+        reason: "{directory} {entry} {reason}".into(),
+    });
+    assert_eq!(
+        shown.trim_end(),
+        "Some files of earlier commands could not be removed; they are in /tmp/{entry}/{reason}. \
+         The first is /tmp/{entry}/{reason}/{reason}{directory}: {directory} {entry} {reason}"
+    );
+}
+
 #[test]
 fn a_file_system_without_locks_is_named_in_one_line() {
     let shown = render(&HostEvent::CleanUpUnavailable {
