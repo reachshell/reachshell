@@ -51,6 +51,10 @@ pub enum IpcError {
     Untrusted,
     /// The session process of this name is the user's own and has a higher
     /// integrity level than this process. Only on Windows.
+    ///
+    /// The message is for the usual case, High above Medium. It is also given to
+    /// a process with the level Low beside a session that is not elevated: there
+    /// "elevated" is not the word, but the advice still works.
     #[error(
         "session \"{0}\" runs elevated and this command does not; run it from an elevated \
          terminal. Nothing was sent."
