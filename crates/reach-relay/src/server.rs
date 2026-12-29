@@ -495,15 +495,22 @@ where
 }
 
 /// Closes with `code` and no reason text: a stranger is told nothing more.
+///
+/// A peer that is held up in a write may read nothing before it is through, not
+/// even the close. So what it still sends is taken from the start and dropped
+/// unseen, one message at a time: there is nobody left to get it.
 async fn finish(mut conn: Conn, code: u16) {
     let frame = CloseFrame {
         code: code.into(),
         reason: Utf8Bytes::from_static(""),
     };
+    let (mut sink, mut stream) = (&mut conn.ws).split();
     let closing = async {
-        // Fails if the peer closed first; reading on completes its handshake.
-        let _ = conn.ws.close(Some(frame)).await;
-        while let Some(Ok(_)) = conn.ws.next().await {}
+        tokio::join!(
+            // Fails if the peer closed first; reading completes its handshake.
+            sink.send(Message::Close(Some(frame))),
+            async { while let Some(Ok(_)) = stream.next().await {} },
+        )
     };
     let _ = timeout(CLOSE_TIMEOUT, closing).await;
 }
