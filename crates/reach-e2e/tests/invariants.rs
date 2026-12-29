@@ -14,6 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+#[cfg(windows)]
+use futures_util::StreamExt;
+#[cfg(windows)]
+use reach_client::ipc::LocalSockets;
+#[cfg(windows)]
+use reach_client::ipc::frame::Request;
 use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
     AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal,
@@ -1261,4 +1267,112 @@ async fn invariant_9_a_transfer_writes_only_its_named_path_and_only_whole() {
             a_session_that_ends_in_a_pull(leaving, occupied).await;
         }
     }
+}
+
+/// What [`a_local_client_in_a_process_of_its_own`] is told: where the local
+/// sockets are, and the file its command would leave.
+#[cfg(windows)]
+const CLIENT_OF: &str = "REACH_E2E_CLIENT_OF";
+#[cfg(windows)]
+const CLIENT_LEAVES: &str = "REACH_E2E_CLIENT_LEAVES";
+/// Starts the line in which that client says how it went.
+#[cfg(windows)]
+const WENT: &str = "the client says: ";
+
+/// Not a test of its own: the other process of invariant 10.
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "started by invariant_10_a_lower_integrity_client_cannot_open_the_session_pipe"]
+async fn a_local_client_in_a_process_of_its_own() {
+    let (Some(place), Some(marker)) =
+        (std::env::var_os(CLIENT_OF), std::env::var_os(CLIENT_LEAVES))
+    else {
+        return;
+    };
+    let request = Request::Exec {
+        text: leave(Path::new(&marker)),
+        shell: None,
+        timeout_secs: 30,
+    };
+    let sockets = LocalSockets::at(Path::new(&place));
+    let went = match sockets.request("one", request).await {
+        Ok(mut replies) => {
+            let mut last = None;
+            while let Some(reply) = replies.next().await {
+                last = Some(reply);
+            }
+            format!("{last:?}")
+        }
+        Err(error) => error.to_string(),
+    };
+    println!("\n{WENT}{went}");
+}
+
+/// Runs that client from `program`, a copy of this test, and gives what it says.
+#[cfg(windows)]
+async fn client_from(program: &Path, place: &Path, marker: &Path) -> String {
+    let running = tokio::process::Command::new(program)
+        .args(["--exact", "a_local_client_in_a_process_of_its_own"])
+        .args(["--ignored", "--nocapture"])
+        .env(CLIENT_OF, place)
+        .env(CLIENT_LEAVES, marker)
+        .output();
+    let output = within("the other process", running).await.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    said.lines()
+        .find_map(|line| line.strip_prefix(WENT))
+        .unwrap_or_else(|| panic!("the client did not run: {output:?}"))
+        .to_owned()
+}
+
+/// Windows: a program of the same user with a lower integrity level than the
+/// session process, as one that is not elevated beside one that is, runs nothing
+/// on the host. The client is a process of its own, one level below this one: a new
+/// process gets no higher level than the label of its program file says. Low would
+/// prove nothing beside an elevated process, because Windows takes a pipe without
+/// a label for Medium and keeps Low away from it anyway.
+#[cfg(windows)]
+#[tokio::test]
+async fn invariant_10_a_lower_integrity_client_cannot_open_the_session_pipe() {
+    let mut rig = Rig::start().await;
+    let (process, code) = rig.session_process("one").await;
+    rig.approve(code).await;
+
+    let place = rig.dir.path().join("run");
+    let marker = rig.dir.path().join("marker");
+    let program = rig.dir.path().join("client.exe");
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let below = if reach_host::is_elevated() {
+        "Medium"
+    } else {
+        "Low"
+    };
+    let label = tokio::process::Command::new("icacls")
+        .arg(&program)
+        .args(["/setintegritylevel", below])
+        .output();
+    let labelled = within("the label", label).await.unwrap();
+    assert!(labelled.status.success(), "{labelled:?}");
+
+    let refused = client_from(&program, &place, &marker).await;
+    assert_eq!(
+        refused,
+        "session \"one\" runs elevated and this command does not; run it from an elevated \
+         terminal. Nothing was sent."
+    );
+    assert!(!marker.exists());
+
+    // The same client with the level of the session process is served.
+    let own = std::env::current_exe().unwrap();
+    let served = client_from(&own, &place, &marker).await;
+    assert!(served.contains("Exit"), "{served}");
+    assert!(marker.exists());
+    // It was the first command the host heard of.
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::CommandStarted { seq: 1, .. }
+    ));
+
+    process.ask(Request::Disconnect).await;
+    process.over().await;
 }

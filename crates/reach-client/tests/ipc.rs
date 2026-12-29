@@ -1279,6 +1279,38 @@ async fn silent_clients_do_not_keep_the_others_out() {
     ended(daemon).await;
 }
 
+/// A pipe that others hold every instance of keeps a client waiting before it
+/// has sent anything. A socket on Unix lets it connect and wait there.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_request_that_finds_every_place_taken_was_not_sent() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let mut silent = Vec::new();
+    // They have 10 seconds to say something before they lose their places.
+    let full = loop {
+        let one_more = timeout(Duration::from_secs(1), sockets.connect_raw("one")).await;
+        match one_more {
+            Ok(connection) => silent.push(connection.unwrap()),
+            Err(_) => break silent.len(),
+        }
+    };
+    assert!(full >= MAX_IPC_CONNECTIONS, "{full}");
+    let hurried = rig.sockets().request_timeout(Duration::from_secs(1));
+    let Err(error) = hurried.request("one", Request::Disconnect).await else {
+        panic!("there was a place");
+    };
+    assert!(matches!(error, IpcError::Unreached), "{error:?}");
+    drop(silent);
+    // It was not carried out: the session is still there to be ended.
+    assert_eq!(
+        all(&sockets, "one", Request::Disconnect).await,
+        vec![Reply::Done]
+    );
+    ended(daemon).await;
+}
+
 #[tokio::test]
 async fn files_and_information_go_through_the_session_process() {
     let mut rig = Rig::new().await;
