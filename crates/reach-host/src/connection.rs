@@ -29,7 +29,7 @@ use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
 use crate::policy::AdmissionPolicy;
-use crate::progress::{OWN_MESSAGE_BYTES, Progress, STREAM_PROGRESS_BYTES};
+use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
 use crate::runner::{RunError, Runner};
 use crate::ssh::{Admitted, HostHandler};
 
@@ -692,7 +692,7 @@ struct Watched<S> {
     closing: Arc<Closing>,
     /// Told of the bytes the stream takes.
     progress: Progress,
-    /// Bytes taken since it was last told, without the host's own small messages.
+    /// Bytes taken since it was last told, of the writes that count.
     written: usize,
 }
 
@@ -702,6 +702,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for Watched<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        self.progress.reading();
         let before = buf.filled().len();
         let read = Pin::new(&mut self.inner).poll_read(cx, buf);
         let ended = match &read {
@@ -726,7 +727,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Watched<S> {
         // By what was to be written and not by what was taken: a slow link takes
         // little of much at a time, and that is progress.
         if let Poll::Ready(Ok(bytes)) = taken
-            && buf.len() > OWN_MESSAGE_BYTES
+            && self.progress.counts(buf.len())
         {
             self.written = self.written.saturating_add(bytes);
             if self.written >= STREAM_PROGRESS_BYTES {
@@ -757,6 +758,7 @@ mod tests {
     use tokio::time::sleep;
 
     use super::*;
+    use crate::progress::OWN_MESSAGE_BYTES;
 
     fn watched<S>(inner: S) -> (Watched<S>, Arc<Closing>) {
         let closing = Arc::new(Closing::default());
@@ -905,6 +907,41 @@ mod tests {
                 () = writes => {}
             }
             assert_eq!(began.elapsed().as_secs(), limit.as_secs(), "{length}");
+        }
+    }
+
+    /// A small write counts between a window adjustment and the next read, and
+    /// not after it.
+    #[tokio::test(start_paused = true)]
+    async fn a_small_write_counts_if_an_adjustment_let_it_go() {
+        const LATER: Duration = Duration::from_secs(20);
+        for (read_first, limit) in [
+            (false, LATER + HELPER_SEND_TIMEOUT),
+            (true, HELPER_SEND_TIMEOUT),
+        ] {
+            let (near, _far) = tokio::io::duplex(2 * STREAM_PROGRESS_BYTES);
+            let (mut stream, _) = watched(near);
+            let progress = stream.progress.clone();
+            let began = Instant::now();
+            let writes = async {
+                sleep(LATER).await;
+                for _ in 0..STREAM_PROGRESS_BYTES / 64 {
+                    stream.progress.adjusted();
+                    if read_first {
+                        let nothing = timeout(Duration::ZERO, stream.read(&mut [0])).await;
+                        assert!(nothing.is_err());
+                    }
+                    stream.write_all(&[0; 64]).await.unwrap();
+                }
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                waited = progress.awaiting(std::future::pending::<()>()) => {
+                    assert!(waited.is_none());
+                }
+                () = writes => {}
+            }
+            assert_eq!(began.elapsed().as_secs(), limit.as_secs(), "{read_first}");
         }
     }
 

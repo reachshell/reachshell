@@ -1238,12 +1238,18 @@ async fn a_helper_that_takes_little_at_a_time_is_kept_until_it_stops() {
         }
         assert_eq!(taken, ROUNDS * grant as usize);
 
-        // In steps of the clock, and what passes in real time comes on top.
         let mut kept = Duration::ZERO;
-        while step_and_grant(&mut raw, theirs, STEP, 0).await.is_some() {
+        let mut gone = false;
+        while !gone && kept < HELPER_SEND_TIMEOUT {
+            gone = step_and_grant(&mut raw, theirs, STEP, 0).await.is_none();
             kept += STEP;
-            assert!(kept <= HELPER_SEND_TIMEOUT, "kept with {grant} bytes");
         }
+        // The time is up. What the host then does takes real time: its goodbye
+        // waits behind the output that nothing lets go, for 5 seconds. It gets
+        // much less than would let the 30 pass once more.
+        let ending = async { while !matches!(raw.message().await, SshMessage::Gone) {} };
+        let ended = tokio::time::timeout(HELPER_SEND_TIMEOUT / 3, ending).await;
+        assert!(gone || ended.is_ok(), "kept with {grant} bytes");
         let (_, ended, _) = rig.spent().await;
         assert_eq!(ended, Some(EndReason::HelperStalled));
     }
