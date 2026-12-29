@@ -349,7 +349,9 @@ async fn pass(
         }
         if now.slow == Some(direction) {
             let room = u32::try_from(bytes.len()).unwrap();
+            reach_proto::diag!("link has {room}, room {}", shared.allowed.available_permits());
             shared.allowed.acquire_many(room).await.unwrap().forget();
+            reach_proto::diag!("link passes {room}, room {}", shared.allowed.available_permits());
         }
         if let Some((way, after)) = now.cut
             && way == direction

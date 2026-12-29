@@ -943,6 +943,7 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
     let content = content(40 * TRANSFER_BLOCK);
     std::fs::write(&from, &content).unwrap();
 
+    reach_proto::diag!("test begins to_host={to_host}");
     let clock = Clock::stop();
     let began = Instant::now();
     wire.slow(if to_host {
@@ -982,10 +983,12 @@ async fn over_a_slow_link(to_host: bool) -> Duration {
         if transfer.is_finished() {
             break;
         }
+        reach_proto::diag!("test step: written {} -> {} after {:?} real", before, written(), since.elapsed());
         before = written();
         clock.advance(STEP).await;
         wire.allow(PASSES);
     }
+    reach_proto::diag!("test: transfer is finished, written {}", written());
     let took = began.elapsed();
     let ended = transfer.await.unwrap();
     assert!(ended.is_ok(), "to the host: {to_host}, {took:?}: {ended:?}");

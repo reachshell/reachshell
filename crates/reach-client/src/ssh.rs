@@ -225,10 +225,11 @@ impl client::Handler for Pinned {
     ) -> Result<(), Self::Error> {
         match reason {
             DisconnectReason::ReceivedDisconnect(_) => {
+                reach_proto::diag!("helper russh goodbye");
                 self.end.send_replace(Some(End::Goodbye));
                 Ok(())
             }
-            DisconnectReason::Error(error) => Err(error),
+            DisconnectReason::Error(error) => { reach_proto::diag!("helper russh ended {error:?}"); Err(error) }
         }
     }
 }

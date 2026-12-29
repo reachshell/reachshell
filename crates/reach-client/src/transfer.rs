@@ -140,7 +140,7 @@ async fn on_disk<T: Send + 'static>(
 ) -> Result<T, TransferError> {
     match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
-        Err(_) => Err(Failure::Stalled),
+        Err(_) => { reach_proto::diag!("LIMIT helper disk TRANSFER_IDLE"); Err(Failure::Stalled) }
     }
     .map_err(TransferError::Local)
 }
@@ -423,7 +423,7 @@ impl<O: Output> Talk<'_, O> {
         tokio::select! {
             biased;
             // First, or messages that mean nothing could put it off for ever.
-            () = sleep_until(deadline) => Err(TransferError::Local(Failure::Stalled)),
+            () = sleep_until(deadline) => { reach_proto::diag!("LIMIT helper hear TRANSFER_IDLE"); Err(TransferError::Local(Failure::Stalled)) }
             message = self.read.wait() => {
                 self.apply(message);
                 Ok(())
