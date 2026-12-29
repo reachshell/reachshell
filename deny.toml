@@ -58,7 +58,7 @@ skip = [
     { crate = "syn@2.0.119", reason = "older copy behind jni 0.22" },
     { crate = "windows-link@0.100.0", reason = "older copy behind jni 0.22" },
     # process-wrap (command runner, Windows) is on windows 0.101, pageant inside
-    # russh still on 0.62.
+    # russh still on 0.62, and so is wgpu (the window on Windows).
     { crate = "windows@0.62.2", reason = "older copy behind pageant in russh" },
     { crate = "windows-collections@0.3.2", reason = "older copy behind pageant in russh" },
     { crate = "windows-core@0.62.2", reason = "older copy behind pageant in russh" },
@@ -98,6 +98,9 @@ skip = [
     # The window's clipboard and icon.
     { crate = "hashbrown@0.15.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
     { crate = "foldhash@0.1.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
+    # wgpu, which draws the window on Windows.
+    { crate = "hashbrown@0.16.1", reason = "older copy behind gpu-allocator in wgpu" },
+    { crate = "rustc-hash@1.1.0", reason = "older copy behind naga and wgpu-core" },
     { crate = "miniz_oxide@0.8.9", reason = "older copy behind png" },
 ]
 wildcards = "deny"

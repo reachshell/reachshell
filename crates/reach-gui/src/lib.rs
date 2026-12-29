@@ -4,3 +4,5 @@
 // reported as unused.
 use eframe as _;
 use egui as _;
+
+mod platform;

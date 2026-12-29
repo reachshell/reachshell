@@ -18,11 +18,9 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 
-/// The system calls without a safe form.
+/// The system calls without a safe form, and what differs between the systems.
 #[allow(unsafe_code)]
 mod platform {
-    use eframe::glow::{self, HasContext as _};
-
     extern "C" fn at_exit() {
         super::log("atexit");
     }
@@ -35,18 +33,50 @@ mod platform {
         }
     }
 
-    /// Which OpenGL the system gave the window.
-    pub fn renderer(gl: &glow::Context) -> String {
+    /// What the system gave the window to draw with.
+    #[cfg(not(windows))]
+    pub fn renderer(cc: &eframe::CreationContext<'_>) -> Option<String> {
+        use eframe::glow::{self, HasContext as _};
+        let gl = cc.gl.as_ref()?;
         // SAFETY: `eframe` hands out the context while it is current on this
         // thread, and both names are ones that OpenGL 2.0 knows.
-        unsafe {
+        Some(unsafe {
             format!(
-                "{} / {}",
+                "OpenGL {} / {}",
                 gl.get_parameter_string(glow::RENDERER),
                 gl.get_parameter_string(glow::VERSION)
             )
-        }
+        })
     }
+
+    /// What the system gave the window to draw with.
+    #[cfg(windows)]
+    pub fn renderer(cc: &eframe::CreationContext<'_>) -> Option<String> {
+        let info = cc.wgpu_render_state.as_ref()?.adapter.get_info();
+        Some(format!(
+            "{:?} {} ({:?})",
+            info.backend, info.name, info.device_type
+        ))
+    }
+
+    /// `eframe::App::on_exit`, which has another signature with each renderer.
+    #[cfg(not(windows))]
+    macro_rules! on_exit {
+        ($body:expr) => {
+            fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+                $body
+            }
+        };
+    }
+    #[cfg(windows)]
+    macro_rules! on_exit {
+        ($body:expr) => {
+            fn on_exit(&mut self) {
+                $body
+            }
+        };
+    }
+    pub(crate) use on_exit;
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -159,9 +189,7 @@ impl eframe::App for Probe {
         }
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        log("on_exit");
-    }
+    platform::on_exit!(log("on_exit"));
 }
 
 fn main() -> ExitCode {
@@ -208,9 +236,7 @@ fn main() -> ExitCode {
         "reachshell-probe",
         options,
         Box::new(move |cc| {
-            if let Some(gl) = &cc.gl {
-                log(&format!("OpenGL: {}", platform::renderer(gl)));
-            }
+            log(&format!("renderer: {:?}", platform::renderer(cc)));
             // As the driver of the app will: a thread of its own that asks for a
             // frame once a second, whatever the window thread is doing.
             let ctx = cc.egui_ctx.clone();

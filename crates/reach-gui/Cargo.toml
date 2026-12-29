@@ -24,6 +24,15 @@ undocumented_unsafe_blocks = "deny"
 eframe = { workspace = true }
 egui = { workspace = true }
 
+[target.'cfg(not(windows))'.dependencies]
+eframe = { workspace = true, features = ["glow", "wayland", "x11"] }
+
+# Direct3D 12, which draws in software where there is no graphics driver. There
+# OpenGL is older than the 2.0 that `glow` needs.
+[target.'cfg(windows)'.dependencies]
+eframe = { workspace = true, features = ["wgpu_no_default_features"] }
+wgpu = { workspace = true }
+
 [dev-dependencies]
 # `atexit`, for the example that records how a window ends.
 libc = { workspace = true }
