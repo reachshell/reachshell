@@ -17,6 +17,9 @@ const PENDING: &str = "pending";
 const ACTIVE: &str = "active";
 const ENDED: &str = "ended";
 const BUSY: &str = "busy";
+/// Windows: its session process has a higher integrity level than this command,
+/// which it therefore serves nothing.
+const ELEVATED: &str = "elevated";
 const NOT_ANSWERING: &str = "not answering";
 
 /// One session, as it is printed. The texts are as they were received.
@@ -91,6 +94,7 @@ async fn ask(sockets: &LocalSockets, name: String) -> Option<Listed> {
             kind: ErrorKind::Busy,
             ..
         })) => (BUSY, None),
+        Some(Err(IpcError::Elevated(_))) => (ELEVATED, None),
         _ => (NOT_ANSWERING, None),
     };
     Some(Listed {
