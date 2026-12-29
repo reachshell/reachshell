@@ -62,6 +62,14 @@ pub(crate) fn read_invite(input: impl Read) -> io::Result<Zeroizing<String>> {
     Ok(text)
 }
 
+/// The verification code in the answer of a session process, in two halves.
+fn code_halves(answer: &str) -> Option<(&str, &str)> {
+    answer
+        .strip_prefix(CODE)
+        .filter(|code| code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|code| code.split_at_checked(3))
+}
+
 async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
     let program = match std::env::current_exe() {
         Ok(program) => program,
@@ -105,11 +113,7 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
     if let Some(error) = answer.strip_prefix(ERROR) {
         return output::fail(error);
     }
-    let code = answer
-        .strip_prefix(CODE)
-        .filter(|code| code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit()))
-        .and_then(|code| code.split_at_checked(3));
-    let Some((first, second)) = code else {
+    let Some((first, second)) = code_halves(answer) else {
         return output::fail("the session process ended without saying why");
     };
     output::say(format_args!(
@@ -117,4 +121,27 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
          {first} {second}"
     ));
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_code_is_six_digits_and_nothing_else() {
+        let halves = |code: &str| code_halves(&format!("{CODE}{code}")).is_some();
+        assert_eq!(code_halves(&format!("{CODE}483921")), Some(("483", "921")));
+        for none in ["", "48392", "4839211", "48392x", "\u{1b}[2J48"] {
+            assert!(!halves(none), "{none:?}");
+        }
+        assert_eq!(code_halves("483921"), None);
+    }
+
+    /// With what a chat program puts around it, and not without end.
+    #[test]
+    fn an_invite_is_read_up_to_its_longest_paste() {
+        let pasted = vec![b' '; 20 * 1024];
+        assert_eq!(read_invite(&pasted[..]).unwrap().len(), 16 * 1024);
+        assert_eq!(read_invite(&b"RS1-text"[..]).unwrap().as_str(), "RS1-text");
+    }
 }
