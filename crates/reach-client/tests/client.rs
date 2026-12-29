@@ -31,14 +31,14 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, HELPER_SEND_TIMEOUT,
-    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE,
-    OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    INACTIVITY_TIMEOUT, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN,
+    MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::server::{Auth, ChannelOpenHandle, Handler, Msg, Session};
-use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet, Preferred, kex};
+use russh::{Channel, ChannelId, Disconnect, MethodKind, MethodSet, Preferred, Sig, kex};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tempfile::TempDir;
@@ -3353,6 +3353,8 @@ impl AsyncWrite for Closing {
 struct Hold {
     hold: watch::Sender<bool>,
     waits: watch::Receiver<bool>,
+    /// Bytes of the host's that went into the pipe to the helper.
+    passed: Arc<AtomicUsize>,
 }
 
 impl Hold {
@@ -3378,8 +3380,20 @@ impl Hold {
                 let _ = tokio::io::copy(&mut from_helper, &mut tokio::io::sink()).await;
             }
         });
+        let passed = Arc::new(AtomicUsize::new(0));
+        let counts = passed.clone();
         tokio::spawn(async move {
-            let _ = tokio::io::copy(&mut from_host, &mut to_helper).await;
+            let mut buffer = [0; Self::PIPE];
+            while let Ok(read @ 1..) = from_host.read(&mut buffer).await {
+                let mut left = &buffer[..read];
+                while !left.is_empty() {
+                    let Ok(written) = to_helper.write(left).await else {
+                        return;
+                    };
+                    counts.fetch_add(written, Ordering::SeqCst);
+                    left = &left[written..];
+                }
+            }
             let _ = to_helper.shutdown().await;
         });
         let near = Closing {
@@ -3390,6 +3404,7 @@ impl Hold {
         let hold = Self {
             hold,
             waits: is_waiting,
+            passed,
         };
         (near, hold)
     }
@@ -3494,6 +3509,74 @@ async fn a_result_that_arrived_while_a_write_was_held_up_is_kept() {
     assert_eq!(
         closing_reason(&dir.path().join("helper")),
         "host disconnected"
+    );
+}
+
+/// A host that keeps to no window while the helper cannot write gets rid of what
+/// the helper reads ahead, and no more. The helper then ends by itself.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_floods_a_helper_whose_write_is_held_up_is_given_up() {
+    // russh keeps to the window with data, so these are signals with a long
+    // message, on which there is no window.
+    const PIECE: usize = 128 * 1024;
+    let (host, far) = tokio::io::duplex(Hold::PIPE);
+    let (near, mut held) = Hold::over(host);
+    let (flood, started) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (may_flood, has_started) = (flood.clone(), started.clone());
+    let server = Hostile {
+        play: Box::new(move |mut stage| {
+            let (flood, started) = (may_flood.clone(), has_started.clone());
+            Box::pin(async move {
+                stage.accept().await;
+                started.notify_one();
+                flood.notified().await;
+                for _ in 0..4 * READ_AHEAD_LIMIT / PIECE {
+                    let (message, none) = ("x".repeat(PIECE), String::new());
+                    let (channel, handle) = (stage.channel, &stage.handle);
+                    let sent = handle.exit_signal_request(channel, Sig::TERM, false, message, none);
+                    if sent.await.is_err() {
+                        break;
+                    }
+                }
+            })
+        }),
+        channels: HashMap::new(),
+        stingy: false,
+        blocking: None,
+    };
+    let (session, _dir) = served_over(server, near, far, |config| {
+        // It is the helper that has to notice.
+        config.inactivity_timeout = None;
+        config.keepalive_interval = None;
+    })
+    .await;
+    // Much more than the pipe holds, and none of it from a disk, for which the
+    // clock would not wait.
+    let long = "x".repeat(MAX_COMMAND_LEN);
+    let (out, _unread) = mpsc::channel(1);
+    let ending = async {
+        started.notified().await;
+        held.start().await;
+        let (before, began) = (held.passed.load(Ordering::SeqCst), Instant::now());
+        flood.notify_one();
+        session.closed().await;
+        let took = began.elapsed();
+        assert!(
+            took < INACTIVITY_TIMEOUT + Duration::from_secs(1),
+            "{took:?}"
+        );
+        held.passed.load(Ordering::SeqCst) - before
+    };
+    let (ended, passed) = timeout(FOREVER, async {
+        tokio::join!(session.exec(None, &long, LIMIT, out), ending)
+    })
+    .await
+    .expect("both end");
+    assert_eq!(ended, Err(ExecError::Lost));
+    // The pipe may have been full before, or fill up now.
+    assert!(
+        (READ_AHEAD_LIMIT..=READ_AHEAD_LIMIT + Hold::PIPE).contains(&passed),
+        "{passed}"
     );
 }
 

@@ -19,15 +19,15 @@ use reach_client::ipc::frame::{Reply, Request, State};
 use reach_client::{ActiveSession, ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
     AuthReply, Direction, Family, LABEL, Leg, Mitm, PATIENCE, RawSsh, Rig, SessionProcess,
-    SshMessage, Wire, beside_files, content, exec, logs, native, only_log, process, pull_header,
-    push_header, whole, with_hostile_host, within,
+    SshMessage, Wire, beside_files, content, exec, native, only_log, process, pull_header,
+    push_header, whole, within,
 };
 use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
-    HELPER_SEND_TIMEOUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES,
-    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE,
-    MAX_UNACKED_BLOCKS, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN,
+    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
+    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
@@ -1093,86 +1093,6 @@ async fn network_loss_mid_command() {
         assert!(after >= KEEPALIVE_INTERVAL * 2, "given up after {after:?}");
     }
     drop(wire);
-}
-
-/// A host that takes nothing of what the helper pushes and sends far more than
-/// the window of a channel, and than the helper reads ahead: the helper neither
-/// waits for good nor needs the host to end it.
-#[tokio::test]
-async fn a_host_that_floods_a_helper_it_does_not_read_is_given_up() {
-    const FLOOD: usize = 16 * READ_AHEAD_LIMIT;
-    let _left_out = logs::leave_out();
-    let asked_for = Arc::new(AtomicUsize::new(0));
-    let (told, mut hears) = tokio::sync::mpsc::channel(1);
-    let (session, dir) = with_hostile_host(move |asked| {
-        let last = asked_for.fetch_add(1, Ordering::SeqCst) + 1 == MAX_CONCURRENT_COMMANDS;
-        let told = told.clone();
-        async move {
-            if last {
-                asked.stop_reading();
-                told.send(asked.sent()).await.unwrap();
-                asked.flood(FLOOD).await;
-            }
-            std::future::pending::<()>().await;
-        }
-    })
-    .await;
-    let session = Arc::new(session);
-    // One push a place, which is all a helper has on the way at once. Whether that
-    // fills the way to the host, and the helper has to wait, is up to how much
-    // the sockets of this system hold; the helper has to end in both cases.
-    let large = dir.path().join("large");
-    std::fs::write(&large, content(2 * MAX_UNACKED_BLOCKS * TRANSFER_BLOCK)).unwrap();
-    let pushes: Vec<_> = (0..MAX_CONCURRENT_COMMANDS)
-        .map(|_| {
-            let (session, large) = (Arc::clone(&session), large.clone());
-            tokio::spawn(async move { session.push(&large, "theirs", false).await })
-        })
-        .collect();
-    let sent = within("the flood", hears.recv()).await.unwrap();
-    let clock = Clock::stop();
-    let began = Instant::now();
-    let over = tokio::spawn({
-        let session = Arc::clone(&session);
-        async move { session.closed().await }
-    });
-    let rest = async || {
-        for _ in 0..20 {
-            tokio::task::yield_now().await;
-            std::thread::sleep(Duration::from_micros(200));
-        }
-    };
-    // The clock stands still until nothing moves any more.
-    let mut count = 0;
-    let mut since = std::time::Instant::now();
-    while since.elapsed() < Duration::from_secs(1) {
-        rest().await;
-        let now = sent.load(Ordering::SeqCst);
-        if now != count {
-            (count, since) = (now, std::time::Instant::now());
-        }
-    }
-    let mut at_bound = None;
-    while !over.is_finished() {
-        let left = INACTIVITY_TIMEOUT.saturating_sub(began.elapsed());
-        if left.is_zero() {
-            // What remains to be done takes real time.
-            let since = at_bound.get_or_insert_with(std::time::Instant::now);
-            assert!(since.elapsed() < PATIENCE, "the helper does not end");
-        } else {
-            clock.advance(left.min(Duration::from_secs(1))).await;
-        }
-        rest().await;
-    }
-    eprintln!(
-        "the host sent {count}, given up after {:?}",
-        began.elapsed()
-    );
-    drop(clock);
-    over.await.unwrap();
-    for push in pushes {
-        assert!(within("the push", push).await.unwrap().is_err());
-    }
 }
 
 /// Reads one channel to its end.
