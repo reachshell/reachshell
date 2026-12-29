@@ -403,6 +403,52 @@ mod tests {
         }
     }
 
+    /// A junction is a link that needs no privilege and is no symbolic link.
+    /// One that has the name of a note is read as nothing, and nothing is read,
+    /// removed or changed behind it. The junction itself loses the name of the
+    /// note and stays under the one it was taken by: it is no file, so nothing
+    /// here removes it.
+    #[cfg(windows)]
+    #[test]
+    fn a_junction_named_like_a_note_is_no_note_and_what_it_leads_to_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        fs::remove_file(&path).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("kept"), "x").unwrap();
+        let junction = |at: &Path| {
+            let made = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .args([at, &elsewhere])
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+
+        junction(&path);
+        assert!(read(&path).is_err());
+        assert!(sockets.notes().is_empty());
+        assert!(!path.exists(), "what is no note loses the name");
+        junction(&path);
+        assert!(taken(&sockets).is_none());
+        junction(&path);
+        sockets.clear_old_notes(Duration::ZERO);
+
+        assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"x");
+        let rest: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .collect();
+        assert_eq!(rest.len(), 3, "each junction stays, under another name");
+        for entry in &rest {
+            let name = entry.file_name().into_string().unwrap();
+            assert!(name.starts_with(BESIDE_PREFIX), "{name}");
+            assert!(!entry.metadata().unwrap().is_file(), "{name}");
+        }
+    }
+
     /// Only a regular file is one of these.
     #[cfg(unix)]
     #[test]
