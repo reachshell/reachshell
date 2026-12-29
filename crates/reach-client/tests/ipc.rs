@@ -1542,6 +1542,47 @@ async fn disconnect_gets_through_when_every_other_place_is_taken() {
     ended(daemon).await;
 }
 
+/// Every place for requests is taken, and clients that are told so neither read
+/// that nor leave, more of them than are waited for. `disconnect` comes behind
+/// them all.
+#[tokio::test]
+async fn clients_that_were_turned_away_do_not_hold_up_disconnect() {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (_, daemon) = rig.pending("one").await;
+    let mut waiting = Vec::new();
+    for _ in 1..MAX_IPC_CONNECTIONS {
+        waiting.push(sockets.request("one", Request::Wait).await.unwrap());
+    }
+    let status = encode(&Request::Status).unwrap();
+    let (sent, mut all_sent) = mpsc::channel::<()>(1);
+    let mut stuck = tokio::task::JoinSet::new();
+    for _ in 0..2 * MAX_IPC_CONNECTIONS + 8 {
+        let (sockets, status, sent) = (sockets.clone(), status.clone(), sent.clone());
+        stuck.spawn(async move {
+            let mut connection = sockets.connect_raw("one").await.unwrap();
+            // One beyond what is waited for may be gone already.
+            let _ = connection.write_all(&status).await;
+            drop(sent);
+            std::future::pending::<()>().await;
+        });
+    }
+    drop(sent);
+    // On Windows a client gets a pipe only once its turn has come.
+    if cfg!(unix) {
+        let _ = timeout(PATIENCE, all_sent.recv()).await.expect("all wait");
+    }
+    let since = std::time::Instant::now();
+    let replies = all(&sockets, "one", Request::Disconnect).await;
+    assert_eq!(replies, vec![Reply::Done]);
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(10), "it took {took:?}");
+    drop((waiting, stuck));
+    ended(daemon).await;
+}
+
 /// Why the session process has no answer about the host.
 fn info_failure(replies: &[Reply]) -> (ErrorKind, &str) {
     let [Reply::Error { kind, message }] = replies else {

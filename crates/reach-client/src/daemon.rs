@@ -209,6 +209,7 @@ impl LocalSockets {
             request_timeout: self.request_timeout,
             stall_limit: self.stall_limit,
             others: server::others(),
+            turned_away: server::turned_away(),
         };
         let server = tokio::spawn(server::serve(listener, shared, release, async {
             let _ = shutdown.await;

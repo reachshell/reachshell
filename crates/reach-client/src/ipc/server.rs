@@ -10,7 +10,8 @@
 //!
 //! A connection is closed by the session process only once its client has left
 //! or has been given up, since closing it can throw away what the client has
-//! not read. So the connections that exist are those of the limit.
+//! not read. So the connections that exist are those of the limit, and beside
+//! them as many again whose clients were told that every place is taken.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -44,6 +45,11 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// more of them run than there are places.
 const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
 
+/// The most clients that are waited for after they were told [`BUSY`]. They keep
+/// no connection place meanwhile, or a few of them that do not leave would keep
+/// `disconnect` out. One beyond these is not waited for.
+const TURNED_AWAY: usize = MAX_IPC_CONNECTIONS;
+
 const BUSY: &str =
     "the session process is busy: too many requests are running; try again when one has ended";
 const LOCAL_NOT_ABSOLUTE: &str = "the path on this computer has to be absolute";
@@ -63,11 +69,18 @@ pub(crate) struct Shared {
     pub(crate) stall_limit: Duration,
     /// See [`OTHER_REQUESTS`].
     pub(crate) others: Arc<Semaphore>,
+    /// See [`TURNED_AWAY`].
+    pub(crate) turned_away: Arc<Semaphore>,
 }
 
 /// The places of [`Shared::others`].
 pub(crate) fn others() -> Arc<Semaphore> {
     Arc::new(Semaphore::new(OTHER_REQUESTS))
+}
+
+/// The places of [`Shared::turned_away`].
+pub(crate) fn turned_away() -> Arc<Semaphore> {
+    Arc::new(Semaphore::new(TURNED_AWAY))
 }
 
 /// One of the places of [`Shared::others`], shared by a connection and the work
@@ -114,10 +127,7 @@ pub(crate) async fn serve(
             let connection = listener.accept().await;
             while connections.try_join_next().is_some() {}
             let shared = shared.clone();
-            connections.spawn(async move {
-                handle(connection, shared).await;
-                drop(slot);
-            });
+            connections.spawn(handle(connection, shared, Some(slot)));
         }
     };
     tokio::select! {
@@ -132,8 +142,9 @@ pub(crate) async fn serve(
     .await;
 }
 
-/// One client: its request, then the replies.
-async fn handle<C>(connection: C, mut shared: Shared)
+/// One client: its request, then the replies. `slot` is its place among the
+/// connections, kept to the end unless the client is turned away.
+async fn handle<C>(connection: C, mut shared: Shared, slot: Option<OwnedSemaphorePermit>)
 where
     C: AsyncRead + AsyncWrite + Send,
 {
@@ -156,8 +167,16 @@ where
         _ => match shared.others.clone().try_acquire_owned() {
             Ok(place) => Some(Arc::new(place)),
             Err(_) => {
-                if send(&mut to, &failed(ErrorKind::Busy, BUSY)).await.is_ok() {
-                    until_gone(&mut from).await;
+                let reply = failed(ErrorKind::Busy, BUSY);
+                if let Ok(_waited_for) = shared.turned_away.clone().try_acquire_owned() {
+                    drop(slot);
+                    if send(&mut to, &reply).await.is_ok() {
+                        until_gone(&mut from).await;
+                    }
+                } else {
+                    // Without waiting even for the client to take it: the reply
+                    // goes out if there is room for it.
+                    let _ = timeout(Duration::ZERO, send(&mut to, &reply)).await;
                 }
                 return;
             }
@@ -497,6 +516,7 @@ mod tests {
             request_timeout: IPC_REQUEST_TIMEOUT,
             stall_limit: IPC_STALL_LIMIT,
             others: others(),
+            turned_away: turned_away(),
         }
     }
 
@@ -504,7 +524,7 @@ mod tests {
     async fn a_client_that_sends_nothing_is_dropped() {
         let (mut client, server) = tokio::io::duplex(64);
         let since = Instant::now();
-        let task = tokio::spawn(handle(server, shared()));
+        let task = tokio::spawn(handle(server, shared(), None));
         assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
         assert_eq!(since.elapsed().as_secs(), IPC_REQUEST_TIMEOUT.as_secs());
         task.await.unwrap();
@@ -513,7 +533,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_request_over_the_limit_is_refused_before_it_is_read() {
         let (mut client, server) = tokio::io::duplex(1024);
-        let task = tokio::spawn(handle(server, shared()));
+        let task = tokio::spawn(handle(server, shared(), None));
         client.write_all(&u32::MAX.to_be_bytes()).await.unwrap();
         let reply: Reply = frame::read(&mut client).await.unwrap();
         assert!(matches!(
@@ -530,7 +550,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_command_over_the_limit_is_answered_with_the_limit() {
         let (mut client, server) = tokio::io::duplex(1024);
-        let task = tokio::spawn(handle(server, shared()));
+        let task = tokio::spawn(handle(server, shared(), None));
         let request = Request::Exec {
             shell: None,
             text: "a".repeat(MAX_COMMAND_LEN + 1),
@@ -617,7 +637,7 @@ mod tests {
                     phase: watch::channel(ended.clone()).1,
                     ..shared()
                 };
-                let task = tokio::spawn(handle(server, shared));
+                let task = tokio::spawn(handle(server, shared, None));
                 client
                     .write_all(&frame::encode(&request).unwrap())
                     .await
@@ -635,7 +655,7 @@ mod tests {
     async fn a_connection_stays_until_its_client_leaves_or_takes_too_long() {
         let (mut client, server) = tokio::io::duplex(1024);
         let since = Instant::now();
-        let task = tokio::spawn(handle(server, shared()));
+        let task = tokio::spawn(handle(server, shared(), None));
         client
             .write_all(&frame::encode(&Request::Status).unwrap())
             .await
