@@ -588,6 +588,19 @@ async fn a_close_is_answered_and_is_eof() {
     drop(tunnel);
 }
 
+/// The tests of `reach-client` have a stand-in for the tunnel that does this.
+#[tokio::test]
+async fn a_write_after_the_close_was_read_is_a_broken_pipe() {
+    let (mut tunnel, mut server) = scripted_pair().await;
+    server.send(Message::binary(&b"last"[..])).await.unwrap();
+    server.close(None).await.unwrap();
+    assert_eq!(receive(&mut tunnel, 4).await, b"last");
+    let mut buffer = [0; 8];
+    assert_eq!(soon(tunnel.read(&mut buffer)).await.unwrap(), 0);
+    let error = soon(tunnel.write(b"more")).await.unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+}
+
 #[tokio::test]
 async fn a_dropped_connection_is_eof_on_read() {
     let (mut tunnel, server) = scripted_pair().await;

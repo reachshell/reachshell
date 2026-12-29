@@ -145,6 +145,7 @@ const END_HELPER_DISCONNECTED: &str = "The helper ended the session.";
 const END_CONNECTION_LOST: &str = "The connection to the helper was lost.";
 const END_HOST_CLOSED: &str =
     "The session ended because this program could no longer show what happens.";
+const AUDIT_LOG_UNAVAILABLE: &str = "The audit log of this session cannot be written: {error}.";
 const END_AUDIT_FAILED: &str = "The session ended because the audit log could not be written.";
 const END_TOO_MANY_REFUSALS: &str =
     "The session ended because too many of the helper's commands were refused.";
@@ -323,6 +324,10 @@ impl View {
                 line(&mut out, &text);
             }
             HostEvent::RelayFailed { error } => relay_failed(&mut out, error),
+            HostEvent::AuditLogUnavailable { reason } => {
+                let why = in_line(reason);
+                line(&mut out, &AUDIT_LOG_UNAVAILABLE.replace("{error}", &why));
+            }
             HostEvent::SessionEnded { reason } => {
                 self.end_commands(&mut out);
                 line(&mut out, end_text(*reason));

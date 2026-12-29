@@ -19,7 +19,7 @@ use reach_proto::limits::{
     CONNECT_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_ACCESS_TOKEN_LEN, MAX_WS_MESSAGE,
 };
 use reach_proto::relay::{PAIRED, Role, close, parse_relay_path};
-use socket2::{SockRef, TcpKeepalive};
+use socket2::{Domain, Protocol, SockRef, TcpKeepalive, Type};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
@@ -557,6 +557,7 @@ impl Relay {
 
     /// Serves connections until `shutdown` completes, then drops them all.
     pub async fn run(self, shutdown: impl Future<Output = ()>) -> io::Result<()> {
+        say_if_not_probed(probing_can_be_set(self.local_addr));
         let mut shutdown = pin!(shutdown);
         let mut connections = JoinSet::new();
         loop {
@@ -611,11 +612,38 @@ fn usable(prepared: io::Result<()>) -> bool {
 /// not have an option goes on without it, or its relay would refuse everybody.
 fn prepare(stream: &TcpStream) -> io::Result<()> {
     if_there_is_one(stream.set_nodelay(true))?;
+    if_there_is_one(have_probed(&SockRef::from(stream)))
+}
+
+/// Has the system probe the peer of this socket while it is silent.
+fn have_probed(socket: &socket2::Socket) -> io::Result<()> {
     let keepalive = TcpKeepalive::new()
         .with_time(KEEPALIVE_INTERVAL)
         .with_interval(KEEPALIVE_INTERVAL)
         .with_retries(u32::try_from(KEEPALIVE_MAX).unwrap_or(u32::MAX));
-    if_there_is_one(SockRef::from(stream).set_tcp_keepalive(&keepalive))
+    socket.set_tcp_keepalive(&keepalive)
+}
+
+/// Tries that on a socket of its own, of the kind that `addr` is listened on. The
+/// listening one would hand the option on to what it accepts.
+fn probing_can_be_set(addr: SocketAddr) -> io::Result<()> {
+    let socket =
+        socket2::Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    have_probed(&socket)
+}
+
+/// Says, once for the relay and not for every connection, that this system does
+/// not probe silent peers. Any other failure shows where a connection has it.
+fn say_if_not_probed(set: io::Result<()>) {
+    if let Err(error) = set
+        && is_no_such_option(&error)
+    {
+        warn!(
+            %error,
+            "this system cannot probe silent peers: one whose network died keeps its place until \
+             a time limit ends it"
+        );
+    }
 }
 
 /// The result of setting an option, but not of one that this system lacks.
@@ -683,6 +711,32 @@ mod tests {
         ] {
             assert!(if_there_is_one(Err(kind.into())).is_err(), "{kind}");
         }
+    }
+
+    #[test]
+    fn a_system_that_cannot_probe_is_named_once_at_the_start() {
+        let said = |set: io::Result<()>| {
+            let captured = Captured::default();
+            tracing::subscriber::with_default(captured.clone(), || say_if_not_probed(set));
+            lock(&captured.0).clone()
+        };
+        let line = said(Err(no_such_option()));
+        assert_eq!(line.matches("cannot probe silent peers").count(), 1);
+        assert_eq!(said(Ok(())), "");
+        // Not this one's to say.
+        assert_eq!(said(Err(io::ErrorKind::PermissionDenied.into())), "");
+        // The systems this is tested on can.
+        assert!(probing_can_be_set(SocketAddr::from(([127, 0, 0, 1], 0))).is_ok());
+    }
+
+    /// A connection has nothing to say of it.
+    #[test]
+    fn a_connection_on_a_system_that_cannot_probe_says_nothing() {
+        let captured = Captured::default();
+        tracing::subscriber::with_default(captured.clone(), || {
+            assert!(usable(if_there_is_one(Err(no_such_option()))));
+        });
+        assert_eq!(*lock(&captured.0), "");
     }
 
     /// Collects the lines of this crate.

@@ -109,7 +109,8 @@ fn create_log_with(
     let file = openat(&directory, name, flags, Mode::RUSR | Mode::WUSR)?;
     // The records are synced with the file, its name with the directory. Not every
     // file system can do that, and a log on one that cannot is better than none.
-    // Any other failure says that the name may not last, and with it the log.
+    // Any other failure says that the name may not last, and with it the log. The
+    // file, empty, then stays: to remove it by its name could hit another one.
     match sync(&directory) {
         Err(error) if !CANNOT_SYNC.contains(&error) => Err(error.into()),
         _ => Ok(file.into()),

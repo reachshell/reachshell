@@ -177,6 +177,35 @@ async fn the_log_is_named_and_stamped_by_the_clock() {
     assert_eq!(first["time"], serde_json::json!(NOON * 1000 + 1));
 }
 
+/// A session that gets no log does not begin, and the host person reads why. The
+/// file is not named: its folder was shown when the host started.
+#[tokio::test]
+async fn a_log_that_cannot_be_made_is_reported_with_the_reason() {
+    let mut rig = Rig::new(None).await;
+    let invite = Invite::decode(&rig.invite).unwrap();
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    rig.connector.send(far).await.unwrap();
+    let mut client = handshake(near, invite.host_key).await.unwrap();
+    assert!(sign_in(&mut client, SECRET).await);
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::ApprovalRequested { .. }
+    ));
+    let folder = rig.audit.path().to_owned();
+    std::fs::remove_dir(&folder).unwrap();
+    let expected = std::fs::read_dir(&folder).unwrap_err().raw_os_error();
+    let expected = std::io::Error::from_raw_os_error(expected.unwrap()).to_string();
+    rig.handle.decide(Decision::Pick(code())).await;
+    match rig.event().await {
+        HostEvent::AuditLogUnavailable { reason } => assert_eq!(reason, expected),
+        other => panic!("expected the reason, got {other:?}"),
+    }
+    assert_eq!(
+        rig.ended().await,
+        (EndReason::AuditFailed, SpendReason::SessionEnded)
+    );
+}
+
 /// Audit first: a command whose start cannot be recorded does not run.
 #[tokio::test]
 async fn a_command_that_cannot_be_recorded_does_not_run() {

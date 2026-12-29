@@ -46,13 +46,13 @@ use reach_proto::exec::{AuthPassword, ExecHeader, Shell};
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    APPROVAL_TIMEOUT, AUTH_TIMEOUT, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT,
-    EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX,
-    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, OPEN_ANSWER_LIMIT,
-    SHUTDOWN_TIMEOUT,
+    APPROVAL_TIMEOUT, AUTH_TIMEOUT, CHANNEL_WINDOW, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT,
+    CONNECT_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL,
+    KEEPALIVE_MAX, MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS,
+    OPEN_ANSWER_LIMIT, SHUTDOWN_TIMEOUT,
 };
 use reach_proto::transfer::{Request, encode_request};
-use reach_tunnel::TunnelError;
+use reach_tunnel::{ReadAhead, TunnelError};
 use russh::client::{self, AuthResult, Config, DisconnectReason, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::{
@@ -82,17 +82,6 @@ const KEX: &[kex::Name] = &[
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
     kex::EXTENSION_OPENSSH_STRICT_KEX_AS_SERVER,
 ];
-
-/// Bytes of output the host may send on one channel before this side has taken
-/// them.
-///
-/// The host gives a helper up when nothing moves for 30 seconds, and while a
-/// whole window is on its way the only sign of life is the adjustment, which
-/// russh sends once more than a sixteenth of the window has been read. 16 KiB
-/// in 30 seconds is within reach of any usable link. A small window also keeps
-/// the host from writing a backlog so long that it misses keepalive answers,
-/// as russh's default of 2 MiB would.
-const CHANNEL_WINDOW: u32 = 256 * 1024;
 
 /// The extended data type of standard error (RFC 4254).
 pub(crate) const STDERR: u32 = 1;
@@ -142,9 +131,9 @@ pub enum ConnectError {
     /// The relay gave no connection.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
-    /// The helper's audit log cannot be written.
-    #[error("the audit log cannot be written")]
-    AuditLog,
+    /// The helper's audit log cannot be written, and why.
+    #[error("the audit log cannot be written: {0}")]
+    AuditLog(std::io::Error),
     /// No verification code could be drawn.
     #[error("the operating system provides no randomness")]
     Randomness,
@@ -453,7 +442,9 @@ where
         end: end.clone(),
     };
     // Dropping the cord, as on every early return, ends russh's task.
-    let (stream, cord) = Cut::new(stream);
+    // russh does not read while it writes: when the host does the same, one of
+    // the two has to.
+    let (stream, cord) = Cut::new(ReadAhead::new(stream));
     let mut handle = client::connect_stream(config(), stream, handler).await?;
 
     let public = PrivateKeyWithHashAlg::new(key.private_key(), None);
@@ -538,9 +529,9 @@ impl PendingSession {
         let directory = audit_dir.to_owned();
         tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ConnectError::AuditLog)?;
+            .map_err(std::io::Error::other)
+            .and_then(|prepared| prepared)
+            .map_err(ConnectError::AuditLog)?;
 
         // The host answers this only once it has decided. It has its own limit
         // for that; this one is for a host that says nothing at all.
@@ -568,7 +559,7 @@ impl PendingSession {
 
         let log = AuditLog::create(audit_dir, &opened.session_id)
             .await
-            .map_err(|_| ConnectError::AuditLog)?;
+            .map_err(ConnectError::AuditLog)?;
         log.append(Record::SessionOpened {
             side: Side::Helper,
             session_id: opened.session_id.to_string(),
@@ -582,7 +573,9 @@ impl PendingSession {
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await
-        .map_err(|_| ConnectError::AuditLog)?;
+        .map_err(|_| {
+            ConnectError::AuditLog(std::io::Error::other("its first record was not written"))
+        })?;
         Ok(ActiveSession {
             link,
             log,

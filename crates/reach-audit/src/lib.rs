@@ -58,6 +58,17 @@ pub enum AuditError {
     Empty,
 }
 
+impl From<AuditError> for std::io::Error {
+    /// The system's own error where there is one, so that whoever is refused
+    /// for want of a log can be told what is wrong.
+    fn from(error: AuditError) -> Self {
+        match error {
+            AuditError::Io(error) => error,
+            other => Self::other(other),
+        }
+    }
+}
+
 /// One line of the file. Field order here is the order on disk.
 #[derive(serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
