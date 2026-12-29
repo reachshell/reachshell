@@ -620,6 +620,7 @@ mod tests {
 
     use std::ptr::null;
 
+    use tokio::net::windows::named_pipe::ServerOptions;
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation,
@@ -740,6 +741,23 @@ mod tests {
             .unwrap()
     }
 
+    /// What another program of the system says of a process with this token. The
+    /// other tests here take the level from [`own_level`] on both sides and would
+    /// not notice if it were wrong.
+    #[test]
+    fn invariant_10_the_own_level_is_the_one_the_system_shows() {
+        let output = std::process::Command::new("whoami")
+            .args(["/groups", "/fo", "csv", "/nh"])
+            .output()
+            .unwrap();
+        let groups = String::from_utf8_lossy(&output.stdout);
+        let level = groups
+            .split('"')
+            .find_map(|field| field.strip_prefix("S-1-16-"))
+            .unwrap();
+        assert_eq!(own_level().unwrap().to_string(), level);
+    }
+
     #[tokio::test]
     async fn invariant_10_the_pipe_reads_back_the_level_of_this_process() {
         let place = Place::at(Path::new("label"));
@@ -768,6 +786,33 @@ mod tests {
         // It is the level that was refused, not the copied token.
         let own = own_level().unwrap();
         open_with(&place, "one", own).await.unwrap();
+    }
+
+    /// Whoever could add an instance to the pipe would be handed clients of the
+    /// session, which trust it: the owner is that of the whole pipe.
+    #[tokio::test]
+    async fn invariant_10_a_lowered_token_cannot_add_an_instance_to_the_pipe() {
+        let place = Place::at(Path::new("instance"));
+        let _listener = place.bind("one").await.unwrap();
+        let path = format!("{PIPES}{}", place.endpoint("one").unwrap());
+        let add = |level| {
+            let path = path.clone();
+            let adding = std::thread::spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                lower_this_thread(level);
+                runtime
+                    .block_on(async { ServerOptions::new().create(&path) })
+                    .map(drop)
+            });
+            adding.join().unwrap()
+        };
+        let refused = add(one_level_down()).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_ACCESS_DENIED));
+        // It is the label that refuses, not the access list or the copied token.
+        add(own_level().unwrap()).unwrap();
     }
 
     #[tokio::test]
