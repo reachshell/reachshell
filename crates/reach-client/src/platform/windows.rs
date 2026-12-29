@@ -28,8 +28,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACE_HEADER, ACL, GetAce, GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation,
-    LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
-    SYSTEM_MANDATORY_LABEL_ACE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
+    INHERIT_ONLY_ACE, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+    PSID, SYSTEM_MANDATORY_LABEL_ACE, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -273,7 +273,8 @@ fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
         // SAFETY: every entry of a list begins with this header, and entries are
         // aligned to four bytes, more than it needs.
         let header = unsafe { entry.cast::<ACE_HEADER>().read() };
-        if header.AceType != LABEL_ENTRY {
+        // An entry that is only handed down says nothing of the object itself.
+        if header.AceType != LABEL_ENTRY || u32::from(header.AceFlags) & INHERIT_ONLY_ACE != 0 {
             continue;
         }
         let entry = entry.cast::<SYSTEM_MANDATORY_LABEL_ACE>();
@@ -819,10 +820,15 @@ mod tests {
     async fn invariant_10_a_pipe_without_the_own_level_is_not_served() {
         let place = Place::at(Path::new("unlabelled"));
         let bare = |sid: &str| format!("O:{sid}D:P(A;;GA;;;{sid})");
-        let lower = one_level_down();
+        let (own, lower) = (own_level().unwrap(), one_level_down());
         for (case, label) in [
             ("no label", String::new()),
             ("a lower level", format!("S:(ML;;NW;;;S-1-16-{lower})")),
+            // Meant for what is made inside the object, not for the object.
+            (
+                "a label to hand down",
+                format!("S:(ML;OICIIO;NW;;;S-1-16-{own})"),
+            ),
         ] {
             let bound = place
                 .bind_with("one", |sid, _| format!("{}{label}", bare(sid)))
