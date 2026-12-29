@@ -31,9 +31,8 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, HELPER_SEND_TIMEOUT,
-    INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS,
-    MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK,
-    TRANSFER_IDLE_LIMIT,
+    INACTIVITY_TIMEOUT, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN,
+    MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
@@ -3458,6 +3457,39 @@ async fn a_disconnect_while_a_push_is_held_up_is_the_hosts() {
     assert_eq!(closing_reason(&rig.helper_dir()), "host disconnected");
 }
 
+/// A helper that leaves has read all that the host sent, and the end of it, before
+/// its stream goes: a system would drop its goodbye otherwise.
+#[tokio::test]
+async fn a_helper_that_leaves_reads_to_the_end_first() {
+    let mut rig = Rig::new().await;
+    let (waits, _) = watch::channel(false);
+    let (ended, has_ended) = watch::channel(false);
+    let near = Closing {
+        inner: rig.dial().await,
+        waits,
+        ended,
+    };
+    let session = rig.active_over(near).await;
+    let theirs = rig.dir.path().join("theirs");
+    bulk(&theirs, "theirs");
+    let (source, target) = (text(&theirs), rig.dir.path().join("pulled"));
+    let leaving = async {
+        assert!(matches!(
+            next(&mut rig.events).await,
+            HostEvent::TransferStarted { .. }
+        ));
+        session.disconnect().await;
+        *has_ended.borrow()
+    };
+    let (pull, read_to_the_end) = timeout(PATIENCE, async {
+        tokio::join!(session.pull(&source, &target, false), leaving)
+    })
+    .await
+    .expect("both end");
+    assert_eq!(pull, Err(TransferError::Lost));
+    assert!(read_to_the_end);
+}
+
 /// Nor may it lose the result of a command that had arrived by then.
 #[tokio::test]
 async fn a_result_that_arrived_while_a_write_was_held_up_is_kept() {
@@ -3669,7 +3701,7 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
         // What the windows leave the host to send goes through first, as far as
         // it does without a pause. The rest may come later: the time of the host
         // runs from when it last got rid of something. Its keepalives do not
-        // count here, or the clock would run on to the limits of the helper.
+        // count, and must not let the clock run on to the limits of the helper.
         let mut count = 0;
         let mut since = std::time::Instant::now();
         while since.elapsed() < Duration::from_secs(1) {
@@ -3679,11 +3711,9 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
                 (count, since) = (now, std::time::Instant::now());
             }
         }
-        // The host counts the bytes that make up progress across a pause, so its
-        // first keepalive can complete them, and its time begins again, once. The
-        // clock goes in steps of a second, and that of tokio in milliseconds.
-        let first_keepalive = KEEPALIVE_INTERVAL + Duration::from_secs(1);
-        let bound = first_keepalive + HELPER_SEND_TIMEOUT + Duration::from_millis(10);
+        // The clock of tokio goes in milliseconds. That is all the tolerance there
+        // is, as the clock stops at the bound.
+        let bound = HELPER_SEND_TIMEOUT + Duration::from_millis(10);
         let mut at_bound = None;
         let mut reason = None;
         while reason.is_none() {

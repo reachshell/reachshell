@@ -6,7 +6,18 @@
 //! - the queue took a message of any command,
 //! - the helper adjusted a channel's window and some of it is still open after
 //!   what waited for it was sent,
-//! - another [`STREAM_PROGRESS_BYTES`] were written to the stream.
+//! - another [`STREAM_PROGRESS_BYTES`] were written to the stream that the helper
+//!   had a part in.
+//!
+//! The last may come in little pieces over a long time. A keepalive goes out
+//! whether the helper takes anything or not, so one that happened to complete
+//! them would give a helper that takes nothing its time once more. A write of no
+//! more than [`OWN_MESSAGE_BYTES`] therefore counts only if a window adjustment
+//! let it go. russh writes what an adjustment lets go before it reads on, and it
+//! reads one message at a time: such a write comes between the adjustment and
+//! the next read of the stream, and an answer to the helper, or a keepalive,
+//! normally after that read. The few bytes that can slip in between, such as a
+//! keepalive that is due just then, follow something the helper did.
 //!
 //! Only when none of these happened for [`HELPER_SEND_TIMEOUT`] is the helper
 //! taken to accept nothing. A slow link is not cut off by that. The SSH window
@@ -19,29 +30,56 @@
 
 use std::pin::pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use reach_proto::limits::HELPER_SEND_TIMEOUT;
 use tokio::sync::watch;
 use tokio::time::timeout;
 
-/// Bytes written to the stream that count as progress: more than the keepalives
-/// and their answers amount to within the limit.
+/// Bytes written to the stream that count as progress.
 pub(crate) const STREAM_PROGRESS_BYTES: usize = 4 * 1024;
+
+/// The largest write that can be a message the SSH connection sends by itself,
+/// such as a keepalive (52 bytes, which russh writes alone), and is no progress
+/// unless a window adjustment let it go. The start of a key exchange, which russh
+/// sends once an hour, is larger and counts: if it falls into the time of a stuck
+/// helper and completes the bytes, that begins once more.
+pub(crate) const OWN_MESSAGE_BYTES: usize = 128;
 
 /// The signs of progress of one connection.
 #[derive(Clone, Default)]
-pub(crate) struct Progress(Arc<watch::Sender<()>>);
+pub(crate) struct Progress {
+    moved: Arc<watch::Sender<()>>,
+    /// Whether a window was adjusted since the stream was last read.
+    adjusted: Arc<AtomicBool>,
+}
 
 impl Progress {
     /// The connection has moved.
     pub(crate) fn made(&self) {
-        self.0.send_replace(());
+        self.moved.send_replace(());
+    }
+
+    /// The helper has adjusted a window. What is written before the stream is
+    /// read again was normally let go by that.
+    pub(crate) fn adjusted(&self) {
+        self.adjusted.store(true, Ordering::Relaxed);
+    }
+
+    /// The stream is read again.
+    pub(crate) fn reading(&self) {
+        self.adjusted.store(false, Ordering::Relaxed);
+    }
+
+    /// Whether a write of `length` bytes is one the helper had a part in.
+    pub(crate) fn counts(&self, length: usize) -> bool {
+        length > OWN_MESSAGE_BYTES || self.adjusted.load(Ordering::Relaxed)
     }
 
     /// Waits for `send` for as long as the connection moves. `None` once it has
     /// not for [`HELPER_SEND_TIMEOUT`].
     pub(crate) async fn awaiting<T>(&self, send: impl Future<Output = T>) -> Option<T> {
-        let mut moved = self.0.subscribe();
+        let mut moved = self.moved.subscribe();
         // Kept across the signs of progress: it keeps its place in the queue.
         let mut send = pin!(send);
         loop {

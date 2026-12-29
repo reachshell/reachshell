@@ -59,7 +59,12 @@ async fn settle() {
 }
 
 fn serve_duplex(core: &RelayCore, peer: IpAddr) -> DuplexStream {
-    let (ours, theirs) = duplex(4 * MAX_WS_MESSAGE);
+    serve_pipe(core, peer, 4 * MAX_WS_MESSAGE)
+}
+
+/// As above, over a path that holds `capacity` bytes each way.
+fn serve_pipe(core: &RelayCore, peer: IpAddr, capacity: usize) -> DuplexStream {
+    let (ours, theirs) = duplex(capacity);
     let core = core.clone();
     tokio::spawn(async move { core.serve(theirs, peer).await });
     ours
@@ -411,6 +416,118 @@ async fn a_stuck_send_ends_the_pair_after_the_send_timeout() {
     settle().await;
     pair(&core, sid(2)).await;
     assert_eq!(core.usage().connections, 3);
+}
+
+/// The pair of a helper that has left, over paths that hold little, while it and
+/// the host were both writing and neither was reading. The host goes on writing
+/// `left` messages before it reads, as russh does.
+async fn left_while_both_wrote(core: &RelayCore, left: usize) -> Client {
+    const PIPE: usize = 1024;
+    let mut host = upgrade(serve_pipe(core, PEER, PIPE), url(sid(1), Role::Host)).await;
+    let mut helper = upgrade(serve_pipe(core, PEER, PIPE), url(sid(1), Role::Helper)).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+    let writing = tokio::spawn(async move {
+        for _ in 0..left {
+            let message = Message::binary(vec![0; MAX_WS_MESSAGE]);
+            if host.send(message).await.is_err() {
+                break;
+            }
+        }
+        host
+    });
+    let leaving = tokio::spawn(async move {
+        while helper
+            .send(Message::binary(vec![1; MAX_WS_MESSAGE]))
+            .await
+            .is_ok()
+        {}
+    });
+    settle().await;
+    assert!(!writing.is_finished() && !leaving.is_finished());
+    leaving.abort();
+    let _ = leaving.await;
+    writing.await.unwrap()
+}
+
+/// A peer that is held up in a write takes the close only once its write is
+/// through, so the relay has to take what it sends, although nobody is left to
+/// get it.
+#[tokio::test(start_paused = true)]
+async fn a_peer_held_up_in_a_write_learns_of_the_end_at_once() {
+    let core = open(RelayLimits::default());
+    let began = Instant::now();
+    let mut host = left_while_both_wrote(&core, 16).await;
+    // What the helper had sent by then comes first.
+    let code = loop {
+        match next_message(&mut host).await {
+            Message::Binary(payload) => assert!(payload.iter().all(|&byte| byte == 1)),
+            Message::Close(Some(frame)) => break u16::from(frame.code),
+            other => panic!("expected the end, got {other:?}"),
+        }
+    };
+    assert_eq!(code, NORMAL);
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+/// A send to a side that has left fails, and what it said last, its goodbye
+/// among it, is still on its way to the other side, which is held up in a write
+/// and reads nothing yet. That has to arrive all the same.
+#[tokio::test(start_paused = true)]
+async fn what_a_side_said_before_it_left_still_arrives() {
+    const LAST: usize = 20;
+    let core = open(RelayLimits::default());
+    let began = Instant::now();
+    let mut host = upgrade(serve_pipe(&core, PEER, 1024), url(sid(1), Role::Host)).await;
+    // Has room for all that the helper says at the end.
+    let mut helper = join(&core, sid(1), Role::Helper).await;
+    expect_paired(&mut host).await;
+    expect_paired(&mut helper).await;
+    let writing = tokio::spawn(async move {
+        for _ in 0..16 {
+            send(&mut host, &[0; MAX_WS_MESSAGE]).await;
+        }
+        host
+    });
+    settle().await;
+    assert!(!writing.is_finished());
+    for _ in 0..LAST {
+        send(&mut helper, &[1; 1000]).await;
+    }
+    send(&mut helper, b"goodbye").await;
+    let _ = helper.close(None).await;
+    settle().await;
+    drop(helper);
+
+    let mut host = writing.await.unwrap();
+    for _ in 0..LAST {
+        expect_binary(&mut host, &[1; 1000]).await;
+    }
+    expect_binary(&mut host, b"goodbye").await;
+    assert_eq!(expect_close(&mut host).await, NORMAL);
+    assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+/// Taking what a peer sends does not let it stay: one that never stops sending
+/// and never reads has the same time as one that is silent, and that time is all
+/// there is, however much of it went by before the relay came to its close.
+#[tokio::test(start_paused = true)]
+async fn a_peer_that_goes_on_sending_is_dropped_after_the_close_timeout() {
+    let core = open(RelayLimits::default());
+    let flood = tokio::spawn({
+        let core = core.clone();
+        async move { left_while_both_wrote(&core, usize::MAX).await }
+    });
+    settle().await;
+    settle().await;
+    advance(Duration::from_millis(4_999)).await;
+    settle().await;
+    assert_eq!(core.usage().connections, 2, "dropped too early");
+    assert!(!flood.is_finished());
+    advance(Duration::from_millis(1)).await;
+    settle().await;
+    assert_eq!(core.usage().connections, 0, "still there");
+    assert!(flood.is_finished());
 }
 
 /// A relay that waited for one direction's send before reading the other would

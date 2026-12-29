@@ -147,8 +147,8 @@ pub const KEEPALIVE_MAX: usize = 3;
 /// blocked they do not run, and this is what gives up a dead peer.
 pub const INACTIVITY_TIMEOUT: Duration = Duration::from_secs(90);
 
-/// How long the host waits for a peer to take its goodbye before it drops the
-/// stream.
+/// How long a side waits for its peer to take its goodbye before it drops the
+/// stream. For a helper that leaves, this includes reading until the peer closes.
 pub const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// How long the host core waits for its front end to take an event.

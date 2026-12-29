@@ -24,6 +24,8 @@ use reach_proto::limits::TRANSFER_BLOCK;
 use reach_proto::relay::Role;
 use reach_proto::transfer::{Direction, Failure};
 use reach_tunnel::TunnelError;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpSocket, TcpStream};
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -437,6 +439,98 @@ async fn the_logs_of_a_session_that_ends_under_a_transfer_agree() {
             )
         };
         assert!(found.notes.iter().all(open), "{:?}", found.notes);
+    }
+}
+
+/// Passes bytes on until either end is gone, `slowly` or as fast as it can.
+async fn pass(mut from: impl AsyncRead + Unpin, mut to: impl AsyncWrite + Unpin, slowly: bool) {
+    let mut buffer = [0; 16 * 1024];
+    // A connection that was reset is over, as at any box on the way.
+    while let Ok(read @ 1..) = from.read(&mut buffer).await {
+        if to.write_all(&buffer[..read]).await.is_err() {
+            break;
+        }
+        if slowly {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    let _ = to.shutdown().await;
+}
+
+/// A way to the relay that holds little and takes slowly what the helper sends.
+async fn narrow_way(relay: &str) -> String {
+    const LITTLE: u32 = 32 * 1024;
+    let relay = relay.strip_prefix("ws://").unwrap().to_owned();
+    let socket = TcpSocket::new_v4().unwrap();
+    // The connections inherit these.
+    socket.set_recv_buffer_size(LITTLE).unwrap();
+    socket.set_send_buffer_size(LITTLE).unwrap();
+    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = socket.listen(8).unwrap();
+    let url = format!("ws://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        // The first is the host's, and the second the helper's.
+        let mut count = 0;
+        while let Ok((near, _)) = listener.accept().await {
+            count += 1;
+            let far = TcpStream::connect(relay.as_str()).await.unwrap();
+            let (from_near, to_near) = near.into_split();
+            let (from_far, to_far) = far.into_split();
+            tokio::spawn(pass(from_near, to_far, count == 2));
+            tokio::spawn(pass(from_far, to_near, false));
+        }
+    });
+    url
+}
+
+/// The helper disconnects while much is on its way in both directions. A system
+/// resets a connection that is closed before all that came was read, and drops
+/// what it had still to send, the goodbye at the end of it. The host person is to
+/// see, and both logs to have, that it was the helper who ended the session.
+#[tokio::test]
+async fn a_helper_that_leaves_under_load_is_not_a_lost_connection() {
+    // How much is under way in the moment of the end is chance.
+    for _ in 0..5 {
+        a_helper_leaves_under_load().await;
+    }
+}
+
+async fn a_helper_leaves_under_load() {
+    let relay = start_relay(None).await;
+    let mut rig = Rig::at(&narrow_way(&relay).await, None).await;
+    let session = rig.session().await;
+    let place = |name: String| rig.dir.path().join(name).to_str().unwrap().to_owned();
+    let source = place("source".to_owned());
+    let file = std::fs::File::create(&source).unwrap();
+    file.set_len(256 * 1024 * 1024).unwrap();
+    let targets = [0, 1, 2, 3].map(|n| place(format!("target {n}")));
+    let transfers =
+        futures_util::future::join_all(targets.iter().enumerate().map(async |(n, target)| {
+            if n % 2 == 0 {
+                session.pull(&source, Path::new(target), false).await
+            } else {
+                session.push(Path::new(&source), target, false).await
+            }
+        }));
+    let ending = async {
+        for _ in &targets {
+            while !matches!(rig.event().await, HostEvent::TransferStarted { .. }) {}
+        }
+        within("disconnect", session.disconnect()).await;
+        rig.spent().await.1
+    };
+    let (moved, ended) = tokio::join!(transfers, ending);
+    assert!(
+        moved.iter().all(|moved| *moved == Err(TransferError::Lost)),
+        "{moved:?}"
+    );
+    assert_eq!(ended, Some(EndReason::HelperDisconnected));
+    for logs in [rig.host_logs(), rig.helper_logs()] {
+        let log = only_log(&logs);
+        let Some((_, Record::SessionClosed { reason })) = log.records.last() else {
+            panic!("{:?}", log.records.last());
+        };
+        assert_eq!(reason, "helper disconnected", "{}", logs.display());
     }
 }
 
