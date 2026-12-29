@@ -1,7 +1,6 @@
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions, TryLockError};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -75,6 +74,27 @@ fn check_private(dir: &Path) -> Result<(), IpcError> {
     }
 }
 
+/// Finds out whether something listens on the socket at `path`, without waiting
+/// for it: an ordinary connect waits, for as long as it takes, where as many
+/// connections wait to be taken as the listener lets wait. Such a socket counts
+/// as listened on, where the system tells it from one that nothing listens on
+/// (Linux does; macOS refuses both alike).
+fn knock(path: &Path) -> io::Result<()> {
+    use rustix::io::Errno;
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    let address = SocketAddrUnix::new(path)?;
+    let socket = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None)?;
+    // Not every system makes a socket that way from the start. It is closed
+    // again before this returns.
+    rustix::io::fcntl_setfd(&socket, rustix::io::FdFlags::CLOEXEC)?;
+    rustix::io::ioctl_fionbio(&socket, true)?;
+    match rustix::net::connect(&socket, &address) {
+        Ok(()) | Err(Errno::AGAIN) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Whether the other end of the socket runs as this user.
 fn same_user(stream: &UnixStream) -> bool {
     stream
@@ -141,7 +161,7 @@ impl Place {
             };
             if validate_name(&name).is_ok()
                 && entry.file_type()?.is_socket()
-                && StdUnixStream::connect(entry.path()).is_ok()
+                && knock(&entry.path()).is_ok()
             {
                 names.push(name);
             }
@@ -190,9 +210,9 @@ impl Place {
             Err(TryLockError::Error(error)) => return Err(error.into()),
         }
         let path = self.0.join(name);
-        match StdUnixStream::connect(&path) {
+        match knock(&path) {
             // Something listens, whatever it is: it is left alone.
-            Ok(_) => return Err(IpcError::NameInUse),
+            Ok(()) => return Err(IpcError::NameInUse),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             // Left behind by a session process that did not end in order.
             Err(error)

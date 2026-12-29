@@ -875,6 +875,67 @@ async fn stale_socket_is_replaced() {
 
 /// A listener that does not hold the lock of the name is left alone too.
 #[cfg(unix)]
+/// A socket that something listens on without taking a connection, with as many
+/// waiting as it lets wait: connecting to it in the ordinary way waits too, for
+/// as long as that lasts. Looking which sessions there are must not.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_socket_that_takes_no_connection_does_not_hold_up_the_listing() {
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sockets = LocalSockets::at(&dir.path().join("run"));
+    let run = sockets.runtime_dir().unwrap();
+    let address = SocketAddrUnix::new(run.join("one")).unwrap();
+    let socket = || rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+    let listener = socket();
+    rustix::net::bind(&listener, &address).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
+    let mut waiting = Vec::new();
+    let full = (0..64).any(|_| {
+        let one_more = socket();
+        rustix::io::ioctl_fionbio(&one_more, true).unwrap();
+        let taken = rustix::net::connect(&one_more, &address).is_ok();
+        waiting.push(one_more);
+        !taken
+    });
+    assert!(full, "the socket lets any number wait");
+
+    let (tell, told) = std::sync::mpsc::channel();
+    let listing = sockets.clone();
+    // A thread that is never joined: the test is to fail, not to wait with it.
+    std::thread::spawn(move || {
+        let _ = tell.send((listing.list_sessions(), listing.resolve(None)));
+    });
+    let (listed, resolved) =
+        tokio::task::spawn_blocking(move || told.recv_timeout(Duration::from_secs(10)))
+            .await
+            .unwrap()
+            .expect("the listing ends");
+    // Linux says that no more can wait, which shows that something listens. Other
+    // systems refuse, as they do where nothing listens: the socket is not listed.
+    if cfg!(target_os = "linux") {
+        assert_eq!(listed.unwrap(), ["one"]);
+        assert_eq!(resolved.unwrap(), "one");
+    }
+    // And asking it ends, with no answer.
+    let asked = timeout(PATIENCE, sockets.request("one", Request::Status))
+        .await
+        .expect("the request ends");
+    assert!(asked.is_err(), "nothing took the connection");
+    // Nor is its name given to another session process.
+    if cfg!(target_os = "linux") {
+        let rig = Rig::new().await;
+        let (result, daemon) = rig.start(&sockets, "one").await;
+        assert!(
+            matches!(result, Err(DaemonError::Ipc(IpcError::NameInUse))),
+            "{result:?}"
+        );
+        ended(daemon).await;
+    }
+    drop((listener, waiting));
+}
+
 #[tokio::test]
 async fn a_socket_that_answers_is_never_removed() {
     use std::os::unix::fs::DirBuilderExt;
