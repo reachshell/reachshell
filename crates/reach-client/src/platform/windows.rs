@@ -27,15 +27,15 @@ use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
 use windows_sys::Win32::Security::{
-    ACL, GetAce, GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+    ACL, GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
     PSECURITY_DESCRIPTOR, PSID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use super::{
-    Label, from_address, label_in_entry, label_is_own, last_number_of, only_label, pipe_descriptor,
-    pipe_is_elevated, pipe_owner_is_trusted,
+    Label, label_is_own, labels_in, level_in_answer, only_label, pipe_descriptor, pipe_is_elevated,
+    pipe_owner_is_trusted,
 };
 use crate::ipc::{IpcError, validate_name};
 
@@ -174,8 +174,12 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
         return Err(io::Error::last_os_error());
     }
     let _text = Allocated(text.cast());
-    // SAFETY: on success `text` is a NUL-terminated string, allocated until
-    // `_text` is dropped, after the copy is made.
+    if text.is_null() {
+        return Err(io::Error::other("the owner has no text"));
+    }
+    // SAFETY: `text` is not null, as was just checked. The system returns a
+    // NUL-terminated string on success; it is allocated until `_text` is dropped,
+    // after the copy is made.
     Ok(unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy())
 }
 
@@ -199,20 +203,18 @@ fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
         return Err(io::Error::last_os_error());
     }
     let used = usize::try_from(used).map_err(io::Error::other)?;
-    let malformed = || io::Error::other("the integrity level of a token is malformed");
-    let start = room.as_ptr();
-    if used < size_of::<TOKEN_MANDATORY_LABEL>() || used > size_of_val(&room) {
-        return Err(malformed());
+    if used < size_of::<TOKEN_MANDATORY_LABEL>() {
+        return Err(io::Error::other("the system says too little of a token"));
     }
-    // SAFETY: `room` is larger than this structure, as was just checked, wholly
-    // initialised and, as 8-byte words, aligned for it. It is plain data, for
-    // which every pattern of bits is a value.
+    const { assert!(size_of::<TOKEN_MANDATORY_LABEL>() <= TOKEN_LABEL_WORDS * 8) };
+    let start = room.as_ptr();
+    // SAFETY: `room` is at least as large as this structure, as is checked above
+    // when this is compiled, wholly initialised and, as 8-byte words, aligned for
+    // it. It is plain data, for which every pattern of bits is a value.
     let label = unsafe { start.cast::<TOKEN_MANDATORY_LABEL>().read() };
     // The SID is behind it in `room`. Its pointer is not followed, but tells where.
     let bytes: Vec<u8> = room.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    let bytes = bytes.get(..used).ok_or_else(malformed)?;
-    let sid = from_address(bytes, start.addr(), label.Label.Sid.addr()).ok_or_else(malformed)?;
-    last_number_of(sid)
+    level_in_answer(&bytes, used, start.addr(), label.Label.Sid.addr())
 }
 
 /// The integrity level of this process.
@@ -266,33 +268,21 @@ fn labels_of(object: BorrowedHandle<'_>) -> io::Result<Vec<Label>> {
     let Some(list) = NonNull::new(list) else {
         return Ok(Vec::new());
     };
-    // SAFETY: `list` was checked not to be null. The call that set it succeeded,
-    // and the descriptor it points into has not been freed. Its alignment is not
-    // relied on.
+    // SAFETY: `list` is not null, as was just checked, and the descriptor it points
+    // into has not been freed. Taken from Windows, and not checked: a list that a
+    // successful `GetSecurityInfo` returns is a valid one, of which all `AclSize`
+    // bytes, the header included, are allocated and initialised within the
+    // descriptor. Its alignment is not relied on.
     let header = unsafe { list.read_unaligned() };
     let size = usize::from(header.AclSize);
     if size < size_of::<ACL>() {
         return Err(io::Error::other("the pipe's access list is malformed"));
     }
-    // SAFETY: as above, and `size` is what the list itself gives as its length in
-    // bytes. Bytes need no alignment, and nothing writes to them while the slice
+    // SAFETY: as above: that all `size` bytes are there is taken from Windows. Bytes
+    // need no alignment, and nothing writes to them or frees them while the slice
     // is used.
     let bytes = unsafe { std::slice::from_raw_parts(list.cast::<u8>().as_ptr(), size) };
-    let mut labels = Vec::new();
-    for index in 0..u32::from(header.AceCount) {
-        let mut entry: *mut c_void = null_mut();
-        // SAFETY: the list is still allocated, and the out pointer is to a local.
-        // The call itself refuses an `index` that the list does not have.
-        if unsafe { GetAce(list.as_ptr(), index, &mut entry) } == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The pointer is not followed: it tells where in `bytes` the entry begins.
-        // One that is null or leads elsewhere is outside of them.
-        let rest = from_address(bytes, list.addr().get(), entry.addr())
-            .ok_or_else(|| io::Error::other("an entry is outside of the pipe's access list"))?;
-        labels.extend(label_in_entry(rest)?);
-    }
-    Ok(labels)
+    labels_in(bytes)
 }
 
 /// What has to happen to a pipe before its handle is closed.
@@ -829,6 +819,11 @@ mod tests {
         for (case, label) in [
             ("no label", String::new()),
             ("a lower level", format!("S:(ML;;NW;;;S-1-16-{lower})")),
+            // Keeps lower levels from reading, and lets them write.
+            (
+                "a label without no write up",
+                format!("S:(ML;;NR;;;S-1-16-{own})"),
+            ),
             // Meant for what is made inside the object, not for the object.
             (
                 "a label to hand down",
