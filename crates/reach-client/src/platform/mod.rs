@@ -44,8 +44,9 @@ fn pipe_descriptor(sid: &str, level: u32) -> String {
     format!("O:{sid}D:P(A;;GA;;;{sid})S:(ML;;NW;;;S-1-16-{level})")
 }
 
-/// The label of an object, of all those in its list that apply to it. With more
-/// than one, which of them Windows goes by is not for this program to guess.
+/// The label of an object, of all those in its list that apply to it. Windows
+/// gave back one at most when it was tried, the one it goes by. If it ever gives
+/// back more, which of them counts is not for this program to guess.
 #[cfg(any(windows, test))]
 fn only_label(labels: &[Label]) -> Option<Label> {
     match labels {

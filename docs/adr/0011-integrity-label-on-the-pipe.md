@@ -15,6 +15,7 @@ On Windows an elevated program and the other programs of one user have the same 
 
 - A session that was started from an elevated terminal has to be driven from one. The commands say so, and `sessions` lists it as `elevated`.
 - The files of the two are still shared: the device key, the audit logs and the notes are not protected from programs of the same user that are not elevated.
+- The session process refuses a pipe for which it reads back more than one label. As tried on Windows Server, in CI, that does not happen: of two labels Windows gives back the first alone, and it is the one that keeps a lower level out. The refusal is there in case another Windows does it differently.
 - An open for appending alone (0x4) from a lower level succeeds, although it sounds like a right to write; tried on Windows 11. Every write that was tried through such a handle was refused, and so is adding an instance to the pipe, which has the same bit. The handle can only occupy a connection.
 - Such a program can read nothing from the pipe and send nothing, but can keep the commands of the elevated session, `disconnect` included, from getting through for as long as it runs.
 - All of this is about two tokens of one user. Who elevates with the account of another administrator, or with Windows 11's Administrator protection on, is expected to run the session process as another user, whose pipes have another SID in their name: a command in the usual terminal then says that no session is running, and not that it is elevated.

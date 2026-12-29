@@ -849,31 +849,28 @@ mod tests {
         place.bind("one").await.unwrap();
     }
 
-    /// Whichever comes first. The failure says what Windows made of them.
+    /// Of two labels Windows gives back the first alone, and goes by it. So a
+    /// second one is never seen here, and is no way past the read-back either.
     #[tokio::test]
-    async fn invariant_10_a_pipe_with_a_second_label_is_not_served() {
+    async fn invariant_10_the_first_of_two_labels_is_read_back_and_counts() {
         let place = Place::at(Path::new("two labels"));
         let (own, lower) = (own_level().unwrap(), one_level_down());
-        let mut served = Vec::new();
-        for (first, second) in [(own, lower), (lower, own), (own, own)] {
-            let bound = place
-                .bind_with("one", |sid, _| {
-                    let labels = format!("(ML;;NW;;;S-1-16-{first})(ML;;NW;;;S-1-16-{second})");
-                    format!("O:{sid}D:P(A;;GA;;;{sid})S:{labels}")
-                })
-                .await;
-            match bound {
-                Err(IpcError::Unlabelled) => {}
-                Err(error) => served.push(format!("{first}, {second}: {error:?}")),
-                Ok(mut listener) => {
-                    let (client, _server) = tokio::join!(place.connect("one"), listener.accept());
-                    let kept = labels_of(client.unwrap().0.as_handle()).unwrap();
-                    let lowered = open_with(&place, "one", lower).await;
-                    served.push(format!("{first}, {second}: {kept:?}, lowered {lowered:?}"));
-                }
+        let two = |first: u32, second: u32| {
+            move |sid: &str, _: u32| {
+                let labels = format!("(ML;;NW;;;S-1-16-{first})(ML;;NW;;;S-1-16-{second})");
+                format!("O:{sid}D:P(A;;GA;;;{sid})S:{labels}")
             }
-        }
-        assert!(served.is_empty(), "{served:#?}");
+        };
+        let bound = place.bind_with("one", two(lower, own)).await.map(drop);
+        assert!(matches!(bound, Err(IpcError::Unlabelled)), "{bound:?}");
+
+        let mut listener = place.bind_with("one", two(own, lower)).await.unwrap();
+        let (client, _server) = tokio::join!(place.connect("one"), listener.accept());
+        let labels = labels_of(client.unwrap().0.as_handle()).unwrap();
+        let levels: Vec<_> = labels.iter().map(|label| label.level).collect();
+        assert_eq!(levels, [own]);
+        let refused = open_with(&place, "one", lower).await;
+        assert!(matches!(refused, Err(IpcError::Elevated(_))), "{refused:?}");
     }
 
     /// A pipe that refuses for another reason than its level.
