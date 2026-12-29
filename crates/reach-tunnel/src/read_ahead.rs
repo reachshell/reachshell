@@ -455,6 +455,7 @@ mod tests {
             assert_eq!(stream.held(), left.min(READ_AHEAD_LIMIT));
             assert_eq!(peer.is_finished(), left <= READ_AHEAD_LIMIT + PIPE);
             let read = stream.read(&mut buffer).await.unwrap();
+            assert!(read > 0, "ended after {}", got.len());
             got.extend_from_slice(&buffer[..read]);
         }
         assert!(got == expected);
