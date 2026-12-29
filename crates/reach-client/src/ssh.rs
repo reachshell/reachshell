@@ -895,10 +895,11 @@ impl ActiveSession {
         }
     }
 
-    /// Ends the session: says goodbye, cuts the connection off if the host
-    /// does not take it, lets the running commands finish their records (they
-    /// end as [`ExecError::Lost`]) and closes the audit log. Calling it again
-    /// does nothing.
+    /// Ends the session: says goodbye, reads and drops what still arrives until
+    /// the other end closes, cuts the connection off if all that takes longer
+    /// than [`SHUTDOWN_TIMEOUT`], lets the running commands finish their records
+    /// (they end as [`ExecError::Lost`]) and closes the audit log. Calling it
+    /// again does nothing.
     ///
     /// The running [`exec`](Self::exec) futures have to be polled meanwhile; one
     /// that is not is waited for only a few seconds and then has no finished
