@@ -27,11 +27,15 @@ const STEP: usize = 8 * 1024;
 ///
 /// The end read ahead can make the writes after it fail, and `russh` reads no
 /// more once a write has failed: what came before the end, the goodbye of the
-/// other side perhaps, would be lost. So a write or a flush that fails while the
-/// reader still has something to get is said to be done, and so is every one
-/// after it until the reader has got all of it and the end; from then on they
-/// fail. The failure is that end if there was none. None of these waits, and
-/// none reaches the stream: nothing is written past the gap.
+/// other side perhaps, would be lost. So when a write or a flush fails, what has
+/// arrived by then is read ahead too, and while the reader still has something to
+/// get, the write is said to be done, and so is every one after it until the
+/// reader has got all of it and the end; from then on they fail. The failure is
+/// that end if there was none. None of these waits, and none reaches the stream:
+/// nothing is written past the gap.
+///
+/// Lost is what the stream does not give at the moment of the failure, because it
+/// has not arrived yet, and what is over the limit.
 ///
 /// Reading and writing must be polled by one task, as `russh` does: a write that
 /// waits registers its waker for the read as well.
@@ -131,19 +135,18 @@ impl<S: AsyncRead + Unpin> ReadAhead<S> {
     }
 
     /// What a write or a flush says that the stream answered with `result`:
-    /// reads ahead if it waits, and holds a failure back, as `done`, while the
-    /// reader still has something to get.
+    /// reads ahead if it waits or failed, and holds a failure back, as `done`,
+    /// while the reader still has something to get.
     fn answer<T>(
         &mut self,
         cx: &mut Context<'_>,
         result: Poll<io::Result<T>>,
         done: T,
     ) -> Poll<io::Result<T>> {
+        if !matches!(result, Poll::Ready(Ok(_))) {
+            self.read_ahead(cx);
+        }
         match result {
-            Poll::Pending => {
-                self.read_ahead(cx);
-                Poll::Pending
-            }
             Poll::Ready(Err(error)) if self.owes() => {
                 self.failed = Some(error.kind());
                 self.end.get_or_insert(End::Failed(error));
@@ -534,8 +537,29 @@ mod tests {
         }
     }
 
+    /// What arrived since the write was last asked, in the same moment as the
+    /// failure perhaps, is not lost either.
     #[test]
-    fn a_failed_write_fails_at_once_if_nothing_was_read_ahead() {
+    fn a_failed_write_does_not_come_before_what_has_arrived() {
+        let kind = io::ErrorKind::BrokenPipe;
+        for flushes in [false, true] {
+            let mut stream = played([]);
+            assert!(write(&mut stream).is_pending());
+            stream.inner.steps = [Step::Bytes(b"bye"), Step::End].into();
+            stream.inner.writes = Writes::Fail(kind);
+            if flushes {
+                assert!(matches!(flush(&mut stream), Poll::Ready(Ok(()))));
+            }
+            are_taken(&mut stream);
+            gives(&mut stream, 9, b"bye");
+            are_taken(&mut stream);
+            gives(&mut stream, 9, b"");
+            fail(&mut stream, kind);
+        }
+    }
+
+    #[test]
+    fn a_failed_write_fails_at_once_if_there_is_nothing_to_read() {
         let kind = io::ErrorKind::BrokenPipe;
         // Never anything, or all of it read, or an end that the reader met.
         let mut fresh = played([]);
