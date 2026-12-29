@@ -523,7 +523,7 @@ const TO_HOST: Table = [
     ("IsADirectory", "xxx xxx.xxxxxxxx", "xxx xxx.xxxxxxxx"),
     ("TooLarge    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
     ("NoParent    ", "xxx xxxxx.xxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "cxx ccccxc.ccxcc", "cxx xxxxxx.xcxcx"),
+    ("Denied      ", "cxx ccccxc.ccxcc", "cxx xxxxxxcxcxcx"),
     ("NoSpace     ", "xxx xxxxxxxcxxxx", "xxx xxxxxxxcxxxx"),
     ("Mismatch    ", "cuu ccccxccccxcc", "cuu ccccxxcccxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
@@ -544,7 +544,7 @@ const FROM_HOST: Table = [
     ("IsADirectory", "xkx xxxxxxxxxxxx", "xkx xxxxxxxxxxxx"),
     ("TooLarge    ", "xxx xxxx.xxxxxxx", "xxx xxxxxxxxxxxx"),
     ("NoParent    ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
-    ("Denied      ", "ckx xxxxxx.xcxcx", "ckx xxxxxx.xcxcx"),
+    ("Denied      ", "ckx xxxxxx.xcxcx", "ckx xxxxxxcxcxcx"),
     ("NoSpace     ", "ckx xxxxxxxxcxcx", "ckx xxxxxxxxcxcx"),
     ("Mismatch    ", "ckx xccxcxcxcxcc", "ckx xxxxxxcxcxcc"),
     ("Overrun     ", "xxx xxxxxxxxxxxx", "xxx xxxxxxxxxxxx"),
@@ -745,10 +745,7 @@ fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
         }
         // What the host said.
         for size in [BLOCK, 0] {
-            match reason {
-                Denied => agree(&pull(reason, size), &pull(reason, BLOCK)),
-                _ => noted(&pull(reason, size), &pull(reason, BLOCK), CUT_SHORT),
-            }
+            noted(&pull(reason, size), &pull(reason, BLOCK), CUT_SHORT);
         }
         for own in [Denied, NoSpace, Io] {
             if own == reason {
@@ -796,10 +793,25 @@ fn a_helper_that_failed_to_read_left_the_host_nothing_to_fail_on() {
             noted(&push(own, BLOCK), &push(lost, BLOCK), CUT_SHORT);
         }
         // What the host said.
-        match own {
-            Denied => agree(&push(own, BLOCK), &push(own, BLOCK)),
-            _ => noted(&push(own, BLOCK), &push(own, BLOCK), CUT_SHORT),
-        }
+        noted(&push(own, BLOCK), &push(own, BLOCK), CUT_SHORT);
+    }
+}
+
+/// A file that nobody may open is a refusal, and that is how the transfer ended.
+/// The same word after content was on its way is a file that could not be read or
+/// written any more: that is no refusal, and is said as `io` is.
+#[test]
+fn a_file_that_nobody_may_open_is_a_refusal_only_before_any_content() {
+    for direction in [ToHost, FromHost] {
+        let denied = |size| [transfer(direction), part(Failed(Failure::Denied), size)];
+        agree(&denied(0), &denied(0));
+        noted(&denied(BLOCK), &denied(BLOCK), CUT_SHORT);
+        // Only the sender has any.
+        let (helper, host) = match direction {
+            ToHost => (denied(BLOCK), denied(0)),
+            FromHost => (denied(0), denied(BLOCK)),
+        };
+        noted(&helper, &host, CUT_SHORT);
     }
 }
 
