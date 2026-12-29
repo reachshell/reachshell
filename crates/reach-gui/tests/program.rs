@@ -99,8 +99,9 @@ mod on_windows {
 
     use super::*;
 
-    /// A helper program of these tests, beside the app. `cargo test` builds it, unless one test
-    /// file alone is asked for.
+    /// A helper program of these tests, beside the app. Only a `cargo test` of
+    /// the whole package builds them: with `--test program` this is the one of the
+    /// last such run, and says nothing about a change made since.
     fn example(name: &str) -> PathBuf {
         let path = Path::new(PROGRAM)
             .with_file_name("examples")

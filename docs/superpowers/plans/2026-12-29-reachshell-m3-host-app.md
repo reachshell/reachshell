@@ -1118,6 +1118,13 @@ Facts:
   - *A setup built in code takes none of it* (observed on the development Mac, without a window: both setups printed, with the variables set and not set). The one in code, as Task 2 words it, stayed the same; `eframe`'s default took the runtime's directory, the backend, the compiler and the flags from the variables. `probe` uses the default and was left so: it is never shipped, and what it showed on Windows was seen with it.
 - **Libraries loaded while running, on Windows** (read), all by bare name: `d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll` and, with the default compiler, `dxcompiler.dll` before it (`wgpu-hal-30.0.2/src/dx12/`: `mod.rs:167`, `:331`, `dcomp.rs:22`, `shader_compilation.rs:163`, `instance.rs:75`).
 
+**Task 2** (2026-12-29; `reachshell-app` itself). *Observed* on VM 116 (Windows 11 build 26100, WARP, console session), X11 (Ubuntu 24.04, Xvfb, openbox) and macOS 26.5.1 (only that it starts and stays up).
+
+- **The window works with the library rules on Windows** (observed, the debug build and a release build with the C runtime linked in). With `/DEPENDENTLOADFLAG:0x800`, `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)` and the renderer set up in code, the window opened, drew and closed with exit code 0, while twelve files that are no libraries lay beside the program under the names of system libraries (`d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll`, `dxcompiler.dll`, `dwmapi.dll`, `uxtheme.dll` and others). Every library in the process was from `C:\Windows`. Not seen: a graphics card's own driver, which brings libraries from its own directory.
+- **A start that asks for a hidden or minimised window** (observed, Windows, the release build, once each). From a shortcut set to "run minimised" and from `Start-Process -WindowStyle Hidden` the window was visible, not minimised and in front.
+- **`ViewportBuilder` has no `minimized`** (read, `egui` 0.38.1). A window can be minimised by a command only.
+- **Helper programs of tests.** Cargo 1.101 puts test programs in `target/debug/build/<package>/<hash>/out/`, so `../examples/` beside the test's own executable is not there; the directory is found from `CARGO_BIN_EXE_reachshell-app`. Only `cargo test` of the whole package builds the examples; `cargo test --test program` uses old ones.
+
 **Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
 
 | Fact | Weakness | What firms it up |
@@ -1129,7 +1136,7 @@ Facts:
 | Windows raise | nobody was typing in another program | type elsewhere while `probe <file> raise` runs |
 | macOS raise | not visible behind the lock | the same, unlocked |
 | macOS panic | one path | a panic during a live resize |
-| "Run minimised" shortcut | one run, altered binary | repeat with Task 2's program |
+| "Run minimised" shortcut | two runs, one of them Task 2's program, console session | from the desktop, by a person |
 | Clipboard | read only | `probe <file> copy`, then paste elsewhere, on each system |
 
 **Manual list for `probe`.** Build with `cargo build --locked -p reach-gui --example probe`. Run `target/debug/examples/probe <file> [mode]`; on Windows `target\debug\examples\probe.exe`, from a terminal, whose own window is then on the screen as well: minimise it before you judge what is covered or in front. Do the thing, close the window, read the file: which of `logic` and `ui` goes on, once a second, and what do the fields say? Modes that need no scripting: `away` minimises itself and stays so, `cover` is a maximised window to put over another, `raise` comes forward by itself after 6 s.
@@ -1138,6 +1145,6 @@ Facts:
 - *Before the whole-branch review (gate 2): a real Linux desktop,* GNOME on Wayland as an ordinary user, with a graphics card, and an X11 desktop: `away`, covered, other workspace, minutes each; screen locked; display asleep; the title bar and its close button.
 - *macOS:* a panic during a live resize: start `probe <file> panic-late` and keep dragging a corner of the window until it is gone, about 10 s; `echo $?`. Is there a `panic hook` line, is there an `atexit` line, and is the exit code 101 or 134 (aborted)? Cmd-Q, Quit from the Dock and log-out: which of `on_exit`, `run_native returned`, `atexit` is in the file?
 - *Each system:* the display asleep; `probe <file> copy` (it replaces what is on the clipboard), then paste elsewhere while it is open, and again after it has closed.
-- *Windows:* a machine with a graphics driver; `probe <file> raise` while you type in another program; with Task 2's program, a shortcut set to "run minimised".
+- *Windows:* a machine with a graphics driver: `reachshell-app` too, whose library rules were seen with WARP only; `probe <file> raise` while you type in another program; with `reachshell-app`, a shortcut set to "run minimised".
 - *Once there is an archive:* a double-click on the downloaded program, on each system.
 - *Not reachable with `probe`:* a lost graphics device.
