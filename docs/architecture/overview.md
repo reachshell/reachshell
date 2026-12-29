@@ -289,7 +289,7 @@ crates/
                its sanitiser and size form also serve what `reachshell` prints of
                a host.
   reach-gui       egui front end over reach-host events; builds the host app
-               (milestone 3; does not exist yet).
+               (milestone 3; a pinned toolkit and a probe so far).
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
                that need all three roles.

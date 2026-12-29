@@ -2,12 +2,17 @@
 //! and what it runs when it ends, so that the design rests on what was seen:
 //! `probe <file> [mode]`, where the file gets one line for each thing that happens.
 //!
-//! Modes: none (stays until closed), `cover` (the same, maximised, to put over
-//! another), `minimise` (minimises itself after 3 s, and after 9 s asks to be
-//! restored and raised), `raise` (after 6 s asks for the same without minimising
-//! itself), `attention` (after 6 s asks for attention only), `copy` (puts a word on
-//! the clipboard), `panic` and `hang` (in `ui`, after 2 s). All but the first two
-//! and `hang` close after 15 s.
+//! These stay until they are closed: no mode; `cover` (maximised, to put over
+//! another); `away` (minimises itself after 3 s and stays so until someone brings
+//! it back).
+//!
+//! These close after 15 s: `minimise` (minimises itself after 3 s, and after 9 s
+//! asks to be restored and raised); `raise` (after 6 s asks for the same without
+//! minimising itself); `attention` (after 6 s asks for attention only); `copy`
+//! (after 2 s puts `probe-was-here` on the clipboard, in place of what was there).
+//!
+//! These end badly, in `ui`: `panic` and `hang` (after 2 s); `panic-late` (after
+//! 10 s, which leaves time to begin resizing the window).
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
@@ -83,11 +88,13 @@ mod platform {
 enum Mode {
     Stay,
     Cover,
+    Away,
     Minimise,
     Raise,
     Attention,
     Copy,
     Panic,
+    PanicLate,
     Hang,
 }
 
@@ -98,7 +105,9 @@ fn log(line: &str) {
     if let Some((path, start)) = LOG.get()
         && let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path)
     {
-        let _ = writeln!(file, "{:7.2} {line}", start.elapsed().as_secs_f32());
+        // One write for the whole line: two threads log.
+        let line = format!("{:7.2} {line}\n", start.elapsed().as_secs_f32());
+        let _ = file.write_all(line.as_bytes());
     }
 }
 
@@ -140,7 +149,7 @@ impl eframe::App for Probe {
         let command = |command| ctx.send_viewport_cmd(command);
         let mode = self.mode;
         match mode {
-            Mode::Minimise if self.due(0, 3) => {
+            Mode::Away | Mode::Minimise if self.due(0, 3) => {
                 log("asks: Minimized(true)");
                 command(egui::ViewportCommand::Minimized(true));
             }
@@ -163,7 +172,10 @@ impl eframe::App for Probe {
             }
             _ => {}
         }
-        let stays = matches!(self.mode, Mode::Stay | Mode::Cover | Mode::Hang);
+        let stays = matches!(
+            self.mode,
+            Mode::Stay | Mode::Cover | Mode::Away | Mode::Hang
+        );
         if !stays && self.start.elapsed() >= Duration::from_secs(15) {
             command(egui::ViewportCommand::Close);
         }
@@ -179,6 +191,9 @@ impl eframe::App for Probe {
         }
         match self.mode {
             Mode::Panic => panic!("probe panics as asked"),
+            Mode::PanicLate if self.start.elapsed() >= Duration::from_secs(10) => {
+                panic!("probe panics as asked")
+            }
             Mode::Hang => {
                 log("hangs");
                 loop {
@@ -198,18 +213,22 @@ fn main() -> ExitCode {
         let mode = match args.next().as_deref().map(|mode| mode.to_str()) {
             None => Mode::Stay,
             Some(Some("cover")) => Mode::Cover,
+            Some(Some("away")) => Mode::Away,
             Some(Some("minimise")) => Mode::Minimise,
             Some(Some("raise")) => Mode::Raise,
             Some(Some("attention")) => Mode::Attention,
             Some(Some("copy")) => Mode::Copy,
             Some(Some("panic")) => Mode::Panic,
+            Some(Some("panic-late")) => Mode::PanicLate,
             Some(Some("hang")) => Mode::Hang,
             Some(_) => return None,
         };
         LOG.set((path, Instant::now())).ok().map(|()| mode)
     });
     let Some(mode) = mode else {
-        eprintln!("usage: probe <file> [cover|minimise|raise|attention|copy|panic|hang]");
+        eprintln!(
+            "usage: probe <file> [cover|away|minimise|raise|attention|copy|panic|panic-late|hang]"
+        );
         return ExitCode::from(2);
     };
     log("start");

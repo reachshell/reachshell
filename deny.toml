@@ -98,10 +98,10 @@ skip = [
     # The window's clipboard and icon.
     { crate = "hashbrown@0.15.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
     { crate = "foldhash@0.1.5", reason = "older copy behind petgraph in wl-clipboard-rs" },
+    { crate = "miniz_oxide@0.8.9", reason = "older copy behind png" },
     # wgpu, which draws the window on Windows.
     { crate = "hashbrown@0.16.1", reason = "older copy behind gpu-allocator in wgpu" },
     { crate = "rustc-hash@1.1.0", reason = "older copy behind naga and wgpu-core" },
-    { crate = "miniz_oxide@0.8.9", reason = "older copy behind png" },
 ]
 wildcards = "deny"
 # Covers path dependencies of private (`publish = false`) crates only. Publishable
