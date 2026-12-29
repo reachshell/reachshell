@@ -26,8 +26,8 @@ use reach_host::{Decision, EndReason, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{
     HELPER_SEND_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX, MAX_AUTH_FAILURES, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_UNACKED_BLOCKS, TRANSFER_BLOCK,
-    TRANSFER_IDLE_LIMIT,
+    MAX_CONCURRENT_COMMANDS, MAX_EXEC_HEADER_LEN, MAX_TRANSFER_SIZE, MAX_UNACKED_BLOCKS,
+    TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Failure, REPLACED_LINE};
 use reach_tunnel::{TunnelError, TunnelStream};
@@ -843,6 +843,61 @@ async fn eight_transfers_at_once_and_the_ninth_is_refused() {
     assert_eq!(helper.records.iter().filter(started).count(), 1);
     let found = compare(&helper, &host).unwrap();
     assert_eq!((found.differences, found.notes), (vec![], vec![]));
+}
+
+/// As many transfers of the true helper as a session has places, half of them
+/// in each direction, all under way when the helper disconnects: each ends as
+/// lost, no file beside a target stays on either computer, no target has
+/// appeared, and the two logs have all eight and do not contradict each other.
+#[tokio::test]
+async fn eight_transfers_under_way_end_with_the_session_and_leave_nothing() {
+    const EIGHT: usize = MAX_CONCURRENT_COMMANDS;
+    let mut rig = Rig::start().await;
+    let session = Arc::new(rig.session().await);
+    let dir = tempfile::tempdir().unwrap();
+    // None of them can end before the last has begun: the largest file there is,
+    // which takes thousands of round trips. It takes no room on the disk.
+    let large = dir.path().join("large");
+    std::fs::File::create(&large)
+        .unwrap()
+        .set_len(MAX_TRANSFER_SIZE)
+        .unwrap();
+    let (fetched, pushed) = (dir.path().join("fetched"), dir.path().join("pushed"));
+    std::fs::create_dir(&fetched).unwrap();
+    std::fs::create_dir(&pushed).unwrap();
+    let mut running = Vec::new();
+    for n in 0..EIGHT {
+        let (session, large) = (Arc::clone(&session), large.clone());
+        let (fetched, pushed) = (fetched.join(n.to_string()), pushed.join(n.to_string()));
+        running.push(tokio::spawn(async move {
+            if n % 2 == 0 {
+                session.pull(large.to_str().unwrap(), &fetched, false).await
+            } else {
+                session.push(&large, pushed.to_str().unwrap(), false).await
+            }
+        }));
+        while !matches!(rig.event().await, HostEvent::TransferStarted { .. }) {}
+    }
+    assert!(running.iter().all(|transfer| !transfer.is_finished()));
+    within("disconnect", session.disconnect()).await;
+    for transfer in running {
+        assert_eq!(transfer.await.unwrap(), Err(TransferError::Lost));
+    }
+    rig.spent().await;
+    // The host removes a file beside a target once the step on the disk that it
+    // was in has returned, which can be a moment after the end.
+    within("the files beside the targets to go", async {
+        while std::fs::read_dir(&pushed).unwrap().count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(std::fs::read_dir(&fetched).unwrap().count(), 0);
+    let (helper, host) = (only_log(&rig.helper_logs()), only_log(&rig.host_logs()));
+    let started = |(_, record): &&(u64, Record)| matches!(record, Record::TransferStarted { .. });
+    assert_eq!(helper.records.iter().filter(started).count(), EIGHT);
+    assert_eq!(host.records.iter().filter(started).count(), EIGHT);
+    assert_eq!(compare(&helper, &host).unwrap().differences, []);
 }
 
 /// The clock of the test, which nothing but [`Clock::advance`] moves: tokio

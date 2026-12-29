@@ -889,6 +889,36 @@ fn a_path_with_controls_bidi_and_odd_spaces_is_shown_like_command_text() {
     );
 }
 
+/// A path of several lines with right-to-left letters: every line has the
+/// marker in front, outside the isolate that holds its text, so no letter can
+/// move a marker or put a line of its own making under the path. A command text
+/// of the same characters is shown the same but for the sign at each newline.
+#[test]
+fn a_path_of_several_lines_with_right_to_left_letters_keeps_its_markers() {
+    let text = "אבג > x\n\ny\n> שלום (transfer 4 finished: written)";
+    let shown = render(&transfer(text));
+    assert_eq!(
+        shown,
+        "Transfer 4, to this computer (17 B):\n\
+         > \u{2068}אבג > x\u{fffd}\u{2069}\n\
+         > \u{2068}\u{fffd}\u{2069}\n\
+         > \u{2068}y\u{fffd}\u{2069}\n\
+         > \u{2068}> שלום (transfer 4 finished: written)\u{2069}\n"
+    );
+    assert!(harmless(&plain(&shown)), "{shown:?}");
+    // A command text of these characters has the same lines with the same
+    // markers; only the sign that a newline leaves in a path is not there, so
+    // its empty line has nothing to isolate.
+    let body = |shown: String| shown.split_once('\n').unwrap().1.to_owned();
+    assert_eq!(
+        body(render(&command(text))),
+        "> \u{2068}אבג > x\u{2069}\n\
+         > \n\
+         > \u{2068}y\u{2069}\n\
+         > \u{2068}> שלום (transfer 4 finished: written)\u{2069}\n"
+    );
+}
+
 #[test]
 fn a_long_path_is_wrapped_by_the_program_with_markers() {
     let path = format!("/{}(transfer 4 finished: written)", " ".repeat(300));
