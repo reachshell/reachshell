@@ -146,6 +146,12 @@ pub enum HostEvent {
         /// Why.
         error: ConnectorError,
     },
+    /// The approved session does not become active, because its audit log cannot
+    /// be made. [`HostEvent::SessionEnded`] follows.
+    AuditLogUnavailable {
+        /// What the system says, without the name of the file.
+        reason: String,
+    },
     /// The connection is over. Sent exactly once for a connection that asked
     /// for approval; an open request is withdrawn by it.
     SessionEnded {
@@ -390,6 +396,10 @@ impl std::fmt::Debug for HostEvent {
             Self::RelayFailed { error } => {
                 f.debug_struct("RelayFailed").field("error", error).finish()
             }
+            Self::AuditLogUnavailable { reason } => f
+                .debug_struct("AuditLogUnavailable")
+                .field("reason", reason)
+                .finish(),
             Self::SessionEnded { reason } => f
                 .debug_struct("SessionEnded")
                 .field("reason", reason)

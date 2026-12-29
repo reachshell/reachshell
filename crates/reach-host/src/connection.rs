@@ -164,7 +164,7 @@ impl Setup {
         label: &str,
         code: VerificationCode,
         elevated: bool,
-    ) -> Result<Arc<AuditLog>, AuditFailed> {
+    ) -> io::Result<Arc<AuditLog>> {
         let log = AuditLog::create(&self.audit_dir, &self.session_id, self.clock.clone()).await?;
         #[cfg(test)]
         if let Some(records) = self.audit_records {
@@ -181,7 +181,8 @@ impl Setup {
             elevated: Some(elevated),
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
-        .await?;
+        .await
+        .map_err(|AuditFailed| io::Error::other("its first record was not written"))?;
         Ok(log)
     }
 }
@@ -538,8 +539,11 @@ impl FrontEnd<'_> {
                         fault: running.fault.clone(),
                     });
                 }
-                Err(AuditFailed) => {
-                    tracing::error!("the audit log cannot be written, no session");
+                Err(error) => {
+                    tracing::error!(%error, "the audit log cannot be written, no session");
+                    let reason = error.to_string();
+                    // An untaken event changes nothing: the session is over.
+                    let _ = self.send(HostEvent::AuditLogUnavailable { reason }).await;
                     return Outcome::over(EndReason::AuditFailed);
                 }
             }

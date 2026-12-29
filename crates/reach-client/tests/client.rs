@@ -1405,7 +1405,7 @@ async fn a_helper_that_cannot_write_its_log_gets_no_session() {
         .unwrap()
         .err()
         .expect("no session");
-    assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
+    assert!(matches!(failed, ConnectError::AuditLog(_)), "{failed:?}");
 }
 
 /// Found out before the wait: nobody approves here.
@@ -1424,7 +1424,9 @@ async fn a_helper_whose_log_others_could_replace_is_not_left_waiting() {
         .expect("no wait")
         .err()
         .expect("no session");
-    assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
+    assert!(matches!(failed, ConnectError::AuditLog(_)), "{failed:?}");
+    let why = "the audit log cannot be written: others can write in it (mode 777)";
+    assert_eq!(failed.to_string(), why);
 }
 
 /// The directory is looked at again when the log is made in it: during the wait
@@ -1459,7 +1461,9 @@ async fn a_helper_whose_log_others_could_replace_by_then_gets_no_session() {
         .unwrap()
         .err()
         .expect("no session");
-    assert!(matches!(failed, ConnectError::AuditLog), "{failed:?}");
+    assert!(matches!(failed, ConnectError::AuditLog(_)), "{failed:?}");
+    let why = "the audit log cannot be written: others can write in it (mode 777)";
+    assert_eq!(failed.to_string(), why);
     assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
 }
 

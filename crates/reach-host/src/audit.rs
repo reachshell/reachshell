@@ -1,6 +1,7 @@
 //! The session's audit log as the host core uses it: appends run off the async
 //! threads, and after one failure nothing more is written.
 
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,20 +27,18 @@ pub(crate) struct AuditLog {
 
 impl AuditLog {
     /// Creates `<dir>/<UTC time>-<first 8 of the session ID>-host.jsonl`.
-    /// Never replaces a file.
+    /// Never replaces a file. The error is for the host person to read.
     pub(crate) async fn create(
         dir: &Path,
         session: &SessionId,
         clock: Clock,
-    ) -> Result<Arc<Self>, AuditFailed> {
+    ) -> io::Result<Arc<Self>> {
         let session = session.to_string();
         let prefix: String = session.chars().take(8).collect();
         let path = dir.join(format!("{}-{prefix}-host.jsonl", utc_stamp(clock())));
         let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(AuditFailed)?;
+            .map_err(io::Error::other)??;
         Ok(Arc::new(Self {
             writer: Mutex::new(Some(writer)),
             clock,

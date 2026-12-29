@@ -1,5 +1,6 @@
 //! The helper's audit log of one session. Appends run off the async threads.
 
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,7 +18,7 @@ pub(crate) struct AuditLog(Arc<Mutex<Option<AuditWriter>>>);
 impl AuditLog {
     /// Creates `<dir>/<UTC time>-<first 8 of the session ID>-helper.jsonl`.
     /// Never replaces a file.
-    pub(crate) async fn create(dir: &Path, session: &SessionId) -> Result<Self, AuditFailed> {
+    pub(crate) async fn create(dir: &Path, session: &SessionId) -> io::Result<Self> {
         let prefix: String = session.to_string().chars().take(8).collect();
         let path = dir.join(format!(
             "{}-{prefix}-helper.jsonl",
@@ -25,9 +26,7 @@ impl AuditLog {
         ));
         let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(AuditFailed)?;
+            .map_err(io::Error::other)??;
         Ok(Self(Arc::new(Mutex::new(Some(writer)))))
     }
 

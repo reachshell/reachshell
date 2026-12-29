@@ -771,6 +771,20 @@ fn the_state_of_the_relay_is_said_in_one_line_each() {
     );
 }
 
+/// The reason comes from the system and is shown on one line.
+#[test]
+fn a_session_without_a_log_says_why() {
+    let shown = render(&HostEvent::AuditLogUnavailable {
+        reason: "Read-only file\x1b[2J\nsystem".to_owned(),
+    });
+    assert_eq!(shown.lines().count(), 1, "{shown:?}");
+    assert!(
+        shown.starts_with("The audit log of this session cannot be written: Read-only file"),
+        "{shown}"
+    );
+    assert!(harmless(&shown), "{shown:?}");
+}
+
 /// "The invite is no longer valid" would puzzle somebody who never saw one.
 #[test]
 fn nothing_is_said_of_an_invite_that_was_never_shown() {

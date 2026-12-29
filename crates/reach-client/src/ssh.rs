@@ -131,9 +131,9 @@ pub enum ConnectError {
     /// The relay gave no connection.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
-    /// The helper's audit log cannot be written.
-    #[error("the audit log cannot be written")]
-    AuditLog,
+    /// The helper's audit log cannot be written, and why.
+    #[error("the audit log cannot be written: {0}")]
+    AuditLog(std::io::Error),
     /// No verification code could be drawn.
     #[error("the operating system provides no randomness")]
     Randomness,
@@ -529,9 +529,9 @@ impl PendingSession {
         let directory = audit_dir.to_owned();
         tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
             .await
-            .ok()
-            .and_then(Result::ok)
-            .ok_or(ConnectError::AuditLog)?;
+            .map_err(std::io::Error::other)
+            .and_then(|prepared| prepared)
+            .map_err(ConnectError::AuditLog)?;
 
         // The host answers this only once it has decided. It has its own limit
         // for that; this one is for a host that says nothing at all.
@@ -559,7 +559,7 @@ impl PendingSession {
 
         let log = AuditLog::create(audit_dir, &opened.session_id)
             .await
-            .map_err(|_| ConnectError::AuditLog)?;
+            .map_err(ConnectError::AuditLog)?;
         log.append(Record::SessionOpened {
             side: Side::Helper,
             session_id: opened.session_id.to_string(),
@@ -573,7 +573,9 @@ impl PendingSession {
             version: env!("CARGO_PKG_VERSION").to_owned(),
         })
         .await
-        .map_err(|_| ConnectError::AuditLog)?;
+        .map_err(|_| {
+            ConnectError::AuditLog(std::io::Error::other("its first record was not written"))
+        })?;
         Ok(ActiveSession {
             link,
             log,
