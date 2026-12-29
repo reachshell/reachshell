@@ -842,4 +842,32 @@ mod tests {
         assert!(timeout(half + half / 2, &mut waited).await.is_err());
         assert!(timeout(half, &mut waited).await.is_ok());
     }
+
+    /// Bytes short of progress stay counted across a pause, for a slow link. A
+    /// keepalive of the host's own must not complete them: the helper took
+    /// nothing since, and its 30 seconds would begin again.
+    #[tokio::test(start_paused = true)]
+    async fn a_keepalive_does_not_complete_progress() {
+        let (mut stream, _) = watched(tokio::io::sink());
+        let progress = stream.progress.clone();
+        stream
+            .write_all(&[0; STREAM_PROGRESS_BYTES - 1])
+            .await
+            .unwrap();
+        let began = tokio::time::Instant::now();
+        let keepalives = async {
+            loop {
+                tokio::time::sleep(reach_proto::limits::KEEPALIVE_INTERVAL).await;
+                stream.write_all(&[0; 52]).await.unwrap();
+            }
+        };
+        tokio::select! {
+            waited = progress.awaiting(std::future::pending::<()>()) => assert!(waited.is_none()),
+            () = keepalives => {}
+        }
+        assert_eq!(
+            began.elapsed().as_secs(),
+            reach_proto::limits::HELPER_SEND_TIMEOUT.as_secs()
+        );
+    }
 }
