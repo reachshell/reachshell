@@ -274,6 +274,9 @@ crates/
   reach-proto     invite codec, relay frame format, verification code,
                channel headers, shared types and limits. Pure: no I/O, no
                async, no clock.
+  reach-text      the rules for untrusted text: which characters may be shown and
+               how one that may not is, bytes read as UTF-8, and the form of
+               sizes. Pure: no I/O, no clock, no crate of the workspace.
   reach-audit     audit-log writer and verifier, the look at the directory the logs
                go to, and the comparison of two logs.
   reach-transfer  the files of a transfer: writes one beside its target and renames
@@ -285,9 +288,10 @@ crates/
   reach-host      host core: SSH server role, authentication, approval state machine,
                command runner, transfers. Emits events; knows no UI.
   reach-client    helper core: SSH client role, session process, local IPC.
-  reach-term      terminal front end over reach-host events (`host --no-gui`);
-               its sanitiser and size form also serve what `reachshell` prints of
-               a host.
+  reach-term      terminal front end over reach-host events (`host --no-gui`):
+               the lines, markers and wrapping of the terminal over the rules of
+               `reach-text`. Its sanitiser and `reach-text`'s size form also serve
+               what `reachshell` prints of a host, which gets both through it.
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. So far it opens an empty window (milestone 3).
@@ -300,10 +304,11 @@ Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → no other crate of the workspace yet; `reach-host` later in milestone 3, never `reach-term`
-- `reach-term` → `reach-host`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
+- `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only
 - `reach-tunnel`, `reach-audit`, `reach-transfer` → `reach-proto`
+- `reach-text` → no crate
 
 This is what is built into the program. Nothing depends on `reachshell` or `reach-gui`, and only `reachshell` depends on `reach-term`. `reach-host` and `reach-client` do not depend on each other.
 

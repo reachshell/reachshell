@@ -12,8 +12,9 @@ use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
 use reach_proto::transfer::{Direction, Failure};
+use reach_text::{Marks, Utf8, in_line, readable_size};
 
-use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, Marks, Utf8, columns, in_line};
+use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, columns};
 
 /// Most bytes of one command's output, both streams together, that are shown.
 /// Its text is always shown whole.
@@ -209,20 +210,6 @@ fn line(out: &mut String, text: &str) {
 fn filled(text: &str, command: u64, n: impl std::fmt::Display) -> String {
     text.replace("{command}", &command.to_string())
         .replace("{n}", &n.to_string())
-}
-
-/// A size in the largest unit it reaches, the decimal cut off: rounded up it
-/// could read as 1024 of a unit. The form of every size this program shows.
-#[must_use]
-pub fn readable_size(bytes: u64) -> String {
-    const KIB: u64 = 1024;
-    const MIB: u64 = 1024 * KIB;
-    let (unit, name) = match bytes {
-        0..KIB => return format!("{bytes} B"),
-        KIB..MIB => (KIB, "KiB"),
-        _ => (MIB, "MiB"),
-    };
-    format!("{}.{} {name}", bytes / unit, bytes % unit * 10 / unit)
 }
 
 impl View {
