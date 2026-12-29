@@ -239,6 +239,12 @@ fn own_level() -> io::Result<u32> {
 /// The integrity label of the object behind an open handle; `None` if it has
 /// none of its own, which Windows treats as Medium, or more than one.
 fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
+    Ok(only_label(&labels_of(object)?))
+}
+
+/// All integrity labels that apply to the object behind an open handle, as far
+/// as Windows gives them back.
+fn labels_of(object: BorrowedHandle<'_>) -> io::Result<Vec<Label>> {
     let mut list: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
     // SAFETY: the handle is open for as long as it is borrowed. The two out
@@ -260,12 +266,12 @@ fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
     }
     // `list` points into the descriptor, which lives to the end of this function.
     let _descriptor = Allocated(descriptor);
+    let mut labels = Vec::new();
     if list.is_null() {
-        return Ok(None);
+        return Ok(labels);
     }
     // SAFETY: `list` is not null, so it is the list the call above returned.
     let count = unsafe { (*list).AceCount };
-    let mut labels = Vec::new();
     for index in 0..u32::from(count) {
         let mut entry: *mut c_void = null_mut();
         // SAFETY: the list is still allocated and `index` is below its count; the
@@ -290,7 +296,7 @@ fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
         let level = unsafe { last_number_of(sid.cast()) }?;
         labels.push(Label { level, mask });
     }
-    Ok(only_label(&labels))
+    Ok(labels)
 }
 
 /// What has to happen to a pipe before its handle is closed.
@@ -832,10 +838,6 @@ mod tests {
                 "a label to hand down",
                 format!("S:(ML;OICIIO;NW;;;S-1-16-{own})"),
             ),
-            (
-                "a second label",
-                format!("S:(ML;;NW;;;S-1-16-{own})(ML;;NW;;;S-1-16-{lower})"),
-            ),
         ] {
             let bound = place
                 .bind_with("one", |sid, _| format!("{}{label}", bare(sid)))
@@ -845,6 +847,33 @@ mod tests {
             assert!(place.list().unwrap().is_empty(), "{case}");
         }
         place.bind("one").await.unwrap();
+    }
+
+    /// Whichever comes first. The failure says what Windows made of them.
+    #[tokio::test]
+    async fn invariant_10_a_pipe_with_a_second_label_is_not_served() {
+        let place = Place::at(Path::new("two labels"));
+        let (own, lower) = (own_level().unwrap(), one_level_down());
+        let mut served = Vec::new();
+        for (first, second) in [(own, lower), (lower, own), (own, own)] {
+            let bound = place
+                .bind_with("one", |sid, _| {
+                    let labels = format!("(ML;;NW;;;S-1-16-{first})(ML;;NW;;;S-1-16-{second})");
+                    format!("O:{sid}D:P(A;;GA;;;{sid})S:{labels}")
+                })
+                .await;
+            match bound {
+                Err(IpcError::Unlabelled) => {}
+                Err(error) => served.push(format!("{first}, {second}: {error:?}")),
+                Ok(mut listener) => {
+                    let (client, _server) = tokio::join!(place.connect("one"), listener.accept());
+                    let kept = labels_of(client.unwrap().0.as_handle()).unwrap();
+                    let lowered = open_with(&place, "one", lower).await;
+                    served.push(format!("{first}, {second}: {kept:?}, lowered {lowered:?}"));
+                }
+            }
+        }
+        assert!(served.is_empty(), "{served:#?}");
     }
 
     /// A pipe that refuses for another reason than its level.
