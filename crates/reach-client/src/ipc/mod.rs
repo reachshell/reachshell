@@ -76,6 +76,13 @@ pub enum IpcError {
     /// A message is not what the protocol says.
     #[error("the local session sent or received a malformed message")]
     Protocol,
+    /// The session process took no connection within the time limit: others
+    /// hold all its places.
+    #[error(
+        "the session process took no connection, others may hold all its places. Nothing was \
+         sent; try again."
+    )]
+    Unreached,
     /// The connection to the session process ended, or it did not answer,
     /// before the result was here.
     #[error("the session process stopped answering; the outcome is unknown")]
