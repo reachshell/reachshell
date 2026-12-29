@@ -20,7 +20,8 @@
 //!
 //! The end of the session, a closed channel and a signal end a transfer between
 //! two steps on the disk, so that the file beside the target is gone before the
-//! end is recorded. The last look is right before the commit: only a commit that
+//! end is recorded. The first look is right before the first step on the disk,
+//! the last one right before the commit: only a commit that
 //! has begun can still give the file its name after one of them.
 
 use std::collections::VecDeque;
@@ -240,6 +241,13 @@ impl Permits {
         self.changed.notify_one();
     }
 
+    /// Whether the helper has kept to the rules so far. Does not wait for
+    /// acknowledgements that are still to come: the helper may send the last ones
+    /// after it has everything.
+    fn kept(&self) -> Result<(), Failure> {
+        self.update(|_| Ok(()))
+    }
+
     fn opened(&self, size: u64) -> Result<(), Failure> {
         self.update(|credit| {
             *credit = Credit::new(size);
@@ -446,6 +454,8 @@ impl Commands {
         let PushHeader {
             path, size, force, ..
         } = header;
+        // The record and the event of the start may have taken a while.
+        moving(wire, ready(())).await?;
         let mut incoming =
             on_disk(move || Incoming::create(&resolve(&working_directory(), &path), force)).await?;
         let arrived = loop {
@@ -515,6 +525,8 @@ impl Commands {
         moved: &mut Moved,
     ) -> Result<(), Failure> {
         let path = header.path;
+        // As in `receive`.
+        moving(wire, ready(())).await?;
         let mut outgoing =
             on_disk(move || Outgoing::open(&resolve(&working_directory(), &path))).await?;
         let size = outgoing.size();
@@ -541,6 +553,9 @@ impl Commands {
             self.hand_on(wire, bytes.into()).await?;
             *moved = read;
         }
+        // The last block needed no further permission, so nothing has looked
+        // since at what the helper said.
+        permits.kept()?;
         self.hand_on(wire, Bytes::copy_from_slice(&outgoing.finish()))
             .await
     }

@@ -897,6 +897,87 @@ async fn a_receiver_that_says_anything_but_acknowledged_is_failed() {
     }
 }
 
+/// The last block needs no further permission, so nothing looks at what the
+/// helper said in the meantime unless the end does.
+#[test]
+fn what_a_receiver_says_wrong_during_the_last_block_fails_the_pull() {
+    on_one_disk_thread(async {
+        let mut rig = Rig::new().await;
+        let client = rig.session().await;
+        let dir = directory();
+        let source = dir.path().join("source");
+        std::fs::write(&source, content(17 * TRANSFER_BLOCK)).unwrap();
+        // Another byte, and more acknowledgements than there were blocks.
+        for (seq, wrong) in [(1, vec![b'!']), (2, vec![ACK; 17])] {
+            let mut channel = open(&client, pull_header(seq, &source)).await;
+            let mut reply = Reply::default();
+            until(&mut channel, &mut reply, |reply| {
+                reply.stdout.len() == 8 + 16 * TRANSFER_BLOCK
+            })
+            .await;
+            // The host has the permission for the last block and waits to read it.
+            let held = hold_the_disk();
+            channel.data(&[ACK][..]).await.unwrap();
+            all_handled(&client).await;
+            channel.data(&wrong[..]).await.unwrap();
+            all_handled(&client).await;
+            drop(held);
+            until(&mut channel, &mut reply, |reply| reply.closed).await;
+            assert_failed(&reply, Failure::Mismatch);
+            let ended = shown(&mut rig, seq).await.1;
+            assert_eq!(ended.result, TransferResult::Failed(Failure::Mismatch));
+        }
+    });
+}
+
+/// A transfer whose channel was closed or signalled, or whose session ended,
+/// before its start was recorded does nothing on the disk afterwards: the
+/// reasons below could only come from a look at it.
+#[test]
+fn a_transfer_given_up_before_it_began_does_not_touch_the_disk() {
+    on_one_disk_thread(async {
+        let mut rig = Rig::new().await;
+        let client = rig.session().await;
+        let dir = directory();
+        let there = dir.path().join("there");
+        std::fs::write(&there, b"old").unwrap();
+        let missing = dir.path().join("missing");
+        let headers = [
+            push_header(1, &there, 3, false),
+            pull_header(2, &missing),
+            push_header(3, &there, 3, false),
+            pull_header(4, &missing),
+        ];
+        for (seq, header) in (1..).zip(headers) {
+            // The record of the start waits for the disk.
+            let held = hold_the_disk();
+            let channel = open(&client, header).await;
+            all_handled(&client).await;
+            if seq <= 2 {
+                channel.signal(russh::Sig::TERM).await.unwrap();
+            } else {
+                channel.close().await.unwrap();
+            }
+            all_handled(&client).await;
+            drop(held);
+            let ended = shown(&mut rig, seq).await.1;
+            assert_eq!(ended, failed(Failure::Mismatch, NOTHING), "{seq}");
+        }
+        assert_eq!(names(dir.path()), ["there"]);
+
+        // The same for the end of the session.
+        let held = hold_the_disk();
+        let _channel = open(&client, pull_header(5, &missing)).await;
+        all_handled(&client).await;
+        rig.handle.disconnect().await;
+        // Long enough for every task of the session to know.
+        sleep(Duration::from_secs(1)).await;
+        drop(held);
+        let ended = shown(&mut rig, 5).await.1;
+        assert_eq!(ended, failed(Failure::Mismatch, NOTHING));
+    });
+}
+
 #[tokio::test]
 async fn a_pull_of_a_file_that_grows_fails() {
     let mut rig = Rig::new().await;
