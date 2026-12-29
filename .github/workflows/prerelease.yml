@@ -1,0 +1,133 @@
+name: Pre-release
+
+# Unsigned builds of the command-line program, for trying it without a Rust
+# toolchain. They exist as workflow artifacts only: no release, no tag.
+
+on:
+  push:
+    branches: [main]
+  # Tests this workflow when it changes.
+  pull_request:
+    paths: [.github/workflows/prerelease.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        # Each target is built on a system that can run it, for the smoke test.
+        # GitHub's own runners only: these files are handed to other people.
+        include:
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-26-intel
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      # Builds the C runtime into the Windows program, so that it runs without
+      # the Visual C++ redistributable. Only here: the tests do not need it.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # For a pull request its own commit, not the trial merge: the commit
+          # named in the artifact has to be one that can be looked up.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Install pinned toolchain
+        run: |
+          rustup toolchain install
+          rustup target add "$TARGET"
+      - name: Install the musl C compiler
+        # For the C code of aws-lc-sys.
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
+      - name: Build
+        run: cargo build -p reachshell --release --locked --target "$TARGET"
+      - name: Collect the files
+        id: collect
+        run: |
+          sha="$(git rev-parse HEAD)"
+          program=reachshell
+          if [ "$RUNNER_OS" = Windows ]; then program=reachshell.exe; fi
+          mkdir dist
+          cp "target/$TARGET/release/$program" LICENSE dist/
+          cat > dist/README.txt <<END
+          reachshell, unsigned pre-release build
+          Commit: $sha
+          Target: $TARGET
+
+          This is an early build for trying the program out. It is not a release,
+          and it has had no outside security review. Do not use it to give anyone
+          access to a machine you care about.
+
+          The program is not signed, so the system warns about it:
+
+          Windows: SmartScreen says it protected your PC.
+            More info -> Run anyway
+          macOS: Gatekeeper refuses to open it. In a terminal, in this folder:
+            xattr -d com.apple.quarantine reachshell
+
+          On macOS and Linux, make it executable first (the download loses that):
+            chmod +x reachshell
+
+          SHA256SUMS lists the checksums of these files. They show a damaged file,
+          not who made it.
+
+          Documentation: https://github.com/reachshell/reachshell
+          END
+          (cd dist && sha256sum "$program" LICENSE README.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          ls -l dist
+          echo "program=dist/$program" >> "$GITHUB_OUTPUT"
+          echo "artifact=reachshell-${sha:0:7}-$TARGET" >> "$GITHUB_OUTPUT"
+      - name: Smoke test
+        env:
+          PROGRAM: ${{ steps.collect.outputs.program }}
+        run: |
+          "$PROGRAM" --version
+          "$PROGRAM" --help
+      - name: The Linux program is static
+        if: runner.os == 'Linux'
+        env:
+          PROGRAM: ${{ steps.collect.outputs.program }}
+        run: |
+          file "$PROGRAM" | grep -E 'static-pie linked|statically linked'
+          # ldd fails on some static programs; what it says is what counts.
+          { ldd "$PROGRAM" 2>&1 || true; } | grep -E 'statically linked|not a dynamic executable'
+      - name: The Windows program needs no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.collect.outputs.program }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          $needs = & $dumpbin /dependents $env:PROGRAM
+          $needs
+          # Every Windows program needs KERNEL32: without it the list was not read.
+          if (-not ($needs -match 'KERNEL32\.dll')) { throw 'dumpbin listed no libraries' }
+          if ($needs -match 'VCRUNTIME|MSVCP') { throw 'the program needs the Visual C++ runtime' }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        # Nothing built from a fork is offered for download here.
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        with:
+          name: ${{ steps.collect.outputs.artifact }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
