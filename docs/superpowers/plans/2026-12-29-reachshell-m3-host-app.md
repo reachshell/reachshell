@@ -98,7 +98,7 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
 - [ ] **Step 5:** Whether a program can restore and raise its own window on each system (expected: not on Wayland, which then only gets the attention request). That a panic inside `ui` writes the hook's line before the process ends (`probe panic`), on each system.
 - [ ] **Step 6:** Gates. Commit `build(reach-gui): the window toolkit pinned, with a probe`. The change description justifies `eframe`/`egui` and lists what the tree brings.
 
-**For the maintainer's manual session** (an agent cannot do these; none blocks a task; each is `probe <file>` and then reading the file): the screen locked and the display asleep, on each system; Cmd-Q, Quit from the Dock and log-out on macOS (which of `on_exit`, the return of `run_native`, `atexit` wrote a line); a killed X server; a double-click on the downloaded archive's program on each system; that a Wayland session under GNOME gives the window a title bar with a close button; a Windows shortcut set to "run minimised". Task 19 is written to be safe whichever of the three end paths macOS takes; what the session finds is checked against that.
+**For the maintainer's manual session** (an agent cannot do these; what blocks is written at Task 15 and in "After the tasks"; each is `probe <file>` and then reading the file, step by step in the manual list under "Verified facts"): the screen locked and the display asleep, on each system; Cmd-Q, Quit from the Dock and log-out on macOS (which of `on_exit`, the return of `run_native`, `atexit` wrote a line); a killed X server; a double-click on the downloaded archive's program on each system; that a Wayland session under GNOME gives the window a title bar with a close button; a Windows shortcut set to "run minimised". Task 19 is written to be safe whichever of the three end paths macOS takes; what the session finds is checked against that.
 
 ### Task 2: The `reach-gui` crate: a program that opens a visible window and takes no argument
 
@@ -119,6 +119,7 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   pub(crate) fn first_frame_commands() -> [egui::ViewportCommand; 3]; // Visible(true), Minimized(false), Focus
   // reach_gui::platform
   pub(crate) fn search_system_libraries_only();   // Windows: SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32); elsewhere nothing
+  #[cfg(windows)] pub(crate) fn renderer_setup() -> egui_wgpu::WgpuSetupCreateNew;   // every field in code; nothing from the environment
   pub(crate) fn has_display() -> bool;            // Linux: DISPLAY or WAYLAND_DISPLAY set and not empty; elsewhere true
   ```
   Binary `reachshell-app`; `--version` prints `reachshell-app <version>` and exits 0; any other argument exits 2 with one line on standard error.
@@ -142,13 +143,18 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   #[cfg(target_os = "linux")] #[test] fn without_a_display_it_names_terminal_mode_and_exits_2()
   #[cfg(windows)] #[test] fn a_library_beside_the_program_is_not_loaded_by_name()
       // example `loads_by_name` calls search_system_libraries_only(), then LoadLibraryW("planted.dll") with that file beside it: it fails
+  #[cfg(windows)] #[test] fn the_environment_does_not_change_the_renderer_setup()
+      // example `renderer_setup` prints renderer_setup() with {:?}; run once without and once with all of WGPU_DX12_AGILITY_SDK_PATH,
+      // WGPU_DX12_AGILITY_SDK_VERSION, WGPU_DX12_AGILITY_SDK_REQUIRE, WGPU_DX12_COMPILER, WGPU_DX12_PRESENTATION_SYSTEM, WGPU_BACKEND,
+      // WGPU_ADAPTER_NAME, WGPU_POWER_PREF, WGPU_VALIDATION, WGPU_DEBUG: same output, which has "agility_sdk: None" and "Backends(DX12)"
   // tests/manifest.rs
   #[test] fn the_window_has_no_edge_to_the_text_rules_or_the_terminal()   // Cargo.toml names neither reach-text nor reach-term
   #[test] fn the_window_names_no_host_event()                             // no file under src/ contains "HostEvent"
   ```
 - [ ] **Step 2:** Run `cargo test -p reach-gui --locked`. Expected: `viewport` not found.
 - [ ] **Step 3: Implement.** `run`: first statement `platform::search_system_libraries_only()`; then arguments; then `has_display`; then `eframe::run_native` with `viewport()` and an app whose `ui` sends `first_frame_commands()` once and draws "What would you like to do?" as a constant. `#![windows_subsystem = "windows"]` in every profile. `build.rs`: on Windows `winresource` with icon, version and a manifest (`asInvoker`, per-monitor DPI, long paths, no installer detection) and `cargo:rustc-link-arg-bin=reachshell-app=/DEPENDENTLOADFLAG:0x800`.
-- [ ] **Step 4:** Run: pass on the three systems. On VM 116: the window works with the flag and the call (**stop** if not). Guard seen red: without `search_system_libraries_only` the planted library loads.
+- [ ] **Step 3a: The renderer's setup (Windows), against the test `the_environment_does_not_change_the_renderer_setup`.** `NativeOptions::wgpu_options.wgpu_setup` is `platform::renderer_setup()`, with every field written out: `backends: DX12`, `flags: InstanceFlags::from_build_config()`, `Dx12BackendOptions { shader_compiler: Fxc, agility_sdk: None, .. }` with the rest from `Default`, a fixed `power_preference`, no adapter selector. No `with_env`, no `from_env*`, and no `..WgpuSetupCreateNew::without_display_handle()`, which reads the environment. Reason: `WGPU_DX12_AGILITY_SDK_PATH` would have Direct3D load its runtime from a directory that a program without elevation can choose, also in an elevated app. Neither the link flag nor `search_system_libraries_only` covers a library asked for by its path. The variables are listed in "Verified facts".
+- [ ] **Step 4:** Run: pass on the three systems. On VM 116: the window works with the flag, the call and the setup (**stop** if not). Guards seen red: without `search_system_libraries_only` the planted library loads; with `eframe`'s default setup in place of the one in code the environment test fails.
 - [ ] **Step 5:** Glossary: *App*, as the design words it. Commit `feat(reach-gui): a program that opens a visible window`. The change description justifies `winresource`.
 
 ### Task 3: The app in the pre-release workflow
@@ -573,7 +579,7 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
 
 ### Task 15: `reach-app` — the frame watch and closing
 
-Does not start before Task 1's Step 4 is answered and, if it ended in the proposed fallback, the user has said yes. Tasks 16 to 19 rest on this one.
+Does not start before Task 1's Step 4 is answered and, if it ended in the proposed fallback, the user has said yes. **Gate 1: nor before the maintainer has observed the macOS cases with an unlocked screen** (covered, other workspace, Cmd-H, minimised for minutes, raise; the manual list under "Verified facts") and the result is written there. If one contradicts the signal, the task stops. Tasks 16 to 19 rest on this one.
 
 **Files:**
 - Modify: `crates/reach-app/src/{model.rs,screen.rs,lib.rs}`
@@ -1063,6 +1069,7 @@ Design: part D. It changes the runner's rule that a command gets the host progra
 
 ## After the tasks
 
+- **Gate 2, before the whole-branch review starts:** the maintainer has observed remote desktop on Windows (connected, then disconnected) and runs on a real Linux desktop, by the manual list under "Verified facts", and the results are written there.
 - **The maintainer's manual session:** the list under Task 1, with `probe`; and, from the built archive, a session on a freshly set up machine of each system in German and in English; Windows (VM 116): "Restart as administrator" under the same and under another account, a remote-desktop session, the window minimised, covered and behind a locked screen during a session, the app started from a shortcut set to "run minimised"; macOS: Quit from the menu and from the Dock, and log-out, each with a command running, and a look for what survived. What it turns up becomes tasks with reproducing tests.
 - **German** that the mockups did not have (listed in the reports of Tasks 11, 20, 27, 28) is read by the user.
 - **A whole-branch review** of `m3-host-app` against the design's decisions 1 to 19, the Review Focus above and the stop list; the four gates on all three systems; then one pull request to `main`, merged by a merge commit.
@@ -1071,29 +1078,66 @@ Design: part D. It changes the runner's rule that a command gets the host progra
 
 (Tasks 1, 3, 21, 23, 24, 25, 26 and 28 write here. Each line: the fact, how it was observed, on which system and version.)
 
-**Task 1** (2026-12-29; `eframe`/`egui` 0.38.1, `winit` 0.30.13, `wgpu` 30.0.2). *Observed* is what `probe` wrote or a screenshot showed; *read* is from the source of the pinned version. Observed on: **Windows** 11 build 26100 (VM 116, no graphics driver, console session, Direct3D 12); **macOS** 26.5.1 (`glow`), **with the screen locked throughout**; **X11** (Ubuntu 24.04, Xvfb, openbox, `glow` on llvmpipe); **GNOME** (Ubuntu 24.04, GNOME Shell 46.0 headless on Wayland without XWayland, as root, no real input devices, llvmpipe).
+**Task 1** (2026-12-29; `eframe`/`egui` 0.38.1, `winit` 0.30.13, `wgpu` 30.0.2). *Observed* is what `probe` wrote or a screenshot showed; *read* is from the source of the pinned version. How much each fact carries is in the table "Weakly observed" at the end. Observed on:
+- **Windows** 11 build 26100 (VM 116, no graphics driver, console session, Direct3D 12). Run was a copy of the committed `probe` with one byte of its header changed, from console to window program, so that no console window was in the way.
+- **macOS** 26.5.1 (`glow`), **with the screen locked throughout**.
+- **X11** (Ubuntu 24.04, Xvfb, openbox, `glow` on llvmpipe).
+- **GNOME** (Ubuntu 24.04, GNOME Shell 46.0 headless on Wayland without XWayland, as root, no real input devices, llvmpipe).
+
+Facts:
 
 - **The trait** (read). `fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame)` (provided), `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame)` (required), `fn on_exit(&mut self, _gl: Option<&glow::Context>)`; on Windows, where `glow` is off, `fn on_exit(&mut self)`. The implementation therefore needs a `cfg`, which belongs in `platform`.
 - **AccessKit** (`cargo tree`). `accesskit` 0.25.2 is in the program on all three systems, a fixed part of `egui` since 0.34.0. No adapter is.
-- **The renderer on Windows** (observed). `glow` opens no window without a graphics driver: `egui_glow requires opengl 2.0+`. `wgpu` with Direct3D 12 does, on that machine through WARP, Windows' own **software rendering** (adapter "Microsoft Basic Render Driver", type Cpu). Over remote desktop, and with a real graphics driver: not observed, for the manual session.
-- **The signal for the frame watch** (observed). `logic` without `ui`: the system does not ask the window to draw. Neither: the window thread hangs. It holds on every system above. `logic` runs in a hidden window only if something asks for a repaint; `probe` does so once a second from a second thread, as the driver will.
+- **The renderer on Windows** (observed). `glow` opens no window without a graphics driver: `egui_glow requires opengl 2.0+`. `wgpu` with Direct3D 12 does, on that machine through WARP, Windows' own **software rendering** (adapter "Microsoft Basic Render Driver", type Cpu).
+- **The signal for the frame watch** (observed, once for each state, about as long as the table says). The candidate: `logic` without `ui` means that the system does not ask the window to draw; neither means that the window thread hangs. It was seen on Windows, X11 and GNOME; on macOS only for a minimised window.
 
   | | Windows | macOS (locked) | X11 | GNOME on Wayland |
   |---|---|---|---|---|
-  | minimised | `logic` only, `minimized=Some(true)` | `logic` only, `minimized=Some(true)` | `logic` only, `minimized` and `occluded` `Some(true)` | `logic` only, no field says so |
-  | fully covered | both | both, but behind the lock | `logic` only, `occluded=Some(true)` | `logic` only, no field says so |
-  | other workspace | both | not observed | both | `logic` only, no field says so |
-  | screen locked | both | both | not observed | not observed |
-  | `probe hang` | neither | neither | neither | neither |
+  | minimised | `logic` only, `minimized=Some(true)`, 6 s | `logic` only, `minimized=Some(true)`, 6 s | `logic` only, `minimized` and `occluded` `Some(true)`, 6 s | `logic` only, no field says so, 4 s |
+  | fully covered | both, 4 s | not observed (behind the lock it says nothing) | `logic` only, `occluded=Some(true)`, 5 s | `logic` only, no field says so, 5 s |
+  | other workspace | both, 5 s | not observed | both, 5 s | `logic` only, no field says so, 3 s |
+  | hidden with Cmd-H | - | not observed | - | - |
+  | screen locked | both, 9 s | both, 15 s | not observed | not observed |
+  | `probe hang` | neither, 9 s | neither, 5 s | neither, 5 s | neither, 5 s |
 
-  `occluded` is `None` throughout on Windows, macOS and GNOME. A slow frame gives a single `logic` without `ui` as well (after 250 ms, read), so one such call is not yet "hidden".
-- **Wayland needs no XWayland** for the signal, on GNOME. Other compositors: not observed.
-- **Restore and raise** (observed). Windows and X11: a window that minimised itself came back, and one behind a maximised window came to the front. macOS: restored; whether it comes to the front cannot be seen behind the lock. GNOME: neither happens; the request for attention arrives (`demands_attention` is set).
-- **A start from a shortcut set to "run minimised"** (observed, Windows): the window opens normal, visible and in front, before the program asks for anything.
-- **A panic in `ui`** (observed, all four). The hook's line is written, then `atexit` runs, exit code 101. `on_exit` does not run and `run_native` does not return. On macOS too: the process does not abort, as the design says it would.
+  `logic` runs in a hidden window only if something asks for a repaint; `probe` does so once a second from a second thread, as the driver will. A slow frame gives a single `logic` without `ui` as well (after 250 ms, read), so one such call is not yet "hidden".
+- **Wayland** (observed, GNOME only). The signal was there without XWayland.
+- **Restore and raise** (observed). Windows and X11: a window that minimised itself came back, and one behind a maximised window came to the front. macOS: restored. GNOME: neither happens; the request for attention arrives (`demands_attention` is set). On Windows `winit` gets the foreground by sending an Alt key press (read, `winit-0.30.13/src/platform_impl/windows/window.rs:1537`).
+- **A start from a shortcut set to "run minimised"** (observed, Windows, the altered copy). The window opens normal, visible and in front, before the program asks for anything.
+- **A panic in `ui`** (observed, one path on each system: a frame the run loop started). The hook's line is written, then `atexit` runs, exit code 101. `on_exit` does not run and `run_native` does not return. On macOS that path is caught by `winit` (`platform_impl/macos/observer.rs:44`, `event_loop.rs:439`). A panic from `drawRect:` (`view.rs:203`) or an input callback (`app.rs:22`) meets a plain `extern "C"` function (`objc2-0.5.3/src/macros/declare_class.rs:981`) and **may abort, without `atexit`** (read, not observed). Only the hook can be relied on.
 - **An ordinary close** (observed, all four): `on_exit`, the return of `run_native`, `atexit`, in this order.
 - **The display goes away** (observed). X server killed: `atexit` only, exit code 1. Wayland compositor killed: `on_exit`, `run_native` returns an error, `atexit`. No display at the start (Linux): `run_native` returns an error before the app is made.
 - **Title bar under GNOME** (observed). `winit`'s plain frame has minimise, maximise and close. A click on close closes the window in order. The close button is a filled square, not a cross, and the bar shows **no title text**. `winit`'s `wayland-csd-adwaita` would draw a title but brings `ttf-parser`, which is marked unmaintained (RUSTSEC-2026-0192); `wayland-csd-adwaita-notitle` avoids that crate, needs `BSD-2-Clause` allowed, and has no title either. Neither is on.
 - **Building on Linux** (observed). No development packages for X11, Wayland or OpenGL are needed; the program links glibc and libgcc only and loads the rest when it runs.
 - **The clipboard** (read, not observed). Windows and macOS: `arboard`, the system's clipboard; the system keeps a copied text after the app ends. Wayland: `smithay-clipboard` first, `arboard` if that fails on a paste; the app itself holds what it copied, so it is gone when the app ends unless a clipboard manager took it. X11: `arboard`; the app holds it too, and hands it to a clipboard manager, if there is one, when it ends. Pasting removes nothing from the clipboard on any system.
-- **Not observed, for the manual session** (`cargo build --locked -p reach-gui --example probe`, then `target/debug/examples/probe <file>`, about 10 seconds in the state, close, read the file; look for which of `logic` and `ui` goes on): remote desktop and a real graphics driver on Windows (does a window open, what does the `renderer` line say); on macOS with the screen unlocked: covered, another workspace, Cmd-H, `probe <file> raise` behind another program, and Cmd-Q, Quit from the Dock and log-out (which of `on_exit`, `run_native returned`, `atexit` is there); the display asleep, everywhere; the screen locked under X11 and GNOME; a GNOME session on a real desktop; a lost graphics device.
+- **What the toolkit reads from the environment** (read; every crate of the three trees searched; lines are of the registry source).
+  - *The renderer on Windows.* `eframe`'s default setup (`egui-wgpu-0.38.1/src/setup.rs:245-256`) reads, in `wgpu-types-30.0.2/src/`: `WGPU_BACKEND` (`backend.rs:157`), `WGPU_DX12_COMPILER` (`:824`), `WGPU_DX12_PRESENTATION_SYSTEM` (`:702`), `WGPU_DX12_USE_FRAME_LATENCY_WAITABLE_OBJECT` (`:884`), **`WGPU_DX12_AGILITY_SDK_PATH` and `_VERSION`** (`:501-502`, `:520-523`), `WGPU_DX12_AGILITY_SDK_REQUIRE` (`:410`), `WGPU_NOOP_BACKEND` (`:664`), `WGPU_GL_DEBUG_FNS` (`:339`), `WGPU_GLES_MINOR_VERSION` (`:935`), `WGPU_GL_FENCE_BEHAVIOR` (`:999`), `WGPU_POWER_PREF` (`adapter.rs:91`), and in `instance.rs:300-333` `WGPU_VALIDATION`, `WGPU_DEBUG`, `WGPU_DISCARD_HAL_LABELS`, `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER`, `WGPU_GPU_BASED_VALIDATION`, `WGPU_VALIDATION_INDIRECT_CALL`, `WGPU_STRICT_WEBGPU_COMPLIANCE`. With the Agility variables set, `wgpu-hal-30.0.2/src/dx12/device_creation.rs:68-88` asks Direct3D to load its runtime from that directory. Whether Windows refuses an unsigned one there is not known.
+  - *Read elsewhere, without effect here.* `WGPU_ADAPTER_NAME` (`wgpu-30.0.2/src/util/init.rs:16`) only in a helper that `eframe` does not call; `WGPU_CORE_LOCK_OBSERVE_DIR` (`wgpu-core-30.0.2/src/lock/observing.rs:251`) only in a debugging build of `wgpu-core`; `EGUI_INSPECTION` (`eframe-0.38.1/src/lib.rs:237`) and `DYLD_LIBRARY_PATH` (`egui-wgpu-0.38.1/src/lib.rs:156`) only choose a log line.
+  - *`EFRAME_SCREENSHOT_TO`* (`eframe-0.38.1/src/lib.rs:419`). If it is set, `run_native` panics at the start, on every system. No host exists by then: it keeps the app from starting and does no more.
+  - *Linux.* The display and session: `DISPLAY`, `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `XDG_RUNTIME_DIR`, `XDG_ACTIVATION_TOKEN`, `DESKTOP_STARTUP_ID`, and the X authority of `x11rb`. Looks and input: `XCURSOR_*`, `XDG_DATA_*`, `HOME` (cursor themes), `LC_ALL`, `LC_CTYPE`, `LANG`, `XMODIFIERS`, `RESOURCE_NAME`, `WINIT_X11_SCALE_FACTOR`, `WINIT_HIDPI_FACTOR`; `WAYLAND_DEBUG` for tracing. What the system's own libraries read (Mesa, for one) is not listed.
+  - *A setup built in code takes none of it* (observed on the development Mac, without a window: both setups printed, with the variables set and not set). The one in code, as Task 2 words it, stayed the same; `eframe`'s default took the runtime's directory, the backend, the compiler and the flags from the variables. `probe` uses the default and was left so: it is never shipped, and what it showed on Windows was seen with it.
+- **Libraries loaded while running, on Windows** (read), all by bare name: `d3d12.dll`, `dxgi.dll`, `dcomp.dll`, `d3dcompiler_47.dll` and, with the default compiler, `dxcompiler.dll` before it (`wgpu-hal-30.0.2/src/dx12/`: `mod.rs:167`, `:331`, `dcomp.rs:22`, `shader_compilation.rs:163`, `instance.rs:75`).
+
+**Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
+
+| Fact | Weakness | What firms it up |
+|---|---|---|
+| Wayland signal; no fallback needed | one compositor, headless, root, llvmpipe, about 5 s for each state | a real GNOME login with a graphics card, as a user, minutes for each state; KDE once |
+| macOS signal | locked screen, minimised only, 6 s; App Nap may slow a hidden app further | unlocked: minimised, covered, other workspace, Cmd-H, 5 minutes each |
+| X11 signal | Xvfb, no graphics card, no compositor; the swap waits for vsync on X11 (`eframe-0.38.1/src/native/glow_integration.rs:1215`) | a real driver and a compositing desktop, display asleep included |
+| Windows signal and renderer | WARP on the console only | remote desktop (connected, then disconnected), a real graphics card, display asleep |
+| Windows raise | nobody was typing in another program | type elsewhere while `probe <file> raise` runs |
+| macOS raise | not visible behind the lock | the same, unlocked |
+| macOS panic | one path | a panic during a live resize |
+| "Run minimised" shortcut | one run, altered binary | repeat with Task 2's program |
+| Clipboard | read only | `probe <file> copy`, then paste elsewhere, on each system |
+
+**Manual list for `probe`.** Build with `cargo build --locked -p reach-gui --example probe`. Run `target/debug/examples/probe <file> [mode]`; on Windows `target\debug\examples\probe.exe`, from a terminal, whose own window is then on the screen as well: minimise it before you judge what is covered or in front. Do the thing, close the window, read the file: which of `logic` and `ui` goes on, once a second, and what do the fields say? Modes that need no scripting: `away` minimises itself and stays so, `cover` is a maximised window to put over another, `raise` comes forward by itself after 6 s.
+- *Before Task 15 (gate 1): macOS with the screen unlocked.* 5 minutes each: `probe <file> away`; `probe <file>` covered by `probe <file2> cover`; on another workspace; hidden with Cmd-H. Then `probe <file> raise` while you type in another program: does it come forward?
+- *Before the whole-branch review (gate 2): Windows over remote desktop.* Does a window open, what does the `renderer` line say, and what goes on in the file while the connection is up, and after it is disconnected (not logged off) for a few minutes?
+- *Before the whole-branch review (gate 2): a real Linux desktop,* GNOME on Wayland as an ordinary user, with a graphics card, and an X11 desktop: `away`, covered, other workspace, minutes each; screen locked; display asleep; the title bar and its close button.
+- *macOS:* a panic during a live resize: start `probe <file> panic-late` and keep dragging a corner of the window until it is gone, about 10 s; `echo $?`. Is there a `panic hook` line, is there an `atexit` line, and is the exit code 101 or 134 (aborted)? Cmd-Q, Quit from the Dock and log-out: which of `on_exit`, `run_native returned`, `atexit` is in the file?
+- *Each system:* the display asleep; `probe <file> copy` (it replaces what is on the clipboard), then paste elsewhere while it is open, and again after it has closed.
+- *Windows:* a machine with a graphics driver; `probe <file> raise` while you type in another program; with Task 2's program, a shortcut set to "run minimised".
+- *Once there is an archive:* a double-click on the downloaded program, on each system.
+- *Not reachable with `probe`:* a lost graphics device.
