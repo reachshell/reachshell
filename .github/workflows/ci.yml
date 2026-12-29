@@ -1,0 +1,105 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    # A branch in this repository is checked once, by its push; a pull request
+    # from a fork has no push here and is checked as a pull request.
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    # The macOS check of a maintainer's own push runs on the project's own
+    # Mac, because hosted macOS runners are often not to be had. Code from a
+    # fork or from Dependabot never runs there: it gets a hosted runner.
+    runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.actor != 'dependabot[bot]') && fromJSON('["self-hosted", "macOS", "ARM64", "reachshell"]') || matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        # Reads the version and components from rust-toolchain.toml.
+        run: rustup toolchain install
+      - name: Install cargo-deny and cargo-audit
+        run: cargo install --locked cargo-deny@0.22.3 cargo-audit@0.23.0
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Test as root
+        # The named tests only, built as the runner's user and run by `sudo`.
+        # They make their own HOME and remove what they leave in /var/lib and
+        # /run. A skipped test counts as passed, so the step looks for the line
+        # that only a test that did its checks prints.
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          # Named on the command line: not every `sudo` keeps the environment.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env REQUIRE_ROOT_TESTS=1
+        run: |
+          trap 'rm -f as-root.log' EXIT
+          cargo test -p reachshell --locked --test terminal as_root_ 2>&1 | tee as-root.log
+          grep -q 'as root: checked' as-root.log
+      - name: Deny
+        run: cargo deny --locked check
+      - name: Deny (fuzz targets)
+        # Their licences are not shipped; where they come from and what is
+        # known against them still counts.
+        run: cargo deny --manifest-path fuzz/Cargo.toml --locked check advisories sources
+      - name: Format (fuzz targets)
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Audit
+        run: cargo audit
+
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - invite
+          - relay_path
+          - auth_password
+          - ipc_frame
+          - audit_log
+          - relay_headers
+          - exec_header
+          - request_header
+          - helper_label
+          - ended_note
+    if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
+    # libFuzzer is at home on Linux.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      # cargo-fuzz needs a nightly compiler; pinned, like the stable one.
+      RUSTUP_TOOLCHAIN: nightly-2026-12-27
+      CARGO_FUZZ_VERSION: 0.13.2
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry
+            fuzz/target
+          key: fuzz-${{ env.RUSTUP_TOOLCHAIN }}-${{ env.CARGO_FUZZ_VERSION }}-${{ hashFiles('fuzz/Cargo.lock') }}
+      - name: Install pinned nightly toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Install cargo-fuzz
+        run: command -v cargo-fuzz || cargo install --locked "cargo-fuzz@$CARGO_FUZZ_VERSION"
+      - name: Fuzz for 60 seconds
+        run: fuzz/run.sh "${{ matrix.target }}" 60
+      - name: The lock file was up to date
+        run: git diff --exit-code fuzz/Cargo.lock

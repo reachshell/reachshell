@@ -1,0 +1,60 @@
+# cargo-deny policy. Reasons: docs/engineering/rust-guidelines.md, "Dependencies".
+
+[graph]
+all-features = true
+
+# Vulnerability advisories are always errors in cargo-deny; these cover the rest.
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+# Extended only when `cargo deny check` names a licence.
+# ISC: aws-lc-rs, aws-lc-sys, rustls-webpki and untrusted, all behind TLS.
+# 0BSD: recvmsg and doctest-file, behind interprocess (local IPC).
+[licenses]
+allow = ["0BSD", "Apache-2.0", "BSD-3-Clause", "ISC", "MIT", "Unicode-3.0"]
+confidence-threshold = 0.8
+# Root certificates that rustls-platform-verifier builds in for WebAssembly only;
+# the licence covers that data and is allowed for that crate alone.
+exceptions = [{ allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" }]
+# MIT is allowed up front; without this an empty dependency graph warns.
+unused-allowed-license = "allow"
+
+[bans]
+multiple-versions = "warn"
+skip = [
+    # tokio 1.55 depends on windows-link 0.101 directly, while the windows-sys
+    # 0.61 used by mio, socket2 and errno still brings 0.2.
+    { crate = "windows-link@0.2.1", reason = "older copy behind windows-sys 0.61" },
+    # jni, which rustls-platform-verifier needs on Android only.
+    { crate = "syn@2.0.119", reason = "older copy behind jni 0.22" },
+    { crate = "windows-link@0.100.0", reason = "older copy behind jni 0.22" },
+    # process-wrap (command runner, Windows) is on windows 0.101, pageant inside
+    # russh still on 0.62.
+    { crate = "windows@0.62.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-collections@0.3.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-core@0.62.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-future@0.3.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-implement@0.60.2", reason = "older copy behind pageant in russh" },
+    { crate = "windows-interface@0.59.3", reason = "older copy behind pageant in russh" },
+    { crate = "windows-numerics@0.3.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-result@0.4.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-strings@0.5.1", reason = "older copy behind pageant in russh" },
+    { crate = "windows-threading@0.2.1", reason = "older copy behind pageant in russh" },
+    # tokio, rustix and errno are still on windows-sys 0.61; privilege is on 0.101.
+    { crate = "windows-sys@0.61.2", reason = "older copy behind tokio, mio and errno" },
+    # russh-cryptovec is on nix 0.31; process-wrap (command runner) is on 0.32.
+    { crate = "nix@0.31.4", reason = "older copy behind russh-cryptovec" },
+]
+wildcards = "deny"
+# Covers path dependencies of private (`publish = false`) crates only. Publishable
+# crates need a version, so internal crates declare one in [workspace.dependencies].
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

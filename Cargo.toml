@@ -1,0 +1,69 @@
+[workspace]
+members = ["crates/*"]
+# The fuzz targets are a workspace of their own: they need a nightly toolchain.
+exclude = ["fuzz"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+rust-version = "1.101"
+
+[workspace.dependencies]
+# `fcntl` on a number that may name no descriptor, which rustix has no safe
+# form for.
+libc = { version = "0.2", default-features = false }
+reach-audit = { path = "crates/reach-audit", version = "0.1.0" }
+reach-client = { path = "crates/reach-client", version = "0.1.0" }
+reach-host = { path = "crates/reach-host", version = "0.1.0" }
+reach-proto = { path = "crates/reach-proto", version = "0.1.0" }
+reach-relay = { path = "crates/reach-relay", version = "0.1.0" }
+reach-term = { path = "crates/reach-term", version = "0.1.0" }
+reach-transfer = { path = "crates/reach-transfer", version = "0.1.0" }
+reach-tunnel = { path = "crates/reach-tunnel", version = "0.1.0" }
+
+aws-lc-rs = { version = "1.20", default-features = false, features = ["aws-lc-sys"] }
+log = { version = "0.4", default-features = false }
+clap = { version = "4.6", default-features = false, features = ["derive", "env", "error-context", "help", "std", "usage"] }
+bytes = { version = "1.12", default-features = false, features = ["std"] }
+interprocess = { version = "2.4", default-features = false, features = ["tokio"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+data-encoding = { version = "2.11", default-features = false, features = ["alloc"] }
+getrandom = { version = "0.4", default-features = false }
+privilege = { version = "0.4", default-features = false }
+process-wrap = { version = "11.1", default-features = false, features = ["creation-flags", "job-object", "kill-on-drop", "process-session", "tokio1"] }
+rustix = { version = "1.1", default-features = false, features = ["process", "std"] }
+russh = { version = "=0.67.1", default-features = false, features = ["aws-lc-rs", "kex-mlkem"] }
+rustls = { version = "0.23.27", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7", default-features = false }
+sysinfo = { version = "0.40", default-features = false, features = ["system"] }
+windows-sys = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Pipes"] }
+widestring = { version = "1.2", default-features = false, features = ["alloc"] }
+socket2 = { version = "0.6", features = ["all"] }
+serde = { version = "1.0", default-features = false, features = ["derive"] }
+sha2 = { version = "0.11", default-features = false }
+subtle = { version = "2.6", default-features = false }
+terminal_size = { version = "0.4", default-features = false }
+thiserror = { version = "2.0", default-features = false }
+tokio = { version = "1.55", default-features = false }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tracing = { version = "0.1", default-features = false }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }
+tokio-rustls = { version = "0.26", default-features = false }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+serde_json = { version = "1.0", default-features = false, features = ["std"] }
+tempfile = { version = "3.27", default-features = false }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"

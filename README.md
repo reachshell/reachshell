@@ -6,16 +6,16 @@ Remote support for AI coding agents.
 
 TeamViewer and AnyDesk let one person help another at their computer. reachshell does the same for an AI agent: the person who needs help starts one program and hands over an invite, and the helper's agent (Claude Code, Codex or similar) can then run commands on that computer, read logs and fix things, while the person watches everything and can disconnect at any moment.
 
-> **Status: early development. Not usable yet, and not safe to rely on.**
-> There is no release. The design is written down and the first milestone is being built. Do not use this to give anyone access to a machine you care about.
+> **Status: early development. No release yet, and not safe to rely on.**
+> The first two milestones are built: the host in a terminal, the relay, the helper's commands (among them files both ways with `push` and `pull`, `info`, `sessions` and the comparison of the two audit logs), and the tests for every security promise. It has had no outside security review. Do not use this to give anyone access to a machine you care about.
 
-## How it is meant to work
+## How it works
 
 - The person receiving help (the *host*) starts the program and passes on a single-use invite.
-- The *helper* connects from their agent with `reachshell connect <invite>` and reads out a six-digit code; the host person picks that code to approve.
+- The *helper* connects from their agent with `reachshell connect -` (the invite on standard input) and tells the host person a six-digit code; the host person types that code to approve.
 - Both sides dial out to a *relay* that only copies encrypted bytes. Between them runs an end-to-end SSH connection with a hybrid post-quantum key exchange. The relay cannot read or alter anything.
 - The host sees every command and its output live. Both sides keep a tamper-evident audit log.
-- No accounts. Anyone can run their own relay.
+- No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator.
 
 ## Documents
 
@@ -31,4 +31,4 @@ This tool hands out remote command execution, so flaws matter. Please report vul
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE) once the first code lands on this branch.
+Apache-2.0. See [LICENSE](LICENSE).

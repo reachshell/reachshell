@@ -1,0 +1,24 @@
+[package]
+name = "reach-term"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+bytes = { workspace = true }
+reach-audit = { workspace = true }
+reach-host = { workspace = true }
+reach-proto = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+proptest = { workspace = true }
+# The real helper, to drive the front end against a real host core.
+reach-client = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+zeroize = { workspace = true }

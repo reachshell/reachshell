@@ -1,0 +1,99 @@
+# Fuzz targets for every parser of this workspace that takes input from outside.
+# A workspace of its own: it needs a nightly compiler, and its dependencies are
+# no part of what is shipped. See docs/engineering/testing.md.
+[workspace]
+
+[package]
+name = "reach-fuzz"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+data-encoding = "2.11"
+libfuzzer-sys = "0.4"
+reach-audit = { path = "../crates/reach-audit" }
+reach-client = { path = "../crates/reach-client" }
+reach-host = { path = "../crates/reach-host" }
+reach-proto = { path = "../crates/reach-proto" }
+reach-relay = { path = "../crates/reach-relay" }
+sha2 = "0.11"
+tokio-tungstenite = { version = "0.30", default-features = false }
+
+[profile.release]
+debug = true
+overflow-checks = true
+
+[[bin]]
+name = "invite"
+path = "fuzz_targets/invite.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_path"
+path = "fuzz_targets/relay_path.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "auth_password"
+path = "fuzz_targets/auth_password.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ipc_frame"
+path = "fuzz_targets/ipc_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "audit_log"
+path = "fuzz_targets/audit_log.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay_headers"
+path = "fuzz_targets/relay_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "exec_header"
+path = "fuzz_targets/exec_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "helper_label"
+path = "fuzz_targets/helper_label.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "request_header"
+path = "fuzz_targets/request_header.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ended_note"
+path = "fuzz_targets/ended_note.rs"
+test = false
+doc = false
+bench = false

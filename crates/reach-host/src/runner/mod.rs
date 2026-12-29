@@ -1,0 +1,543 @@
+//! The command runner: starts one command of the helper in a shell on the host,
+//! streams its output, and makes sure that nothing it started stays behind.
+//!
+//! # The kill group
+//!
+//! Every command is started in a group of its own, a new session on Unix and a
+//! Job Object on Windows, and is a member before it executes anything. A session
+//! of its own also leaves the command without a controlling terminal: it cannot
+//! write or type into the terminal of the host program. The [`Runner`] keeps the groups of all running commands; together they are its
+//! kill group. A group is killed when its shell exits, when its run is stopped
+//! in any way (timeout, the consumer of the output gone, the future dropped),
+//! and by [`Runner::kill_all`], which also runs on drop.
+//!
+//! What this cannot reach is listed in the threat model, threat 12.
+//!
+//! # Command files
+//!
+//! Each runner keeps them in a run directory of its own, which it removes when
+//! it goes. A host that is stopped hard leaves it behind, and the next runner
+//! of the same user removes it when it starts; see `run_dir`.
+//!
+//! # What a command gets
+//!
+//! The text is written to a new file that only the host's user can read, and
+//! the shell is started on that file: the text is never part of a command line.
+//! There is no terminal, so a program that asks for a password fails.
+//! Standard input is closed, the working directory is the home directory of the
+//! host's user, and the environment is that of the host program, unchanged: a
+//! support session is about that person's machine as they have set it up.
+
+mod platform;
+mod run_dir;
+mod shell;
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use bytes::Bytes;
+use reach_audit::Exit;
+use reach_proto::exec::Shell;
+use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
+use reach_proto::relay::TOKEN_VARIABLE;
+use tempfile::TempPath;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
+use tokio::time::Instant;
+
+use platform::{Group as _, OperatingSystem as _, Os, Process, Spawned as _};
+pub use run_dir::Leftover;
+use run_dir::RunDir;
+
+/// Most bytes of output in one [`Chunk`].
+const CHUNK_LEN: usize = 32 * 1024;
+
+/// Once the group of a command is killed, the longest its output pipes are
+/// waited on, in total. Time spent waiting for the consumer does not count.
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Once the group of a command is killed, the most that is still read from one
+/// pipe: more than a pipe can hold, so only a process that got away reaches it.
+const DRAIN_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Attempts to remove a temporary file that a dying process still holds open.
+const REMOVE_ATTEMPTS: u32 = 50;
+
+/// Pause between those attempts.
+const REMOVE_RETRY: Duration = Duration::from_millis(10);
+
+/// One command to run.
+pub struct CommandSpec {
+    /// Number of the command within its session.
+    pub seq: u64,
+    /// The shell to use, or `None` for [`Runner::default_shell`].
+    pub shell: Option<Shell>,
+    /// The command text.
+    pub text: String,
+    /// How long the whole run may take. The caller checks the range.
+    pub timeout: Duration,
+}
+
+/// A piece of output, at most 32 KiB, as the command wrote it: any bytes.
+pub enum Chunk {
+    /// From standard output.
+    Stdout(Bytes),
+    /// From standard error.
+    Stderr(Bytes),
+}
+
+/// Why a command was not run, or its run could not be followed.
+#[derive(Debug, thiserror::Error)]
+pub enum RunError {
+    /// The shell is not installed, or does not exist on this system.
+    #[error("the shell {0} is not available on this computer")]
+    ShellNotFound(Shell),
+    /// The shell could not be started.
+    #[error("the shell could not be started")]
+    Spawn(#[source] io::Error),
+    /// The text is longer than `MAX_COMMAND_LEN`.
+    #[error("the command is too long")]
+    TooLong,
+    /// The text holds a NUL byte, which shells read differently from what a
+    /// person sees.
+    #[error("the command contains a NUL byte")]
+    NulByte,
+    /// [`Runner::kill_all`] was called: nothing runs here any more.
+    #[error("the session has ended")]
+    Closed,
+    /// A temporary file, or following the running command, failed.
+    #[error("running the command failed")]
+    Io(#[source] io::Error),
+    /// There is no directory for the command files that can be used. Says
+    /// which, and why.
+    #[error("the directory for command files cannot be used: {0}")]
+    CommandFiles(#[source] io::Error),
+}
+
+/// Whether the host program runs with elevated privileges: as root, or with an
+/// elevated token on Windows. If the system does not say, it counts as
+/// elevated.
+pub fn is_elevated() -> bool {
+    Os::is_elevated()
+}
+
+/// The shells a command can name on this computer.
+pub(crate) fn shells() -> Vec<Shell> {
+    [
+        Shell::Sh,
+        Shell::Bash,
+        Shell::Pwsh,
+        Shell::Powershell,
+        Shell::Cmd,
+    ]
+    .into_iter()
+    .filter(|&shell| Os::executable(shell).is_some())
+    .collect()
+}
+
+/// The release of the operating system, where it says so.
+pub(crate) fn release() -> Option<String> {
+    Os::release()
+}
+
+/// The name of the user this process runs as.
+pub(crate) fn user_name() -> Option<String> {
+    Os::user_name()
+}
+
+/// The groups of the running commands.
+#[derive(Default)]
+struct Groups {
+    next: u64,
+    live: HashMap<u64, <Process as platform::Spawned>::Group>,
+}
+
+/// Runs commands and owns everything they start.
+pub struct Runner {
+    groups: Mutex<Groups>,
+    /// True once [`Runner::kill_all`] was called. Set and checked for new
+    /// commands only under the lock of `groups`.
+    closed: watch::Sender<bool>,
+    /// Holds the files of the running commands.
+    scripts: RunDir,
+    /// The parent of the run directories, if something left behind in it could
+    /// not be removed.
+    not_cleared: Option<PathBuf>,
+    /// See [`Runner::leftover`].
+    leftover: Option<Leftover>,
+    /// See [`Runner::cannot_lock`].
+    cannot_lock: bool,
+}
+
+impl Runner {
+    /// A runner with its own directory for command files, after removing those
+    /// that hosts of this user left behind.
+    ///
+    /// The directories are in `reachshell/command_files`, under
+    /// `$XDG_RUNTIME_DIR` or, without it, `~/.local/state` on Unix, and in
+    /// `%LOCALAPPDATA%\reachshell\run` on Windows.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::CommandFiles`] if there is no directory that only this user
+    /// can use.
+    /// Failing to remove what was left behind is no error; see
+    /// [`Runner::not_cleared`].
+    pub fn new() -> Result<Self, RunError> {
+        Self::in_directory(&Os::default_parent().map_err(RunError::CommandFiles)?)
+    }
+
+    /// [`Runner::new`] with another parent of the run directories, for tests.
+    /// It has to be as private as the usual one.
+    #[doc(hidden)]
+    pub fn in_directory(parent: &Path) -> Result<Self, RunError> {
+        Self::open(parent, File::try_lock)
+    }
+
+    /// [`Runner::in_directory`] with the call that locks a file.
+    fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
+        Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
+        let scripts = RunDir::create(parent, try_lock).map_err(|error| {
+            let named = format!("{}: {error}", parent.display());
+            RunError::CommandFiles(io::Error::other(named))
+        })?;
+        // Before this runner can run anything. Without locks there is no
+        // telling what is left behind, and nothing is removed.
+        let cannot_lock = !scripts.is_locked();
+        let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
+        let leftover = if cannot_lock {
+            None
+        } else {
+            run_dir::clear_left_behind(parent, deadline, Os::owned_by_user).err()
+        };
+        Ok(Self {
+            groups: Mutex::default(),
+            closed: watch::Sender::new(false),
+            scripts,
+            not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
+            leftover,
+            cannot_lock,
+        })
+    }
+
+    /// Where something is left of an earlier host that should have been
+    /// removed, if anywhere.
+    pub fn not_cleared(&self) -> Option<&Path> {
+        self.not_cleared.as_deref()
+    }
+
+    /// What is left there, the first of it, and why. None also if nothing was
+    /// looked at, because the file system cannot lock.
+    pub fn leftover(&self) -> Option<&Leftover> {
+        self.leftover.as_ref()
+    }
+
+    /// Whether the file system of the command files cannot lock files, so that
+    /// nothing is cleared away.
+    pub fn cannot_lock(&self) -> bool {
+        self.cannot_lock
+    }
+
+    /// The shell of commands that name none: on Windows `pwsh` if it is on the
+    /// `PATH` and `powershell` otherwise, elsewhere `sh`.
+    pub fn default_shell() -> Shell {
+        Os::default_shell()
+    }
+
+    /// Runs one command and sends its output to `out`, waiting for the consumer
+    /// when `out` is full.
+    ///
+    /// Returns once the shell has exited and its output is delivered; whatever
+    /// the command left running is killed at that point. The command is also
+    /// killed, with everything it started, when the timeout passes
+    /// ([`Exit::TimedOut`]), when the receiver of `out` is dropped
+    /// ([`Exit::Killed`]), when [`Runner::kill_all`] is called, and when the
+    /// returned future is dropped.
+    ///
+    /// After `kill_all` the run does not wait for the consumer any more: it
+    /// sends what `out` takes at once, discards the rest and returns. The exit
+    /// is the shell's own: [`Exit::Killed`] if `kill_all` ended it, its real
+    /// code if it had exited before, although output may then be missing.
+    ///
+    /// Needs a tokio runtime with I/O and time enabled.
+    pub async fn run(&self, spec: CommandSpec, out: mpsc::Sender<Chunk>) -> Result<Exit, RunError> {
+        if spec.text.len() > MAX_COMMAND_LEN {
+            return Err(RunError::TooLong);
+        }
+        if spec.text.contains('\0') {
+            return Err(RunError::NulByte);
+        }
+        if *self.closed.borrow() {
+            return Err(RunError::Closed);
+        }
+        let shell = spec.shell.unwrap_or_else(Self::default_shell);
+        tracing::debug!(seq = spec.seq, %shell, "starting a command");
+        // Outside the execution, so that the group is killed before the file is
+        // removed. If this future is dropped, dropping the file removes it.
+        let mut script = None;
+        let execution = self.execute(shell, &spec.text, out, &mut script);
+        let result = match tokio::time::timeout(spec.timeout, execution).await {
+            Ok(result) => result,
+            // Dropping the execution has killed the group.
+            Err(_) => Ok(Exit::TimedOut),
+        };
+        if let Some(script) = script {
+            script.remove().await;
+        }
+        result
+    }
+
+    /// Kills everything this runner started and refuses further commands.
+    /// Every [`Runner::run`] in progress ends promptly, also one whose consumer
+    /// takes nothing. Returns without waiting for the processes to be gone.
+    pub fn kill_all(&self) {
+        let groups = self.groups();
+        // The entries stay: each run removes its own.
+        for group in groups.live.values() {
+            group.kill();
+        }
+        // Announced only now: a run that hears of it stops reading its pipes,
+        // and a shell still alive then would end on a broken pipe with an exit
+        // code of its own instead of being killed.
+        self.closed.send_replace(true);
+    }
+
+    async fn execute(
+        &self,
+        shell: Shell,
+        text: &str,
+        out: mpsc::Sender<Chunk>,
+        script: &mut Option<Script>,
+    ) -> Result<Exit, RunError> {
+        let program = Os::executable(shell).ok_or(RunError::ShellNotFound(shell))?;
+        let script = script.insert(self.write_script(shell, text).await?);
+        let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
+        command
+            // The person's credential for the relay is not the command's.
+            .env_remove(TOKEN_VARIABLE)
+            .current_dir(working_directory())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut running = self.start(command)?;
+        let id = running.id;
+        let (stdout, stderr) = running.process.take_output().map_err(RunError::Spawn)?;
+
+        let (ended, has_ended) = watch::channel(false);
+        let closed = self.closed.subscribe();
+        let exited = async {
+            running.process.exited().await?;
+            self.end(id);
+            // The pumps may both be done already.
+            let _ = ended.send(true);
+            Ok(())
+        };
+        let streams = async {
+            tokio::try_join!(
+                async { exited.await.map_err(Stop::Io) },
+                pump(
+                    stdout,
+                    Chunk::Stdout,
+                    &out,
+                    has_ended.clone(),
+                    closed.clone()
+                ),
+                pump(stderr, Chunk::Stderr, &out, has_ended.clone(), closed),
+            )
+        };
+        tokio::select! {
+            // Noticed even while the command is silent.
+            () = out.closed() => return Ok(Exit::Killed),
+            done = streams => match done {
+                Ok(_) => {}
+                Err(Stop::ConsumerGone) => return Ok(Exit::Killed),
+                Err(Stop::Io(error)) => return Err(RunError::Io(error)),
+            },
+        }
+
+        let status = running.process.status().await.map_err(RunError::Io)?;
+        // Asked of the status, not of `closed`: a shell that had exited before
+        // `kill_all` keeps its own exit.
+        Ok(Process::exit_of(status))
+    }
+
+    async fn write_script(&self, shell: Shell, text: &str) -> Result<Script, RunError> {
+        let dir = self.scripts.path().to_owned();
+        let content = shell::file_content(shell, text);
+        // If the run is dropped meanwhile, so is the result, and the file.
+        tokio::task::spawn_blocking(move || Script::create(&dir, shell, &content))
+            .await
+            .map_err(io::Error::other)
+            .and_then(|script| script)
+            .map_err(RunError::Io)
+    }
+
+    /// Spawns under the lock, so that `kill_all` misses nothing: it sees the
+    /// group, or the spawn sees that the runner is closed.
+    fn start(&self, command: Command) -> Result<Running<'_>, RunError> {
+        let mut groups = self.groups();
+        if *self.closed.borrow() {
+            return Err(RunError::Closed);
+        }
+        let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
+        let id = groups.next;
+        groups.next = id.wrapping_add(1);
+        groups.live.insert(id, group);
+        drop(groups);
+        Ok(Running {
+            runner: self,
+            id,
+            process,
+        })
+    }
+
+    /// Kills one command's group and forgets it.
+    ///
+    /// On Unix this must happen before the shell is reaped: until then its
+    /// process ID, which names the group, cannot be given to another process.
+    fn end(&self, id: u64) {
+        let mut groups = self.groups();
+        if let Some(group) = groups.live.remove(&id) {
+            group.kill();
+        }
+    }
+
+    fn groups(&self) -> MutexGuard<'_, Groups> {
+        // Nothing under this lock can leave the map half changed.
+        self.groups.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl Drop for Runner {
+    fn drop(&mut self) {
+        // The run directory is removed when it is dropped, after this: one
+        // attempt, so that no thread of the caller is blocked.
+        self.kill_all();
+    }
+}
+
+/// A started command. Dropping it kills its group.
+struct Running<'a> {
+    runner: &'a Runner,
+    id: u64,
+    process: Process,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        // Runs before `process` is dropped, which may reap the shell.
+        self.runner.end(self.id);
+    }
+}
+
+/// The file of one command, removed on drop.
+struct Script {
+    path: TempPath,
+}
+
+impl Script {
+    fn create(dir: &Path, shell: Shell, content: &[u8]) -> io::Result<Self> {
+        let mut file = tempfile::Builder::new()
+            .prefix("command-")
+            .suffix(shell::extension(shell))
+            .rand_bytes(16)
+            .tempfile_in(dir)?;
+        io::Write::write_all(&mut file, content)?;
+        // Closed here: Windows would not let the shell open it otherwise.
+        Ok(Self {
+            path: file.into_temp_path(),
+        })
+    }
+
+    /// Removes the file, waiting for a while if a dying process still holds it
+    /// open, as Windows may.
+    ///
+    /// Dropping the file instead tries once. What that leaves goes with the
+    /// run directory when the runner is dropped; if that fails too, the next
+    /// runner removes it.
+    async fn remove(self) {
+        for _ in 0..REMOVE_ATTEMPTS {
+            match std::fs::remove_file(&self.path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                Err(_) => tokio::time::sleep(REMOVE_RETRY).await,
+            }
+        }
+        tracing::warn!("a temporary file of a command could not be removed");
+    }
+}
+
+/// Where commands start, and what a relative path of a transfer is under: the
+/// home directory of the user, or the temporary one without it.
+pub(crate) fn working_directory() -> PathBuf {
+    std::env::home_dir()
+        .filter(|home| home.is_absolute() && home.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+/// Why the output of a command stopped being followed.
+enum Stop {
+    ConsumerGone,
+    Io(io::Error),
+}
+
+/// Sends one output pipe to the consumer until it closes, until the drain
+/// limits after `has_ended` turns true, or until the consumer would have to be
+/// waited for after `closed` turned true.
+async fn pump(
+    mut pipe: impl AsyncRead + Unpin,
+    chunk: fn(Bytes) -> Chunk,
+    out: &mpsc::Sender<Chunk>,
+    mut has_ended: watch::Receiver<bool>,
+    mut closed: watch::Receiver<bool>,
+) -> Result<(), Stop> {
+    let mut buffer = vec![0; CHUNK_LEN];
+    let mut waited = Duration::ZERO;
+    let mut drained: usize = 0;
+    loop {
+        let ended = *has_ended.borrow();
+        let read = if ended {
+            let Some(left) = DRAIN_TIMEOUT.checked_sub(waited) else {
+                break;
+            };
+            if drained >= DRAIN_MAX_BYTES {
+                break;
+            }
+            let began = Instant::now();
+            let Ok(read) = tokio::time::timeout(left, pipe.read(&mut buffer)).await else {
+                break;
+            };
+            waited = waited.saturating_add(began.elapsed());
+            read
+        } else {
+            tokio::select! {
+                read = pipe.read(&mut buffer) => read,
+                changed = has_ended.changed() => {
+                    changed.map_err(|error| Stop::Io(io::Error::other(error)))?;
+                    continue;
+                }
+            }
+        };
+        let length = read.map_err(Stop::Io)?;
+        let Some(bytes) = buffer.get(..length).filter(|bytes| !bytes.is_empty()) else {
+            break;
+        };
+        if ended {
+            drained = drained.saturating_add(length);
+        }
+        tokio::select! {
+            // The send first: what can be taken at once is still delivered.
+            biased;
+            sent = out.send(chunk(Bytes::copy_from_slice(bytes))) => {
+                sent.map_err(|_| Stop::ConsumerGone)?;
+            }
+            () = async { let _ = closed.wait_for(|&closed| closed).await; } => break,
+        }
+    }
+    Ok(())
+}
