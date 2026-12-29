@@ -3362,12 +3362,14 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
         )
     };
     let ending = async {
-        let last = timeout(PATIENCE, stopped.wait_for(Option::is_some))
+        let mut last = timeout(PATIENCE, stopped.wait_for(Option::is_some))
             .await
             .expect("the helper is heard")
             .unwrap()
             .unwrap();
-        // What the windows leave the host to send goes through first.
+        // What the windows leave the host to send goes through first, as far as
+        // it does without a pause. The rest may come later: the time of the host
+        // runs from the last byte that it got rid of.
         let mut count = 0;
         let mut since = std::time::Instant::now();
         while since.elapsed() < Duration::from_secs(1) {
@@ -3387,6 +3389,10 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
                 if let HostEvent::SessionEnded { reason: why } = event {
                     reason = Some(why);
                 }
+            }
+            let now = taken[1].load(Ordering::SeqCst);
+            if now != count {
+                (count, last, at_bound) = (now, Instant::now(), None);
             }
             let left = bound.saturating_sub(last.elapsed());
             if left.is_zero() {
