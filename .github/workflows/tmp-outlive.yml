@@ -1,0 +1,66 @@
+name: Temporary experiment
+on:
+  push:
+    branches: [runner-outlive-flake]
+permissions:
+  contents: read
+jobs:
+  background:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install
+      - run: cargo test -p reach-host --locked --test runner --no-run
+      - name: Plain and busy
+        run: |
+          t() { cargo test -q -p reach-host --locked --test runner "$@"; }
+          many() {
+            bad=0
+            for _ in $(seq 100); do t -- --exact a_background_process_does_not_outlive_its_command > out.txt 2>&1 || { bad=$((bad+1)); cat out.txt; }; done
+            echo "RESULT $1 new test: $bad of 100 failed"
+          }
+          DIAG_ROUNDS=200 t -- --exact diag_shared_output --nocapture | sed 's/^/plain /'
+          many plain
+          busy=(); for _ in $(seq "$(nproc)"); do yes > /dev/null & busy+=("$!"); done
+          trap 'kill "${busy[@]}" 2>/dev/null || true' EXIT
+          DIAG_ROUNDS=200 t -- --exact diag_shared_output --nocapture | sed 's/^/busy /'
+          many busy
+      - name: Without the kill
+        run: |
+          f=crates/reach-host/src/runner/platform/windows.rs
+          one() { cargo test -p reach-host --locked --test runner -- --exact a_background_process_does_not_outlive_its_command 2>&1 | grep -E "^error|panicked|still alive|test result" | sed "s/^/MUTANT $1: /"; }
+          cp $f keep.rs
+          sed -i 's/let _ = self.0.terminate(KILLED_EXIT_CODE);/let _ = (\&self.0, KILLED_EXIT_CODE);/' $f; git diff --stat $f; one "no terminate" || true
+          sed -i 's/^            .wrap(KillOnDrop)$//' $f; git diff $f; one "no terminate, no kill on close" || true
+          cp keep.rs $f
+          sed -i 's/^            .wrap(KillOnDrop)$//' $f; one "no kill on close" || true
+  others:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        rev: [8195d0f9b5435dddc0eca7eda9c5e5bae7e25fb2, aa4213fa2e861e6f6da07728f15a24d4cb5672eb]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    defaults: { run: { shell: bash } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false, ref: "${{ matrix.rev }}" }
+      - run: rustup toolchain install
+      - run: cargo test -p reach-e2e --locked --test adversarial --no-run
+      - run: |
+          rounds() {
+            n=0; bad=0; end=$((SECONDS + 400))
+            while [ $SECONDS -lt $end ]; do
+              n=$((n+1))
+              cargo test -q -p reach-e2e --locked --test adversarial > out.txt 2>&1 || { bad=$((bad+1)); grep -aE -A3 "panicked at" out.txt | sed "s/^/$1 round $n: /"; }
+            done
+            echo "RESULT $1: $bad of $n rounds failed"
+          }
+          rounds plain
+          busy=(); for _ in $(seq "$(nproc)"); do yes > /dev/null & busy+=("$!"); done
+          trap 'kill "${busy[@]}" 2>/dev/null || true' EXIT
+          rounds busy
