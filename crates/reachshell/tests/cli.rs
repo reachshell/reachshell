@@ -1621,6 +1621,70 @@ fn a_session_error_of_a_transfer_or_of_info_is_125_and_says_what_did_not_happen(
     }
 }
 
+/// Whoever can serve the local socket of this user is this user, but what it
+/// says is still put on a terminal: no word of it steers one.
+#[cfg(unix)]
+#[test]
+fn what_a_session_process_says_in_an_error_cannot_steer_the_terminal() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let said = "a\u{1b}[2Jb\u{202e}c\u{7}d";
+    let shown = "a\u{fffd}[2Jb\u{fffd}c\u{fffd}d";
+    for args in [
+        &["push", "-s", "fake", "file", "there"][..],
+        &["pull", "-s", "fake", "there", "file"],
+        &["info", "-s", "fake"],
+        &["exec", "-s", "fake", "--", "true"],
+        &["wait", "-s", "fake"],
+    ] {
+        for kind in [ErrorKind::Lost, ErrorKind::BadRequest, ErrorKind::Busy] {
+            answering(
+                &world,
+                Reply::Error {
+                    kind,
+                    message: said.to_owned(),
+                },
+            );
+            let output = world.run(args);
+            assert_own_failure(&output, shown);
+        }
+    }
+}
+
+/// The digest is printed, so it is what a digest is or the reply is none.
+#[cfg(unix)]
+#[test]
+fn a_digest_that_is_none_is_not_printed() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    for sha256 in [
+        String::new(),
+        "\u{1b}[2J".to_owned(),
+        ABC_HASH.to_uppercase(),
+        ABC_HASH[1..].to_owned(),
+        format!("{ABC_HASH}0"),
+        format!("{}g", &ABC_HASH[1..]),
+    ] {
+        for args in [
+            ["push", "-s", "fake", "file", "there"],
+            ["pull", "-s", "fake", "there", "file"],
+        ] {
+            answering(
+                &world,
+                Reply::Transferred {
+                    size: 3,
+                    sha256: sha256.clone(),
+                    replaced: false,
+                },
+            );
+            let output = world.run(&args);
+            assert_own_failure(&output, "malformed message");
+        }
+    }
+}
+
 /// No approval comes any more once a session has ended, so nobody is sent to
 /// wait for one. The session process still answers for a moment then.
 #[cfg(unix)]

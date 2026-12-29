@@ -7,10 +7,10 @@
 use std::path::PathBuf;
 
 use reach_proto::exec::Shell;
-use reach_proto::limits::MAX_IPC_MESSAGE;
+use reach_proto::limits::{MAX_IPC_MESSAGE, TRANSFER_HASH_LEN};
 use reach_proto::transfer::{Failure, HostInfo};
-use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt};
 
 use super::IpcError;
@@ -189,7 +189,9 @@ pub enum Reply {
     Transferred {
         /// Bytes of content.
         size: u64,
-        /// Their SHA-256, in lowercase hex.
+        /// Their SHA-256, in lowercase hex. A reply with anything else here is
+        /// not read.
+        #[serde(deserialize_with = "digest")]
         sha256: String,
         /// Whether a file that was there was replaced.
         replaced: bool,
@@ -215,6 +217,17 @@ pub enum Reply {
     },
     /// The session is over and its name is free.
     Done,
+}
+
+/// A SHA-256 as 64 digits of lowercase hex, and nothing else: it is printed.
+fn digest<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let text = String::deserialize(from)?;
+    let digit = |byte: u8| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte);
+    if text.len() == 2 * TRANSFER_HASH_LEN && text.bytes().all(digit) {
+        Ok(text)
+    } else {
+        Err(D::Error::custom("not a SHA-256 in lowercase hex"))
+    }
 }
 
 impl Reply {

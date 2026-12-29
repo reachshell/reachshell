@@ -432,24 +432,52 @@ fn replies_to_transfers_and_questions_round_trip() {
         (
             Reply::Transferred {
                 size: 3,
-                sha256: "ab".to_owned(),
+                sha256: "ab".repeat(32),
                 replaced: true,
             },
-            r#"{"ev":"transferred","size":3,"sha256":"ab","replaced":true}"#,
+            format!(
+                r#"{{"ev":"transferred","size":3,"sha256":"{}","replaced":true}}"#,
+                "ab".repeat(32)
+            ),
         ),
         (
             Reply::Failed {
                 local: true,
                 reason: Failure::NoSpace,
             },
-            r#"{"ev":"failed","local":true,"reason":"no_space"}"#,
+            r#"{"ev":"failed","local":true,"reason":"no_space"}"#.to_owned(),
         ),
     ] {
-        assert_eq!(encode(&reply).unwrap(), framed(json));
-        assert_eq!(decode_reply(&framed(json)).unwrap(), reply);
+        assert_eq!(encode(&reply).unwrap(), framed(&json));
+        assert_eq!(decode_reply(&framed(&json)).unwrap(), reply);
     }
     let reply = Reply::Info { info };
     assert_eq!(decode_reply(&encode(&reply).unwrap()).unwrap(), reply);
+}
+
+/// It is printed by whoever reads it.
+#[test]
+fn a_transferred_reply_whose_digest_is_none_is_not_read() {
+    let good = "0123456789abcdef".repeat(4);
+    let reply = |sha256: &str| {
+        let json =
+            format!(r#"{{"ev":"transferred","size":3,"sha256":"{sha256}","replaced":true}}"#);
+        decode_reply(&framed(&json))
+    };
+    assert!(reply(&good).is_ok());
+    for bad in [
+        "",
+        "ab",
+        &good[1..],
+        &format!("{good}0"),
+        &good.to_uppercase(),
+        &good.replace('0', "g"),
+        &good.replace('0', " "),
+        &good.replace('0', "\\u001b"),
+        &good.replace("01", "\u{e9}"),
+    ] {
+        assert!(matches!(reply(bad), Err(IpcError::Protocol)), "{bad:?}");
+    }
 }
 
 #[test]
