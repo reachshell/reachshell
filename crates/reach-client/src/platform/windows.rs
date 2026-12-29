@@ -237,7 +237,7 @@ fn own_level() -> io::Result<u32> {
 }
 
 /// The integrity label of the object behind an open handle; `None` if it has
-/// none of its own, which Windows treats as Medium.
+/// none of its own, which Windows treats as Medium, or more than one.
 fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
     let mut list: *mut ACL = null_mut();
     let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
