@@ -1133,12 +1133,12 @@ async fn channel(raw: &mut RawSsh<TunnelStream>, number: u32) -> u32 {
     .await
 }
 
-/// A window adjustment that adds nothing is no sign that the helper takes
-/// anything, so it must not keep a session with a stuck helper open.
-#[tokio::test]
-async fn window_adjustments_that_add_nothing_are_no_progress() {
-    /// What [`RawSsh::open_session`] advertises.
-    const WINDOW: usize = 1 << 20;
+/// What [`RawSsh::open_session`] advertises.
+const RAW_WINDOW: usize = 1 << 20;
+
+/// A helper whose command writes without end and has used up the whole window.
+/// Returns the host's number of the channel, too.
+async fn with_a_used_up_window() -> (Rig, RawSsh<TunnelStream>, u32) {
     let mut rig = Rig::start().await;
     let mut raw = rig.raw().await;
     within("the key", raw.prove_key(LABEL)).await.unwrap();
@@ -1160,7 +1160,7 @@ async fn window_adjustments_that_add_nothing_are_no_progress() {
     // All of the window is used, and nothing is added to it.
     let mut received = 0;
     within("a window of output", async {
-        while received < WINDOW {
+        while received < RAW_WINDOW {
             match raw.message().await {
                 SshMessage::Data(_, bytes) => received += bytes.len(),
                 SshMessage::Gone => panic!("the host ended the connection"),
@@ -1169,28 +1169,49 @@ async fn window_adjustments_that_add_nothing_are_no_progress() {
         }
     })
     .await;
+    (rig, raw, theirs)
+}
 
+/// Lets `step` of the host's time pass, opens the window by `grant` bytes, and
+/// takes what comes before the answer to a ping: how much output it was, or
+/// `None` if the host has ended the connection.
+async fn step_and_grant(
+    raw: &mut RawSsh<TunnelStream>,
+    theirs: u32,
+    step: Duration,
+    grant: u32,
+) -> Option<usize> {
+    tokio::time::pause();
+    tokio::time::advance(step).await;
+    tokio::time::resume();
+    // Either may fail once the host has ended the connection.
+    let _ = raw.adjust_window(theirs, grant).await;
+    let _ = raw.ping().await;
+    within("an answer", async {
+        let mut taken = 0;
+        loop {
+            match raw.message().await {
+                SshMessage::Data(_, bytes) => taken += bytes.len(),
+                SshMessage::Pong => return Some(taken),
+                SshMessage::Gone => return None,
+                _ => {}
+            }
+        }
+    })
+    .await
+}
+
+/// A window adjustment that adds nothing is no sign that the helper takes
+/// anything, so it must not keep a session with a stuck helper open.
+#[tokio::test]
+async fn window_adjustments_that_add_nothing_are_no_progress() {
+    let (mut rig, mut raw, theirs) = with_a_used_up_window().await;
     let step = HELPER_SEND_TIMEOUT / 3;
     let mut gone = false;
     // Far more than the limit: what was still on its way when the window ran out
     // starts it once more.
     for _ in 0..15 {
-        tokio::time::pause();
-        tokio::time::advance(step).await;
-        tokio::time::resume();
-        // Either may fail once the host has ended the connection.
-        let _ = raw.adjust_window(theirs, 0).await;
-        let _ = raw.ping().await;
-        gone = within("an answer", async {
-            loop {
-                match raw.message().await {
-                    SshMessage::Pong => return false,
-                    SshMessage::Gone => return true,
-                    _ => {}
-                }
-            }
-        })
-        .await;
+        gone = step_and_grant(&mut raw, theirs, step, 0).await.is_none();
         if gone {
             break;
         }
@@ -1198,6 +1219,34 @@ async fn window_adjustments_that_add_nothing_are_no_progress() {
     assert!(gone, "adjustments that add nothing kept the session open");
     let (_, ended, _) = rig.spent().await;
     assert_eq!(ended, Some(EndReason::HelperStalled));
+}
+
+/// A helper that opens a used-up window by a little at a time does take
+/// something, although each piece is as small as a message the host sends by
+/// itself. Once it takes nothing more it is given up like any other, whatever
+/// the host has to answer it meanwhile.
+#[tokio::test]
+async fn a_helper_that_takes_little_at_a_time_is_kept_until_it_stops() {
+    const STEP: Duration = Duration::from_millis(250);
+    const ROUNDS: usize = 500;
+    for grant in [40, 90] {
+        let (mut rig, mut raw, theirs) = with_a_used_up_window().await;
+        let mut taken = 0;
+        for round in 0..ROUNDS {
+            let piece = step_and_grant(&mut raw, theirs, STEP, grant).await;
+            taken += piece.unwrap_or_else(|| panic!("given up after {round} of {grant} bytes"));
+        }
+        assert_eq!(taken, ROUNDS * grant as usize);
+
+        // In steps of the clock, and what passes in real time comes on top.
+        let mut kept = Duration::ZERO;
+        while step_and_grant(&mut raw, theirs, STEP, 0).await.is_some() {
+            kept += STEP;
+            assert!(kept <= HELPER_SEND_TIMEOUT, "kept with {grant} bytes");
+        }
+        let (_, ended, _) = rig.spent().await;
+        assert_eq!(ended, Some(EndReason::HelperStalled));
+    }
 }
 
 /// A valid header, padded to `length` bytes.
