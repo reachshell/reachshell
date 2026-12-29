@@ -45,7 +45,7 @@ exclude_re = [
 
     # Flags of a system call that have no bit in common: `^` puts them together
     # as `|` does. The changes of the same places to `&` stay in the run.
-    'replace \| with \^ in (open_directory|create_log_with|Target::find|Target::entry|look_at|create_new|open_regular|listed)$',
+    'replace \| with \^ in (open_directory|create_log_with|Target::find|Target::entry|look_at|create_new|open_regular|open_own_file|listed)$',
     'replace \| with \^ in <impl Spawned for Process>::exited',
 
     # reach-transfer: without the last two flags a terminal would not become the
@@ -123,6 +123,20 @@ exclude_re = [
     # next call that fails too, and an empty parent directory means the working
     # directory as `.` does.
     'reach-client/src/device_key\.rs:\d+:\d+: replace match guard .* with true in ',
+
+    # reach-client: the file goes when the function ends in any case; the call
+    # moves that off the thread that serves the connection.
+    'replace discard with \(\)',
+    # reach-client: a note that is as old as the limit to the nanosecond, and a
+    # name that is taken, which the other way of writing finds out itself.
+    'replace > with >= in LocalSockets::clear_old$',
+    'replace match guard error\.kind\(\) == io::ErrorKind::AlreadyExists with false in Claimed::put_back_with',
+
+    # reach-client: only tests on Windows ask for the name of a pipe.
+    'replace (LocalSockets::endpoint_name|Place::endpoint) -> ',
+    # reach-client: the version for macOS, where the test of it runs. Named by
+    # line, as the one for Linux has the same name.
+    'reach-client/src/platform/unix\.rs:91:\d+: replace socket_that_does_not_wait',
 
     # reachshell: only an error about arguments that are missing has a list of
     # names, which are all the program's own. Named by line: for a single name the
