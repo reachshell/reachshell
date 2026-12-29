@@ -236,7 +236,9 @@ impl Claimed {
         let found = fs::symlink_metadata(path)?;
         if !found.is_file() {
             match fs::remove_dir(path) {
-                // Also a junction or a link to a directory on Windows.
+                // Also a junction or a link to a directory on Windows. No test
+                // tells this from going on, which finds nothing under the name
+                // and says the same: it saves the steps in between.
                 Ok(()) => return Err(io::ErrorKind::NotFound.into()),
                 Err(error) if found.is_dir() => return Err(error),
                 // A link on Unix, a pipe: taken and removed like a file.
@@ -277,8 +279,11 @@ impl Claimed {
     }
 
     /// Writes the note into a new file under its old name, if nothing has that.
-    /// For a moment the file is there without all of its text; whoever reads it
-    /// then takes it for no note. Every other way could replace a newer one.
+    /// For a moment the file is there without all of its text. Whoever reads it
+    /// just then and again after it took it, both before the text is whole, throws
+    /// it away as no note: this note is then lost, never a newer one. Closing that
+    /// takes a name given only if it is free, which is the link that has failed
+    /// here; every other way could replace a newer note.
     fn write_again(&self) -> io::Result<()> {
         let note = read(&self.path)?;
         let (Some(directory), Some(name)) = (self.was.parent(), self.was.file_name()) else {
