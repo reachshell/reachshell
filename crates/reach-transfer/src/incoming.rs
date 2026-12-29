@@ -130,30 +130,49 @@ impl Incoming {
         Err(failure)
     }
 
-    /// Renames onto a regular file, a link or nothing. What appears or changes
-    /// between the look and the rename is replaced too; the answer and the rights
-    /// are then those of a moment before. Only a directory is refused by the
-    /// rename itself as well; the look before it says so by its name on Windows,
-    /// which only answers that it is not allowed.
+    /// Renames onto a regular file, a link or nothing.
+    ///
+    /// The content is written out first, as long as that takes, and only then
+    /// is the file given the rights of the one it replaces, right before the
+    /// rename: until then it is its owner's alone.
+    ///
+    /// Where nothing is at the target the name is taken as a free one, so that
+    /// `false` means that nothing was replaced. Where the rename finds something
+    /// after all, it is looked at again and replaced. What changes between the
+    /// last look and the replacing rename is replaced too; the answer and the
+    /// rights are then those of a moment before. Only a directory is refused by
+    /// the rename itself as well; the look before it says so by its name on
+    /// Windows, which only answers that it is not allowed.
     fn replace(&mut self) -> Result<bool, Failure> {
-        let entry = self
-            .beside
-            .target()
-            .entry()
-            .map_err(|error| failure(&error))?;
+        self.sync()?;
+        let mut entry = self.entry()?;
+        if entry.is_none() {
+            match self.beside.rename_to_free_name() {
+                Ok(()) => return Ok(false),
+                Err(error) if failure(&error) == Failure::Exists => entry = self.entry()?,
+                Err(error) => return Err(failure(&error)),
+            }
+        }
         match &entry {
             Some(Entry::Directory) => return Err(Failure::IsADirectory),
             Some(Entry::File(rights)) => {
                 platform::take_rights(&self.file, rights).map_err(|error| failure(&error))?;
             }
             Some(Entry::Special) => return Err(Failure::NotAFile),
+            // `None`: it went again. Nothing is known of it.
             Some(Entry::Link) | None => {}
         }
-        self.sync()?;
         self.beside
             .rename_replacing()
             .map_err(|error| failure(&error))?;
         Ok(entry.is_some())
+    }
+
+    fn entry(&self) -> Result<Option<Entry>, Failure> {
+        self.beside
+            .target()
+            .entry()
+            .map_err(|error| failure(&error))
     }
 
     /// Waits until what was written is on the disk. [`commit`](Self::commit) does
@@ -165,8 +184,11 @@ impl Incoming {
     /// What the operating system refuses. After an error every further call
     /// fails, and so does [`commit`](Self::commit): a second try may succeed
     /// without the content being on the disk.
-    // Content and rights reach the disk before the name does. Otherwise a crash
-    // could leave the name on a file that is not whole, which no test can show.
+    // The content reaches the disk before the name does. Otherwise a crash could
+    // leave the name on a file that is not whole, which no test can show. The
+    // rights of a replaced file are given after this and are not written out
+    // again: a crash can leave the file with its owner's rights only, never
+    // open to more.
     pub fn sync(&mut self) -> Result<(), Failure> {
         if let Some(failed) = self.failed {
             return Err(failed);
@@ -240,6 +262,39 @@ mod tests {
         assert_eq!(size, 0);
         assert_eq!(incoming.commit(size, &sha256), Err(failed));
         assert!(!target.exists());
+    }
+
+    /// The rights of the file that is replaced are for the file once it is
+    /// whole and on the disk. What stands in for the file here cannot be written
+    /// out, and can be given rights. Linux only: macOS writes a pipe out.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_rights_of_a_replaced_file_are_not_given_before_the_content_is_on_disk() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        fs::write(&target, b"before").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        let mut incoming = Incoming::create(&target, true).unwrap();
+        incoming.write(b"abc").unwrap();
+        let (size, sha256) = incoming.written();
+
+        let pipe = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&pipe)
+            .status();
+        assert!(made.unwrap().success());
+        let stand_in = File::options().read(true).write(true).open(&pipe).unwrap();
+        assert!(stand_in.sync_all().is_err(), "a pipe was written out");
+        let whole = std::mem::replace(&mut incoming.file, stand_in);
+
+        incoming.commit(size, &sha256).unwrap_err();
+        let mode = fs::metadata(&pipe).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "open to others before it was whole");
+        drop(whole);
+        assert_eq!(fs::read(&target).unwrap(), b"before");
     }
 
     #[test]

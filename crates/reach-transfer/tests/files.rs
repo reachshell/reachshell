@@ -285,6 +285,38 @@ fn force_keeps_the_group_of_the_replaced_file() {
     assert_eq!(metadata.mode() & 0o7777, 0o660);
 }
 
+/// With `force` and nothing at the target the name is taken as a free one, so
+/// that of transfers that arrive together exactly one finds nothing there.
+#[test]
+fn of_transfers_that_arrive_together_one_replaces_nothing() {
+    use std::sync::{Arc, Barrier};
+
+    const TOGETHER: usize = 8;
+    let dir = temp();
+    for round in 0..40 {
+        let target = dir.path().join(format!("file-{round}"));
+        let together = Arc::new(Barrier::new(TOGETHER));
+        let threads: Vec<_> = (0..TOGETHER)
+            .map(|_| {
+                let incoming = arrived(&target, true);
+                let together = Arc::clone(&together);
+                std::thread::spawn(move || {
+                    together.wait();
+                    commit(incoming).unwrap()
+                })
+            })
+            .collect();
+        let replaced: Vec<bool> = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .collect();
+        let found_nothing = replaced.iter().filter(|replaced| !**replaced).count();
+        assert_eq!(found_nothing, 1, "round {round}: {replaced:?}");
+        assert_eq!(fs::read(&target).unwrap(), CONTENT);
+    }
+    assert_eq!(names(dir.path()).len(), 40);
+}
+
 #[test]
 fn force_replaces_a_link_and_leaves_what_it_pointed_to() {
     let dir = temp();
