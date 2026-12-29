@@ -491,4 +491,14 @@ mod tests {
             assert_eq!(failure(&error), failure(&plain), "{link}");
         }
     }
+
+    #[test]
+    fn a_missing_way_to_rename_is_told_from_a_failure() {
+        let missing = unsupported(Errno::PERM);
+        assert!(is_unsupported(&missing));
+        assert_eq!(missing.kind(), io::ErrorKind::PermissionDenied);
+        let said = missing.to_string();
+        assert!(said.contains("no rename that does not replace"), "{said}");
+        assert!(!is_unsupported(&Errno::PERM.into()));
+    }
 }
