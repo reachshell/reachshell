@@ -6,17 +6,25 @@
 //! holds was written by this program, but anything that runs as the user could
 //! have written it: it is read with a bound and strictly, and whoever shows it
 //! treats it as foreign text.
+//!
+//! A session of the same name can end, and leave its note, at any moment. So a
+//! note is never removed under its name: whoever takes it, throws away what is
+//! none or clears an old one first renames it to a name nobody else uses, and
+//! what it then holds is the file it removes. If that turns out to be a note
+//! which is not the one it meant, it is put back.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use data_encoding::HEXLOWER;
 use reach_proto::limits::MAX_ENDED_NOTE_LEN;
 use serde::{Deserialize, Serialize};
 
 use super::frame::ErrorKind;
 use super::{IpcError, LocalSockets, validate_name};
+use crate::entropy::random;
 use crate::platform;
 
 const SUFFIX: &str = ".ended";
@@ -69,9 +77,8 @@ impl LocalSockets {
         if let Some(hook) = &self.note_hook {
             hook.run(false);
         }
-        let (_, path) = self.note_path(name, false).ok()?;
-        let note = read_or_discard(&path, read)?;
-        fs::remove_file(&path).ok()?;
+        let (directory, path) = self.note_path(name, false).ok()?;
+        let note = take(&directory, &path, read)?;
         Some((note.kind, note.message))
     }
 
@@ -82,7 +89,8 @@ impl LocalSockets {
             .files()
             .filter_map(|(file, path)| {
                 let name = note_name(&file)?;
-                let note = read_or_discard(&path, read)?;
+                let directory = path.parent()?;
+                let note = read_or_discard(directory, &path, read)?;
                 Some((name.to_owned(), note.kind, note.message))
             })
             .collect();
@@ -93,6 +101,12 @@ impl LocalSockets {
     /// Removes the notes written longer than `older_than` ago, and the files
     /// that old which a process left that was killed while it wrote one.
     pub fn clear_old_notes(&self, older_than: Duration) {
+        self.clear_old(older_than, |_| ());
+    }
+
+    /// [`clear_old_notes`](Self::clear_old_notes), with `looked` called for
+    /// each note that is found old, before anything is done to it.
+    fn clear_old(&self, older_than: Duration, looked: impl Fn(&Path)) {
         for (file, path) in self.files() {
             // Of the file itself, never of what a link leads to.
             let Ok(found) = fs::symlink_metadata(&path) else {
@@ -100,9 +114,27 @@ impl LocalSockets {
             };
             let beside =
                 file.starts_with(BESIDE_PREFIX) && file.ends_with(BESIDE_SUFFIX) && found.is_file();
-            let age = found.modified().ok().and_then(|at| at.elapsed().ok());
-            if (beside || note_name(&file).is_some()) && age.is_some_and(|age| age > older_than) {
+            let old = |found: &fs::Metadata| {
+                let age = found.modified().ok().and_then(|at| at.elapsed().ok());
+                age.is_some_and(|age| age > older_than)
+            };
+            if !old(&found) {
+                continue;
+            }
+            if beside {
+                // Nobody else gives a file this name.
                 let _ = fs::remove_file(path);
+            } else if note_name(&file).is_some() {
+                looked(&path);
+                let Some(directory) = path.parent() else {
+                    continue;
+                };
+                // The name may hold a newer note than the one that was looked at.
+                if let Ok(claimed) = Claimed::take(directory, &path)
+                    && fs::symlink_metadata(&claimed.0).is_ok_and(|found| !old(&found))
+                {
+                    claimed.put_back(&path);
+                }
             }
         }
     }
@@ -142,15 +174,66 @@ fn beside(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
         .tempfile_in(directory)
 }
 
-/// The note that `reader` finds at `path`. What is there and is no note is
-/// removed; where nothing was, nothing is: another may have been renamed into
-/// place since.
-fn read_or_discard(path: &Path, reader: impl FnOnce(&Path) -> io::Result<Note>) -> Option<Note> {
+/// The note at `path`, read by `reader`, which is then gone.
+fn take(
+    directory: &Path,
+    path: &Path,
+    reader: impl FnOnce(&Path) -> io::Result<Note>,
+) -> Option<Note> {
+    let claimed = Claimed::take(directory, path).ok()?;
+    // Note or not, it goes with `claimed`: it has its name no more, so it is
+    // told once.
+    reader(&claimed.0).ok()
+}
+
+/// A file that was taken out of the name of a note, under a name nobody else
+/// uses. It is removed when this is dropped. One that a killed process leaves
+/// is named like a file a note is written in, and cleared like one.
+struct Claimed(PathBuf);
+
+impl Claimed {
+    /// Takes what is at `path`, whatever it is, without following a link.
+    fn take(directory: &Path, path: &Path) -> io::Result<Self> {
+        let random = random::<16>().map_err(|_| io::Error::other("no randomness"))?;
+        let name = format!(
+            "{BESIDE_PREFIX}{}{BESIDE_SUFFIX}",
+            HEXLOWER.encode(random.as_slice())
+        );
+        let claimed = directory.join(name);
+        fs::rename(path, &claimed)?;
+        Ok(Self(claimed))
+    }
+
+    /// Gives the file the name `path` again, unless that has been taken since:
+    /// then the newer one stays and this one goes.
+    fn put_back(self, path: &Path) {
+        // A hard link is made only where nothing is.
+        let _ = fs::hard_link(&self.0, path);
+    }
+}
+
+impl Drop for Claimed {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+/// The note that `reader` finds at `path`, which stays there. What is there
+/// and is no note is removed; where nothing was, nothing is.
+fn read_or_discard(
+    directory: &Path,
+    path: &Path,
+    reader: impl FnOnce(&Path) -> io::Result<Note>,
+) -> Option<Note> {
     match reader(path) {
         Ok(note) => Some(note),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(_) => {
-            let _ = fs::remove_file(path);
+            // The name may hold a note by now.
+            let claimed = Claimed::take(directory, path).ok()?;
+            if read(&claimed.0).is_ok() {
+                claimed.put_back(path);
+            }
             None
         }
     }
@@ -195,9 +278,93 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("one.ended");
         fs::write(&path, "the new one").unwrap();
-        let found = read_or_discard(&path, |_| Err(io::ErrorKind::NotFound.into()));
+        let found = read_or_discard(dir.path(), &path, |_| Err(io::ErrorKind::NotFound.into()));
         assert!(found.is_none());
         assert!(path.exists());
+    }
+
+    fn left(sockets: &LocalSockets, message: &str) -> (PathBuf, PathBuf) {
+        sockets.leave_note("one", ErrorKind::Lost, message).unwrap();
+        sockets.note_path("one", false).unwrap()
+    }
+
+    fn taken(sockets: &LocalSockets) -> Option<String> {
+        sockets.take_note("one").map(|(_, message)| message)
+    }
+
+    /// A session of the same name ended between the reading of the last one's
+    /// note and its removal.
+    #[test]
+    fn a_note_that_arrives_while_the_last_one_is_read_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        let found = take(&directory, &path, |at| {
+            let note = read(at);
+            left(&sockets, "new");
+            note
+        });
+        assert_eq!(found.map(|note| note.message).as_deref(), Some("old"));
+        assert_eq!(taken(&sockets).as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn a_note_that_arrives_while_what_is_none_is_thrown_away_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        fs::write(&path, "no note").unwrap();
+        let found = read_or_discard(&directory, &path, |at| {
+            let note = read(at);
+            left(&sockets, "new");
+            note
+        });
+        assert!(found.is_none());
+        assert_eq!(taken(&sockets).as_deref(), Some("new"));
+    }
+
+    /// What is none is still removed, and is not put back.
+    #[test]
+    fn what_is_no_note_is_gone_after_one_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        fs::write(&path, "no note").unwrap();
+        assert!(read_or_discard(&directory, &path, read).is_none());
+        let rest: Vec<_> = fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    /// Two notes arrived, one after the other, while a file was looked at.
+    #[test]
+    fn a_note_is_not_put_back_over_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "older");
+        let claimed = Claimed::take(&directory, &path).unwrap();
+        left(&sockets, "newer");
+        claimed.put_back(&path);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(taken(&sockets).as_deref(), Some("newer"));
+    }
+
+    #[test]
+    fn a_note_that_arrives_while_old_ones_are_cleared_stays() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (_, path) = left(&sockets, "old");
+        let day = Duration::from_secs(24 * 60 * 60);
+        age(&path, 2 * day);
+        sockets.clear_old(day, |_| drop(left(&sockets, "new")));
+        assert_eq!(taken(&sockets).as_deref(), Some("new"));
+        // And an old one goes, with nothing left of it.
+        let (directory, path) = left(&sockets, "old");
+        age(&path, 2 * day);
+        sockets.clear_old_notes(day);
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 0);
     }
 
     fn age(path: &Path, by: Duration) {
