@@ -44,6 +44,12 @@ pub(crate) fn run(args: &ConnectArgs) -> ExitCode {
     // What stops this stops the session process too, which says so.
     if let Ok(sockets) = paths::sockets() {
         sockets.clear_old_notes(ENDED_NOTE_MAX_AGE);
+        if let Some((path, why)) = sockets.in_place_of_note(&name) {
+            output::complain(format_args!(
+                "no note can say why this session ends: something else is at {} ({why})",
+                path.display()
+            ));
+        }
     }
     let label = args.label.clone().unwrap_or_else(default_label);
     super::block_on(async { start(&name, &label, &invite.encode()).await })

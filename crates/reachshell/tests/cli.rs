@@ -1934,6 +1934,37 @@ fn a_note_older_than_a_day_is_cleared_by_connect() {
     assert!(world.note_file("new").exists());
 }
 
+/// A session that ends unasked can then leave no note, so its helper hears of
+/// it before.
+#[test]
+fn connect_says_what_is_in_the_place_of_a_note() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut host = world.host();
+    let place = world.note_file("fw");
+    let runs = world.dir.path().join("run");
+    if !runs.exists() {
+        std::fs::create_dir(&runs).unwrap();
+    }
+    #[cfg(unix)]
+    std::fs::set_permissions(&runs, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    std::fs::create_dir_all(place.join("something")).unwrap();
+    let output = world.run_with(&["connect", "-", "--name", "fw"], host.invite.as_bytes());
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let connected = Connected::read(&text(&output.stdout));
+    world.remember("fw");
+    let said = text(&output.stderr);
+    assert!(
+        said.starts_with("reachshell: no note can say why this session ends: ")
+            && said.contains("fw.ended"),
+        "{said}"
+    );
+    assert_eq!(said.lines().count(), 1, "{said}");
+    host.approve(&world.runtime, &connected.code);
+    assert!(place.join("something").is_dir());
+}
+
 /// Stands in for a session process of `name`, which answers every request with
 /// `reply`, or with nothing at all.
 #[cfg(unix)]

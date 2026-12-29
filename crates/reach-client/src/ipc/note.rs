@@ -12,6 +12,11 @@
 //! none or clears an old one first renames it to a name nobody else uses, and
 //! what it then holds is the file it removes. If that turns out to be a note
 //! which is not the one it meant, it is put back.
+//!
+//! What is no file is removed only if that takes nothing else with it: an empty
+//! directory, and on Windows a junction or a link to a directory, never what it
+//! leads to. A directory that holds something keeps its name, and no note can be
+//! left there: [`in_place_of_note`](LocalSockets::in_place_of_note) says so.
 
 use std::fs;
 use std::io::{self, Read, Write};
@@ -40,6 +45,14 @@ struct Note {
     message: String,
 }
 
+impl Note {
+    fn text(&self) -> io::Result<Vec<u8>> {
+        let mut text = serde_json::to_vec(self)?;
+        text.push(b'\n');
+        Ok(text)
+    }
+}
+
 impl LocalSockets {
     /// Writes the note of the session `name`, over an older one, readable by
     /// its owner only. A link in its place is replaced, not followed.
@@ -59,8 +72,7 @@ impl LocalSockets {
             kind,
             message: message.to_owned(),
         };
-        let mut text = serde_json::to_vec(&note)?;
-        text.push(b'\n');
+        let text = note.text()?;
         // Written beside and moved into place: it is never there half written.
         // A temporary file is its owner's only from the start.
         let mut file = beside(&directory)?;
@@ -98,6 +110,18 @@ impl LocalSockets {
         notes
     }
 
+    /// What stands where the note of the session `name` would go and is not
+    /// removed, with the reason: a directory that is not empty. While it is there
+    /// that session can leave no note.
+    pub fn in_place_of_note(&self, name: &str) -> Option<(PathBuf, io::Error)> {
+        let (_, path) = self.note_path(name, false).ok()?;
+        if !fs::symlink_metadata(&path).ok()?.is_dir() {
+            return None;
+        }
+        let why = fs::remove_dir(&path).err()?;
+        Some((path, why))
+    }
+
     /// Removes the notes written longer than `older_than` ago, and the files
     /// that old which a process left that was killed while it wrote one.
     pub fn clear_old_notes(&self, older_than: Duration) {
@@ -112,8 +136,7 @@ impl LocalSockets {
             let Ok(found) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            let beside =
-                file.starts_with(BESIDE_PREFIX) && file.ends_with(BESIDE_SUFFIX) && found.is_file();
+            let beside = file.starts_with(BESIDE_PREFIX) && file.ends_with(BESIDE_SUFFIX);
             let old = |found: &fs::Metadata| {
                 let age = found.modified().ok().and_then(|at| at.elapsed().ok());
                 age.is_some_and(|age| age > older_than)
@@ -123,7 +146,12 @@ impl LocalSockets {
             }
             if beside {
                 // Nobody else gives a file this name.
-                let _ = fs::remove_file(path);
+                let _ = if found.is_file() {
+                    fs::remove_file(path)
+                } else {
+                    // Of a link on Unix this removes nothing.
+                    fs::remove_dir(path)
+                };
             } else if note_name(&file).is_some() {
                 looked(&path);
                 let Some(directory) = path.parent() else {
@@ -131,9 +159,9 @@ impl LocalSockets {
                 };
                 // The name may hold a newer note than the one that was looked at.
                 if let Ok(claimed) = Claimed::take(directory, &path)
-                    && fs::symlink_metadata(&claimed.0).is_ok_and(|found| !old(&found))
+                    && fs::symlink_metadata(&claimed.path).is_ok_and(|found| !old(&found))
                 {
-                    claimed.put_back(&path);
+                    claimed.put_back();
                 }
             }
         }
@@ -183,17 +211,36 @@ fn take(
     let claimed = Claimed::take(directory, path).ok()?;
     // Note or not, it goes with `claimed`: it has its name no more, so it is
     // told once.
-    reader(&claimed.0).ok()
+    reader(&claimed.path).ok()
 }
 
 /// A file that was taken out of the name of a note, under a name nobody else
-/// uses. It is removed when this is dropped. One that a killed process leaves
-/// is named like a file a note is written in, and cleared like one.
-struct Claimed(PathBuf);
+/// uses. It is removed when this is dropped. One that a killed process leaves is
+/// named like a file a note is written in, and cleared like one.
+struct Claimed {
+    path: PathBuf,
+    /// The name it had.
+    was: PathBuf,
+}
 
 impl Claimed {
-    /// Takes what is at `path`, whatever it is, without following a link.
+    /// Takes what is at `path`, whatever it is but a directory, without following
+    /// a link.
+    ///
+    /// A directory is removed at once, if it is empty, and otherwise left alone:
+    /// it could not be given its name back, because on Windows a directory that
+    /// is renamed replaces a file.
     fn take(directory: &Path, path: &Path) -> io::Result<Self> {
+        let found = fs::symlink_metadata(path)?;
+        if !found.is_file() {
+            match fs::remove_dir(path) {
+                // Also a junction or a link to a directory on Windows.
+                Ok(()) => return Err(io::ErrorKind::NotFound.into()),
+                Err(error) if found.is_dir() => return Err(error),
+                // A link on Unix, a pipe: taken and removed like a file.
+                Err(_) => {}
+            }
+        }
         let random = random::<16>().map_err(|_| io::Error::other("no randomness"))?;
         let name = format!(
             "{BESIDE_PREFIX}{}{BESIDE_SUFFIX}",
@@ -201,20 +248,55 @@ impl Claimed {
         );
         let claimed = directory.join(name);
         fs::rename(path, &claimed)?;
-        Ok(Self(claimed))
+        Ok(Self {
+            path: claimed,
+            was: path.to_owned(),
+        })
     }
 
-    /// Gives the file the name `path` again, unless that has been taken since:
-    /// then the newer one stays and this one goes.
-    fn put_back(self, path: &Path) {
-        // A hard link is made only where nothing is.
-        let _ = fs::hard_link(&self.0, path);
+    /// Gives the file its name again, unless that has been taken since: then the
+    /// newer one stays and this one goes.
+    fn put_back(self) {
+        self.put_back_with(|from, to| fs::hard_link(from, to));
+    }
+
+    /// [`put_back`](Self::put_back) with the step that gives a second name only
+    /// where nothing has it, which a test lets fail.
+    fn put_back_with(self, link: impl FnOnce(&Path, &Path) -> io::Result<()>) {
+        match link(&self.path, &self.was) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            // A file system on which a file has only one name.
+            Err(_) => {
+                // Nobody is left to tell if it cannot be written.
+                let _ = self.write_again();
+            }
+        }
+    }
+
+    /// Writes the note into a new file under its old name, if nothing has that.
+    /// For a moment the file is there without all of its text; whoever reads it
+    /// then takes it for no note. Every other way could replace a newer one.
+    fn write_again(&self) -> io::Result<()> {
+        let note = read(&self.path)?;
+        let (Some(directory), Some(name)) = (self.was.parent(), self.was.file_name()) else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        // Exactly this name; removed again if the text cannot be written.
+        let mut file = tempfile::Builder::new()
+            .prefix(name)
+            .rand_bytes(0)
+            .tempfile_in(directory)?;
+        file.write_all(&note.text()?)?;
+        file.as_file().sync_all()?;
+        file.keep().map_err(|failed| failed.error)?;
+        Ok(())
     }
 }
 
 impl Drop for Claimed {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+        let _ = fs::remove_file(&self.path);
     }
 }
 
@@ -231,8 +313,8 @@ fn read_or_discard(
         Err(_) => {
             // The name may hold a note by now.
             let claimed = Claimed::take(directory, path).ok()?;
-            if read(&claimed.0).is_ok() {
-                claimed.put_back(path);
+            if read(&claimed.path).is_ok() {
+                claimed.put_back();
             }
             None
         }
@@ -346,7 +428,7 @@ mod tests {
         let (directory, path) = left(&sockets, "older");
         let claimed = Claimed::take(&directory, &path).unwrap();
         left(&sockets, "newer");
-        claimed.put_back(&path);
+        claimed.put_back();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
         assert_eq!(taken(&sockets).as_deref(), Some("newer"));
     }
@@ -403,11 +485,101 @@ mod tests {
         }
     }
 
+    /// The names in a directory, sorted.
+    fn names(directory: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// Each way of looking at a note, which comes upon what is none.
+    fn each_look(sockets: &LocalSockets, before: impl Fn()) {
+        before();
+        assert!(sockets.notes().is_empty());
+        before();
+        assert!(taken(sockets).is_none());
+        before();
+        sockets.clear_old_notes(Duration::ZERO);
+    }
+
+    /// An empty directory is thrown away like any file that is no note. One that
+    /// holds something stays as it is, under its own name, where somebody can see
+    /// it, and `connect` can say what is in the way.
+    #[test]
+    fn a_directory_named_like_a_note_goes_if_it_is_empty_and_else_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        fs::remove_file(&path).unwrap();
+
+        each_look(&sockets, || {
+            assert_eq!(names(&directory), [""; 0]);
+            fs::create_dir(&path).unwrap();
+        });
+        assert_eq!(names(&directory), [""; 0]);
+        fs::create_dir(&path).unwrap();
+        assert!(sockets.in_place_of_note("one").is_none());
+        assert_eq!(names(&directory), [""; 0]);
+
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("kept"), "x").unwrap();
+        each_look(&sockets, || assert_eq!(names(&directory), ["one.ended"]));
+        assert_eq!(names(&directory), ["one.ended"]);
+        assert_eq!(fs::read(path.join("kept")).unwrap(), b"x");
+        let (there, _why) = sockets.in_place_of_note("one").unwrap();
+        assert_eq!(there, path);
+        assert!(sockets.in_place_of_note("two").is_none());
+    }
+
+    /// What is left where a directory took the place of a note in the moment in
+    /// which that was taken.
+    #[test]
+    fn an_old_directory_named_like_a_file_beside_a_note_is_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, _) = left(&sockets, "x");
+        fs::create_dir(directory.join(".note-abcdef.ended-tmp")).unwrap();
+        sockets.clear_old_notes(Duration::from_secs(60));
+        assert_eq!(names(&directory).len(), 2);
+        sockets.clear_old_notes(Duration::ZERO);
+        assert_eq!(names(&directory), [""; 0]);
+    }
+
+    /// The directory of the notes is on a file system without second names for a
+    /// file.
+    #[test]
+    fn a_note_is_put_back_also_where_a_file_has_only_one_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let no_links = |_: &Path, _: &Path| Err(io::ErrorKind::Unsupported.into());
+
+        let (directory, path) = left(&sockets, "found");
+        let claimed = Claimed::take(&directory, &path).unwrap();
+        claimed.put_back_with(no_links);
+        assert_eq!(names(&directory), ["one.ended"]);
+        assert_eq!(taken(&sockets).as_deref(), Some("found"));
+
+        // Not over one that is newer still.
+        let (directory, path) = left(&sockets, "older");
+        let claimed = Claimed::take(&directory, &path).unwrap();
+        left(&sockets, "newer");
+        claimed.put_back_with(no_links);
+        assert_eq!(names(&directory), ["one.ended"]);
+        assert_eq!(taken(&sockets).as_deref(), Some("newer"));
+
+        // What is no note is not written again.
+        fs::write(&path, "no note").unwrap();
+        let claimed = Claimed::take(&directory, &path).unwrap();
+        claimed.put_back_with(no_links);
+        assert_eq!(names(&directory), [""; 0]);
+    }
+
     /// A junction is a link that needs no privilege and is no symbolic link.
     /// One that has the name of a note is read as nothing, and nothing is read,
-    /// removed or changed behind it. The junction itself loses the name of the
-    /// note and stays under the one it was taken by: it is no file, so nothing
-    /// here removes it.
+    /// removed or changed behind it. The junction itself is removed.
     #[cfg(windows)]
     #[test]
     fn a_junction_named_like_a_note_is_no_note_and_what_it_leads_to_stays() {
@@ -427,26 +599,15 @@ mod tests {
             assert!(made.status.success(), "{made:?}");
         };
 
-        junction(&path);
-        assert!(read(&path).is_err());
-        assert!(sockets.notes().is_empty());
-        assert!(!path.exists(), "what is no note loses the name");
-        junction(&path);
-        assert!(taken(&sockets).is_none());
-        junction(&path);
+        each_look(&sockets, || {
+            assert_eq!(names(&directory), [""; 0]);
+            junction(&path);
+            assert!(read(&path).is_err());
+        });
+        junction(&directory.join(".note-abcdef.ended-tmp"));
         sockets.clear_old_notes(Duration::ZERO);
-
+        assert_eq!(names(&directory), [""; 0]);
         assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"x");
-        let rest: Vec<_> = fs::read_dir(&directory)
-            .unwrap()
-            .map(|entry| entry.unwrap())
-            .collect();
-        assert_eq!(rest.len(), 3, "each junction stays, under another name");
-        for entry in &rest {
-            let name = entry.file_name().into_string().unwrap();
-            assert!(name.starts_with(BESIDE_PREFIX), "{name}");
-            assert!(!entry.metadata().unwrap().is_file(), "{name}");
-        }
     }
 
     /// Only a regular file is one of these.
