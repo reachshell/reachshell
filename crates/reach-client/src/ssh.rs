@@ -1034,7 +1034,7 @@ async fn receive(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use reach_proto::ids::RelayUrl;
@@ -1104,7 +1104,9 @@ mod tests {
     }
 
     /// An approved session with a [`Counting`] server, its task, and the count.
-    async fn counted(dir: &Path) -> (ActiveSession, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
+    pub(crate) async fn counted(
+        dir: &Path,
+    ) -> (ActiveSession, tokio::task::JoinHandle<()>, Arc<AtomicUsize>) {
         let key = DeviceKey::load_or_create(&dir.join("device_key")).unwrap();
         let host =
             russh::keys::PrivateKey::random(&mut russh::keys::key::safe_rng(), Algorithm::Ed25519)

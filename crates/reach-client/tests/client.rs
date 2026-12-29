@@ -1646,6 +1646,19 @@ fn the_default_label_names_user_and_machine() {
     let label = default_label();
     let (user, machine) = label.split_once('@').expect("user@machine");
     assert!(!user.is_empty() && !machine.is_empty(), "{label}");
+    // Tests cannot set these, so the label is held to what is there.
+    #[cfg(unix)]
+    if let Ok(name) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))
+        && !name.is_empty()
+    {
+        assert!(label.starts_with(&format!("{name}@")), "{label}");
+    }
+    #[cfg(unix)]
+    {
+        let said = std::process::Command::new("uname").arg("-n").output();
+        let said = String::from_utf8(said.unwrap().stdout).unwrap();
+        assert_eq!(machine, said.trim_end());
+    }
 }
 
 fn content(size: usize) -> Vec<u8> {
@@ -3036,6 +3049,24 @@ async fn an_answer_that_does_not_come_is_not_waited_for_without_end() {
     let (session, _dir) = hostile(|_host| std::future::pending()).await;
     let began = Instant::now();
     assert_eq!(session.info().await, Err(ExecError::Lost));
+    assert!(began.elapsed() < TRANSFER_IDLE_LIMIT * 2);
+}
+
+/// Only an acknowledgement is a step forward, and nothing else buys time.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_says_what_means_nothing_is_not_waited_for_without_end() {
+    let (session, _dir) = hostile(|mut host| async move {
+        host.accept().await;
+        loop {
+            // Of a kind that has no meaning here.
+            let _ = host.handle.extended_data(host.channel, 7, "x").await;
+            tokio::time::sleep(TRANSFER_IDLE_LIMIT / 3).await;
+        }
+    })
+    .await;
+    let began = Instant::now();
+    let ended = timeout(FOREVER, session.info()).await;
+    assert_eq!(ended.expect("it is given up"), Err(ExecError::Lost));
     assert!(began.elapsed() < TRANSFER_IDLE_LIMIT * 2);
 }
 

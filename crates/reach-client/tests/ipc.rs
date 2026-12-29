@@ -524,6 +524,10 @@ async fn a_command_over_the_limit_is_refused_and_the_limit_named() {
     let error = sockets.request("one", request).await.map(drop).unwrap_err();
     assert!(matches!(error, IpcError::CommandTooLong), "{error:?}");
     assert!(error.to_string().contains(&MAX_COMMAND_LEN.to_string()));
+    // The longest one would be sent if there were a session.
+    let request = exec(&"a".repeat(MAX_COMMAND_LEN));
+    let error = sockets.request("one", request).await.map(drop).unwrap_err();
+    assert!(matches!(error, IpcError::NoSession), "{error:?}");
 }
 
 #[test]
@@ -1932,6 +1936,20 @@ fn a_note_that_is_no_note_is_removed_and_counts_as_none() {
         sockets.take_note("one"),
         Some((ErrorKind::Lost, "why".to_owned()))
     );
+}
+
+/// The fuzz target of the notes goes through this.
+#[test]
+fn a_note_as_it_is_written_is_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.runtime_dir().unwrap();
+    sockets.leave_note("one", ErrorKind::Lost, "gone").unwrap();
+    let written = std::fs::read(note_file(&run, "one")).unwrap();
+    let note = reach_client::ipc::parse_note(&written);
+    assert_eq!(note, Some((ErrorKind::Lost, "gone".to_owned())));
+    assert_eq!(reach_client::ipc::parse_note(b"{}"), None);
 }
 
 #[cfg(unix)]
