@@ -2948,6 +2948,9 @@ async fn a_session_whose_log_is_gone_counts_as_closed() {
 /// The log fails after a transfer is done: the file is in place, and nothing
 /// takes it back. The error says so, so that the caller does not take the
 /// transfer for one that did not happen.
+///
+/// Not on Windows: there nobody can remove or change a log that is open.
+#[cfg(unix)]
 #[tokio::test]
 async fn a_transfer_that_is_done_but_not_recorded_says_that_the_file_is_in_place() {
     for op in ["pull", "push"] {

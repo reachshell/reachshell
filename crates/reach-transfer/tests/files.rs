@@ -287,6 +287,10 @@ fn force_keeps_the_group_of_the_replaced_file() {
 
 /// With `force` and nothing at the target the name is taken as a free one, so
 /// that of transfers that arrive together exactly one finds nothing there.
+///
+/// On Windows a file that has just arrived is still held by the transfer that
+/// brought it, so that nobody can move it away under that transfer; one that
+/// is to replace it in that moment is refused, and leaves nothing behind.
 #[test]
 fn of_transfers_that_arrive_together_one_replaces_nothing() {
     use std::sync::{Arc, Barrier};
@@ -302,18 +306,28 @@ fn of_transfers_that_arrive_together_one_replaces_nothing() {
                 let together = Arc::clone(&together);
                 std::thread::spawn(move || {
                     together.wait();
-                    commit(incoming).unwrap()
+                    commit(incoming)
                 })
             })
             .collect();
-        let replaced: Vec<bool> = threads
+        let ended: Vec<Result<bool, Failure>> = threads
             .into_iter()
             .map(|thread| thread.join().unwrap())
             .collect();
-        let found_nothing = replaced.iter().filter(|replaced| !**replaced).count();
-        assert_eq!(found_nothing, 1, "round {round}: {replaced:?}");
+        let found_nothing = ended.iter().filter(|ended| **ended == Ok(false)).count();
+        assert_eq!(found_nothing, 1, "round {round}: {ended:?}");
+        let refused = if cfg!(windows) {
+            Err(Failure::Denied)
+        } else {
+            Ok(true)
+        };
+        assert!(
+            ended.iter().all(|ended| ended.is_ok() || *ended == refused),
+            "round {round}: {ended:?}"
+        );
         assert_eq!(fs::read(&target).unwrap(), CONTENT);
     }
+    // No file beside a target stays, also not of a transfer that was refused.
     assert_eq!(names(dir.path()).len(), 40);
 }
 
