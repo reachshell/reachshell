@@ -37,3 +37,18 @@ fn the_window_names_no_host_event() {
     }
     assert!(files > 1, "the source was not found");
 }
+
+/// The tests on Windows show what the call does, in a program of their own. That
+/// the app makes it, and before anything can load a library, shows only here.
+#[test]
+fn the_app_first_of_all_says_where_libraries_come_from() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let first = source
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "pub fn run() -> ExitCode {")
+        .skip(1)
+        .find(|line| !line.is_empty() && !line.starts_with("//"));
+    assert_eq!(first, Some("platform::search_system_libraries_only();"));
+}

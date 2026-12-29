@@ -80,7 +80,8 @@ pub(crate) fn renderer_setup() -> WgpuSetupCreateNew {
     }
 }
 
-/// For the tests.
+/// For the tests: as the window gets it, not only as it is written above.
 pub(crate) fn renderer_setup_printed() -> String {
-    format!("{:?}", renderer_setup())
+    let options = native_options(egui::ViewportBuilder::default());
+    format!("{:?}", options.wgpu_options.wgpu_setup)
 }
