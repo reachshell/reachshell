@@ -91,7 +91,9 @@ impl Incoming {
     }
 
     /// Gives the file its name, if its content has the stated size and hash.
-    /// Returns whether something was replaced.
+    /// Returns whether something was replaced. With `force`, on a file system
+    /// that has no way to take a name only if it is free, that is what a look
+    /// right before the rename found.
     ///
     /// # Errors
     ///
@@ -138,18 +140,33 @@ impl Incoming {
     ///
     /// Where nothing is at the target the name is taken as a free one, so that
     /// `false` means that nothing was replaced. Where the rename finds something
-    /// after all, it is looked at again and replaced. What changes between the
-    /// last look and the replacing rename is replaced too; the answer and the
-    /// rights are then those of a moment before. Only a directory is refused by
-    /// the rename itself as well; the look before it says so by its name on
-    /// Windows, which only answers that it is not allowed.
+    /// after all, it is looked at again and replaced. The same is done where the
+    /// system has no way to take only a free name: there `false` means only that
+    /// nothing was there at that look. What changes between the last look and the
+    /// replacing rename is replaced too; the answer and the rights are then those
+    /// of a moment before. Only a directory is refused by the rename itself as
+    /// well; the look before it says so by its name on Windows, which only
+    /// answers that it is not allowed.
     fn replace(&mut self) -> Result<bool, Failure> {
+        self.replace_with(Beside::rename_to_free_name)
+    }
+
+    /// [`replace`](Self::replace) with the step that takes a free name, which a
+    /// test gives itself: its file systems all have that rename.
+    fn replace_with(
+        &mut self,
+        rename_to_free_name: impl FnOnce(&mut Beside) -> io::Result<()>,
+    ) -> Result<bool, Failure> {
         self.sync()?;
         let mut entry = self.entry()?;
         if entry.is_none() {
-            match self.beside.rename_to_free_name() {
+            match rename_to_free_name(&mut self.beside) {
                 Ok(()) => return Ok(false),
-                Err(error) if failure(&error) == Failure::Exists => entry = self.entry()?,
+                Err(error)
+                    if failure(&error) == Failure::Exists || platform::is_unsupported(&error) =>
+                {
+                    entry = self.entry()?;
+                }
                 Err(error) => return Err(failure(&error)),
             }
         }
@@ -159,7 +176,7 @@ impl Incoming {
                 platform::take_rights(&self.file, rights).map_err(|error| failure(&error))?;
             }
             Some(Entry::Special) => return Err(Failure::NotAFile),
-            // `None`: it went again. Nothing is known of it.
+            // `None`: it went again, or only the replacing rename exists here.
             Some(Entry::Link) | None => {}
         }
         self.beside
@@ -320,5 +337,94 @@ mod tests {
         let (size, sha256) = incoming.written();
         assert_eq!(incoming.commit(size, &sha256), Err(failed));
         assert!(!target.exists());
+    }
+
+    /// A transfer with `force` of `after`, on a file system where the step that
+    /// takes a free name ends as `step` does.
+    #[cfg(unix)]
+    fn replaced_where(
+        target: &Path,
+        step: impl FnOnce(&mut Beside) -> io::Result<()>,
+    ) -> Result<bool, Failure> {
+        let mut incoming = Incoming::create(target, true).unwrap();
+        incoming.write(b"after").unwrap();
+        incoming.replace_with(step)
+    }
+
+    #[cfg(unix)]
+    fn no_such_rename() -> io::Error {
+        platform::unsupported(rustix::io::Errno::NOTSUP)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_takes_a_free_name_also_where_no_rename_spares_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        let ended = replaced_where(&target, |_| Err(no_such_rename()));
+        assert_eq!(ended, Ok(false));
+        assert_eq!(fs::read(&target).unwrap(), b"after");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    /// One that is there from the start, and one that appears after the first
+    /// look: it is looked at again before the rename, and hands on its rights.
+    #[cfg(unix)]
+    #[test]
+    fn force_replaces_a_file_also_where_no_rename_spares_what_is_there() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for appears in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("file");
+            let put = || {
+                fs::write(&target, b"before").unwrap();
+                fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+            };
+            if !appears {
+                put();
+            }
+            let ended = replaced_where(&target, |_| {
+                put();
+                Err(no_such_rename())
+            });
+            assert_eq!(ended, Ok(true), "appears: {appears}");
+            assert_eq!(fs::read(&target).unwrap(), b"after");
+            let mode = fs::metadata(&target).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o640, "appears: {appears}");
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+
+    /// A directory that appears is refused there too.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_that_appears_is_not_replaced_where_no_rename_spares_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("file");
+        let ended = replaced_where(&target, |_| {
+            fs::create_dir(&target).unwrap();
+            Err(no_such_rename())
+        });
+        assert_eq!(ended, Err(Failure::IsADirectory));
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn another_error_of_the_rename_to_a_free_name_fails_and_leaves_nothing() {
+        for (kind, expected) in [
+            (ErrorKind::PermissionDenied, Failure::Denied),
+            (ErrorKind::InvalidInput, Failure::Io),
+            (ErrorKind::TimedOut, Failure::Io),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut incoming = Incoming::create(&dir.path().join("file"), true).unwrap();
+            incoming.write(b"after").unwrap();
+            let ended = incoming.replace_with(|_| Err(kind.into()));
+            assert_eq!(ended, Err(expected), "{kind}");
+            drop(incoming);
+            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0, "{kind}");
+        }
     }
 }

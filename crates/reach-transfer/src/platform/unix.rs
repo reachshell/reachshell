@@ -14,9 +14,12 @@
 //!
 //! A known limit: exFAT on macOS has neither a rename that does not replace nor a
 //! second name for a file. A transfer onto it without `force` fails with
-//! [`Failure::Io`], and only once all content has arrived.
+//! [`Failure::Io`], and only once all content has arrived. With it the replacing
+//! rename is used, and whether something was replaced is what a look right
+//! before it found.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::File;
 use std::io;
 use std::os::fd::OwnedFd;
@@ -120,7 +123,8 @@ impl Beside {
         &self.target
     }
 
-    /// Renames onto the target, and fails if anything is there.
+    /// Renames onto the target, and fails if anything is there. Where there is
+    /// no way to do that, [`is_unsupported`] knows the error.
     pub(crate) fn rename_to_free_name(&mut self) -> io::Result<()> {
         let Target { directory, name } = &self.target;
         let flags = RenameFlags::NOREPLACE;
@@ -130,12 +134,19 @@ impl Beside {
                 Ok(())
             }
             // An old kernel, or a file system that has no such rename. No test
-            // comes here: those of the test machines all have it.
+            // comes here: those of the test machines all have it. What the two
+            // errors mean together is tested by itself.
             Err(error)
                 if [Errno::NOSYS, Errno::INVAL, Errno::NOTSUP, Errno::OPNOTSUPP]
                     .contains(&error) =>
             {
-                self.link_to_free_name()
+                self.link_to_free_name().map_err(|link| {
+                    if neither_is_supported(error, link) {
+                        unsupported(link)
+                    } else {
+                        link.into()
+                    }
+                })
             }
             Err(error) => Err(error.into()),
         }
@@ -143,10 +154,9 @@ impl Beside {
 
     /// The same in two steps: a second name for the file, which fails if anything
     /// has it, and then the first name goes, when this is dropped.
-    fn link_to_free_name(&self) -> io::Result<()> {
+    fn link_to_free_name(&self) -> Result<(), Errno> {
         let Target { directory, name } = &self.target;
-        linkat(directory, &self.name, directory, name, AtFlags::empty())?;
-        Ok(())
+        linkat(directory, &self.name, directory, name, AtFlags::empty())
     }
 
     /// Renames onto the target, whatever is there. The system itself refuses a
@@ -167,6 +177,59 @@ impl Drop for Beside {
         }
     }
 }
+
+/// Stands in an error of [`Beside::rename_to_free_name`] for: there is no way
+/// here to take a name only if it is free.
+#[derive(Debug)]
+struct Unsupported(Errno);
+
+impl fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "no rename that does not replace: {}", self.0)
+    }
+}
+
+impl std::error::Error for Unsupported {}
+
+/// The error for that. Its kind is the one of `link`, so that without `force`
+/// the transfer fails as the link did.
+pub(crate) fn unsupported(link: Errno) -> io::Error {
+    io::Error::new(io::Error::from(link).kind(), Unsupported(link))
+}
+
+/// Whether [`Beside::rename_to_free_name`] failed only because this system or
+/// file system has no way to do it.
+pub(crate) fn is_unsupported(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<Unsupported>())
+}
+
+/// Whether these answers to the rename that does not replace, and to the second
+/// name after it, mean that neither exists here.
+fn neither_is_supported(rename: Errno, link: Errno) -> bool {
+    NO_SUCH_RENAME.contains(&rename) && NO_LINKS.contains(&link)
+}
+
+// `INVAL` is how renameat2(2) refuses a flag the file system does not know. Its
+// other reasons are a wrong set of flags and a directory moved into itself,
+// neither possible here; a name the file system cannot store (FAT) may answer it
+// too, and the replacing rename then fails for it as well.
+#[cfg(target_os = "linux")]
+const NO_SUCH_RENAME: [Errno; 3] = [Errno::NOSYS, Errno::INVAL, Errno::OPNOTSUPP];
+// `PERM` is how link(2) says that the file system has no links. It is asked only
+// after the rename was found missing; what else it may mean (a rule against
+// links, a directory that may not change) the replacing rename checks itself.
+#[cfg(target_os = "linux")]
+const NO_LINKS: [Errno; 3] = [Errno::NOSYS, Errno::PERM, Errno::OPNOTSUPP];
+
+// macOS answers `NOTSUP` for both, and rustix `NOSYS` where the system lacks the
+// call. `INVAL` (rename(2): wrong flags, `.` or `..`) and `PERM` (link(2): a
+// directory) do not mean it there.
+#[cfg(not(target_os = "linux"))]
+const NO_SUCH_RENAME: [Errno; 3] = [Errno::NOSYS, Errno::NOTSUP, Errno::OPNOTSUPP];
+#[cfg(not(target_os = "linux"))]
+const NO_LINKS: [Errno; 3] = NO_SUCH_RENAME;
 
 /// Gives an open file these rights. The owner stays who this process is.
 ///
@@ -299,10 +362,40 @@ mod tests {
 
         fs::write(&path, "before").unwrap();
         let second = beside();
-        let error = second.link_to_free_name().unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(second.link_to_free_name(), Err(Errno::EXIST));
         drop(second);
         assert_eq!(fs::read_to_string(&path).unwrap(), "before");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+    #[test]
+    fn only_a_missing_rename_and_missing_links_count_as_unsupported() {
+        let (missing_rename, missing_link) = if cfg!(target_os = "linux") {
+            (Errno::INVAL, Errno::PERM)
+        } else {
+            (Errno::NOTSUP, Errno::NOTSUP)
+        };
+        assert!(neither_is_supported(missing_rename, missing_link));
+        assert!(neither_is_supported(Errno::NOSYS, missing_link));
+        for other in [Errno::ACCESS, Errno::EXIST, Errno::IO, Errno::NOSPC] {
+            assert!(!neither_is_supported(other, missing_link), "{other}");
+            assert!(!neither_is_supported(missing_rename, other), "{other}");
+        }
+        assert!(!neither_is_supported(Errno::PERM, missing_link));
+        assert!(!neither_is_supported(missing_rename, Errno::INVAL));
+        if cfg!(not(target_os = "linux")) {
+            assert!(!neither_is_supported(Errno::INVAL, missing_link));
+            assert!(!neither_is_supported(missing_rename, Errno::PERM));
+        }
+    }
+
+    #[test]
+    fn an_unsupported_rename_is_known_and_fails_as_the_link_did() {
+        for link in [Errno::PERM, Errno::NOTSUP, Errno::NOSYS] {
+            let plain = io::Error::from(link);
+            let error = unsupported(link);
+            assert!(is_unsupported(&error));
+            assert!(!is_unsupported(&plain));
+            assert_eq!(failure(&error), failure(&plain), "{link}");
+        }
     }
 }

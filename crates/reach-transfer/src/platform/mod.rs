@@ -3,7 +3,8 @@
 //!
 //! Each has the same names: `Target`, the directory above a target and the name
 //! in it; `Beside`, the file beside it, removed on drop unless it was renamed;
-//! `Rights`, what a replaced file hands on; `take_rights` and `open_regular`.
+//! `Rights`, what a replaced file hands on; `take_rights` and `open_regular`; and
+//! `is_unsupported`, whether a rename to a free name failed because there is none.
 
 use std::ffi::OsStr;
 use std::path::{Path, is_separator};
@@ -12,13 +13,22 @@ use reach_proto::transfer::Failure;
 
 #[cfg(unix)]
 mod unix;
+#[cfg(all(unix, test))]
+pub(crate) use unix::unsupported;
 #[cfg(unix)]
-pub(crate) use unix::{Beside, Rights, Target, open_regular, take_rights};
+pub(crate) use unix::{Beside, Rights, Target, is_unsupported, open_regular, take_rights};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{Beside, Rights, Target, open_regular, take_rights};
+
+/// Never on Windows: not to replace is what its rename does unless it is told
+/// otherwise, so there is no file system that has only the replacing one.
+#[cfg(windows)]
+pub(crate) fn is_unsupported(_error: &std::io::Error) -> bool {
+    false
+}
 
 /// What is at a target. A link is not followed.
 #[derive(Debug)]
