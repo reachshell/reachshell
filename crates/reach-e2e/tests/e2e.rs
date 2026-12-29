@@ -470,8 +470,9 @@ async fn narrow_way(relay: &str) -> String {
     let url = format!("ws://{}", listener.local_addr().unwrap());
     tokio::spawn(async move {
         // The first is the host's, and the second the helper's.
-        for count in 1.. {
-            let (near, _) = listener.accept().await.unwrap();
+        let mut count = 0;
+        while let Ok((near, _)) = listener.accept().await {
+            count += 1;
             let far = TcpStream::connect(relay.as_str()).await.unwrap();
             let (from_near, to_near) = near.into_split();
             let (from_far, to_far) = far.into_split();
