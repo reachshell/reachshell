@@ -222,10 +222,11 @@ pub fn compare(mine: &Verified, theirs: &Verified) -> Result<Comparison, Compare
             None => found.only_helper(seq, event),
         }
     }
-    for &seq in host.events.keys() {
+    for (&seq, event) in &host.events {
         if !helper.events.contains_key(&seq) {
             let side = Side::Host;
             found.differences.push(Difference::OnlyOn { side, seq });
+            found.alone(seq, event);
         }
     }
     Ok(found)
@@ -474,6 +475,17 @@ impl Comparison {
         } else {
             self.notes.push(Note::RefusedBeforeText { seq });
         }
+        self.alone(seq, event);
+    }
+
+    /// What a log says wrong of an event all by itself, where the other log has
+    /// none of it to hold it against.
+    fn alone(&mut self, seq: u64, event: &Event<'_>) {
+        if let Event::Transfer(transfer) = event
+            && transfer.unasked()
+        {
+            self.differences.push(Difference::Kind { seq });
+        }
     }
 
     fn commands(&mut self, seq: u64, helper: &Command<'_>, host: &Command<'_>) {
@@ -533,8 +545,6 @@ impl Comparison {
     }
 
     fn transfers(&mut self, seq: u64, helper: &Transfer<'_>, host: &Transfer<'_>) {
-        use TransferResult::Replaced;
-
         let direction = helper.direction;
         self.unless(helper.path == host.path, Difference::Path { seq });
         if direction != host.direction {
@@ -547,9 +557,7 @@ impl Comparison {
         let same = !to_host || helper.force == host.force;
         self.unless(same, Difference::Force { seq });
 
-        let unasked =
-            |log: &Transfer<'_>| !log.force && log.end.is_some_and(|end| *end.result == Replaced);
-        if unasked(helper) || unasked(host) {
+        if helper.unasked() || host.unasked() {
             self.differences.push(Difference::Kind { seq });
             return;
         }
@@ -557,6 +565,14 @@ impl Comparison {
             Ok(note) => self.notes.extend(note),
             Err(difference) => self.differences.push(difference),
         }
+    }
+}
+
+impl Transfer<'_> {
+    /// Whether it says that a file was replaced which it had no leave to replace.
+    fn unasked(&self) -> bool {
+        let replaced = |end: TransferEnd<'_>| *end.result == TransferResult::Replaced;
+        !self.force && self.end.is_some_and(replaced)
     }
 }
 

@@ -465,7 +465,9 @@ fn a_transfer_that_the_host_had_begun_cannot_be_missing_from_its_log() {
     };
     for direction in [ToHost, FromHost] {
         for result in [Done, Replaced] {
-            differ(&[transfer(direction), file(result)], &[], ONLY_HELPER);
+            // With leave to replace: without, that is a difference of its own.
+            let start = transfer_to(direction, "/tmp/file", result == Replaced);
+            differ(&[start, file(result)], &[], ONLY_HELPER);
         }
         for failure in [
             Exists,
@@ -821,7 +823,19 @@ fn nothing_is_replaced_without_leave() {
     differ(&to(Replaced), &to(Replaced), kind.clone());
     differ(&[transfer(ToHost)], &to(Replaced), kind.clone());
     let from = |end| [transfer(FromHost), file(end)];
-    differ(&from(Replaced), &from(Done), kind);
+    differ(&from(Replaced), &from(Done), kind.clone());
+    // Also in a log that is alone with the transfer: that the other has none of
+    // it is one difference, and this is another.
+    for alone in [to(Replaced), from(Replaced)] {
+        let found = compared(&alone, &[]);
+        assert_eq!(found.differences, [ONLY_HELPER, kind.clone()]);
+    }
+    let found = compared(&[], &to(Replaced));
+    assert_eq!(found.differences, [ONLY_HOST, kind]);
+    // With leave it is only the one.
+    let allowed = [transfer_to(ToHost, "/tmp/file", true), file(Replaced)];
+    differ(&allowed, &[], ONLY_HELPER);
+    differ(&[], &allowed, ONLY_HOST);
 }
 
 #[test]

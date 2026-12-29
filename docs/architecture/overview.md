@@ -190,7 +190,7 @@ A difference is:
 - another text of a command or hash of it, or another shell than the one the helper named;
 - another exit of a command, another output hash, another kept start of the output, or another word on whether it was longer than what is kept. For a command that was cut short, see below;
 - another path or direction of a transfer, or, to the host, another word on whether it might replace a file;
-- a file that was replaced although that was not asked for;
+- a file that was replaced although that was not asked for, which a log says by itself: it is reported also where the other log has nothing of the transfer, beside that;
 - two ends of a transfer that the table below does not have, or that do not fit in size and hash.
 
 Not reported, because honest logs differ in it: time, and the order of records of different numbers; the shell, where the helper's log says `default`; the privilege level, which the helper does not know, and the version; the helper label, which the host's log has sanitised; the reason in the last record; whether a transfer from the host might replace a file, which is not sent to the host.
