@@ -130,6 +130,11 @@ pub const AUDIT_OUTPUT_CAP: usize = 1024 * 1024;
 /// How long opening a network connection may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a host may leave channel opens unanswered. The caller of one has
+/// long been refused by then ([`CONNECT_TIMEOUT`]); once every place is held by
+/// an open that has waited this long, the helper ends the session.
+pub const OPEN_ANSWER_LIMIT: Duration = Duration::from_secs(60);
+
 /// Time between keepalive messages.
 pub const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -269,6 +274,10 @@ pub const EXIT_TRANSFER_FAILED: u8 = 1;
 // JSON writes a control character of a path as six bytes, and the longest path
 // has to fit its header together with the other fields.
 const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRANSFER_HEADER_LEN);
+
+// A host that is only slow must get further than the one caller it has kept
+// waiting.
+const _: () = assert!(OPEN_ANSWER_LIMIT.as_secs() > CONNECT_TIMEOUT.as_secs());
 
 // `disconnect` must not give up on a session process that is still ending in
 // order.

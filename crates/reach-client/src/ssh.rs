@@ -22,10 +22,10 @@
 //! The host runs eight commands at once, and a channel holds one of those places
 //! from its open to its close. So a channel open is never abandoned: it is
 //! waited for in a task of its own, and a channel nobody waits for any more is
-//! closed when it arrives. No more opens wait than the host has places. When
-//! every one of them has waited for longer than its caller does, the host
-//! answers nothing and nothing more could be asked of it: the connection is
-//! given up as lost, at that moment or with the next request.
+//! closed when it arrives. No more opens wait than the host has places. Once
+//! every one of them has waited for [`OPEN_ANSWER_LIMIT`], which is far longer
+//! than its caller does, the host answers nothing and nothing more could be
+//! asked of it: the connection is given up as lost at that moment.
 //!
 //! # Audit first
 //!
@@ -48,7 +48,8 @@ use reach_proto::invite::Invite;
 use reach_proto::limits::{
     APPROVAL_TIMEOUT, AUTH_TIMEOUT, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT,
     EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT, INACTIVITY_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_MAX,
-    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, SHUTDOWN_TIMEOUT,
+    MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, OPEN_ANSWER_LIMIT,
+    SHUTDOWN_TIMEOUT,
 };
 use reach_proto::transfer::{Request, encode_request};
 use reach_tunnel::TunnelError;
@@ -348,12 +349,12 @@ impl Opens {
         })
     }
 
-    /// Whether every place is taken by an open that has waited for as long as
-    /// its caller does, or longer.
+    /// Whether every place is taken by an open that has waited for as long as a
+    /// host may take, or longer.
     fn unanswered(&self) -> bool {
         let all = self.all();
         all.len() >= MAX_CONCURRENT_COMMANDS
-            && all.iter().all(|since| since.elapsed() >= CONNECT_TIMEOUT)
+            && all.iter().all(|since| since.elapsed() >= OPEN_ANSWER_LIMIT)
     }
 }
 
@@ -375,14 +376,15 @@ struct Opened {
 
 /// An authenticated session that waits for the host person's approval.
 pub struct PendingSession {
-    link: Link,
+    link: Arc<Link>,
     code: VerificationCode,
     opened: Opened,
 }
 
 /// An approved session. Only this can run commands and transfer files.
 pub struct ActiveSession {
-    pub(crate) link: Link,
+    /// Held weakly by the tasks that wait for a channel to open.
+    pub(crate) link: Arc<Link>,
     log: AuditLog,
     /// True once a record could not be written, which ends the session.
     log_failed: watch::Sender<bool>,
@@ -476,13 +478,13 @@ where
         return Err(not_admitted(&result));
     }
     Ok(PendingSession {
-        link: Link {
+        link: Arc::new(Link {
             handle: Arc::new(handle),
             end: ended,
             give_up: end,
             cord: StdMutex::new(Some(cord)),
             severed: watch::Sender::new(false),
-        },
+        }),
         code,
         opened: Opened {
             session_id: invite.session_id,
@@ -807,17 +809,31 @@ impl ActiveSession {
         // The host would run no more than these.
         let Some(waiting) = Opens::wait(&self.opening) else {
             // Nothing of the command has been sent.
-            return Err(match self.given_up() {
+            return Err(match self.link.is_over() {
                 true => ExecError::Lost,
                 false => ExecError::Refused,
             });
         };
         let handle = self.link.handle.clone();
+        // Not kept alive by a host that does not answer.
+        let link = Arc::downgrade(&self.link);
         let (answer, answered) = oneshot::channel();
         // Not given up with its caller: the host takes a place when it gets the
         // request. The task ends with the connection at the latest.
         tokio::spawn(async move {
-            let opened = handle.channel_open_session().await;
+            let opening = handle.channel_open_session();
+            tokio::pin!(opening);
+            let opened = tokio::select! {
+                opened = &mut opening => opened,
+                () = tokio::time::sleep(OPEN_ANSWER_LIMIT) => {
+                    // The last of them to have waited that long finds it so,
+                    // whether or not anybody asks for anything more.
+                    if waiting.opens.unanswered() && let Some(link) = link.upgrade() {
+                        link.lose();
+                    }
+                    opening.await
+                }
+            };
             drop(waiting);
             // With nobody waiting, the channel is dropped here and so closed.
             let _ = answer.send(opened.map(|channel| Unclaimed(Some(channel))));
@@ -828,26 +844,11 @@ impl ActiveSession {
         };
         match answered {
             // Nothing of the command has been sent.
-            Err(_) => {
-                self.given_up();
-                Err(ExecError::Refused)
-            }
+            Err(_) => Err(ExecError::Refused),
             Ok(Ok(Ok(mut unclaimed))) => unclaimed.0.take().ok_or(ExecError::Lost),
             Ok(Ok(Err(russh::Error::ChannelOpenFailure(_)))) => Err(ExecError::Refused),
             Ok(_) => Err(ExecError::Lost),
         }
-    }
-
-    /// Gives the connection up as lost if the host has answered none of as many
-    /// channel opens as it has places, each for longer than its caller waits:
-    /// nothing more could be asked of it, for as long as it stays that way.
-    /// Says whether it was given up.
-    fn given_up(&self) -> bool {
-        let unanswered = self.opening.unanswered();
-        if unanswered {
-            self.link.lose();
-        }
-        unanswered
     }
 
     /// Numbers a command or transfer, writes the record that `begin` makes of the
