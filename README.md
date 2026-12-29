@@ -17,6 +17,12 @@ TeamViewer and AnyDesk let one person help another at their computer. reachshell
 - The host sees every command and its output live. Both sides keep a tamper-evident audit log.
 - No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator.
 
+## Try a pre-release build
+
+There is no release yet, but every change to `main` is built for Windows (x64), Linux (x64) and macOS (Apple silicon and Intel). To get a build: **Actions → [Pre-release](https://github.com/reachshell/reachshell/actions/workflows/prerelease.yml?query=branch%3Amain) → latest run on `main` → Artifacts**. Downloading needs a GitHub login, and a build is kept for 30 days.
+
+These builds are **not signed**, so Windows and macOS warn about them; the `README.txt` in each download says how to start the program anyway. The status note above applies to them in full.
+
 ## Documents
 
 - [Design for v1](docs/superpowers/specs/2026-12-26-reachshell-v1-design.md)

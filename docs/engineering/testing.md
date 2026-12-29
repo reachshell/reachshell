@@ -71,6 +71,8 @@ Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden
 
 Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
 
+Every push to main also builds the unsigned pre-release programs (`prerelease.yml`), starts each once, and checks that the Linux one is static and that the Windows one needs no Visual C++ runtime.
+
 ## Outside automated tests
 
 - Before each release: a manual session on a freshly installed machine of each OS, following the user documentation exactly.
