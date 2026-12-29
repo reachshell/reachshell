@@ -3,7 +3,9 @@
 use crate::chars::REPLACEMENT;
 
 /// Bytes that arrive in pieces, read as UTF-8. What is not UTF-8 is replaced,
-/// so that a raw C1 byte never reaches a screen.
+/// so that a raw C1 byte never reaches a screen. The result is still untrusted;
+/// it has to pass [`Marks`](crate::Marks) or [`in_line`](crate::in_line)
+/// before it is shown.
 #[derive(Default)]
 pub struct Utf8 {
     /// The start of a character whose rest has not arrived.
@@ -55,5 +57,9 @@ mod tests {
         assert_eq!(decoder.decode(b"\xac\x9bb\xe2"), "\u{20ac}\u{fffd}b");
         assert_eq!(decoder.finish(), "\u{fffd}");
         assert_eq!(decoder.finish(), "");
+        // Not cut off: the last byte can never start a character.
+        assert_eq!(Utf8::default().decode(b"\x9b"), "\u{fffd}");
+        // Not cut off: something follows.
+        assert_eq!(Utf8::default().decode(b"\xe2a"), "\u{fffd}a");
     }
 }

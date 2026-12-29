@@ -184,6 +184,107 @@ mod tests {
         }
     }
 
+    /// Each range of a rule by its first and last member, with the characters
+    /// just outside: before, first, last, after.
+    type Edges = (char, char, char, char);
+
+    fn assert_range(rule: fn(char) -> bool, (before, first, last, after): Edges) {
+        // The literals are neighbours.
+        assert_eq!(u32::from(before) + 1, u32::from(first), "{first:?}");
+        assert_eq!(u32::from(last) + 1, u32::from(after), "{last:?}");
+        assert!(rule(first), "first of {first:?}..{last:?}");
+        assert!(rule(last), "last of {first:?}..{last:?}");
+        assert!(!rule(before), "before {first:?}");
+        assert!(!rule(after), "after {last:?}");
+    }
+
+    #[test]
+    fn each_hidden_range_starts_and_ends_where_it_did() {
+        // The C0 controls have nothing before them.
+        assert!(!printable('\u{0}') && !printable('\u{1f}') && printable('\u{20}'));
+        let ranges: [Edges; 22] = [
+            ('\u{7e}', '\u{7f}', '\u{9f}', '\u{a0}'),
+            ('\u{ac}', '\u{ad}', '\u{ad}', '\u{ae}'),
+            ('\u{34e}', '\u{34f}', '\u{34f}', '\u{350}'),
+            ('\u{61b}', '\u{61c}', '\u{61c}', '\u{61d}'),
+            ('\u{115e}', '\u{115f}', '\u{1160}', '\u{1161}'),
+            ('\u{17b3}', '\u{17b4}', '\u{17b5}', '\u{17b6}'),
+            ('\u{180a}', '\u{180b}', '\u{180f}', '\u{1810}'),
+            ('\u{200a}', '\u{200b}', '\u{200f}', '\u{2010}'),
+            ('\u{2027}', '\u{2028}', '\u{202e}', '\u{202f}'),
+            ('\u{205f}', '\u{2060}', '\u{206f}', '\u{2070}'),
+            ('\u{3163}', '\u{3164}', '\u{3164}', '\u{3165}'),
+            ('\u{fdff}', '\u{fe00}', '\u{fe0f}', '\u{fe10}'),
+            ('\u{fefe}', '\u{feff}', '\u{feff}', '\u{ff00}'),
+            ('\u{ff9f}', '\u{ffa0}', '\u{ffa0}', '\u{ffa1}'),
+            ('\u{ffef}', '\u{fff0}', '\u{fffb}', '\u{fffc}'),
+            ('\u{110bc}', '\u{110bd}', '\u{110bd}', '\u{110be}'),
+            ('\u{1342f}', '\u{13430}', '\u{1345f}', '\u{13460}'),
+            ('\u{16fe3}', '\u{16fe4}', '\u{16fe4}', '\u{16fe5}'),
+            ('\u{1bc9f}', '\u{1bca0}', '\u{1bca3}', '\u{1bca4}'),
+            ('\u{1d158}', '\u{1d159}', '\u{1d159}', '\u{1d15a}'),
+            ('\u{1d172}', '\u{1d173}', '\u{1d17a}', '\u{1d17b}'),
+            ('\u{dffff}', '\u{e0000}', '\u{e0fff}', '\u{e1000}'),
+        ];
+        for edges in ranges {
+            assert_range(|c| !printable(c), edges);
+        }
+    }
+
+    #[test]
+    fn each_odd_space_range_starts_and_ends_where_it_did() {
+        let ranges: [Edges; 7] = [
+            ('\u{9f}', '\u{a0}', '\u{a0}', '\u{a1}'),
+            ('\u{167f}', '\u{1680}', '\u{1680}', '\u{1681}'),
+            ('\u{1fff}', '\u{2000}', '\u{200a}', '\u{200b}'),
+            ('\u{202e}', '\u{202f}', '\u{202f}', '\u{2030}'),
+            ('\u{205e}', '\u{205f}', '\u{205f}', '\u{2060}'),
+            ('\u{27ff}', '\u{2800}', '\u{2800}', '\u{2801}'),
+            ('\u{2fff}', '\u{3000}', '\u{3000}', '\u{3001}'),
+        ];
+        for edges in ranges {
+            assert_range(odd_space, edges);
+        }
+    }
+
+    /// The ranges are the standard library's; these two are enough to see that
+    /// marks are still told from letters.
+    #[test]
+    fn a_block_of_combining_marks_starts_and_ends_where_it_did() {
+        let ranges: [Edges; 2] = [
+            ('\u{2ff}', '\u{300}', '\u{36f}', '\u{370}'),
+            ('\u{482}', '\u{483}', '\u{489}', '\u{48a}'),
+        ];
+        for edges in ranges {
+            assert_range(combining, edges);
+        }
+    }
+
+    /// Accepted today although nothing, or something without a sure shape, is
+    /// drawn for them: format characters that stand before digits, a
+    /// noncharacter, private use and unassigned code points. The last three
+    /// kinds also count as combining marks.
+    #[test]
+    fn what_no_range_names_is_shown_as_it_is() {
+        for (c, combines) in [
+            ('\u{600}', true),
+            ('\u{6dd}', true),
+            ('\u{70f}', true),
+            ('\u{890}', true),
+            ('\u{8e2}', true),
+            ('\u{110cd}', true),
+            ('\u{fffc}', false),
+            ('\u{fffe}', true),
+            ('\u{e000}', true),
+            ('\u{378}', true),
+            ('\u{e1000}', true),
+            ('\u{10ffff}', true),
+        ] {
+            assert!(printable(c), "{c:?}");
+            assert_eq!(combining(c), combines, "{c:?}");
+        }
+    }
+
     #[test]
     fn escaped_json_says_the_same_with_nothing_that_is_not_printable() {
         let text = "a\u{7f}\u{9b}\u{202e}\u{2028}\u{e0041} é \\ \" 王";

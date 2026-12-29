@@ -1,7 +1,7 @@
 //! The rules for untrusted text: what a helper or a command wrote is shown to
 //! the person who decides about it, so it must not be able to steer a screen or
-//! to look like something the program says. Terminal mode and the app's window
-//! show it under these rules.
+//! to look like something the program says. Terminal mode shows it under these
+//! rules; the app's window will show it under the same ones.
 //!
 //! Pure: no I/O, no clock.
 #![forbid(unsafe_code)]
