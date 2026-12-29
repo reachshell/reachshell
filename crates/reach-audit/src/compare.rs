@@ -137,7 +137,7 @@ pub enum Note {
         /// Its number.
         seq: u64,
     },
-    /// It was cut short, or a log does not have its end. The output the helper has
+    /// It failed or was cut short, or a log does not have its end. The output the helper has
     /// is the start of the host's, if both have an end; size and hash of a failed
     /// transfer are no further apart than what was on the way.
     CutShort {

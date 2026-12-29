@@ -11,7 +11,7 @@ use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
-use reach_proto::transfer::Direction;
+use reach_proto::transfer::{Direction, Failure};
 
 use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, Marks, Utf8, columns, in_line};
 
@@ -101,6 +101,7 @@ const REPLACED: &str =
     "(transfer {command} finished: replaced the file that was there, SHA-256 {sha256})";
 const SENT: &str = "(transfer {command} finished: sent {n}, SHA-256 {sha256})";
 const TRANSFER_FAILED: &str = "(transfer {command} failed: {n})";
+const CUT_SHORT: &str = "it was cut short, or the content is not what was announced";
 const INFO_SENT: &str = "The helper asked what kind of computer this is.";
 
 /// Said by a host program that will not start in this terminal.
@@ -422,6 +423,9 @@ impl View {
             }
             TransferResult::Done => filled(WRITTEN, seq, 0),
             TransferResult::Replaced => filled(REPLACED, seq, 0),
+            // How a transfer is recorded that ended with its session, which is
+            // the usual way to come by this reason.
+            TransferResult::Failed(Failure::Mismatch) => filled(TRANSFER_FAILED, seq, CUT_SHORT),
             TransferResult::Failed(failure) => filled(TRANSFER_FAILED, seq, failure.line()),
         };
         line(out, &how.replace("{sha256}", sha256));

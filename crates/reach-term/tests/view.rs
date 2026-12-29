@@ -943,6 +943,17 @@ fn a_replaced_file_is_said_to_be_replaced() {
     );
 }
 
+/// A transfer that ends with its session, by either side or the connection, is
+/// recorded like one whose content was wrong. The line names the common case
+/// first, so that the end of a session does not read like tampering.
+#[test]
+fn a_transfer_that_was_cut_short_is_not_said_to_have_wrong_content_only() {
+    assert_eq!(
+        render(&transferred(TransferResult::Failed(Failure::Mismatch), 17)),
+        "(transfer 4 failed: it was cut short, or the content is not what was announced)\n"
+    );
+}
+
 #[test]
 fn a_failed_transfer_names_its_reason() {
     for failure in [Failure::Exists, Failure::NoSpace, Failure::Stalled] {

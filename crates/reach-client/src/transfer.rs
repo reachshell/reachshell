@@ -78,7 +78,10 @@ pub enum TransferError {
     NotActive,
     /// The connection or the channel ended before the result was here. A file
     /// to the host may have arrived; one from it did not.
-    #[error("the connection to the host was lost; how the transfer ended is unknown")]
+    #[error(
+        "the session ended or the connection to the host was lost before the result was here; \
+         how the transfer ended is unknown"
+    )]
     Lost,
     /// The host did not begin the transfer, or the path on the host is none.
     #[error("the transfer was not accepted")]

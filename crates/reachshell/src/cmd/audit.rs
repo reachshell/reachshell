@@ -166,8 +166,8 @@ fn note_line(note: &Note) -> String {
              the host's log leaves it out"
         ),
         Note::CutShort { seq } => format!(
-            "number {seq} was cut short, or a log does not have its end; what the logs have of its \
-             output or content may differ in length"
+            "number {seq} failed or was cut short, or a log does not have its end; what the logs \
+             have of its output or content may differ in length"
         ),
         Note::NotKept { seq } => {
             format!(

@@ -170,7 +170,10 @@ pub enum ExecError {
     /// the result and all of the output were here. The command may have run,
     /// completely or in part. (A command whose channel the host does not open
     /// in time was not sent and is [`Refused`](Self::Refused), not this.)
-    #[error("the connection to the host was lost; how the command ended is unknown")]
+    #[error(
+        "the session ended or the connection to the host was lost before the result was here; \
+         how the command ended is unknown"
+    )]
     Lost,
     /// The command was not taken and did not run: too long, a timeout out of
     /// range, too many at once, a channel the host did not open in time, or a

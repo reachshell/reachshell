@@ -378,7 +378,10 @@ fn no_info(error: ExecError) -> Reply {
     // These two are worded for a command.
     let message = match error {
         ExecError::Refused => "the host did not take the question".to_owned(),
-        ExecError::Lost => "the connection to the host was lost".to_owned(),
+        ExecError::Lost => {
+            "the session ended or the connection to the host was lost before the answer was here"
+                .to_owned()
+        }
         ExecError::NotActive | ExecError::AuditLog | ExecError::BadAnswer => error.to_string(),
     };
     failed(kind(error), &message)
@@ -559,7 +562,8 @@ mod tests {
             (
                 ExecError::Lost,
                 ErrorKind::Lost,
-                "the connection to the host was lost",
+                "the session ended or the connection to the host was lost before the answer was \
+                 here",
             ),
             (
                 ExecError::AuditLog,
