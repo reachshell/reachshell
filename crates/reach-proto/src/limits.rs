@@ -293,6 +293,8 @@ const _: () = assert!(6 * MAX_TRANSFER_PATH_LEN + MAX_EXEC_HEADER_LEN <= MAX_TRA
 // Every window an honest host can fill fits, and as much again for the packets
 // around the content.
 const _: () = assert!(READ_AHEAD_LIMIT >= 2 * MAX_CONCURRENT_COMMANDS * CHANNEL_WINDOW as usize);
+// One message of the tunnel fits whole, so that reading ahead never stops within
+// the first one, with the rest of it, and what comes after, still to be taken.
 const _: () = assert!(READ_AHEAD_LIMIT >= MAX_WS_MESSAGE);
 
 // A host that is only slow must get further than the one caller it has kept

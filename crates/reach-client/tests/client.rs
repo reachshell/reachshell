@@ -1667,7 +1667,6 @@ async fn a_pull_writes_only_the_named_local_path() {
     assert_eq!(host, expected);
 }
 
-/// Only the helper knows whether a pull may replace, and whether it did.
 /// What each side has to send in the tests of both directions at once: many
 /// times what the windows, the queues and the pipe hold.
 const BULK: u64 = 64 * 1024 * 1024;
@@ -1739,6 +1738,7 @@ async fn a_push_beside_a_command_with_much_output_both_arrive() {
     arrived(push, &mine, &pushed);
 }
 
+/// Only the helper knows whether a pull may replace, and whether it did.
 #[tokio::test]
 async fn a_pull_replaces_a_local_file_only_if_asked() {
     let mut rig = Rig::new().await;

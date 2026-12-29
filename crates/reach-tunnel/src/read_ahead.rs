@@ -62,8 +62,8 @@ impl<S> ReadAhead<S> {
         self.held.len()
     }
 
-    /// Holds `bytes`, for which there is room, in memory that never exceeds the
-    /// limit either.
+    /// Holds `bytes`, for which there is room, with a capacity that never exceeds
+    /// the limit either.
     fn hold(&mut self, bytes: &[u8]) {
         let wanted = self.held.len().saturating_add(bytes.len());
         if wanted > self.held.capacity() {
@@ -80,6 +80,7 @@ impl<S: AsyncRead + Unpin> ReadAhead<S> {
     /// Takes what has arrived, up to the limit. Unless that is reached or
     /// reading is over, the stream has then kept the waker.
     fn read_ahead(&mut self, cx: &mut Context<'_>) {
+        let mut step = [0; STEP];
         while self.end.is_none() {
             let room = READ_AHEAD_LIMIT.saturating_sub(self.held.len());
             // Also because a read without room for a byte would look like the
@@ -87,7 +88,6 @@ impl<S: AsyncRead + Unpin> ReadAhead<S> {
             if room == 0 {
                 return;
             }
-            let mut step = [0; STEP];
             let mut step = ReadBuf::new(&mut step);
             let mut step = step.take(room);
             match Pin::new(&mut self.inner).poll_read(cx, &mut step) {

@@ -4,8 +4,9 @@
 //! other one and hands back a [`TunnelStream`], on which the end-to-end SSH
 //! connection runs. [`register`] is its first half, for a host that has to know
 //! when it can be found. [`ReadAhead`] keeps two sides that both have much to
-//! send from waiting for each other. The relay is not trusted with that connection; TLS only
-//! protects the way to the relay, including the access token.
+//! send from waiting for each other. The relay is not trusted with that
+//! connection; TLS only protects the way to the relay, including the access
+//! token.
 //!
 //! # Logging
 //!
