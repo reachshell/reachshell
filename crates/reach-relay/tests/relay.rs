@@ -522,7 +522,7 @@ async fn a_peer_that_goes_on_sending_is_dropped_after_the_close_timeout() {
     settle().await;
     advance(Duration::from_millis(4_999)).await;
     settle().await;
-    assert_ne!(core.usage().connections, 0, "dropped too early");
+    assert_eq!(core.usage().connections, 2, "dropped too early");
     assert!(!flood.is_finished());
     advance(Duration::from_millis(1)).await;
     settle().await;
