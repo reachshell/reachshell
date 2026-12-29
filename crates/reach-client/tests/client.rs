@@ -3589,6 +3589,8 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
     const PIPE: usize = 1024;
     // Both transfers are well under way by then.
     const HEARD: usize = 4 * 1024 * 1024;
+    // More than the keepalives that go out in one step of the clock, in bytes.
+    const KEEPALIVES: usize = 256;
     let mut rig = Rig::new().await;
     let (near, helper_end) = tokio::io::duplex(PIPE);
     let (mut from_helper, mut to_helper) = tokio::io::split(helper_end);
@@ -3653,7 +3655,7 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
         tokio::join!(
             session.push(&mine, &target, false),
             session.pull(&source, &pulled, false),
-            session.exec(None, flood(), LIMIT, out),
+            session.exec(None, flood(), 10 * LIMIT, out),
             begins,
         )
     };
@@ -3665,7 +3667,8 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
             .unwrap();
         // What the windows leave the host to send goes through first, as far as
         // it does without a pause. The rest may come later: the time of the host
-        // runs from the last byte that it got rid of.
+        // runs from when it last got rid of something. Its keepalives do not
+        // count, and must not let the clock run on to the limits of the helper.
         let mut count = 0;
         let mut since = std::time::Instant::now();
         while since.elapsed() < Duration::from_secs(1) {
@@ -3687,8 +3690,12 @@ async fn a_helper_that_reads_ahead_and_is_not_heard_is_still_given_up() {
                 }
             }
             let now = taken[1].load(Ordering::SeqCst);
-            if now != count {
-                (count, last, at_bound) = (now, Instant::now(), None);
+            let moved = now - count;
+            count = now;
+            if moved > KEEPALIVES {
+                // The clock stands still for as long.
+                (last, at_bound) = (Instant::now(), None);
+                continue;
             }
             let left = bound.saturating_sub(last.elapsed());
             if left.is_zero() {
