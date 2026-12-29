@@ -377,9 +377,13 @@ mod tests {
         for appears in [false, true] {
             let dir = tempfile::tempdir().unwrap();
             let target = dir.path().join("file");
+            let mode = || fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            // What the file then shows: exFAT keeps no bits.
+            let shown = std::cell::Cell::new(0);
             let put = || {
                 fs::write(&target, b"before").unwrap();
                 fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+                shown.set(mode());
             };
             if !appears {
                 put();
@@ -390,8 +394,7 @@ mod tests {
             });
             assert_eq!(ended, Ok(true), "appears: {appears}");
             assert_eq!(fs::read(&target).unwrap(), b"after");
-            let mode = fs::metadata(&target).unwrap().permissions().mode();
-            assert_eq!(mode & 0o777, 0o640, "appears: {appears}");
+            assert_eq!(mode(), shown.get(), "appears: {appears}");
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
     }
