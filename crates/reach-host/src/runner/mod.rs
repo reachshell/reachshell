@@ -25,6 +25,10 @@
 //!
 //! The text is written to a new file that only the host's user can read, and
 //! the shell is started on that file: the text is never part of a command line.
+//! On Windows the file is then held open, compared with the text through that
+//! handle, and kept until the shell has exited: until then nobody can write,
+//! rename, replace or remove it. A file that cannot be held is not run. What
+//! that leaves open is in the threat model, threat 19.
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
 //! host's user, and the environment is that of the host program, unchanged: a
@@ -38,7 +42,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -72,6 +76,13 @@ const REMOVE_ATTEMPTS: u32 = 50;
 
 /// Pause between those attempts.
 const REMOVE_RETRY: Duration = Duration::from_millis(10);
+
+/// Attempts to hold a command file that somebody else has open, as a virus
+/// scanner may for a moment.
+const HOLD_ATTEMPTS: u32 = 5;
+
+/// Pause between those attempts.
+const HOLD_PAUSE: Duration = Duration::from_millis(20);
 
 /// Longest that [`Runner::wait_for_starts`] waits. Starting a process takes
 /// milliseconds; one that takes longer than this, from a file system that does
@@ -183,6 +194,10 @@ pub struct Runner {
     closed: watch::Sender<bool>,
     /// Holds the files of the running commands.
     scripts: RunDir,
+    /// What holds those files open, so that they go with the runner even where
+    /// a run was neither finished nor dropped. The locks in here are taken for
+    /// a moment and never with that of `groups`.
+    holds: Mutex<Vec<Weak<Mutex<Option<File>>>>>,
     /// The parent of the run directories, if something left behind in it could
     /// not be removed.
     not_cleared: Option<PathBuf>,
@@ -201,6 +216,19 @@ pub struct Runner {
 /// What a test has put after the start of every process.
 #[cfg(test)]
 pub(crate) type SlowStart = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// What a test has put before every attempt to hold a command file, which is
+/// closed by then. It is given the file's path.
+#[cfg(test)]
+type BeforeHold = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Of one test only: the test and its runs share a thread. A run hands it on
+    /// to the thread that writes the file.
+    static BEFORE_HOLD: std::cell::RefCell<Option<BeforeHold>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 impl Runner {
     /// A runner with its own directory for command files, after removing those
@@ -248,6 +276,7 @@ impl Runner {
             started: Condvar::new(),
             closed: watch::Sender::new(false),
             scripts,
+            holds: Mutex::default(),
             not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
             leftover,
             cannot_lock,
@@ -434,12 +463,24 @@ impl Runner {
     async fn write_script(&self, shell: Shell, text: &str) -> Result<Script, RunError> {
         let dir = self.scripts.path().to_owned();
         let content = shell::file_content(shell, text);
+        #[cfg(test)]
+        let before_hold = BEFORE_HOLD.with_borrow(Clone::clone);
         // If the run is dropped meanwhile, so is the result, and the file.
-        tokio::task::spawn_blocking(move || Script::create(&dir, shell, &content))
+        let create = move || {
+            #[cfg(test)]
+            BEFORE_HOLD.set(before_hold);
+            Script::create(&dir, shell, &content)
+        };
+        let script = tokio::task::spawn_blocking(create)
             .await
             .map_err(io::Error::other)
             .and_then(|script| script)
-            .map_err(RunError::Io)
+            .map_err(RunError::Io)?;
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        // Those of runs that are over.
+        holds.retain(|hold| hold.strong_count() > 0);
+        holds.push(Arc::downgrade(&script.held));
+        Ok(script)
     }
 
     /// Starts a process, not under the lock: that can take long, and `kill_all`
@@ -513,6 +554,11 @@ impl Drop for Runner {
         // The run directory is removed when it is dropped, after this: one
         // attempt, so that no thread of the caller is blocked.
         self.kill_all();
+        // The directory cannot be removed with a file in it that is held.
+        let holds = self.holds.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for hold in holds.drain(..).filter_map(|hold| hold.upgrade()) {
+            let_go(&hold);
+        }
     }
 }
 
@@ -554,9 +600,16 @@ impl Drop for Running<'_> {
     }
 }
 
-/// The file of one command, removed on drop.
+/// The file of one command, held where the system can and removed on drop.
 struct Script {
+    /// Declared first, so that it is dropped before the file is removed: while
+    /// it is there, this program cannot remove the file either.
+    held: Arc<Mutex<Option<File>>>,
     path: TempPath,
+}
+
+fn let_go(held: &Mutex<Option<File>>) {
+    drop(held.lock().unwrap_or_else(PoisonError::into_inner).take());
 }
 
 impl Script {
@@ -567,10 +620,11 @@ impl Script {
             .rand_bytes(16)
             .tempfile_in(dir)?;
         io::Write::write_all(&mut file, content)?;
-        // Closed here: Windows would not let the shell open it otherwise.
-        Ok(Self {
-            path: file.into_temp_path(),
-        })
+        // Closed here: Windows would let neither the shell nor `hold` open it
+        // otherwise.
+        let path = file.into_temp_path();
+        let held = Arc::new(Mutex::new(hold(&path, content)?));
+        Ok(Self { held, path })
     }
 
     /// Removes the file, waiting for a while if a dying process still holds it
@@ -580,6 +634,7 @@ impl Script {
     /// run directory when the runner is dropped; if that fails too, the next
     /// runner removes it.
     async fn remove(self) {
+        let_go(&self.held);
         for _ in 0..REMOVE_ATTEMPTS {
             match std::fs::remove_file(&self.path) {
                 Ok(()) => return,
@@ -588,6 +643,27 @@ impl Script {
             }
         }
         tracing::warn!("a temporary file of a command could not be removed");
+    }
+}
+
+/// [Holds](platform::OperatingSystem::hold) a command file, trying again for a
+/// while if the system refuses. Each attempt compares the content anew, so what
+/// somebody does to the file in between is noticed. Blocks the thread.
+fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
+    let mut attempt = 1;
+    loop {
+        #[cfg(test)]
+        if let Some(before) = BEFORE_HOLD.with_borrow(Clone::clone) {
+            before(path);
+        }
+        match Os::hold(path, content) {
+            // Other content does not pass.
+            Err(error) if attempt < HOLD_ATTEMPTS && error.kind() != io::ErrorKind::InvalidData => {
+                attempt += 1;
+                std::thread::sleep(HOLD_PAUSE);
+            }
+            ended => return ended,
+        }
     }
 }
 

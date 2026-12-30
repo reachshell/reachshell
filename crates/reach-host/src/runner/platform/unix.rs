@@ -112,6 +112,10 @@ impl OperatingSystem for Os {
         false
     }
 
+    fn hold(_path: &Path, _content: &[u8]) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
     }

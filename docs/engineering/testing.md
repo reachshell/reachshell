@@ -55,7 +55,7 @@ They do have a few entry points that are public only for tests and fuzz targets,
 
 The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, or changes a limit that only the caller's own process lives with, and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
 
-What holds a step of the product back is no such entry point. The three there are, a disk that stands still under a transfer (`before_every_step_on_the_disk` in `reach-host`) and under a note (`LocalSockets::before_a_note` in `reach-client`), and a process that was started and is not known to the runner yet (`Runner::before_a_group_is_known` in `reach-host`), are compiled under `cfg(test)` only, and their tests are inside those crates: no program and no other crate can have them.
+What holds a step of the product back is no such entry point. The four there are, a disk that stands still under a transfer (`before_every_step_on_the_disk` in `reach-host`) and under a note (`LocalSockets::before_a_note` in `reach-client`), a process that was started and is not known to the runner yet (`Runner::before_a_group_is_known` in `reach-host`), and a command file that is closed and not held yet (`BEFORE_HOLD` in `reach-host`), are compiled under `cfg(test)` only, and their tests are inside those crates: no program and no other crate can have them.
 
 ## Fuzzing
 

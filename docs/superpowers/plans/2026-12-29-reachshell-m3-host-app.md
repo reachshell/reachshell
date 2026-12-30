@@ -1160,6 +1160,15 @@ Facts:
 - **`--version` of the packed Windows app reaches a pipe** (observed, `windows-latest`), though the program has no console. `dumpbin` shows `2 subsystem (Windows GUI)` and `0800 Dependent Load Flag`.
 - **A run by dispatch uploads** (observed). The workflow holds back only the uploads of pull requests from forks. So a dispatch on this branch offers its half-built app for download, to whoever is logged in to GitHub, for 30 days; "Delivery" at the top says what it is for.
 
+**Task 23** (2026-12-30; VM 116, Windows 11 build 26100, NTFS, `tester` over SSH, elevated). All observed, once or twice each, with scripts that hold a file as the runner does (read access, `FILE_SHARE_READ`) while other processes of the same user act on it. `pwsh` 7.7.1 and Git for Windows 2.56.1.2 are not installed there; their official portable archives were unpacked for the time of the test.
+
+- **Every shell runs a held script** (observed). Windows PowerShell 5.1, `pwsh`, `cmd`, Git's `bash` and its `sh`, started with the runner's arguments: whole output, exit code 7 as written. The stop of Step 0 did not apply.
+- **A held file stays as it is** (observed, each shell still running). Write, append, rename, copy over it, `ReplaceFile` and delete: refused with error 32 (sharing violation). Renaming the run directory, `run` and `reachshell`: refused with error 5. All nine succeed when nobody holds the file.
+- **(a) Somebody has the file open to write** (observed). The hold fails with error 32, and succeeds once that handle is closed.
+- **(b) Somebody mapped the file writable and closed the handle** (observed; expected was that the mapping survives). **The hold fails with error 32** for as long as a writable view exists, and also with a writable section that has no view yet. Once the view is gone, with its process still alive, the hold succeeds. So a mapping made in the gap cannot change a file that was held. Seen on NTFS only.
+- **(c) A link in the gap, not foreseen in the design** (observed). A hold that follows a symlink, or goes through a junction in the place of the directory, holds the file it leads to; the link can be switched meanwhile, and `cmd`, given the path, ran the other file. The runner refuses a symlink in the place of the file (`FILE_FLAG_OPEN_REPARSE_POINT`). It does not notice a junction in the place of the run directory, which by Windows' rules (not tried here without elevation) needs no privilege; only Task 24's folder closes that, for an elevated host.
+- **A held file cannot be turned into a link** (observed). Writing a symlink onto it needs only the right to write attributes, which sharing does not govern, but Windows refuses that for a file with content (error 4392), held or not. An empty file that nobody held took it; an empty held one was not tried.
+
 **Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
 
 | Fact | Weakness | What firms it up |

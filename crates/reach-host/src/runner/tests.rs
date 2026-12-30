@@ -11,7 +11,9 @@ use reach_proto::exec::Shell;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{Chunk, CommandSpec, RunError, Runner, START_WAIT, Script, usable_home};
+#[cfg(windows)]
+use super::HOLD_ATTEMPTS;
+use super::{BEFORE_HOLD, Chunk, CommandSpec, RunError, Runner, START_WAIT, Script, usable_home};
 
 /// Longest a test waits for anything before it counts as hung: the bound of the
 /// tests that start real processes for the app, its `VIEW_DEADLINE` of 10 s and
@@ -254,11 +256,286 @@ async fn the_file_of_a_command_is_removed_without_a_wait() {
     let path = there.path.to_path_buf();
     there.remove().await;
     assert!(!path.exists());
-    // A command may have removed its own.
+    // A command may have removed its own, where nobody holds it.
     let gone = script(dir.path());
+    super::let_go(&gone.held);
     std::fs::remove_file(&gone.path).unwrap();
     gone.remove().await;
     assert_eq!(began.elapsed(), Duration::ZERO);
+}
+
+/// Calls `before` with the path of each command file of this test before every
+/// attempt to hold it.
+fn before_hold(before: impl Fn(&Path) + Send + Sync + 'static) {
+    BEFORE_HOLD.set(Some(Arc::new(before)));
+}
+
+/// Where the file of the latest command of this test is.
+fn latest_file() -> impl Fn() -> std::path::PathBuf {
+    let latest = Arc::new(Mutex::new(None));
+    let found = Arc::clone(&latest);
+    before_hold(move |path| *found.lock().unwrap() = Some(path.to_owned()));
+    move || latest.lock().unwrap().take().expect("a new file")
+}
+
+/// The file of a command that waits for `go`, after its first output, is gone
+/// after the run, after a run that was dropped, and after one that ended while
+/// it was being started.
+#[tokio::test]
+async fn the_file_is_removed_after_the_run_and_after_a_dropped_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Arc::new(Runner::in_directory(&dir.path().join("command_files")).unwrap());
+    let file = latest_file();
+    let go = dir.path().join("go");
+    let (shell, text) = if cfg!(windows) {
+        let go = go.display();
+        let text = format!("'one'\nwhile (-not (Test-Path '{go}')) {{ Start-Sleep -m 20 }}\n");
+        (Shell::Powershell, text)
+    } else {
+        let go = go.display();
+        let text = format!("echo one\nwhile ! test -e '{go}'; do sleep 0.02; done\n");
+        (Shell::Sh, text)
+    };
+    let run = |out| {
+        let spec = CommandSpec {
+            seq: 1,
+            shell: Some(shell),
+            text: text.clone(),
+            timeout: Duration::from_secs(600),
+        };
+        runner.run(spec, out)
+    };
+
+    // Dropped while it runs.
+    let (out, mut chunks) = mpsc::channel(64);
+    {
+        let mut running = Box::pin(run(out));
+        tokio::select! {
+            ended = &mut running => panic!("{ended:?}"),
+            first = tokio::time::timeout(PATIENCE, chunks.recv()) => {
+                assert!(first.unwrap().is_some());
+            }
+        }
+        let file = file();
+        assert!(file.is_file());
+        drop(running);
+        assert!(!file.exists(), "after a dropped run");
+    }
+
+    // Run to its end.
+    std::fs::write(&go, "").unwrap();
+    let (out, _chunks) = mpsc::channel(64);
+    assert_eq!(run(out).await.unwrap(), Exit::Code(0));
+    assert!(!file().exists(), "after the run");
+
+    // Killed while it is being started. Weak: the runner owns the hook.
+    let killer = Arc::downgrade(&runner);
+    runner.before_a_group_is_known(Arc::new(move || killer.upgrade().unwrap().kill_all()));
+    let (out, _chunks) = mpsc::channel(64);
+    let ended = run(out).await;
+    assert!(matches!(ended, Err(RunError::Closed)), "{ended:?}");
+    assert!(!file().exists(), "after a killed start");
+}
+
+/// Windows: the file of a command while its shell runs, and before.
+#[cfg(windows)]
+mod held {
+    use std::fs::{File, OpenOptions};
+    use std::io;
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    use super::*;
+
+    /// `ERROR_SHARING_VIOLATION`.
+    const SHARING_VIOLATION: Option<i32> = Some(32);
+
+    fn runner(dir: &Path) -> Runner {
+        Runner::in_directory(&dir.join("command_files")).unwrap()
+    }
+
+    fn cmd(text: String) -> CommandSpec {
+        CommandSpec {
+            seq: 1,
+            shell: Some(Shell::Cmd),
+            text,
+            timeout: Duration::from_secs(600),
+        }
+    }
+
+    /// A command that makes the file `marker`.
+    fn marking(marker: &Path) -> String {
+        format!("@echo ran> \"{}\"\r\n", marker.display())
+    }
+
+    #[tokio::test]
+    async fn a_command_file_cannot_be_written_renamed_or_removed_while_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner(dir.path());
+        let latest = latest_file();
+        let go = dir.path().join("go");
+        // `cmd` reads its file while it runs.
+        let cmd = format!(
+            "@echo one\r\n:wait\r\n@if not exist \"{}\" (ping -n 1 127.0.0.1 >nul & goto wait)\r\n@echo two\r\n",
+            go.display()
+        );
+        let powershell = format!(
+            "'one'\r\nwhile (-not (Test-Path '{}')) {{ Start-Sleep -m 20 }}\r\n'two'\r\n",
+            go.display()
+        );
+        for (shell, text) in [(Shell::Cmd, cmd), (Shell::Powershell, powershell)] {
+            let spec = CommandSpec {
+                shell: Some(shell),
+                ..super::held::cmd(text)
+            };
+            let (out, mut chunks) = mpsc::channel(64);
+            let attack = async {
+                let mut said = Vec::new();
+                while !said.ends_with(b"one\r\n") {
+                    let chunk = tokio::time::timeout(PATIENCE, chunks.recv()).await;
+                    let Some(Chunk::Stdout(bytes)) = chunk.unwrap() else {
+                        panic!("{shell} says nothing");
+                    };
+                    said.extend_from_slice(&bytes);
+                }
+                let file = latest();
+                let other = dir.path().join("other");
+                std::fs::write(&other, "@echo other\r\n").unwrap();
+                let refused = |what: &str, done: io::Result<()>| {
+                    let code = done.err().and_then(|error| error.raw_os_error());
+                    assert_eq!(code, SHARING_VIOLATION, "{shell}: {what}");
+                };
+                refused(
+                    "write",
+                    OpenOptions::new().write(true).open(&file).map(drop),
+                );
+                refused("rename", std::fs::rename(&file, dir.path().join("away")));
+                refused("remove", std::fs::remove_file(&file));
+                // Windows calls this one access denied.
+                assert!(std::fs::rename(&other, &file).is_err(), "{shell}: replace");
+                // The directory cannot be put aside with the file in it either.
+                let run_dir = file.parent().unwrap();
+                assert!(std::fs::rename(run_dir, dir.path().join("aside")).is_err());
+                std::fs::write(&go, "").unwrap();
+                while let Some(chunk) = chunks.recv().await {
+                    let (Chunk::Stdout(bytes) | Chunk::Stderr(bytes)) = chunk;
+                    said.extend_from_slice(&bytes);
+                }
+                said
+            };
+            let (ended, said) = tokio::join!(runner.run(spec, out), attack);
+            assert_eq!(ended.unwrap(), Exit::Code(0), "{shell}");
+            assert_eq!(String::from_utf8_lossy(&said), "one\r\ntwo\r\n", "{shell}");
+            std::fs::remove_file(&go).unwrap();
+        }
+    }
+
+    /// Runs a command that makes a marker, which must not come to be.
+    /// Gives back how often the file was tried.
+    async fn is_not_run(before: impl Fn(&Path) + Send + Sync + 'static) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner(dir.path());
+        let marker = dir.path().join("marker");
+        let (tried, tries) = threads::channel();
+        before_hold(move |path| {
+            tried.send(()).unwrap();
+            before(path);
+        });
+        let (out, _chunks) = mpsc::channel(64);
+        let ended = runner.run(cmd(marking(&marker)), out).await;
+        BEFORE_HOLD.set(None);
+        assert!(!marker.exists(), "the command ran: {ended:?}");
+        assert!(matches!(ended, Err(RunError::Io(_))), "{ended:?}");
+        tries.try_iter().count()
+    }
+
+    #[tokio::test]
+    async fn a_command_file_changed_before_it_was_held_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let planted = dir.path().join("planted");
+        let other = marking(&planted);
+        // Rewritten, lengthened, emptied.
+        let text = other.clone();
+        let tries = is_not_run(move |path| std::fs::write(path, &text).unwrap()).await;
+        assert!(
+            tries < HOLD_ATTEMPTS as usize,
+            "other content is not waited out"
+        );
+        is_not_run(move |path| {
+            let mut text = std::fs::read(path).unwrap();
+            text.extend_from_slice(other.as_bytes());
+            std::fs::write(path, text).unwrap();
+        })
+        .await;
+        is_not_run(|path| std::fs::write(path, "").unwrap()).await;
+        assert!(!planted.exists(), "the other text ran");
+    }
+
+    /// A link to a file with the right content: that file would be held, and the
+    /// link could be made to lead elsewhere.
+    #[tokio::test]
+    async fn a_link_in_the_place_of_a_command_file_is_not_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let probe = std::os::windows::fs::symlink_file("nowhere", dir.path().join("probe"));
+        if probe.is_err() {
+            eprintln!("skipped: this account may not make links");
+            return;
+        }
+        let same = dir.path().join("same");
+        is_not_run(move |path| {
+            std::fs::rename(path, &same).unwrap();
+            std::os::windows::fs::symlink_file(&same, path).unwrap();
+        })
+        .await;
+        // A link has no content of its own, which an empty command has neither.
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let link = dir.path().join("link");
+        std::os::windows::fs::symlink_file(&file, &link).unwrap();
+        assert!(super::super::hold(&file, b"").unwrap().is_some());
+        let refused = super::super::hold(&link, b"").unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidData);
+    }
+
+    fn open_to_write(path: &Path) -> File {
+        OpenOptions::new().write(true).open(path).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_command_file_someone_holds_open_to_write_is_not_run() {
+        let writer = Mutex::new(None);
+        let tries = is_not_run(move |path| {
+            writer
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| open_to_write(path));
+        })
+        .await;
+        assert_eq!(tries, HOLD_ATTEMPTS as usize);
+    }
+
+    /// The file is let go right before the last attempt, whatever the time.
+    #[tokio::test]
+    async fn a_sharing_violation_that_passes_is_waited_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = runner(dir.path());
+        let marker = dir.path().join("marker");
+        let scanner = Mutex::new((0, None));
+        before_hold(move |path| {
+            let mut scanner = scanner.lock().unwrap();
+            scanner.0 += 1;
+            if scanner.0 == 1 {
+                // Shares nothing.
+                let alone = OpenOptions::new().read(true).share_mode(0).open(path);
+                scanner.1 = Some(alone.unwrap());
+            } else if scanner.0 == HOLD_ATTEMPTS {
+                scanner.1 = None;
+            }
+        });
+        let (out, _chunks) = mpsc::channel(64);
+        let ended = runner.run(cmd(marking(&marker)), out).await;
+        assert_eq!(ended.unwrap(), Exit::Code(0));
+        assert!(marker.exists());
+    }
 }
 
 /// Unix: a directory that nothing can be removed from stands for the file

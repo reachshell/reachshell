@@ -3,7 +3,8 @@
 
 use std::any::Any;
 use std::ffi::{OsStr, OsString};
-use std::io;
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
@@ -18,6 +19,10 @@ use tokio::process::{ChildStderr, ChildStdout, Command};
 
 /// `FILE_FLAG_OPEN_REPARSE_POINT`: a link is opened as itself.
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// `FILE_SHARE_READ` alone: whoever else opens the file may read it, and
+/// neither write nor remove or rename it.
+const FILE_SHARE_READ: u32 = 0x0000_0001;
 
 use super::super::shell;
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
@@ -109,6 +114,34 @@ impl OperatingSystem for Os {
         // `ERROR_INVALID_FUNCTION`: what a driver without byte-range locks
         // answers.
         error.raw_os_error() == Some(1)
+    }
+
+    fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
+        let changed = || {
+            let text = "a command file is not what was written";
+            io::Error::new(io::ErrorKind::InvalidData, text)
+        };
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            // Followed, a link would have what it leads to held, and not the
+            // name the shell is given.
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        // Asked by itself: a link reads as empty, as an empty command does.
+        if file.metadata()?.is_symlink() {
+            return Err(changed());
+        }
+        // One byte more than expected shows a longer file, however long.
+        let limit = u64::try_from(content.len()).unwrap_or(u64::MAX);
+        let mut found = Vec::with_capacity(content.len().saturating_add(1));
+        (&file)
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut found)?;
+        if found != content {
+            return Err(changed());
+        }
+        Ok(Some(file))
     }
 
     fn is_elevated() -> bool {

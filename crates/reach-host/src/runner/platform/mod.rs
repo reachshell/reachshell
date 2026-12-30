@@ -59,6 +59,16 @@ pub(super) trait OperatingSystem {
     /// beyond what the standard library calls unsupported.
     fn has_no_locks(error: &io::Error) -> bool;
 
+    /// Opens the closed command file for reading, sharing reading only, and
+    /// checks through that handle that it holds `content`. While the handle
+    /// lives nobody can open the file to write, rename, replace or remove it.
+    /// A file with other content, or a link in its place, is
+    /// [`io::ErrorKind::InvalidData`].
+    ///
+    /// Unix: `Ok(None)`. No sharing mode exists there, and the directory is
+    /// this user's alone; root's is one only root can write.
+    fn hold(path: &Path, content: &[u8]) -> io::Result<Option<std::fs::File>>;
+
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
 
