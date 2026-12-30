@@ -619,7 +619,7 @@ async fn a_sign_in_at_the_deadline_is_asked_about_or_leaves_the_invite() {
         let offer = tokio::spawn(async move {
             let _ = client.authenticate_password(USER, password(SECRET)).await;
             // Kept, so that no goodbye of the helper ends the connection.
-            client
+            std::future::pending::<()>().await;
         });
 
         let soon = AUTH_TIMEOUT + Duration::from_secs(1);

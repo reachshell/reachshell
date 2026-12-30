@@ -42,10 +42,11 @@ pub(crate) fn preferred() -> Preferred {
     Preferred {
         kex: Cow::Borrowed(KEX),
         key: Cow::Borrowed(&[Algorithm::Ed25519]),
-        // Each field is named, so that none can fall back to a default unseen.
+        // Each field is named, so that none falls back to a default unseen.
         cipher: Cow::Borrowed(&[cipher::CHACHA20_POLY1305]),
         compression: Cow::Borrowed(&[compression::NONE]),
-        // The cipher authenticates by itself: no MAC is ever negotiated.
+        // The one list that is russh's own, and so can change with it. The
+        // cipher authenticates by itself: no MAC is ever negotiated.
         mac: Preferred::DEFAULT.mac,
         host_key_certificates: Cow::Borrowed(&[]),
     }
