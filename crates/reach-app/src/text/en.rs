@@ -213,6 +213,7 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::NobodyHasAccess => "Nobody has access to this computer any more.",
         Text::NoSessionHeading => "No session took place",
         Text::NobodyHadAccess => "Nobody had access to this computer.",
+        Text::NotClosedHeading => "Closing took too long",
         Text::SummaryHelper => "Helper",
         Text::SummaryDuration => "Duration",
         Text::UnderOneMinute => "less than a minute",
@@ -239,8 +240,9 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::EndWindowCouldNotShow => {
             "The session ended because this window could no longer show what happens."
         }
+        Text::EndProgramError => "The reason is an error in this program.",
 
-        // Why an invite was spent without a session.
+        // Why there was no session.
         Text::SpentYouRefused => "You refused the connection. The invite cannot be used again.",
         Text::SpentYouDisconnected => "You disconnected. The invite cannot be used again.",
         Text::SpentNotAnswered => {
@@ -255,6 +257,17 @@ pub(super) fn en(text: Text) -> &'static str {
             "Too many failed attempts to connect. The invite cannot be used again."
         }
         Text::SpentExpired => "The invite has expired. Nobody connected.",
+        Text::SpentHelperLeft => {
+            "The helper left before a session began. The invite cannot be used again."
+        }
+        Text::SpentConnectionLost => {
+            "The connection to the helper was lost before a session began. The invite cannot be \
+             used again."
+        }
+        Text::SpentLogFailed => "The log could not be written, and no session began.",
+        Text::SpentWindowCouldNotShow => {
+            "No session began because this window could no longer show what happens."
+        }
 
         // Why there was no invite, and an end that took too long.
         Text::RelayRefusedAccess => {
@@ -269,6 +282,9 @@ pub(super) fn en(text: Text) -> &'static str {
             "This program did not finish closing in time. Check that nothing the helper started \
              is still running."
         }
+
+        // After "Show log folder".
+        Text::FolderNotShown => "The folder could not be shown. Here are its place and the reason:",
 
         // Set up command line.
         Text::SetUpCommandLine => "Set up command line",

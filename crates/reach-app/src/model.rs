@@ -11,13 +11,14 @@ use std::time::{Duration, Instant};
 
 use reach_host::{ConnectorError, Decision, HostError, HostEvent, Trouble};
 use reach_proto::code::VerificationCode;
-use reach_proto::limits::APPROVAL_TIMEOUT;
+use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
 use reach_text::{Shown, shown_label, shown_line, shown_name};
 use zeroize::Zeroizing;
 
+use crate::ended::{Did, Heard};
 use crate::screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, StartScreen,
+    SetupScreen, StartScreen, Summary,
 };
 use crate::{Language, Text};
 
@@ -240,8 +241,8 @@ pub enum Report {
     /// Whether the language was stored. If not it is the system's again at the
     /// next start; there is nothing to say of it.
     LanguageStored(Result<(), String>),
-    /// Whether the folder was shown. Nothing on the screen says so yet if it was
-    /// not.
+    /// Whether the folder was shown. If not, the screen says where it is, for the
+    /// person to find it by hand.
     FolderShown(Result<(), String>),
 }
 
@@ -283,6 +284,8 @@ pub struct App {
     /// Whether the open request was answered, or withdrawn. It takes no further
     /// decision then.
     answered: bool,
+    /// What there is to tell of the host once it is over.
+    heard: Heard,
 }
 
 impl App {
@@ -323,6 +326,7 @@ impl App {
             expires_in: Duration::ZERO,
             copied_at: None,
             answered: false,
+            heard: Heard::default(),
         }
     }
 
@@ -457,6 +461,7 @@ impl App {
                     Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
                 ) {
                     self.answered = false;
+                    self.heard.did = Did::Nothing;
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
                         label: shown_label(&label),
@@ -475,22 +480,34 @@ impl App {
                     live.commands = live.commands.saturating_add(1);
                 }
             }
-            HostEvent::TransferStarted { .. } => {
+            HostEvent::CommandFinished { exit, .. } => self.heard.counts.command_ended(&exit),
+            HostEvent::TransferStarted { seq, direction, .. } => {
                 if let Screen::Live(live) = &mut self.screen {
                     live.files = live.files.saturating_add(1);
+                    self.heard.counts.transfer_began(seq, direction);
                 }
             }
-            // The request is withdrawn. The screen waits for `InviteSpent`,
-            // which says how it ended.
-            HostEvent::SessionEnded { .. } => self.answered = true,
-            HostEvent::RelayFailed { .. } => {
+            HostEvent::TransferFinished { seq, result, .. } => {
+                self.heard.counts.transfer_ended(seq, &result);
+            }
+            HostEvent::AuditLogUnavailable { reason } => {
+                self.heard.no_log = Some(shown_line(&reason));
+            }
+            // The request is withdrawn. The screen waits for `InviteSpent`: this
+            // is `HostDisconnected` for a wrong code as well.
+            HostEvent::SessionEnded { reason } => {
+                self.answered = true;
+                self.heard.end = Some((reason, now));
+            }
+            HostEvent::RelayFailed { error } => {
                 // The host core sends it only without a helper. If one were
                 // there, this must not take the way out from the screen.
                 if matches!(self.screen, Screen::Starting | Screen::Invite(_)) {
-                    self.screen = Screen::Ended(EndedScreen {});
+                    self.screen = Screen::Ended(EndedScreen::relay_failed(why(&error)));
                 }
             }
-            HostEvent::InviteSpent { .. } => {
+            HostEvent::InviteSpent { reason } => {
+                self.heard.spent = Some(reason);
                 if self.host == HostIs::Running {
                     self.host = HostIs::Over;
                 }
@@ -500,16 +517,11 @@ impl App {
                     _ => false,
                 };
                 if had_an_invite {
-                    self.screen = Screen::Ended(EndedScreen {});
+                    self.screen = Screen::Ended(self.end(now));
                 }
             }
-            // Rows of the live view, and the reason for an end, which follow
-            // later in milestone 3.
-            HostEvent::CommandOutput { .. }
-            | HostEvent::CommandFinished { .. }
-            | HostEvent::TransferFinished { .. }
-            | HostEvent::InfoSent { .. }
-            | HostEvent::AuditLogUnavailable { .. } => {}
+            // Rows of the live view, which follow later in milestone 3.
+            HostEvent::CommandOutput { .. } | HostEvent::InfoSent { .. } => {}
         }
         Vec::new()
     }
@@ -538,6 +550,7 @@ impl App {
             Action::GetHelp | Action::NewInvite => {
                 self.host = HostIs::Running;
                 self.notes.clear();
+                self.heard = Heard::default();
                 self.show(Screen::Starting);
                 vec![Effect::StartHost]
             }
@@ -583,6 +596,7 @@ impl App {
             Action::Deny => self.deny(),
             Action::Disconnect => {
                 self.host = HostIs::Ending;
+                self.heard.did = Did::Disconnected;
                 if let Screen::Live(live) = &mut self.screen {
                     live.disconnecting = true;
                 }
@@ -612,10 +626,14 @@ impl App {
     pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
         self.refresh(now);
         match report {
-            Report::StartFailed(_) => match self.screen {
-                Screen::Starting | Screen::Start(_) | Screen::Closing => {
-                    self.host_is_over(HostIs::Absent)
+            Report::StartFailed(error) => match self.screen {
+                Screen::Starting => {
+                    let ended = EndedScreen::start_failed(&error, &self.start.log_folder);
+                    self.host = HostIs::Absent;
+                    self.show(Screen::Ended(ended));
+                    Vec::new()
                 }
+                Screen::Start(_) | Screen::Closing => self.host_is_over(HostIs::Absent, now),
                 // It said something, so it did start.
                 _ => Vec::new(),
             },
@@ -623,12 +641,12 @@ impl App {
                 let expected =
                     self.host != HostIs::Running || matches!(self.screen, Screen::Ended(_));
                 match (expected, in_time) {
-                    (true, true) => self.host_is_over(HostIs::Absent),
-                    (true, false) => self.host_is_over(HostIs::Overdue),
+                    (true, true) => self.host_is_over(HostIs::Absent, now),
+                    (true, false) => self.host_is_over(HostIs::Overdue, now),
                     // It died without a word, or this is of a host before it. As
                     // that cannot be told from here, it is made true.
                     (false, true) => {
-                        self.host_is_over(HostIs::Ending);
+                        self.host_is_over(HostIs::Ending, now);
                         vec![Effect::Disconnect]
                     }
                     // Only a host that is to end can be late. The screen of any
@@ -636,8 +654,30 @@ impl App {
                     (false, false) => Vec::new(),
                 }
             }
-            // There is no sentence for either; see the variants.
-            Report::LanguageStored(_) | Report::FolderShown(_) => Vec::new(),
+            // There is no sentence for it; see the variant.
+            Report::LanguageStored(_) => Vec::new(),
+            Report::FolderShown(shown) => {
+                self.folder_shown(shown);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Says where the folder is if it could not be shown, on the two screens that
+    /// have the button.
+    fn folder_shown(&mut self, shown: Result<(), String>) {
+        let place = match &mut self.screen {
+            Screen::Live(live) => &mut live.folder,
+            Screen::Ended(ended) => &mut ended.folder,
+            _ => return,
+        };
+        let note = shown.err().map(|said| Note {
+            sentence: Text::FolderNotShown,
+            rows: vec![path(&self.start.log_folder), shown_line(&said)],
+        });
+        if note.is_some() || place.is_some() {
+            *place = note;
+            self.raise();
         }
     }
 
@@ -734,6 +774,7 @@ impl App {
             files: 0,
             disconnecting: self.host == HostIs::Ending,
             audit_log: audit_log.as_deref().map(path),
+            folder: None,
         });
     }
 
@@ -785,13 +826,21 @@ impl App {
     /// Refuses. Once the request has its one answer the button is still the way
     /// out of the screen, and then it disconnects.
     fn deny(&mut self) -> Vec<Effect> {
-        if self.answered {
+        let (did, effect) = if self.answered {
             self.host = HostIs::Ending;
-            return vec![Effect::Disconnect];
+            (Did::Disconnected, Effect::Disconnect)
+        } else {
+            self.answered = true;
+            self.raise();
+            (Did::Refused, Effect::Decide(Decision::Deny))
+        };
+        // Only what was done while the request was open can be why it was
+        // refused, and of that the first.
+        let open = matches!(&self.screen, Screen::Approval(approval) if !approval.left.is_zero());
+        if open && self.heard.end.is_none() && self.heard.did == Did::Nothing {
+            self.heard.did = did;
         }
-        self.answered = true;
-        self.raise();
-        vec![Effect::Decide(Decision::Deny)]
+        vec![effect]
     }
 
     /// Closing the window ends the host first, and the program once it is over.
@@ -808,26 +857,62 @@ impl App {
         effects
     }
 
-    /// The host is gone, or was waited for long enough.
-    fn host_is_over(&mut self, host: HostIs) -> Vec<Effect> {
+    /// The host is gone, was waited for long enough, or is told to end because of
+    /// a report that nobody expected.
+    fn host_is_over(&mut self, host: HostIs, now: Instant) -> Vec<Effect> {
         if self.host == HostIs::Absent {
             return Vec::new();
         }
         self.host = host;
         self.raise();
-        match self.screen {
+        let ended = match &self.screen {
             Screen::Closing => return vec![Effect::Exit],
             // As a rule its last event has brought the end screen already.
+            Screen::Ended(ended) => ended.clone(),
             Screen::Starting | Screen::Invite(_) | Screen::Approval(_) | Screen::Live(_) => {
-                self.screen = Screen::Ended(EndedScreen {});
+                self.end(now)
             }
             // Cancelled. Only one that may still be there is worth a word.
-            Screen::Start(_) if host == HostIs::Overdue => {
-                self.screen = Screen::Ended(EndedScreen {});
-            }
-            _ => {}
-        }
+            Screen::Start(_) if host == HostIs::Overdue => self.end(now),
+            Screen::Start(_) | Screen::Setup(_) | Screen::AlreadyOpen => return Vec::new(),
+        };
+        self.screen = Screen::Ended(match host {
+            HostIs::Overdue => ended.not_closed(),
+            HostIs::Absent => ended.closed(),
+            HostIs::Running | HostIs::Over | HostIs::Ending => ended.not_known_closed(),
+        });
         Vec::new()
+    }
+
+    /// The end screen, from the screen that is shown and what was heard.
+    fn end(&self, now: Instant) -> EndedScreen {
+        let until = self.heard.end.map_or(now, |(_, at)| at);
+        let passed = self
+            .counts_from
+            .map_or(Duration::ZERO, |from| until.saturating_duration_since(from));
+        let (summary, folder) = match &self.screen {
+            Screen::Live(live) => {
+                let counts = &self.heard.counts;
+                let summary = Summary {
+                    label: live.label.clone(),
+                    duration: passed,
+                    commands: live.commands,
+                    stopped: counts.stopped_of(live.commands),
+                    sent: counts.sent(),
+                    received: counts.received(),
+                    audit_log: live.audit_log.clone(),
+                };
+                (Some(summary), live.folder.clone())
+            }
+            _ => (None, None),
+        };
+        // The host core counts from before it sent the request, and that can have
+        // waited this long for a place in the channel.
+        let time_over = passed.saturating_add(EVENT_SEND_TIMEOUT) >= APPROVAL_TIMEOUT;
+        EndedScreen {
+            folder,
+            ..self.heard.ended(summary, time_over)
+        }
     }
 }
 
@@ -851,7 +936,7 @@ fn first_screen(start: &Start) -> Screen {
 /// A path the host core names, whole. By the rule for names, which is stricter
 /// than the one for a line: a blank that would make it another path leaves a
 /// sign. A command can have chosen the last part of it.
-fn path(path: &Path) -> Shown {
+pub(crate) fn path(path: &Path) -> Shown {
     shown_name(&path.to_string_lossy())
 }
 
@@ -888,7 +973,7 @@ fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use reach_host::{ConnectorError, EndReason, SpendReason, Trouble};
     use reach_proto::ids::DeviceKeyFingerprint;
     use reach_proto::limits::APPROVAL_TIMEOUT;
@@ -900,11 +985,11 @@ mod tests {
     const INVITE: &str = "rs1.the-invite";
     const EXPIRES_IN: Duration = Duration::from_secs(600);
 
-    fn secs(seconds: u64) -> Duration {
+    pub(crate) fn secs(seconds: u64) -> Duration {
         Duration::from_secs(seconds)
     }
 
-    fn start() -> Start {
+    pub(crate) fn start() -> Start {
         Start {
             language: Language::En,
             setup: SetupAtStart::Ready(Relay {
@@ -921,11 +1006,11 @@ mod tests {
         }
     }
 
-    fn at_start(now: Instant) -> App {
+    pub(crate) fn at_start(now: Instant) -> App {
         App::new(start(), now)
     }
 
-    fn starting(now: Instant) -> App {
+    pub(crate) fn starting(now: Instant) -> App {
         let mut app = at_start(now);
         assert!(matches!(
             app.action(Action::GetHelp, now)[..],
@@ -934,7 +1019,7 @@ mod tests {
         app
     }
 
-    fn connecting(now: Instant) -> App {
+    pub(crate) fn connecting(now: Instant) -> App {
         let mut app = starting(now);
         app.event(
             HostEvent::RelayConnecting {
@@ -945,20 +1030,20 @@ mod tests {
         app
     }
 
-    fn invite_ready() -> HostEvent {
+    pub(crate) fn invite_ready() -> HostEvent {
         HostEvent::InviteReady {
             invite: INVITE.to_owned().into(),
             expires_in: EXPIRES_IN,
         }
     }
 
-    fn at_invite(now: Instant) -> App {
+    pub(crate) fn at_invite(now: Instant) -> App {
         let mut app = connecting(now);
         app.event(invite_ready(), now);
         app
     }
 
-    fn request(label: &str) -> HostEvent {
+    pub(crate) fn request(label: &str) -> HostEvent {
         HostEvent::ApprovalRequested {
             label: label.into(),
             device: DeviceKeyFingerprint([7; 32]),
@@ -967,26 +1052,26 @@ mod tests {
     }
 
     /// At the approval, with boxes that take keys.
-    fn at_approval(now: Instant) -> App {
+    pub(crate) fn at_approval(now: Instant) -> App {
         let mut app = at_invite(now);
         app.event(request("anna"), now);
         app.action(Action::ClickInWindow, now);
         app
     }
 
-    fn at_live(now: Instant) -> App {
+    pub(crate) fn at_live(now: Instant) -> App {
         let mut app = at_approval(now);
         app.event(active(), now);
         app
     }
 
-    fn active() -> HostEvent {
+    pub(crate) fn active() -> HostEvent {
         HostEvent::SessionActive {
             audit_log: Some("/logs/one.jsonl".into()),
         }
     }
 
-    fn spent(reason: SpendReason) -> HostEvent {
+    pub(crate) fn spent(reason: SpendReason) -> HostEvent {
         HostEvent::InviteSpent { reason }
     }
 
@@ -1014,7 +1099,7 @@ mod tests {
     }
 
     /// The app in every screen there is.
-    fn on_every_screen(now: Instant) -> Vec<App> {
+    pub(crate) fn on_every_screen(now: Instant) -> Vec<App> {
         let all = vec![
             without_setup(now),
             at_start(now),
@@ -1050,13 +1135,13 @@ mod tests {
         all
     }
 
-    fn type_digits(app: &mut App, digits: &str, now: Instant) {
+    pub(crate) fn type_digits(app: &mut App, digits: &str, now: Instant) {
         for digit in digits.bytes() {
             assert!(app.action(Action::Digit(digit - b'0'), now).is_empty());
         }
     }
 
-    fn offer(app: &App, control: Control) -> Option<bool> {
+    pub(crate) fn offer(app: &App, control: Control) -> Option<bool> {
         app.offers()
             .into_iter()
             .find(|offer| offer.control == control)
@@ -1077,7 +1162,7 @@ mod tests {
         }
     }
 
-    fn live(app: &App) -> &LiveScreen {
+    pub(crate) fn live(app: &App) -> &LiveScreen {
         match app.screen() {
             Screen::Live(live) => live,
             other => panic!("not the live view: {other:?}"),

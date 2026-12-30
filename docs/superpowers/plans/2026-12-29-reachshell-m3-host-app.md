@@ -522,7 +522,8 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
 - Consumes: Task 12; `EndReason`, `SpendReason`, `HostError`.
 - Produces:
   ```rust
-  pub struct EndedScreen { pub sentence: Text, pub detail: Vec<Shown>, pub summary: Option<Summary>, pub offers_settings: bool }
+  pub struct EndedScreen { pub heading: Text, pub sentence: Text, pub reason: Option<Text>, pub detail: Vec<Shown>, pub access: Option<Text>,   // access: None while it is not known that the host is over
+                           pub summary: Option<Summary>, pub offers_settings: bool, pub folder: Option<Note> }   // folder: after FolderShown(Err); LiveScreen has it too
   pub struct Summary { pub label: Shown, pub duration: Duration, pub commands: u64, pub stopped: u64, pub sent: u64, pub received: u64, pub audit_log: Option<Shown> }
   ```
 

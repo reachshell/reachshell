@@ -253,34 +253,45 @@ The view follows the end. Scrolled up, it stands still, the bar goes on counting
 
 **6. Ended.** "The session has ended", the reason in one plain sentence, and "Nobody has access to this computer any more." Then: helper (label, "not verified"), duration, commands ("4, 1 of them stopped"), files ("1 sent from this computer, 0 received"), and the path of the audit log. "Show log folder", "Close", "New invite". Where no session became active, whatever the reason (an invite spent without one, a log that could not be made, a host that did not start, a relay that was not reached), the screen says "No session took place" (*Es gab keine Sitzung*), the reason, and "Nobody had access to this computer." (*Niemand hatte Zugriff auf diesen Computer.*), and has no summary.
 
-Which sentence: the model waits for `InviteSpent`, the last event. The host core sends `SessionEnded { HostDisconnected }` before it for a refusal, a wrong code and an unanswered request alike, so the end reason alone would say "You disconnected" of a wrong code. If the session never became active and the spend reason is not `SessionEnded`, the spend reason chooses the sentence; otherwise the end reason does (*author's call*).
+The line about access stands only once the host is known to be over. If the host did not close in time, the heading is "Closing took too long" (*Das Beenden hat zu lange gedauert*), the sentence is the last one of the table, and no line says that nobody has access, also when the host closes later after all. If the host closes without having said so and without having been told to, the app disconnects it, and the line appears once that is answered.
+
+If "Show log folder" fails, here or in the live view, the screen says "The folder could not be shown. Here are its place and the reason:" (*Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:*), with the folder and what the system said on rows of their own.
+
+"Stopped" counts every command that did not end by itself, also one that still ran at the end. "Sent" and "received" count the files that went over whole. The helper chooses the numbers of its transfers, and the end of one does not say which way it went; if two under one number go both ways, a file counts as sent, so that none that left this computer is missing.
+
+Which sentence: the model waits for `InviteSpent`, the last event. The host core sends `SessionEnded { HostDisconnected }` before it for a refusal, a wrong code and an unanswered request alike, so the end reason alone would say "You disconnected" of a wrong code. If the session never became active and the spend reason is not `SessionEnded`, the spend reason chooses the sentence; otherwise the end reason does (*author's call*). The end reasons that can come without a session have another sentence there, because the one for a session would be untrue.
 
 | What happened | Sentence |
 |---|---|
 | `HostDisconnected`, by the button or the window | You disconnected. |
 | `HelperDisconnected` | The helper ended the session. |
+| `HelperDisconnected`, no session (the helper left while the request was open, whatever was answered) | The helper left before a session began. The invite cannot be used again. (*Der Helfer ist gegangen, bevor eine Sitzung begonnen hat. Die Einladung kann nicht noch einmal verwendet werden.*) |
 | `ConnectionLost` | The connection to the helper was lost. |
+| `ConnectionLost`, no session | The connection to the helper was lost before a session began. The invite cannot be used again. (*Die Verbindung zum Helfer ist abgebrochen, bevor eine Sitzung begonnen hat. Die Einladung kann nicht noch einmal verwendet werden.*) |
 | `HelperStalled` | The helper stopped responding. |
 | `TooManyRefusals` | The session ended because too many of the helper's commands were refused. |
 | `AuditFailed`, after `AuditLogUnavailable` | The session did not begin because its log could not be made. Below it, on a row of its own, what the system said. |
 | `AuditFailed`, otherwise | The session ended because the log could no longer be written. (The host core gives no reason then.) |
+| `AuditFailed`, otherwise, no session (the window took neither the session nor the reason) | The log could not be written, and no session began. (*Das Protokoll konnte nicht geschrieben werden, und es hat keine Sitzung begonnen.*) |
 | `HostClosed` | The session ended because this window could no longer show what happens. |
+| `HostClosed`, no session | No session began because this window could no longer show what happens. (*Es hat keine Sitzung begonnen, weil dieses Fenster nicht mehr zeigen konnte, was passiert.*) |
+| No reason, or one that cannot be (`TooManyRefusals` or `HelperStalled` without a session), or a host that closed without a word and without being told to | The reason is an error in this program. (*Der Grund ist ein Fehler in diesem Programm.*) |
 | Spent: `Denied`, the model sent `Deny` | You refused the connection. The invite cannot be used again. |
 | Spent: `Denied`, the model sent `Disconnect` while the request was open | You disconnected. The invite cannot be used again. |
-| Spent: `Denied`, nothing sent and the time over | The request was not answered in time. The invite cannot be used again. |
+| Spent: `Denied`, no `Deny` or `Disconnect` sent while there was time, and the time over (a code sent at the last moment is no cause: a wrong one is spent as `WrongCode`) | The request was not answered in time. The invite cannot be used again. |
 | Spent: `Denied`, anything else (nothing the host core does today; the sentence is the default, so that a cause added later is never called the person's doing) | The connection was refused. The invite cannot be used again. |
 | Spent: `WrongCode` | The code did not match. The connection was refused and the invite cannot be used again. |
 | Spent: `TooManyFailures` | Too many failed attempts to connect. The invite cannot be used again. |
 | Spent: `Expired` | The invite has expired. Nobody connected. |
 | `RelayFailed`, refused access | The relay did not accept this program. Ask the person helping you for a new setup text. (with "Settings") |
 | `RelayFailed`, other | The connection to the relay could not be made: {reason}. |
-| Spent: `HostClosed` | No sentence of its own: after "Cancel" the Start screen; after `RelayFailed` its sentence; after the frame watch the `HostClosed` sentence above |
+| Spent: `HostClosed` | No sentence of its own: after "Cancel" the Start screen; after `RelayFailed` its sentence; otherwise, and after the frame watch, the `HostClosed` sentence above |
 | `Host::start`: `AuditDir` | The folder for the log cannot be used. (*Der Ordner für das Protokoll kann nicht benutzt werden.*) Below it the folder and what the system said, on rows of their own. |
 | `Host::start`: `Runner` | The folder for the helper's commands cannot be used. (*Der Ordner für die Befehle des Helfers kann nicht benutzt werden.*) Below it what the system said. |
 | `Host::start`: `Randomness` | This computer gave no random numbers, so no invite can be made. (*Dieser Computer hat keine Zufallszahlen geliefert; es kann keine Einladung erstellt werden.*) |
 | Not closed within 30 seconds | This program did not finish closing in time. Check that nothing the helper started is still running. |
 
-The host core does not say why it spent an invite as `Denied`; the model knows what it sent.
+The host core does not say why it spent an invite as `Denied`; the model knows what it sent, and of that the first counts. Its clock starts later than the host core's: the request can wait up to `EVENT_SEND_TIMEOUT` (5 seconds) for its place among the events. So the time counts as over from 5 seconds before the end of the countdown.
 
 ### Every event, and what the window shows
 
@@ -523,7 +534,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 11. The model holds no token and no verification-code candidate. The setup field is emptied with its undo history.
 12. The code boxes take digits only, accept a paste of six, send nothing before the button or Enter, and take keys only after a click or one second.
 13. The device fingerprint is shown whole.
-14. The end sentence is chosen at `InviteSpent`: by the spend reason if the session never became active, else by the end reason. `Denied` has four sentences, `AuditFailed` two.
+14. The end sentence is chosen at `InviteSpent`: by the spend reason if the session never became active, else by the end reason. `Denied` has four sentences, `AuditFailed` three.
 15. A "Starting …" state that can be cancelled, and a closing screen for the up to 30 seconds.
 16. Margins instead of line markers; no bidi isolates; each untrusted text laid out on its own; no foreign value inside a sentence of the program.
 17. 256 KiB of output for each command; 96 MiB kept, counted with 4 bytes a row and 256 an entry; oldest ended entries dropped with a note.

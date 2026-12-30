@@ -1,0 +1,1057 @@
+//! What the host person reads when a session or an attempt is over.
+//!
+//! Every sentence here has to be true in each case that leads to it: "Nobody has
+//! access to this computer any more." is what a person relies on.
+
+use std::error::Error as _;
+use std::path::Path;
+use std::time::Instant;
+
+use reach_audit::{Exit, TransferResult};
+use reach_host::{EndReason, HostError, SpendReason};
+use reach_proto::transfer::Direction;
+use reach_text::{Shown, shown_line};
+
+use crate::Text;
+use crate::model::path;
+use crate::screen::{EndedScreen, Summary};
+
+/// What the person did about an open request, or to end the session. A code that
+/// was sent is not in it: it is the cause of [`SpendReason::WrongCode`] and of
+/// no other refusal.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum Did {
+    #[default]
+    Nothing,
+    Refused,
+    Disconnected,
+}
+
+/// What was heard of one host that says how it ended.
+#[derive(Default)]
+pub(crate) struct Heard {
+    /// The reason the host core gave for the end of the connection, and when.
+    pub(crate) end: Option<(EndReason, Instant)>,
+    pub(crate) spent: Option<SpendReason>,
+    /// Why there is no audit log.
+    pub(crate) no_log: Option<Shown>,
+    pub(crate) did: Did,
+    pub(crate) counts: Counts,
+}
+
+impl Heard {
+    /// The end of a host that did start. `summary` is of its session, if one
+    /// became active, and `time_over` whether the time to answer had run out.
+    pub(crate) fn ended(&self, summary: Option<Summary>, time_over: bool) -> EndedScreen {
+        let sentence = if summary.is_some() {
+            self.why_the_session_ended()
+        } else {
+            self.why_there_was_none(time_over)
+        };
+        let detail = match sentence {
+            Text::EndNoLog => self.no_log.iter().cloned().collect(),
+            _ => Vec::new(),
+        };
+        EndedScreen {
+            detail,
+            ..EndedScreen::new(sentence, summary)
+        }
+    }
+
+    fn why_the_session_ended(&self) -> Text {
+        match self.end {
+            Some((reason, _)) => match reason {
+                EndReason::HostDisconnected => Text::EndYouDisconnected,
+                EndReason::HelperDisconnected => Text::EndHelperEnded,
+                EndReason::ConnectionLost => Text::EndConnectionLost,
+                EndReason::HostClosed => Text::EndWindowCouldNotShow,
+                EndReason::AuditFailed => Text::EndLogFailed,
+                EndReason::TooManyRefusals => Text::EndTooManyRefusals,
+                EndReason::HelperStalled => Text::EndHelperStalled,
+            },
+            None if self.did == Did::Disconnected => Text::EndYouDisconnected,
+            None => Text::EndProgramError,
+        }
+    }
+
+    /// By the spend reason, and by the end reason where that says no more than
+    /// that the connection is over.
+    fn why_there_was_none(&self, time_over: bool) -> Text {
+        match self.spent {
+            Some(SpendReason::Denied) => return self.why_refused(time_over),
+            Some(SpendReason::WrongCode) => return Text::SpentWrongCode,
+            Some(SpendReason::TooManyFailures) => return Text::SpentTooManyFailures,
+            Some(SpendReason::Expired) => return Text::SpentExpired,
+            Some(SpendReason::SessionEnded | SpendReason::HostClosed) | None => {}
+        }
+        match self.end.map(|(reason, _)| reason) {
+            Some(EndReason::HostDisconnected) => self.why_refused(time_over),
+            Some(EndReason::HelperDisconnected) => Text::SpentHelperLeft,
+            Some(EndReason::ConnectionLost) => Text::SpentConnectionLost,
+            Some(EndReason::HostClosed) => Text::SpentWindowCouldNotShow,
+            Some(EndReason::AuditFailed) if self.no_log.is_some() => Text::EndNoLog,
+            Some(EndReason::AuditFailed) => Text::SpentLogFailed,
+            // Not without a session.
+            Some(EndReason::TooManyRefusals | EndReason::HelperStalled) => Text::EndProgramError,
+            // Not told to end, it closes only because nobody takes its events.
+            None if self.spent == Some(SpendReason::HostClosed) => Text::SpentWindowCouldNotShow,
+            None if self.did != Did::Nothing => self.why_refused(time_over),
+            None => Text::EndProgramError,
+        }
+    }
+
+    /// The host core does not say why. What the person did is the reason only if
+    /// they did it, and a cause that is not known is never called theirs.
+    fn why_refused(&self, time_over: bool) -> Text {
+        match self.did {
+            Did::Refused => Text::SpentYouRefused,
+            Did::Disconnected => Text::SpentYouDisconnected,
+            Did::Nothing if time_over => Text::SpentNotAnswered,
+            Did::Nothing => Text::SpentRefused,
+        }
+    }
+}
+
+/// What the summary counts beside what the live view does.
+#[derive(Default)]
+pub(crate) struct Counts {
+    /// Commands that ended by themselves.
+    by_themselves: u64,
+    sent: u64,
+    received: u64,
+    /// The transfers that are running. The host core bounds them.
+    running: Vec<(u64, Direction)>,
+}
+
+impl Counts {
+    pub(crate) fn command_ended(&mut self, exit: &Exit) {
+        if matches!(exit, Exit::Code(_)) {
+            self.by_themselves = self.by_themselves.saturating_add(1);
+        }
+    }
+
+    pub(crate) fn transfer_began(&mut self, seq: u64, direction: Direction) {
+        self.running.push((seq, direction));
+    }
+
+    /// The end of a transfer names its number and not its way, and the helper
+    /// chooses the numbers. If two under one number go both ways, a whole file
+    /// counts as sent: none that left this computer may be missing.
+    pub(crate) fn transfer_ended(&mut self, seq: u64, result: &TransferResult) {
+        let going = |way| self.running.iter().position(|one| *one == (seq, way));
+        let from_here = going(Direction::FromHost);
+        let Some(at) = going(Direction::ToHost).or(from_here) else {
+            return;
+        };
+        self.running.remove(at);
+        match result {
+            TransferResult::Failed(_) => {}
+            TransferResult::Done if from_here.is_some() => self.sent = self.sent.saturating_add(1),
+            TransferResult::Done | TransferResult::Replaced => {
+                self.received = self.received.saturating_add(1);
+            }
+        }
+    }
+
+    /// Of so many commands those that did not end by themselves. What still runs
+    /// at the end is stopped by it.
+    pub(crate) fn stopped_of(&self, commands: u64) -> u64 {
+        commands.saturating_sub(self.by_themselves)
+    }
+
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent
+    }
+
+    pub(crate) fn received(&self) -> u64 {
+        self.received
+    }
+}
+
+impl EndedScreen {
+    /// The end of a host that is over.
+    fn new(sentence: Text, summary: Option<Summary>) -> Self {
+        Self {
+            heading: if summary.is_some() {
+                Text::EndedHeading
+            } else {
+                Text::NoSessionHeading
+            },
+            sentence,
+            reason: None,
+            detail: Vec::new(),
+            access: Some(nobody(summary.as_ref())),
+            summary,
+            offers_settings: false,
+            folder: None,
+        }
+    }
+
+    /// The relay will not take the host. `why` is the sentence for its error.
+    pub(crate) fn relay_failed(why: Text) -> Self {
+        if why == Text::RelayRefusedAccess {
+            return Self {
+                offers_settings: true,
+                ..Self::new(why, None)
+            };
+        }
+        Self {
+            reason: Some(why),
+            ..Self::new(Text::RelayNotReached, None)
+        }
+    }
+
+    pub(crate) fn start_failed(error: &HostError, log_folder: &Path) -> Self {
+        let (sentence, detail) = match error {
+            HostError::AuditDir(error) => {
+                // The host core puts the folder before the words of the system.
+                let named = error.to_string();
+                let folder = format!("{}: ", log_folder.display());
+                let rows = match named.strip_prefix(&folder) {
+                    Some(said) => vec![path(log_folder), shown_line(said)],
+                    None => vec![shown_line(&named)],
+                };
+                (Text::StartAuditDir, rows)
+            }
+            HostError::Runner(error) => {
+                // Without the English words the error has for itself.
+                let said = error
+                    .source()
+                    .map_or_else(|| error.to_string(), ToString::to_string);
+                (Text::StartRunner, vec![shown_line(&said)])
+            }
+            HostError::Randomness => (Text::StartRandomness, Vec::new()),
+            // Of a connection, which there is none of yet.
+            HostError::AuthTimedOut | HostError::Connection(_) => {
+                (Text::EndProgramError, Vec::new())
+            }
+        };
+        Self {
+            detail,
+            ..Self::new(sentence, None)
+        }
+    }
+
+    /// The host was waited for and is not closed. Whatever was said before, it
+    /// is not known now that nobody has access.
+    pub(crate) fn not_closed(self) -> Self {
+        Self {
+            heading: Text::NotClosedHeading,
+            access: None,
+            folder: self.folder,
+            ..Self::new(Text::NotClosedInTime, self.summary)
+        }
+    }
+
+    /// The host is only now told to end.
+    pub(crate) fn not_known_closed(self) -> Self {
+        Self {
+            access: None,
+            ..self
+        }
+    }
+
+    /// The host is closed. After [`not_closed`](Self::not_closed) that changes
+    /// nothing: its sentence asks the person to look for themselves, and the line
+    /// about access would say that they need not.
+    pub(crate) fn closed(self) -> Self {
+        if self.heading == Text::NotClosedHeading {
+            return self;
+        }
+        Self {
+            access: Some(nobody(self.summary.as_ref())),
+            ..self
+        }
+    }
+}
+
+/// The line about access once the host is over.
+fn nobody(session: Option<&Summary>) -> Text {
+    if session.is_some() {
+        Text::NobodyHasAccess
+    } else {
+        Text::NobodyHadAccess
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::time::Duration;
+
+    use reach_host::{ConnectorError, HostEvent, RunError, Trouble};
+    use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
+    use reach_proto::transfer::Failure;
+    use reach_text::shown_label;
+
+    use super::*;
+    use crate::model::tests::{
+        active, at_approval, at_invite, at_live, at_start, connecting, invite_ready, live, offer,
+        on_every_screen, request, secs, spent, starting, type_digits,
+    };
+    use crate::screen::Screen;
+    use crate::{Action, App, Control, Effect, Report};
+
+    fn ended(app: &App) -> &EndedScreen {
+        match app.screen() {
+            Screen::Ended(ended) => ended,
+            other => panic!("not the end: {other:?}"),
+        }
+    }
+
+    fn session_ended(reason: EndReason) -> HostEvent {
+        HostEvent::SessionEnded { reason }
+    }
+
+    fn closed(in_time: bool) -> Report {
+        Report::HostClosed { in_time }
+    }
+
+    /// The two events of an end, in the order of the host core; the screen waits
+    /// for the second.
+    fn finish(app: &mut App, end: EndReason, why: SpendReason, now: Instant) {
+        app.event(session_ended(end), now);
+        assert!(!matches!(app.screen(), Screen::Ended(_)));
+        app.event(spent(why), now);
+    }
+
+    fn refused(app: &mut App, why: SpendReason, now: Instant) {
+        finish(app, EndReason::HostDisconnected, why, now);
+    }
+
+    fn assert_no_session(app: &App, sentence: Text) {
+        let ended = ended(app);
+        assert_eq!(ended.sentence, sentence);
+        assert_eq!(ended.heading, Text::NoSessionHeading);
+        assert_eq!(ended.access, Some(Text::NobodyHadAccess));
+        assert!(ended.summary.is_none());
+    }
+
+    fn rows(ended: &EndedScreen) -> Vec<&str> {
+        ended.detail.iter().map(Shown::as_str).collect()
+    }
+
+    // Without a session.
+
+    #[test]
+    fn a_wrong_code_is_not_you_disconnected() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.event(session_ended(EndReason::HostDisconnected), now);
+        assert!(!matches!(app.screen(), Screen::Ended(_)));
+        app.event(spent(SpendReason::WrongCode), now);
+        assert_no_session(&app, Text::SpentWrongCode);
+    }
+
+    #[test]
+    fn deny_says_you_refused() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        app.action(Action::Deny, now);
+        // Pressed again it disconnects, and the refusal was first.
+        app.action(Action::Deny, now);
+        refused(&mut app, SpendReason::Denied, now);
+        assert_no_session(&app, Text::SpentYouRefused);
+    }
+
+    #[test]
+    fn disconnect_while_asked_says_you_disconnected() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        let effects = app.action(Action::Deny, now);
+        assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+        refused(&mut app, SpendReason::Denied, now);
+        assert_no_session(&app, Text::SpentYouDisconnected);
+    }
+
+    #[test]
+    fn no_answer_says_not_answered_in_time() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        let over = now + APPROVAL_TIMEOUT;
+        app.tick(over);
+        refused(&mut app, SpendReason::Denied, over);
+        assert_no_session(&app, Text::SpentNotAnswered);
+    }
+
+    /// The host core's time began before the request arrived here, so it is over
+    /// there while a little is left on this screen.
+    #[test]
+    fn the_time_can_be_over_a_little_before_it_is_here() {
+        let now = Instant::now();
+        let slack = now + APPROVAL_TIMEOUT.saturating_sub(EVENT_SEND_TIMEOUT);
+        for (at, sentence) in [
+            (slack, Text::SpentNotAnswered),
+            (slack - Duration::from_millis(1), Text::SpentRefused),
+        ] {
+            let mut app = at_approval(now);
+            refused(&mut app, SpendReason::Denied, at);
+            assert_no_session(&app, sentence);
+        }
+    }
+
+    /// A code that was sent is no cause of a refusal that is not a wrong code.
+    #[test]
+    fn a_code_sent_too_late_says_not_answered_in_time() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        let last = now + APPROVAL_TIMEOUT - Duration::from_millis(1);
+        let effects = app.action(Action::Allow, last);
+        assert!(matches!(effects[..], [Effect::Decide(_)]), "{effects:?}");
+        refused(&mut app, SpendReason::Denied, last);
+        assert_no_session(&app, Text::SpentNotAnswered);
+    }
+
+    #[test]
+    fn what_is_pressed_after_the_time_ran_out_refused_nothing() {
+        let now = Instant::now();
+        let over = now + APPROVAL_TIMEOUT;
+        for presses in [1, 2] {
+            let mut app = at_approval(now);
+            for _ in 0..presses {
+                assert_eq!(app.action(Action::Deny, over).len(), 1);
+            }
+            refused(&mut app, SpendReason::Denied, over);
+            assert_no_session(&app, Text::SpentNotAnswered);
+        }
+    }
+
+    /// Between the two events the button is still there.
+    #[test]
+    fn what_is_pressed_after_the_request_was_withdrawn_refused_nothing() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        app.event(session_ended(EndReason::HostDisconnected), now);
+        assert!(matches!(
+            app.action(Action::Deny, now)[..],
+            [Effect::Disconnect]
+        ));
+        // Judged by when the request ended, not by when the invite was spent.
+        app.event(spent(SpendReason::Denied), now + APPROVAL_TIMEOUT);
+        assert_no_session(&app, Text::SpentRefused);
+    }
+
+    #[test]
+    fn a_refusal_nobody_here_caused_says_refused() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        refused(&mut app, SpendReason::Denied, now);
+        assert_no_session(&app, Text::SpentRefused);
+    }
+
+    #[test]
+    fn what_was_done_about_one_request_is_not_said_of_the_next() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        app.action(Action::Deny, now);
+        app.event(request("ben"), now);
+        refused(&mut app, SpendReason::Denied, now);
+        assert_no_session(&app, Text::SpentRefused);
+    }
+
+    #[test]
+    fn too_many_failures() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        app.event(spent(SpendReason::TooManyFailures), now);
+        assert_no_session(&app, Text::SpentTooManyFailures);
+    }
+
+    #[test]
+    fn expiry() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        app.event(spent(SpendReason::Expired), now + secs(900));
+        assert_no_session(&app, Text::SpentExpired);
+    }
+
+    /// Whatever was answered: the code can be on its way when the helper goes.
+    #[test]
+    fn a_helper_who_leaves_while_asked_ended_no_session() {
+        let now = Instant::now();
+        for (end, sentence) in [
+            (EndReason::HelperDisconnected, Text::SpentHelperLeft),
+            (EndReason::ConnectionLost, Text::SpentConnectionLost),
+        ] {
+            for answer in [None, Some(Action::Allow), Some(Action::Deny)] {
+                let mut app = at_approval(now);
+                type_digits(&mut app, "123456", now);
+                if let Some(answer) = answer {
+                    app.action(answer, now);
+                }
+                finish(&mut app, end, SpendReason::SessionEnded, now);
+                assert_no_session(&app, sentence);
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_that_takes_nothing_before_a_session_ended_none() {
+        let now = Instant::now();
+        // The request was never taken; the begin of the session was not.
+        for mut app in [at_invite(now), at_approval(now)] {
+            let end = EndReason::HostClosed;
+            finish(&mut app, end, SpendReason::HostClosed, now);
+            assert_no_session(&app, Text::SpentWindowCouldNotShow);
+        }
+        // The invite was not taken, or nothing after it.
+        let mut app = at_invite(now);
+        app.event(spent(SpendReason::HostClosed), now);
+        assert_no_session(&app, Text::SpentWindowCouldNotShow);
+        let mut app = connecting(now);
+        app.event(spent(SpendReason::HostClosed), now);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::SpentWindowCouldNotShow);
+    }
+
+    #[test]
+    fn audit_failed_after_unavailable_says_no_log_with_the_reason_on_its_row() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        let reason = "No space left\u{1b}[2J".to_owned();
+        app.event(HostEvent::AuditLogUnavailable { reason }, now);
+        let end = EndReason::AuditFailed;
+        finish(&mut app, end, SpendReason::SessionEnded, now);
+        assert_no_session(&app, Text::EndNoLog);
+        assert_eq!(rows(ended(&app)), ["No space left\u{fffd}[2J"]);
+    }
+
+    /// The window did not take that the session is active, or that there is no
+    /// log.
+    #[test]
+    fn audit_failed_without_a_session_and_without_a_reason() {
+        let now = Instant::now();
+        for why in [SpendReason::HostClosed, SpendReason::SessionEnded] {
+            let mut app = at_approval(now);
+            finish(&mut app, EndReason::AuditFailed, why, now);
+            assert_no_session(&app, Text::SpentLogFailed);
+            assert!(ended(&app).detail.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_relay_that_refuses_access_offers_settings() {
+        let now = Instant::now();
+        let mut app = connecting(now);
+        let error = ConnectorError::Unauthorized;
+        app.event(HostEvent::RelayFailed { error }, now);
+        assert!(ended(&app).offers_settings);
+        // The last event and the close change nothing.
+        app.event(spent(SpendReason::HostClosed), now);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::RelayRefusedAccess);
+        assert_eq!(ended(&app).reason, None);
+        assert!(ended(&app).offers_settings);
+    }
+
+    #[test]
+    fn other_relay_failure_names_its_kind() {
+        let now = Instant::now();
+        let away = ConnectorError::Unavailable(Trouble::NoAnswer, "words".into());
+        for (error, reason) in [
+            (away, Text::TroubleNoAnswer),
+            (ConnectorError::Conflict, Text::RelayConflict),
+            (ConnectorError::Closed, Text::RelayClosed),
+        ] {
+            let mut app = connecting(now);
+            app.event(HostEvent::RelayFailed { error }, now);
+            app.event(spent(SpendReason::HostClosed), now);
+            assert_no_session(&app, Text::RelayNotReached);
+            assert_eq!(ended(&app).reason, Some(reason));
+            assert!(!ended(&app).offers_settings);
+        }
+    }
+
+    #[test]
+    fn cancel_returns_to_start_without_an_end_screen() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        app.action(Action::Cancel, now);
+        app.event(spent(SpendReason::HostClosed), now);
+        app.report(closed(true), now);
+        assert!(matches!(app.screen(), Screen::Start(_)));
+    }
+
+    #[test]
+    fn start_failures_have_their_sentences() {
+        let now = Instant::now();
+        let other = |text: &str| io::Error::other(text.to_owned());
+        let runner = |error| HostError::Runner(error);
+        for (error, sentence, detail) in [
+            // The folder of `start()`, as the host core puts it before the words.
+            (
+                HostError::AuditDir(other("/logs: denied\u{202e}")),
+                Text::StartAuditDir,
+                vec!["/logs", "denied\u{fffd}"],
+            ),
+            // Another folder than is known here: nothing is said of ours.
+            (
+                HostError::AuditDir(other("/other: denied")),
+                Text::StartAuditDir,
+                vec!["/other: denied"],
+            ),
+            (
+                runner(RunError::CommandFiles(other("/run: denied"))),
+                Text::StartRunner,
+                vec!["/run: denied"],
+            ),
+            (
+                runner(RunError::Closed),
+                Text::StartRunner,
+                vec!["the session has ended"],
+            ),
+            (HostError::Randomness, Text::StartRandomness, vec![]),
+            // No start fails with it.
+            (HostError::AuthTimedOut, Text::EndProgramError, vec![]),
+        ] {
+            let mut app = starting(now);
+            app.report(Report::StartFailed(error), now);
+            assert_no_session(&app, sentence);
+            assert_eq!(rows(ended(&app)), detail);
+            assert_eq!(offer(&app, Control::NewInvite), Some(true));
+        }
+    }
+
+    // After a session.
+
+    #[test]
+    fn a_session_ends_with_its_reason_and_its_summary() {
+        let now = Instant::now();
+        let over = SpendReason::SessionEnded;
+        for (end, why, sentence) in [
+            (EndReason::HostDisconnected, over, Text::EndYouDisconnected),
+            (EndReason::HelperDisconnected, over, Text::EndHelperEnded),
+            (EndReason::ConnectionLost, over, Text::EndConnectionLost),
+            (EndReason::HelperStalled, over, Text::EndHelperStalled),
+            (EndReason::TooManyRefusals, over, Text::EndTooManyRefusals),
+            (EndReason::AuditFailed, over, Text::EndLogFailed),
+            (
+                EndReason::HostClosed,
+                SpendReason::HostClosed,
+                Text::EndWindowCouldNotShow,
+            ),
+        ] {
+            let mut app = at_live(now);
+            if end == EndReason::HostDisconnected {
+                app.action(Action::Disconnect, now);
+            }
+            command(&mut app, 1, Some(Exit::Code(1)), now);
+            command(&mut app, 2, Some(Exit::TimedOut), now);
+            command(&mut app, 3, Some(Exit::Killed), now);
+            // Still running at the end, which stops it.
+            command(&mut app, 4, None, now);
+            let whole = TransferResult::Done;
+            transfer(&mut app, 5, Direction::FromHost, whole.clone(), now);
+            transfer(&mut app, 6, Direction::ToHost, whole, now);
+            transfer(
+                &mut app,
+                7,
+                Direction::ToHost,
+                TransferResult::Replaced,
+                now,
+            );
+            let failed = TransferResult::Failed(Failure::Io);
+            transfer(&mut app, 8, Direction::FromHost, failed, now);
+            app.event(session_ended(end), now + secs(252));
+            assert!(matches!(app.screen(), Screen::Live(_)));
+            // What the end itself takes is no part of the session.
+            app.event(spent(why), now + secs(255));
+            let ended = ended(&app);
+            assert_eq!(ended.sentence, sentence);
+            assert_eq!(ended.heading, Text::EndedHeading);
+            assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+            assert_eq!(
+                ended.summary,
+                Some(Summary {
+                    label: shown_label("anna"),
+                    duration: secs(252),
+                    commands: 4,
+                    stopped: 3,
+                    sent: 1,
+                    received: 2,
+                    audit_log: Some(shown_line("/logs/one.jsonl")),
+                })
+            );
+        }
+    }
+
+    fn command(app: &mut App, seq: u64, exit: Option<Exit>, now: Instant) {
+        let shell = reach_proto::exec::Shell::Bash;
+        let text = "ls".into();
+        app.event(HostEvent::CommandStarted { seq, shell, text }, now);
+        if let Some(exit) = exit {
+            let output_skipped = 0;
+            app.event(
+                HostEvent::CommandFinished {
+                    seq,
+                    exit,
+                    output_skipped,
+                },
+                now,
+            );
+        }
+    }
+
+    fn began(seq: u64, direction: Direction) -> HostEvent {
+        HostEvent::TransferStarted {
+            seq,
+            direction,
+            path: "/a".into(),
+            size: None,
+            force: false,
+        }
+    }
+
+    fn finished(seq: u64, result: TransferResult) -> HostEvent {
+        HostEvent::TransferFinished {
+            seq,
+            result,
+            size: 1,
+            sha256: "00".into(),
+        }
+    }
+
+    fn transfer(app: &mut App, seq: u64, way: Direction, result: TransferResult, now: Instant) {
+        app.event(began(seq, way), now);
+        app.event(finished(seq, result), now);
+    }
+
+    /// The helper chooses the numbers. Two transfers under one must not make a
+    /// file that left this computer one that came.
+    #[test]
+    fn a_file_that_was_sent_is_never_counted_as_received() {
+        let now = Instant::now();
+        let failed = || TransferResult::Failed(Failure::Io);
+        let (from, to) = (Direction::FromHost, Direction::ToHost);
+        for (ways, results, counts) in [
+            ([from, to], [failed(), TransferResult::Done], (1, 0)),
+            ([to, from], [failed(), TransferResult::Done], (1, 0)),
+            ([to, from], [TransferResult::Done, failed()], (1, 0)),
+            // Only a file that came replaces one.
+            (
+                [from, to],
+                [TransferResult::Replaced, TransferResult::Done],
+                (1, 1),
+            ),
+        ] {
+            let mut app = at_live(now);
+            for way in ways {
+                app.event(began(1, way), now);
+            }
+            for result in results {
+                app.event(finished(1, result), now);
+            }
+            let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+            finish(&mut app, end, why, now);
+            let summary = ended(&app).summary.as_ref().unwrap();
+            assert_eq!((summary.sent, summary.received), counts);
+        }
+    }
+
+    /// The host ends as told, whichever it is told first.
+    #[test]
+    fn a_session_that_begins_after_a_disconnect_is_a_session() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.action(Action::Deny, now);
+        app.event(active(), now);
+        assert!(live(&app).disconnecting);
+        let end = EndReason::HostDisconnected;
+        finish(&mut app, end, SpendReason::SessionEnded, now);
+        assert_eq!(ended(&app).sentence, Text::EndYouDisconnected);
+        assert!(ended(&app).summary.is_some());
+    }
+
+    #[test]
+    fn nothing_of_the_host_before_is_told_of_the_next() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        command(&mut app, 1, Some(Exit::Code(0)), now);
+        let reason = "old".to_owned();
+        app.event(HostEvent::AuditLogUnavailable { reason }, now);
+        app.action(Action::Disconnect, now);
+        let end = EndReason::HostDisconnected;
+        finish(&mut app, end, SpendReason::SessionEnded, now);
+        app.report(closed(true), now);
+        app.action(Action::NewInvite, now);
+        app.event(invite_ready(), now);
+        app.event(request("ben"), now);
+        app.event(active(), now);
+        command(&mut app, 1, None, now);
+        let end = EndReason::AuditFailed;
+        finish(&mut app, end, SpendReason::SessionEnded, now);
+        let ended = ended(&app);
+        assert_eq!(ended.sentence, Text::EndLogFailed);
+        assert!(ended.detail.is_empty());
+        assert_eq!(ended.summary.as_ref().unwrap().stopped, 1);
+    }
+
+    // What is not known.
+
+    /// Nothing on the screen says that nobody has access, before or after.
+    #[test]
+    fn not_closed_in_time_says_so() {
+        let now = Instant::now();
+        let mut cancelled = at_invite(now);
+        cancelled.action(Action::Cancel, now);
+        let mut asked = at_approval(now);
+        asked.action(Action::Deny, now);
+        asked.action(Action::Deny, now);
+        let mut disconnected = at_live(now);
+        disconnected.action(Action::Disconnect, now);
+        let mut over = at_live(now);
+        let end = EndReason::HelperDisconnected;
+        finish(&mut over, end, SpendReason::SessionEnded, now);
+        let mut failed = connecting(now);
+        let error = ConnectorError::Unauthorized;
+        failed.event(HostEvent::RelayFailed { error }, now);
+        for (mut app, session) in [
+            (cancelled, false),
+            (asked, false),
+            (disconnected, true),
+            (over, true),
+            (failed, false),
+        ] {
+            // The second is of a host that is closed after all.
+            for in_time in [false, true] {
+                app.report(closed(in_time), now);
+                let ended = ended(&app);
+                assert_eq!(ended.sentence, Text::NotClosedInTime);
+                assert_eq!(ended.heading, Text::NotClosedHeading);
+                assert_eq!(ended.access, None);
+                assert_eq!(ended.reason, None);
+                assert!(ended.detail.is_empty() && !ended.offers_settings);
+                assert_eq!(ended.summary.is_some(), session);
+                assert_eq!(offer(&app, Control::NewInvite), Some(in_time));
+            }
+        }
+    }
+
+    /// Until the answer to the disconnect it is not known that nobody has
+    /// access.
+    #[test]
+    fn an_unexpected_close_claims_nothing_until_it_is_confirmed() {
+        let now = Instant::now();
+        for (mut app, access) in [
+            (starting(now), Text::NobodyHadAccess),
+            (at_approval(now), Text::NobodyHadAccess),
+            (at_live(now), Text::NobodyHasAccess),
+        ] {
+            app.report(closed(true), now);
+            assert_eq!(ended(&app).sentence, Text::EndProgramError);
+            assert_eq!(ended(&app).access, None);
+            app.report(closed(true), now);
+            assert_eq!(ended(&app).sentence, Text::EndProgramError);
+            assert_eq!(ended(&app).access, Some(access));
+        }
+    }
+
+    /// The last events can be missing: the host core waits for them only so long.
+    #[test]
+    fn a_disconnect_without_a_last_word_is_still_yours() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.action(Action::Disconnect, now);
+        app.report(closed(true), now);
+        assert_eq!(ended(&app).sentence, Text::EndYouDisconnected);
+        assert_eq!(ended(&app).access, Some(Text::NobodyHasAccess));
+        let mut app = at_approval(now);
+        app.action(Action::Deny, now);
+        app.action(Action::Deny, now);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::SpentYouRefused);
+    }
+
+    /// The host core gives neither without a session. A sentence that speaks of
+    /// one would be untrue.
+    #[test]
+    fn an_end_that_cannot_be_is_an_error_of_the_program() {
+        let now = Instant::now();
+        for end in [EndReason::TooManyRefusals, EndReason::HelperStalled] {
+            let mut app = at_approval(now);
+            finish(&mut app, end, SpendReason::SessionEnded, now);
+            assert_no_session(&app, Text::EndProgramError);
+        }
+    }
+
+    #[test]
+    fn an_end_without_an_active_session_has_no_summary_and_says_so() {
+        let now = Instant::now();
+        let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+        let mut app = at_approval(now);
+        finish(&mut app, end, why, now);
+        assert_no_session(&app, Text::SpentHelperLeft);
+        let mut app = at_approval(now);
+        app.event(active(), now);
+        finish(&mut app, end, why, now);
+        assert_eq!(ended(&app).heading, Text::EndedHeading);
+        assert_eq!(ended(&app).access, Some(Text::NobodyHasAccess));
+        assert!(ended(&app).summary.is_some());
+    }
+
+    #[test]
+    fn new_invite_is_offered_and_starts_a_host() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+        finish(&mut app, end, why, now);
+        assert_eq!(offer(&app, Control::NewInvite), Some(false));
+        app.report(closed(true), now);
+        assert_eq!(offer(&app, Control::NewInvite), Some(true));
+        let effects = app.action(Action::NewInvite, now);
+        assert!(matches!(effects[..], [Effect::StartHost]), "{effects:?}");
+        assert!(matches!(app.screen(), Screen::Starting));
+    }
+
+    #[test]
+    fn a_folder_that_could_not_be_shown_is_named() {
+        let now = Instant::now();
+        let folder = |app: &App| match app.screen() {
+            Screen::Live(live) => live.folder.clone(),
+            Screen::Ended(ended) => ended.folder.clone(),
+            other => panic!("{other:?}"),
+        };
+        let failed = || Report::FolderShown(Err("denied\u{202e}".into()));
+        let assert_named = |app: &App| {
+            let note = folder(app).unwrap();
+            assert_eq!(note.sentence, Text::FolderNotShown);
+            let rows: Vec<_> = note.rows.iter().map(Shown::as_str).collect();
+            assert_eq!(rows, ["/logs", "denied\u{fffd}"]);
+        };
+        let mut app = at_live(now);
+        let before = app.revision();
+        app.report(Report::FolderShown(Ok(())), now);
+        assert!(folder(&app).is_none());
+        assert_eq!(app.revision(), before);
+        app.report(failed(), now);
+        assert_named(&app);
+        // It is still wanted when the session ends, and until the folder shows.
+        let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+        finish(&mut app, end, why, now);
+        assert_named(&app);
+        app.report(closed(false), now);
+        assert_named(&app);
+        app.report(Report::FolderShown(Ok(())), now);
+        assert!(folder(&app).is_none());
+        app.report(failed(), now);
+        assert_named(&app);
+    }
+
+    // The table of events.
+
+    fn every_event() -> Vec<HostEvent> {
+        let error = || ConnectorError::Unavailable(Trouble::NoAnswer, "why".into());
+        let events = vec![
+            HostEvent::LeftoversRemain {
+                directory: "/run".into(),
+                entry: "/run/a".into(),
+                reason: "why".into(),
+            },
+            HostEvent::CleanUpUnavailable {
+                directory: "/run".into(),
+            },
+            HostEvent::RelayConnecting {
+                relay: "relay.example:443".into(),
+            },
+            HostEvent::RelayUnreachable { error: error() },
+            HostEvent::RelayRestored,
+            invite_ready(),
+            request("ben"),
+            active(),
+            HostEvent::CommandStarted {
+                seq: 1,
+                shell: reach_proto::exec::Shell::Bash,
+                text: "ls".into(),
+            },
+            HostEvent::CommandOutput {
+                seq: 1,
+                stderr: false,
+                bytes: "out".into(),
+            },
+            HostEvent::CommandFinished {
+                seq: 1,
+                exit: Exit::Code(0),
+                output_skipped: 0,
+            },
+            began(2, Direction::ToHost),
+            finished(2, TransferResult::Done),
+            HostEvent::InfoSent { seq: 3 },
+            HostEvent::RelayFailed { error: error() },
+            HostEvent::AuditLogUnavailable {
+                reason: "why".into(),
+            },
+            session_ended(EndReason::HelperDisconnected),
+            spent(SpendReason::SessionEnded),
+        ];
+        let kinds: Vec<_> = events.iter().map(std::mem::discriminant).collect();
+        for (at, kind) in kinds.iter().enumerate() {
+            assert!(!kinds[..at].contains(kind), "{:?}", events[at]);
+        }
+        assert_eq!(kinds.len(), 18);
+        events
+    }
+
+    fn name(screen: &Screen) -> &'static str {
+        match screen {
+            Screen::Setup(_) => "setup",
+            Screen::Start(_) => "start",
+            Screen::Starting => "starting",
+            Screen::Invite(_) => "invite",
+            Screen::Approval(_) => "approval",
+            Screen::Live(_) => "live",
+            Screen::Closing => "closing",
+            Screen::Ended(_) => "ended",
+            Screen::AlreadyOpen => "already open",
+        }
+    }
+
+    #[test]
+    fn every_event_in_every_screen() {
+        let now = Instant::now();
+        let screens = on_every_screen(now).len();
+        for at in 0..screens {
+            for event in every_event() {
+                let mut app = on_every_screen(now).remove(at);
+                let before = name(app.screen());
+                let said = format!("{event:?} on {before}");
+                let expected = match (before, &event) {
+                    (
+                        "starting",
+                        HostEvent::RelayConnecting { .. }
+                        | HostEvent::RelayUnreachable { .. }
+                        | HostEvent::InviteReady { .. },
+                    ) => "invite",
+                    ("starting" | "invite" | "approval", HostEvent::ApprovalRequested { .. }) => {
+                        "approval"
+                    }
+                    ("starting" | "invite" | "approval", HostEvent::SessionActive { .. }) => "live",
+                    ("starting" | "invite", HostEvent::RelayFailed { .. }) => "ended",
+                    ("invite" | "approval" | "live", HostEvent::InviteSpent { .. }) => "ended",
+                    _ => before,
+                };
+                app.event(event, now);
+                assert_eq!(name(app.screen()), expected, "{said}");
+            }
+        }
+    }
+
+    /// Without a host nothing is heard, so an app that was just started and hears
+    /// of an end shows none.
+    #[test]
+    fn an_end_without_a_host_is_not_shown() {
+        let now = Instant::now();
+        let mut app = at_start(now);
+        app.event(session_ended(EndReason::HelperDisconnected), now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert!(matches!(app.screen(), Screen::Start(_)));
+    }
+}

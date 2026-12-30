@@ -9,6 +9,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# For the ends of commands and transfers, which some events carry.
+reach-audit = { workspace = true }
 reach-host = { workspace = true }
 reach-proto = { workspace = true }
 reach-text = { workspace = true }
@@ -16,5 +18,3 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
-# For the ends of commands and transfers, which some events carry.
-reach-audit = { workspace = true }

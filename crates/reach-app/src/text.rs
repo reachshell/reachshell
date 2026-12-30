@@ -231,6 +231,9 @@ texts! {
     /// With [`NoSessionHeading`](Self::NoSessionHeading), in place of
     /// [`NobodyHasAccess`](Self::NobodyHasAccess).
     NobodyHadAccess,
+    /// The heading over [`NotClosedInTime`](Self::NotClosedInTime), whether there
+    /// was a session or not. No line about access stands with it.
+    NotClosedHeading,
     SummaryHelper,
     SummaryDuration,
     UnderOneMinute,
@@ -255,8 +258,11 @@ texts! {
     EndNoLog,
     EndLogFailed,
     EndWindowCouldNotShow,
+    /// For an end the host core gave no reason for that can be true. Stands under
+    /// both headings.
+    EndProgramError,
 
-    // Why an invite was spent without a session.
+    // Why there was no session.
     SpentYouRefused,
     SpentYouDisconnected,
     SpentNotAnswered,
@@ -265,6 +271,15 @@ texts! {
     SpentWrongCode,
     SpentTooManyFailures,
     SpentExpired,
+    /// What [`EndHelperEnded`](Self::EndHelperEnded),
+    /// [`EndConnectionLost`](Self::EndConnectionLost),
+    /// [`EndLogFailed`](Self::EndLogFailed) and
+    /// [`EndWindowCouldNotShow`](Self::EndWindowCouldNotShow) are called where no
+    /// session became active: this and the next three.
+    SpentHelperLeft,
+    SpentConnectionLost,
+    SpentLogFailed,
+    SpentWindowCouldNotShow,
 
     // Why there was no invite, and an end that took too long.
     RelayRefusedAccess,
@@ -276,6 +291,10 @@ texts! {
     StartRunner,
     StartRandomness,
     NotClosedInTime,
+
+    // After "Show log folder".
+    /// Followed by two rows: the folder and what the system said.
+    FolderNotShown,
 
     // Set up command line.
     SetUpCommandLine,
@@ -468,6 +487,7 @@ mod tests {
             Text::ApprovalHeading,
             Text::EndedHeading,
             Text::NoSessionHeading,
+            Text::NotClosedHeading,
         ] {
             for language in [Language::En, Language::De] {
                 let words = heading.in_language(language);

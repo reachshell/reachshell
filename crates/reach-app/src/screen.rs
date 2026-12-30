@@ -180,11 +180,53 @@ pub struct LiveScreen {
     pub disconnecting: bool,
     /// The path of the audit log of this session, on a row of its own.
     pub audit_log: Option<Shown>,
+    /// Where the folder of the audit logs is, once it could not be shown.
+    pub folder: Option<Note>,
 }
 
-/// The end. What it says of the session follows later in milestone 3.
+/// The end: of a session, of an attempt that came to none, or of the wait for a
+/// host that does not close.
 #[derive(Clone, Debug)]
-pub struct EndedScreen {}
+pub struct EndedScreen {
+    /// [`Text::EndedHeading`], [`Text::NoSessionHeading`] or
+    /// [`Text::NotClosedHeading`].
+    pub heading: Text,
+    /// Why, in one sentence.
+    pub sentence: Text,
+    /// A second sentence below it: what is wrong with the relay.
+    pub reason: Option<Text>,
+    /// What belongs to the sentence, on rows of its own.
+    pub detail: Vec<Shown>,
+    /// [`Text::NobodyHasAccess`] or [`Text::NobodyHadAccess`]. None as long as it
+    /// is not known that the host is over: then nothing on the screen may say so.
+    pub access: Option<Text>,
+    /// The session, if one became active.
+    pub summary: Option<Summary>,
+    /// Whether another setup text would help.
+    pub offers_settings: bool,
+    /// Where the folder of the audit logs is, once it could not be shown.
+    pub folder: Option<Note>,
+}
+
+/// What there was in a session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Summary {
+    /// What the helper calls itself, for a widget of its own with
+    /// [`Text::NotVerified`] beside it.
+    pub label: Shown,
+    /// How long it was active.
+    pub duration: Duration,
+    /// The commands.
+    pub commands: u64,
+    /// Those of them that did not end by themselves.
+    pub stopped: u64,
+    /// The files sent whole from this computer.
+    pub sent: u64,
+    /// The files received whole.
+    pub received: u64,
+    /// The path of its audit log, on a row of its own.
+    pub audit_log: Option<Shown>,
+}
 
 /// A sentence of the program with foreign text on rows of its own below it.
 #[derive(Clone, Debug)]

@@ -235,6 +235,7 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::NobodyHasAccess => "Niemand hat mehr Zugriff auf diesen Computer.",
         Text::NoSessionHeading => "Es gab keine Sitzung",
         Text::NobodyHadAccess => "Niemand hatte Zugriff auf diesen Computer.",
+        Text::NotClosedHeading => "Das Beenden hat zu lange gedauert",
         Text::SummaryHelper => "Helfer",
         Text::SummaryDuration => "Dauer",
         Text::UnderOneMinute => "weniger als eine Minute",
@@ -265,8 +266,9 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::EndWindowCouldNotShow => {
             "Die Sitzung wurde beendet, weil dieses Fenster nicht mehr zeigen konnte, was passiert."
         }
+        Text::EndProgramError => "Der Grund ist ein Fehler in diesem Programm.",
 
-        // Why an invite was spent without a session.
+        // Why there was no session.
         Text::SpentYouRefused => {
             "Du hast die Verbindung abgelehnt. Die Einladung kann nicht noch einmal verwendet \
              werden."
@@ -291,6 +293,21 @@ pub(super) fn de(text: Text) -> &'static str {
              verwendet werden."
         }
         Text::SpentExpired => "Die Einladung ist abgelaufen. Niemand hat sich verbunden.",
+        Text::SpentHelperLeft => {
+            "Der Helfer ist gegangen, bevor eine Sitzung begonnen hat. Die Einladung kann nicht \
+             noch einmal verwendet werden."
+        }
+        Text::SpentConnectionLost => {
+            "Die Verbindung zum Helfer ist abgebrochen, bevor eine Sitzung begonnen hat. Die \
+             Einladung kann nicht noch einmal verwendet werden."
+        }
+        Text::SpentLogFailed => {
+            "Das Protokoll konnte nicht geschrieben werden, und es hat keine Sitzung begonnen."
+        }
+        Text::SpentWindowCouldNotShow => {
+            "Es hat keine Sitzung begonnen, weil dieses Fenster nicht mehr zeigen konnte, was \
+             passiert."
+        }
 
         // Why there was no invite, and an end that took too long.
         Text::RelayRefusedAccess => {
@@ -307,6 +324,11 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::NotClosedInTime => {
             "Dieses Programm wurde mit dem Beenden nicht rechtzeitig fertig. Prüfe, ob noch \
              etwas läuft, das der Helfer gestartet hat."
+        }
+
+        // After "Show log folder".
+        Text::FolderNotShown => {
+            "Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:"
         }
 
         // Set up command line.

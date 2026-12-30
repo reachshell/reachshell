@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use reach_app::{
     Action, App, Control, Effect, InviteState, Language, Offer, Relay, Report, Screen,
-    SetupAtStart, Shown, Source, Start,
+    SetupAtStart, Shown, Source, Start, Text,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -355,6 +355,62 @@ proptest! {
                     prop_assert!(!(runs && live.disconnecting));
                 }
                 other => prop_assert!(!runs, "a host behind {:?}", other),
+            }
+        }
+    }
+
+    /// "Nobody has access" is on the screen only once the host is over, and a
+    /// session is spoken of only if there was one.
+    #[test]
+    fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
+        let mut now = Instant::now();
+        let mut app = app(now);
+        // Judged by what went in, as above.
+        let (mut told, mut over, mut closed, mut late) = (false, false, true, false);
+        let mut session = false;
+        for (input, wait) in &inputs {
+            now += Duration::from_millis(*wait);
+            match (input, app.screen()) {
+                (Input::Event(INVITE_SPENT), _)
+                | (Input::Event(RELAY_FAILED), Screen::Starting | Screen::Invite(_)) => over = true,
+                (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
+                (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
+                (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
+                _ => {}
+            }
+            for effect in feed(&mut app, input, now) {
+                match effect {
+                    Effect::StartHost => {
+                        (told, over, closed, late) = (false, false, false, false);
+                        session = false;
+                    }
+                    Effect::Disconnect => told = true,
+                    _ => {}
+                }
+            }
+            match app.screen() {
+                Screen::Live(_) => session = true,
+                Screen::Ended(ended) => {
+                    prop_assert_eq!(ended.summary.is_some(), session);
+                    let (heading, nobody) = if session {
+                        (Text::EndedHeading, Text::NobodyHasAccess)
+                    } else {
+                        (Text::NoSessionHeading, Text::NobodyHadAccess)
+                    };
+                    if late {
+                        prop_assert_eq!(ended.heading, Text::NotClosedHeading);
+                        prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
+                        prop_assert_eq!(ended.access, None);
+                    } else {
+                        prop_assert_eq!(ended.heading, heading);
+                        if let Some(access) = ended.access {
+                            prop_assert_eq!(access, nobody);
+                            prop_assert!(over, "a host that may still be there");
+                        }
+                        prop_assert!(ended.access.is_some() || !closed);
+                    }
+                }
+                _ => {}
             }
         }
     }

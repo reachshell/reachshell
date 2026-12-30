@@ -3,6 +3,7 @@
 //! toolkit, no I/O and no clock: whoever calls passes the time in.
 #![forbid(unsafe_code)]
 
+mod ended;
 mod model;
 mod screen;
 mod text;
@@ -16,7 +17,7 @@ pub use model::{
 pub use reach_text::Shown;
 pub use screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, Source, StartScreen, title,
+    SetupScreen, Source, StartScreen, Summary, title,
 };
 pub use text::{Language, Text};
 pub use value::{Filled, Value, fill};
