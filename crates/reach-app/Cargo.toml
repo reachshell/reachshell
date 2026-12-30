@@ -9,7 +9,9 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-reach-audit = { workspace = true }
-reach-host = { workspace = true }
 reach-proto = { workspace = true }
 reach-text = { workspace = true }
+
+[dev-dependencies]
+# For the test that every kind of trouble with the relay has its sentence.
+reach-host = { workspace = true }

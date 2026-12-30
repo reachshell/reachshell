@@ -66,7 +66,9 @@ fn decimal(number: String, language: Language) -> String {
 pub type Filled = (Text, Vec<(&'static str, Value)>);
 
 /// The sentence in a language, with every `{name}` replaced by the value of that
-/// name. A name without a value stays as it is, for a test or a person to see.
+/// name. A name without a value stays as it is, for a test or a person to see. A
+/// value whose name the sentence does not have is left out without a word: a test
+/// of whoever makes a [`Filled`] has to look for each of its values in the result.
 #[must_use]
 pub fn fill(filled: &Filled, language: Language) -> String {
     let (text, values) = filled;
@@ -132,6 +134,22 @@ mod tests {
         );
         assert_eq!(fill(&filled, Language::En), "ended with code 1 · 0.4 s");
         assert_eq!(fill(&filled, Language::De), "beendet mit Code 1 · 0,4 s");
+    }
+
+    #[test]
+    fn every_sentence_can_be_filled_in() {
+        for &text in Text::ALL {
+            for language in [Language::En, Language::De] {
+                let mut values = Vec::new();
+                let mut rest = text.in_language(language);
+                while let Some((_, name, after)) = next_name(rest) {
+                    values.push((name, Value::Count(7)));
+                    rest = after;
+                }
+                let filled = fill(&(text, values), language);
+                assert!(!filled.contains(['{', '}']), "{text:?}: {filled}");
+            }
+        }
     }
 
     #[test]

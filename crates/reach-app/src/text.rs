@@ -120,7 +120,7 @@ texts! {
     StillTrying,
 
     // Why the relay cannot be used.
-    /// One for each [`Trouble`](reach_host::Trouble).
+    /// One for each `reach_host::Trouble`.
     TroubleNameNotFound,
     /// Offers no way around the check: this is what someone in between produces.
     TroubleCertificateNotTrusted,
@@ -223,8 +223,14 @@ texts! {
 
     // The end.
     EndingTheSession,
+    /// Over the end of a session that was active.
     EndedHeading,
     NobodyHasAccess,
+    /// The heading where no session became active, whatever the reason.
+    NoSessionHeading,
+    /// With [`NoSessionHeading`](Self::NoSessionHeading), in place of
+    /// [`NobodyHasAccess`](Self::NobodyHasAccess).
+    NobodyHadAccess,
     SummaryHelper,
     SummaryDuration,
     UnderOneMinute,
@@ -393,16 +399,97 @@ mod tests {
             Trouble::TooManyConnections => Text::TroubleTooManyConnections,
             Trouble::Other => Text::TroubleOther,
         };
-        let offline = |trouble, language| {
-            let words = sentence(trouble).in_language(language);
-            words.contains("offline")
-        };
         for language in [Language::En, Language::De] {
-            assert!(offline(Trouble::NameNotFound, language));
-            assert!(offline(Trouble::NoConnection, language));
-            // The person's own network is not what is wrong there.
-            assert!(!offline(Trouble::NoAnswer, language));
+            for trouble in [Trouble::NameNotFound, Trouble::NoConnection] {
+                let words = sentence(trouble).in_language(language);
+                assert!(words.contains("offline"), "{words}");
+            }
         }
+    }
+
+    /// Whether a sentence has one of these words, in either case.
+    fn has_one_of<'a>(sentence: &str, words: &[&'a str]) -> Option<&'a str> {
+        let sentence = sentence.to_lowercase();
+        words.iter().copied().find(|word| sentence.contains(word))
+    }
+
+    #[test]
+    fn a_certificate_that_is_not_trusted_has_its_causes_and_no_way_around() {
+        const WAYS_AROUND: &[&str] = &[
+            "ignor",
+            "install",
+            "ws://",
+            "http://",
+            "anyway",
+            "accept",
+            "all the same",
+            "warning",
+            "trotzdem",
+            "akzeptier",
+            "annehmen",
+            "warnung",
+        ];
+        for (language, clock, someone_else) in [
+            (
+                Language::En,
+                "clock of this computer",
+                "something else is answering",
+            ),
+            (
+                Language::De,
+                "Uhr dieses Computers",
+                "etwas anderes antwortet",
+            ),
+        ] {
+            let sentence = Text::TroubleCertificateNotTrusted.in_language(language);
+            assert!(sentence.contains(clock), "{sentence}");
+            assert!(sentence.contains(someone_else), "{sentence}");
+            assert_eq!(has_one_of(sentence, WAYS_AROUND), None, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn a_relay_that_does_not_answer_is_not_blamed_on_this_computer() {
+        const THIS_SIDE: &[&str] = &[
+            "offline", "network", "internet", "computer", "your ", "netz", "dein",
+        ];
+        for language in [Language::En, Language::De] {
+            let sentence = Text::TroubleNoAnswer.in_language(language);
+            assert_eq!(has_one_of(sentence, THIS_SIDE), None, "{sentence}");
+        }
+    }
+
+    #[test]
+    fn a_heading_has_no_full_stop() {
+        for heading in [
+            Text::SetupHeading,
+            Text::StartHeading,
+            Text::InviteHeading,
+            Text::ApprovalHeading,
+            Text::EndedHeading,
+            Text::NoSessionHeading,
+        ] {
+            for language in [Language::En, Language::De] {
+                let words = heading.in_language(language);
+                assert!(!words.ends_with('.'), "{words}");
+            }
+        }
+    }
+
+    #[test]
+    fn an_end_without_a_session_does_not_speak_of_one_that_was() {
+        let both = |text: Text| [Language::En, Language::De].map(|l| text.in_language(l));
+        assert_eq!(
+            both(Text::NoSessionHeading),
+            ["No session took place", "Es gab keine Sitzung"]
+        );
+        assert_eq!(
+            both(Text::NobodyHadAccess),
+            [
+                "Nobody had access to this computer.",
+                "Niemand hatte Zugriff auf diesen Computer."
+            ]
+        );
     }
 
     #[test]

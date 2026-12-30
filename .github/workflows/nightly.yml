@@ -87,6 +87,7 @@ jobs:
           - reach-client
           - reach-term
           - reach-text
+          - reach-app
           - reachshell
     runs-on: ubuntu-latest
     timeout-minutes: 350

@@ -181,7 +181,7 @@ The window title is `reachshell`, as in the mockups. The file is not called `rea
   | Error | What the app says |
   |---|---|
   | `AnInvite` (starts with `rs1.`) | This is an invite, not a setup text. Ask the person helping you for the setup text. It starts with rss1. |
-  | `NotASetupText` | This is not a setup text. It starts with rss1. |
+  | `NotASetupText` | This is not a setup text. A setup text starts with rss1. |
   | `Damaged` | The setup text is damaged. Copy the whole text and paste it again. |
   | `UnsupportedVersion(n)` | This setup text was made by a newer version of reachshell. Get the current version of this program. |
   | `TooLong` | This text is too long to be a setup text. |
@@ -228,7 +228,7 @@ Every screen has the language switch (EN, DE) in a row at the top of the window,
 
 **3. Invite.** The warning stands above the invite on the same screen (*decided by the user*): "**Only continue if you know the person helping you and asked for this help yourself.** (*Nur fortfahren, wenn du die Person kennst, die dir hilft, und selbst um diese Hilfe gebeten hast.* *Decided by the user*; the mockup lacks the second half.) Whoever gets this invite and is approved by you can run commands and transfer files on this computer." Then "Your invite", the invite in a field, "Copy invite" (which says "Copied" for two seconds), "Valid for another 9:42 minutes · works once", "Send the invite to the person helping you. Then wait here until they connect.", "Waiting for the helper …" and "Cancel". Until the relay holds the host's place there is no invite: the screen says "Connecting to the relay {host and port} …" and, if it cannot, why, and that it goes on trying. "Cancel" disconnects and returns to Start. Between the click on "Get help" and the first event the screen says "Starting …" with "Cancel": `Host::start` clears away what earlier hosts left, which can take two seconds, and there is no handle yet. "Cancel" or closing the window then drops the start, as `reachshell host` does on a signal.
 
-**4. Approval.** "Someone wants to connect." Three rows: "Calls themselves", the label and the tag "not verified"; "Device fingerprint", whole (the mockup shortens it; the audit log names the whole one, and so does terminal mode); "Rights of this program", "normal user rights" with the tag "not an administrator", or, red, "administrator rights: the helper can change anything on this computer". A notice: "What this computer outputs goes to the AI service your helper uses." Then "**Ask your helper for their six-digit code and type it here.**", six boxes, "A wrong code refuses the connection and uses up the invite.", the time left, "Deny" and "Allow connection". The event carries no time; the model counts `reach_proto::limits::APPROVAL_TIMEOUT` from the arrival of the request.
+**4. Approval.** "Someone wants to connect". Three rows: "Calls themselves", the label and the tag "not verified"; "Device fingerprint", whole (the mockup shortens it; the audit log names the whole one, and so does terminal mode); "Rights of this program", "normal user rights" with the tag "not an administrator", or, red, "administrator rights: the helper can change anything on this computer". A notice: "What this computer outputs goes to the AI service your helper uses." Then "**Ask your helper for their six-digit code and type it here.**", six boxes, "A wrong code refuses the connection and uses up the invite.", the time left, "Deny" and "Allow connection". The event carries no time; the model counts `reach_proto::limits::APPROVAL_TIMEOUT` from the arrival of the request.
 
 - The boxes take the digits 0 to 9 and nothing else; a paste counts if it is six digits, spaces and hyphens aside. The digits are shown as typed.
 - "Allow connection" is disabled until there are six. Enter does the same as the button and nothing before that. Nothing is sent at the sixth digit: a typo can still be corrected, and a wrong code costs the invite.
@@ -237,7 +237,7 @@ Every screen has the language switch (EN, DE) in a row at the top of the window,
 - The label is shown under the rule of terminal mode: at most 64 characters, no digits if it has more than three.
 - The window raises itself and asks for attention. The boxes take keys only after a click in the window or one second after the screen appeared, so that digits and an Enter meant for another program do not land in them. Where the system lets a program neither restore nor raise its window (Wayland), only attention is asked for.
 
-**5. Live view.** A bar that never scrolls: "Connected to {label} (not verified)", "for 04:12 · 3 commands · 1 file", and "Disconnect" in red. Below it one running view (*decided by the user*, not a list beside a detail). At the bottom: "Everything is recorded in a log on this computer." and "Show log folder".
+**5. Live view.** A bar that never scrolls: "Connected to {label} (not verified)", "for 04:12 · 3 commands · 1 file", and "Disconnect" in red. Below it one running view (*decided by the user*, not a list beside a detail). At the bottom: "Every command and every file transfer is recorded in a log on this computer." and "Show log folder".
 
 | Entry | Rows |
 |---|---|
@@ -251,7 +251,7 @@ The view follows the end. Scrolled up, it stands still, the bar goes on counting
 
 **Closing.** After "Disconnect" the button reads "Disconnecting …" and is disabled, and the rows go on arriving (the commands that were stopped). After a close request with a host the window shows "Ending the session … Everything the helper started is being stopped." (*Die Sitzung wird beendet … Alles, was der Helfer gestartet hat, wird gestoppt.*) and nothing to click, until the host core is closed or 30 seconds have passed. Then it closes.
 
-**6. Ended.** "The session has ended.", the reason in one plain sentence, and "Nobody has access to this computer any more." Then: helper (label, "not verified"), duration, commands ("4, 1 of them stopped"), files ("1 sent from this computer, 0 received"), and the path of the audit log. "Show log folder", "Close", "New invite". An invite that was spent without a session has the same screen without the summary.
+**6. Ended.** "The session has ended", the reason in one plain sentence, and "Nobody has access to this computer any more." Then: helper (label, "not verified"), duration, commands ("4, 1 of them stopped"), files ("1 sent from this computer, 0 received"), and the path of the audit log. "Show log folder", "Close", "New invite". Where no session became active, whatever the reason (an invite spent without one, a log that could not be made, a host that did not start, a relay that was not reached), the screen says "No session took place" (*Es gab keine Sitzung*), the reason, and "Nobody had access to this computer." (*Niemand hatte Zugriff auf diesen Computer.*), and has no summary.
 
 Which sentence: the model waits for `InviteSpent`, the last event. The host core sends `SessionEnded { HostDisconnected }` before it for a refusal, a wrong code and an unanswered request alike, so the end reason alone would say "You disconnected" of a wrong code. If the session never became active and the spend reason is not `SessionEnded`, the spend reason chooses the sentence; otherwise the end reason does (*author's call*).
 
@@ -298,7 +298,7 @@ Nothing terminal mode shows is missing. The column on the right names what the t
 | `SessionActive` | Live view, with the path of the audit log (see "Changes to the host core") | "Session active. …" |
 | `CommandStarted` | A command entry, the text whole. Over 4 KiB it is announced before and after with bytes and lines | the same |
 | `CommandOutput` | Rows under its command, up to the bound; the first byte over it puts "the rest of its output is not shown here" | the same, with 64 KiB |
-| `CommandFinished` | The end row with the duration. `output_skipped` over 0: "{n} bytes of output are missing above; this window could not keep up". Bytes over the bound: "{n} more bytes of output are not shown" | the same |
+| `CommandFinished` | The end row with the duration. `output_skipped` over 0: "bytes of output missing above, because this window could not keep up: {n}". Bytes over the bound: "further bytes of output that are not shown: {n}" | the same |
 | `TransferStarted` | A transfer entry | the same |
 | `TransferFinished` | Its end row. `Failure::Mismatch` reads "it was cut short, or the content is not what was announced"; the other reasons are translated from the closed set, not from their English line | the same |
 | `InfoSent` | The information row | the same |

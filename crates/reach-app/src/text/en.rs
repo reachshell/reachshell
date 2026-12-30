@@ -40,7 +40,7 @@ pub(super) fn en(text: Text) -> &'static str {
             "This is an invite, not a setup text. Ask the person helping you for the setup text. \
              It starts with rss1."
         }
-        Text::SetupNotOne => "This is not a setup text. It starts with rss1.",
+        Text::SetupNotOne => "This is not a setup text. A setup text starts with rss1.",
         Text::SetupDamaged => "The setup text is damaged. Copy the whole text and paste it again.",
         Text::SetupNewer => {
             "This setup text was made by a newer version of reachshell. Get the current version \
@@ -78,12 +78,12 @@ pub(super) fn en(text: Text) -> &'static str {
         }
         Text::TroubleCertificateNotTrusted => {
             "The relay's certificate is not trusted, so no connection is made. The clock of this \
-             computer may be wrong: check the date and the time. If they are right, tell the \
-             person helping you."
+             computer may be wrong, or something else is answering in the relay's place. Check \
+             the date and the time. If they are right, tell the person helping you."
         }
         Text::TroubleNotARelay => {
             "Something answered at the address of the relay, but not as a relay does. The \
-             address may be wrong."
+             address may be wrong. Ask the person helping you."
         }
         Text::TroubleNoConnection => {
             "There is no connection to the relay. This computer may be offline, or the relay may \
@@ -126,7 +126,7 @@ pub(super) fn en(text: Text) -> &'static str {
         }
 
         // The approval.
-        Text::ApprovalHeading => "Someone wants to connect.",
+        Text::ApprovalHeading => "Someone wants to connect",
         Text::CallsThemselves => "Calls themselves",
         Text::NotVerified => "not verified",
         Text::DeviceFingerprint => "Device fingerprint",
@@ -152,7 +152,9 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::Files => "{n} files",
         Text::Disconnect => "Disconnect",
         Text::Disconnecting => "Disconnecting …",
-        Text::RecordedInLog => "Everything is recorded in a log on this computer.",
+        Text::RecordedInLog => {
+            "Every command and every file transfer is recorded in a log on this computer."
+        }
         Text::ShowLogFolder => "Show log folder",
         Text::NewActivity => "New activity below",
 
@@ -170,9 +172,9 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::CommandTimedOut => "stopped because it took too long",
         Text::CommandStopped => "stopped",
         Text::OutputNotShown => "the rest of its output is not shown here",
-        Text::OutputHidden => "{n} more bytes of output are not shown",
+        Text::OutputHidden => "further bytes of output that are not shown: {n}",
         Text::OutputMissing => {
-            "{n} bytes of output are missing above; this window could not keep up"
+            "bytes of output missing above, because this window could not keep up: {n}"
         }
         Text::EarlierNotShown => {
             "Earlier entries that are no longer shown here: {n}. The log has them."
@@ -207,8 +209,10 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::EndingTheSession => {
             "Ending the session … Everything the helper started is being stopped."
         }
-        Text::EndedHeading => "The session has ended.",
+        Text::EndedHeading => "The session has ended",
         Text::NobodyHasAccess => "Nobody has access to this computer any more.",
+        Text::NoSessionHeading => "No session took place",
+        Text::NobodyHadAccess => "Nobody had access to this computer.",
         Text::SummaryHelper => "Helper",
         Text::SummaryDuration => "Duration",
         Text::UnderOneMinute => "less than a minute",

@@ -79,7 +79,7 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::Starting => "Wird gestartet …",
         Text::Cancel => "Abbrechen",
         Text::ConnectingToRelay => "Verbindung zum Relay wird hergestellt:",
-        Text::StillTrying => "Es wird weiter versucht",
+        Text::StillTrying => "Weitere Versuche laufen",
 
         // Why the relay cannot be used.
         Text::TroubleNameNotFound => {
@@ -88,12 +88,13 @@ pub(super) fn de(text: Text) -> &'static str {
         }
         Text::TroubleCertificateNotTrusted => {
             "Dem Zertifikat des Relays wird nicht vertraut, deshalb wird keine Verbindung \
-             hergestellt. Vielleicht geht die Uhr dieses Computers falsch: Prüfe Datum und \
-             Uhrzeit. Wenn sie stimmen, sage der Person Bescheid, die dir hilft."
+             hergestellt. Vielleicht geht die Uhr dieses Computers falsch, oder etwas anderes \
+             antwortet an Stelle des Relays. Prüfe Datum und Uhrzeit. Wenn sie stimmen, sage der \
+             Person Bescheid, die dir hilft."
         }
         Text::TroubleNotARelay => {
             "Unter der Adresse des Relays hat etwas geantwortet, aber nicht wie ein Relay. \
-             Vielleicht stimmt die Adresse nicht."
+             Vielleicht stimmt die Adresse nicht. Frage die Person, die dir hilft."
         }
         Text::TroubleNoConnection => {
             "Es gibt keine Verbindung zum Relay. Vielleicht ist dieser Computer offline, oder \
@@ -123,14 +124,14 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::InviteValid => "Gültig noch {time} Minuten · nur einmal verwendbar",
         Text::InviteWhatToDo => {
             "Schicke die Einladung an die Person, die dir hilft. Danach wartest du hier, bis sie \
-             sich meldet."
+             sich verbindet."
         }
         Text::WaitingForHelper => "Warte auf den Helfer …",
 
         // Files of earlier commands: on the invite screen and in the live view.
         Text::LeftoversRemain => {
-            "Einige Dateien früherer Befehle konnten nicht entfernt werden. Darunter stehen ihr \
-             Ordner, die erste von ihnen und der Grund:"
+            "Einige Dateien früherer Befehle konnten nicht entfernt werden. Hier stehen ihr \
+             Ordner, die erste dieser Dateien und der Grund:"
         }
         Text::CleanUpUnavailable => {
             "Dateien früherer Befehle werden nicht aufgeräumt, weil das Dateisystem keine \
@@ -164,14 +165,17 @@ pub(super) fn de(text: Text) -> &'static str {
 
         // The bar of the live view, and what stands below the view.
         Text::ConnectedTo => "Verbunden mit",
-        Text::ConnectedFor => "seit {time}",
+        Text::ConnectedFor => "Dauer: {time}",
         Text::OneCommand => "1 Befehl",
         Text::Commands => "{n} Befehle",
         Text::OneFile => "1 Datei",
         Text::Files => "{n} Dateien",
         Text::Disconnect => "Trennen",
         Text::Disconnecting => "Wird getrennt …",
-        Text::RecordedInLog => "Alles wird in einem Protokoll auf diesem Computer festgehalten.",
+        Text::RecordedInLog => {
+            "Jeder Befehl und jede Dateiübertragung wird in einem Protokoll auf diesem Computer \
+             festgehalten."
+        }
         Text::ShowLogFolder => "Protokoll-Ordner anzeigen",
         Text::NewActivity => "Neues weiter unten",
 
@@ -189,9 +193,9 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::CommandTimedOut => "abgebrochen, weil es zu lange gedauert hat",
         Text::CommandStopped => "abgebrochen",
         Text::OutputNotShown => "der Rest der Ausgabe wird hier nicht gezeigt",
-        Text::OutputHidden => "{n} weitere Bytes der Ausgabe werden nicht gezeigt",
+        Text::OutputHidden => "weitere Bytes der Ausgabe, die nicht gezeigt werden: {n}",
         Text::OutputMissing => {
-            "{n} Bytes der Ausgabe fehlen oben; dieses Fenster kam nicht hinterher"
+            "Bytes der Ausgabe, die oben fehlen, weil dieses Fenster nicht hinterherkam: {n}"
         }
         Text::EarlierNotShown => {
             "Frühere Einträge, die hier nicht mehr gezeigt werden: {n}. Sie stehen im Protokoll."
@@ -215,7 +219,8 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::FailedDenied => "fehlgeschlagen: keine Berechtigung",
         Text::FailedNoSpace => "fehlgeschlagen: kein Speicherplatz mehr frei",
         Text::FailedMismatch => {
-            "fehlgeschlagen: sie wurde abgebrochen, oder der Inhalt ist nicht der angekündigte"
+            "fehlgeschlagen: die Übertragung wurde abgebrochen, oder der Inhalt ist nicht der \
+             angekündigte"
         }
         Text::FailedOverrun => "fehlgeschlagen: es wurde mehr gesendet als bestätigt",
         Text::FailedStalled => "fehlgeschlagen: 60 Sekunden lang hat sich nichts bewegt",
@@ -228,6 +233,8 @@ pub(super) fn de(text: Text) -> &'static str {
         }
         Text::EndedHeading => "Die Sitzung ist beendet",
         Text::NobodyHasAccess => "Niemand hat mehr Zugriff auf diesen Computer.",
+        Text::NoSessionHeading => "Es gab keine Sitzung",
+        Text::NobodyHadAccess => "Niemand hatte Zugriff auf diesen Computer.",
         Text::SummaryHelper => "Helfer",
         Text::SummaryDuration => "Dauer",
         Text::UnderOneMinute => "weniger als eine Minute",
