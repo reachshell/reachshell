@@ -438,6 +438,27 @@ impl<S: AsyncRead + AsyncWrite + Unpin> RawSsh<S> {
         self.send(&request).await
     }
 
+    /// Every message up to and including the host's goodbye, as it was sent,
+    /// without keepalives.
+    ///
+    /// # Errors
+    ///
+    /// The stream ended without a goodbye.
+    pub async fn until_goodbye(&mut self) -> io::Result<Vec<Vec<u8>>> {
+        let mut said = Vec::new();
+        loop {
+            let payload = self.packet().await?;
+            match payload.first() {
+                Some(&GLOBAL_REQUEST) => {}
+                Some(&DISCONNECT) => {
+                    said.push(payload);
+                    return Ok(said);
+                }
+                _ => said.push(payload),
+            }
+        }
+    }
+
     /// The next message. Not cancel safe: bound it only where a timeout ends
     /// the test.
     pub async fn message(&mut self) -> SshMessage {

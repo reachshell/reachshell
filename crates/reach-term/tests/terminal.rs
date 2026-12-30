@@ -241,7 +241,7 @@ async fn the_events_of_a_host_reach_the_screen() {
 }
 
 #[tokio::test]
-async fn typed_code_becomes_code_and_deny_becomes_deny() {
+async fn the_typed_code_approves_and_deny_or_a_wrong_code_refuses() {
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
     let code = pending.code().to_string();
@@ -310,6 +310,8 @@ async fn garbage_input_reprompts_without_deciding() {
     rig.keyboard.write_all(b"\xff\xfe\n").await.unwrap();
     rig.shows(REPROMPT, garbage.len() + 1).await;
     assert!(!rig.text().contains("77777") && !rig.text().contains("12345"));
+    // Nobody has typed the code yet, so it is nowhere on the screen.
+    assert!(!rig.text().contains(&code), "{}", rig.text());
     // Still pending: the right code approves.
     rig.types(&code).await;
     let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))

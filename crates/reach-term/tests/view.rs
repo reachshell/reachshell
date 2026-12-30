@@ -464,11 +464,8 @@ fn the_invite_follows_the_warning() {
 }
 
 #[test]
-fn an_approval_request_shows_who_asks_and_never_the_codes() {
+fn an_approval_request_shows_who_asks() {
     let shown = render(&request("anna@laptop", false));
-    for code in ["111111", "222222", "333333"] {
-        assert!(!shown.contains(code), "{shown}");
-    }
     assert!(shown.contains("\"\u{2068}anna@laptop\u{2069}\" (not verified)\n"));
     assert!(shown.contains("SHA256:"));
     assert!(shown.contains("Output from this computer will be sent to an AI service."));

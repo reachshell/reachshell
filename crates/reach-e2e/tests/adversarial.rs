@@ -403,6 +403,41 @@ async fn leaked_invite_attacker_needs_the_code() {
     }
 }
 
+/// What a refused helper is told: every message of the host up to its goodbye,
+/// and what the helper's own program makes of a refusal.
+async fn told_after(decision: fn(VerificationCode) -> Decision) -> (Vec<Vec<u8>>, String) {
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw().await;
+    within("the key", raw.prove_key(LABEL)).await.unwrap();
+    let password = rig.password(code());
+    let admitted = within("the secret", raw.password(LABEL, &password)).await;
+    assert_eq!(admitted.unwrap(), AuthReply::Success);
+    rig.approval_request().await;
+    rig.handle.decide(decision(code())).await;
+    let said = within("the goodbye", raw.until_goodbye()).await.unwrap();
+
+    let mut rig = Rig::start().await;
+    let helper = rig.helper().await;
+    rig.approval_request().await;
+    rig.handle.decide(decision(helper.code())).await;
+    let error = within("the refusal", helper.approved(&rig.helper_logs()))
+        .await
+        .err()
+        .expect("no session");
+    (said, format!("{error:?}: {error}"))
+}
+
+#[tokio::test]
+async fn a_wrong_code_and_a_denial_look_the_same_to_the_helper() {
+    let wrong = told_after(|code| Decision::Code(last_digit_changed(code))).await;
+    let denied = told_after(|_| Decision::Deny).await;
+    assert_eq!(wrong, denied);
+    // One goodbye: "by application" (11), with an empty text and language.
+    let goodbye = [1, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(wrong.0, [goodbye.to_vec()]);
+    assert_eq!(wrong.1, "Refused: the host did not approve the session");
+}
+
 #[tokio::test]
 async fn second_helper_during_session_is_turned_away() {
     let mut mitm = Mitm::start().await;
