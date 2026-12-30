@@ -8,11 +8,24 @@ use reach_text::{
     combining, cost, printable, shown_label, shown_line, shown_name,
 };
 
-/// Every character may be shown, and none carries more than two marks.
+/// Whether `c` is for private use, a noncharacter or in the planes where nothing
+/// with a shape is assigned. Told by its number, so that it does not rest on the
+/// table behind `printable`, which refuses these and all else unassigned.
+fn without_a_fixed_look(c: char) -> bool {
+    let c = u32::from(c);
+    (0xe000..=0xf8ff).contains(&c)
+        || (0xfdd0..=0xfdef).contains(&c)
+        || c & 0xfffe == 0xfffe
+        || c >= 0x40000
+}
+
+/// Every character may be shown and has a fixed look, and none carries more
+/// than two marks.
 fn check(shown: &Shown) {
     let mut marks = 0;
     for c in shown.as_str().chars() {
         assert!(printable(c), "{shown:?}");
+        assert!(!without_a_fixed_look(c), "{shown:?}");
         marks = if combining(c) { marks + 1 } else { 0 };
         assert!(marks <= 2, "{shown:?}");
     }

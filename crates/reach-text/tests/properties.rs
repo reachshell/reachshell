@@ -26,7 +26,11 @@ fn hostile_char() -> impl Strategy<Value = char> {
             '\u{7f}', '\u{9b}', '\u{a0}', '\u{3000}', '\u{200b}',
             '\u{202e}', '\u{2066}', '\u{2069}', '\u{5d0}', '"', '1', '\u{663}',
         ]),
-        5 => prop::sample::select(vec!['\u{301}', '\u{302}', '\u{20dd}', '\u{e000}']),
+        5 => prop::sample::select(vec!['\u{301}', '\u{302}', '\u{20dd}']),
+        // Without a fixed look. The standard library takes most for marks.
+        2 => prop::sample::select(vec![
+            '\u{e000}', '\u{10fffd}', '\u{fdd0}', '\u{ffff}', '\u{378}', '\u{600}', '\u{fffc}',
+        ]),
         2 => prop::char::range('a', 'z'),
         1 => any::<char>(),
     ]
@@ -39,6 +43,16 @@ fn hostile_text() -> impl Strategy<Value = String> {
         // Only one that repeats costs as much for every byte as any can.
         1 => (hostile_char(), 0usize..120).prop_map(|(c, n)| c.to_string().repeat(n)),
     ]
+}
+
+/// Whether `c` is for private use or a noncharacter, told by its number and not
+/// by the rules under test.
+fn private_or_noncharacter(c: char) -> bool {
+    let c = u32::from(c);
+    (0xe000..=0xf8ff).contains(&c)
+        || c >= 0xf0000
+        || (0xfdd0..=0xfdef).contains(&c)
+        || c & 0xfffe == 0xfffe
 }
 
 /// Most marks in a row, each on the one before it.
@@ -107,6 +121,7 @@ proptest! {
         shown.push(joined);
         for text in shown {
             prop_assert!(text.as_str().chars().all(printable), "{:?}", text);
+            prop_assert!(!text.as_str().contains(private_or_noncharacter), "{:?}", text);
             prop_assert!(stacked(&text) <= 2, "{:?}", text);
         }
     }

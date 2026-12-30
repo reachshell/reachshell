@@ -2,7 +2,8 @@
 name = "reach-text"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# The table in src/assigned.rs is derived from Unicode data (LICENSE-UNICODE).
+license = "Apache-2.0 AND Unicode-3.0"
 rust-version.workspace = true
 
 [lints]

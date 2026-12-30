@@ -37,4 +37,4 @@ This tool hands out remote command execution, so flaws matter. Please report vul
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](LICENSE). A table in `reach-text` is derived from data of the Unicode Character Database, under the [Unicode licence](crates/reach-text/LICENSE-UNICODE).

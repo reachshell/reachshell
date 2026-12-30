@@ -67,7 +67,7 @@ jobs:
           program=reachshell
           if [ "$RUNNER_OS" = Windows ]; then program=reachshell.exe; fi
           mkdir dist
-          cp "target/$TARGET/release/$program" LICENSE dist/
+          cp "target/$TARGET/release/$program" LICENSE crates/reach-text/LICENSE-UNICODE dist/
           cat > dist/README.txt <<END
           reachshell, unsigned pre-release build
           Commit: $sha
@@ -92,7 +92,7 @@ jobs:
 
           Documentation: https://github.com/reachshell/reachshell
           END
-          (cd dist && sha256sum "$program" LICENSE README.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          (cd dist && sha256sum "$program" LICENSE LICENSE-UNICODE README.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
           ls -l dist
           echo "program=dist/$program" >> "$GITHUB_OUTPUT"
           echo "artifact=reachshell-${sha:0:7}-$TARGET" >> "$GITHUB_OUTPUT"
@@ -199,7 +199,7 @@ jobs:
         run: |
           built="target/$TARGET/release/reachshell-app"
           mkdir "$NAME" unpacked
-          cp LICENSE "$NAME/"
+          cp LICENSE crates/reach-text/LICENSE-UNICODE "$NAME/"
           case "$RUNNER_OS" in
             Windows)
               cp "$built.exe" "$NAME/"

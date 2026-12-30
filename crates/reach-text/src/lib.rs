@@ -6,6 +6,7 @@
 //! Pure: no I/O, no clock.
 #![forbid(unsafe_code)]
 
+mod assigned;
 mod chars;
 mod label;
 mod lines;

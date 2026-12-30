@@ -171,6 +171,27 @@ fn invariant_5_a_character_that_is_drawn_empty_is_shown() {
     }
 }
 
+/// A font draws these as a box, as nothing or as anything: private use, a
+/// noncharacter, one that Unicode has not assigned, the object replacement
+/// character and a format character.
+#[test]
+fn invariant_5_a_character_without_a_fixed_look_is_shown() {
+    for odd in [
+        '\u{e000}',
+        '\u{f0000}',
+        '\u{fdd0}',
+        '\u{ffff}',
+        '\u{378}',
+        '\u{fffc}',
+        '\u{600}',
+    ] {
+        let shown = plain(&render(&command(&format!("rm{odd}x"))));
+        assert_eq!(shown, "Command 1 (sh):\n> rm\u{fffd}x\n", "{odd:?}");
+        let shown = plain(&render(&output(format!("a{odd}b").as_bytes())));
+        assert_eq!(shown, "Command 1:\n    a\u{fffd}b\n", "{odd:?}");
+    }
+}
+
 #[test]
 fn render_escapes_control_sequences() {
     let hostile = b"a\x1b[2Jb\rc\x07\x9b\x7f\xc2\x9b\xe2\x80\xae\xff\td";
