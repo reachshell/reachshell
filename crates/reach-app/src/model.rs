@@ -542,7 +542,9 @@ impl App {
                         left: APPROVAL_TIMEOUT,
                         takes_keys: false,
                     });
-                    return vec![Effect::RaiseWindow];
+                    if !self.answered {
+                        return vec![Effect::RaiseWindow];
+                    }
                 }
             }
             HostEvent::SessionActive { audit_log } => self.session(audit_log, now),
@@ -1894,7 +1896,8 @@ pub(crate) mod tests {
         type_digits(&mut app, "123456", now);
         app.action(Action::Allow, now);
         only_disconnects(&app.action(Action::Deny, now));
-        app.event(request("ben"), now);
+        // Nor is it worth the person's attention.
+        nothing(&app.event(request("ben"), now));
         app.action(Action::ClickInWindow, now);
         assert_eq!(offer(&app, Control::CodeBoxes), Some(false));
         app.action(Action::PasteCode("123456".into()), now);
