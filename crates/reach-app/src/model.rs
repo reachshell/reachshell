@@ -1,0 +1,1761 @@
+//! The app as a state machine: what happened goes in, what the window shows and
+//! what has to be done outside comes out.
+//!
+//! It decides when a host is started, when the approval is answered and which
+//! controls there are. It carries the window's side of invariant 5: a host is
+//! started only by a control of a screen that is shown, and as long as one runs
+//! that was not told to disconnect, the screen has an enabled way out.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use reach_host::{ConnectorError, Decision, HostError, HostEvent, Trouble};
+use reach_proto::code::VerificationCode;
+use reach_proto::limits::APPROVAL_TIMEOUT;
+use reach_text::{Shown, shown_label, shown_line, shown_name};
+use zeroize::Zeroizing;
+
+use crate::screen::{
+    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
+    SetupScreen, StartScreen,
+};
+use crate::{Language, Text};
+
+/// How long the code boxes take no keys after a request appeared, unless the
+/// person clicks in the window: digits and an Enter meant for another program
+/// must not land in them.
+pub const KEYS_AFTER: Duration = Duration::from_secs(1);
+
+/// How long the button says that the invite was copied.
+pub const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// Digits of a verification code.
+const CODE_DIGITS: usize = 6;
+
+/// What the app knows of its setup text when it starts.
+#[derive(Clone, Debug)]
+pub enum SetupAtStart {
+    /// It names this relay.
+    Ready(Relay),
+    /// There is none.
+    Missing,
+    /// There is one, and it cannot be used.
+    Problem {
+        /// Why.
+        sentence: Text,
+        /// What belongs to it, on rows of its own.
+        rows: Vec<Shown>,
+    },
+}
+
+/// What the app is started with.
+pub struct Start {
+    /// The language of its sentences.
+    pub language: Language,
+    /// Its setup text.
+    pub setup: SetupAtStart,
+    /// What there is to say of the file beside the program.
+    pub beside_note: Option<Text>,
+    /// Whether it runs with administrator rights.
+    pub elevated: bool,
+    /// Whether it can be restarted with them.
+    pub can_elevate: bool,
+    /// Whether there is a program that shows a folder.
+    pub can_show_folder: bool,
+    /// Where the audit logs are.
+    pub log_folder: PathBuf,
+    /// Its version.
+    pub version: &'static str,
+}
+
+/// A control the window draws. The window draws exactly the offered ones, each
+/// enabled or not as said.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
+pub enum Control {
+    /// Starts a host, from Start.
+    GetHelp,
+    /// Starts another one, from the end screen.
+    NewInvite,
+    /// Gives up a host that has no session.
+    Cancel,
+    /// Copies the invite.
+    CopyInvite,
+    /// The boxes for the verification code.
+    CodeBoxes,
+    /// Answers the request with the typed code.
+    Allow,
+    /// Refuses the request.
+    Deny,
+    /// Ends the session.
+    Disconnect,
+    /// Closes the window.
+    Close,
+    /// Shows the folder of the audit logs.
+    ShowLogFolder,
+    /// Changes the language.
+    LanguageSwitch,
+}
+
+/// A control, and whether it can be used now.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Offer {
+    /// Which.
+    pub control: Control,
+    /// Whether it does anything. One that does not is drawn disabled.
+    pub enabled: bool,
+}
+
+/// What a person does.
+///
+/// Pressing an offered control gives the action of the same name;
+/// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
+/// [`Control::LanguageSwitch`] gives `SetLanguage`. `ClickInWindow` and
+/// `CloseWindow` come from the window itself and are never offered.
+///
+/// `Debug` leaves out what was typed or pasted.
+#[derive(Clone, PartialEq)]
+pub enum Action {
+    /// "Get help".
+    GetHelp,
+    /// "New invite".
+    NewInvite,
+    /// "Cancel".
+    Cancel,
+    /// "Copy invite".
+    CopyInvite,
+    /// A digit for the next code box, 0 to 9.
+    Digit(u8),
+    /// Takes the last digit back.
+    EraseDigit,
+    /// A text pasted into the code boxes.
+    PasteCode(String),
+    /// A click anywhere in the window.
+    ClickInWindow,
+    /// "Allow connection", or Enter.
+    Allow,
+    /// "Deny".
+    Deny,
+    /// "Disconnect".
+    Disconnect,
+    /// The window was asked to close.
+    CloseWindow,
+    /// "Close".
+    Close,
+    /// "Show log folder".
+    ShowLogFolder,
+    /// The language switch.
+    SetLanguage(Language),
+}
+
+impl Action {
+    /// The control it comes from; none for what comes from the window itself.
+    fn control(&self) -> Option<Control> {
+        Some(match self {
+            Self::GetHelp => Control::GetHelp,
+            Self::NewInvite => Control::NewInvite,
+            Self::Cancel => Control::Cancel,
+            Self::CopyInvite => Control::CopyInvite,
+            Self::Digit(_) | Self::EraseDigit | Self::PasteCode(_) => Control::CodeBoxes,
+            Self::Allow => Control::Allow,
+            Self::Deny => Control::Deny,
+            Self::Disconnect => Control::Disconnect,
+            Self::Close => Control::Close,
+            Self::ShowLogFolder => Control::ShowLogFolder,
+            Self::SetLanguage(_) => Control::LanguageSwitch,
+            Self::ClickInWindow | Self::CloseWindow => return None,
+        })
+    }
+}
+
+impl std::fmt::Debug for Action {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::GetHelp => "GetHelp",
+            Self::NewInvite => "NewInvite",
+            Self::Cancel => "Cancel",
+            Self::CopyInvite => "CopyInvite",
+            // One after the other they are the code.
+            Self::Digit(_) => "Digit(<redacted>)",
+            Self::EraseDigit => "EraseDigit",
+            Self::PasteCode(_) => "PasteCode(<redacted>)",
+            Self::ClickInWindow => "ClickInWindow",
+            Self::Allow => "Allow",
+            Self::Deny => "Deny",
+            Self::Disconnect => "Disconnect",
+            Self::CloseWindow => "CloseWindow",
+            Self::Close => "Close",
+            Self::ShowLogFolder => "ShowLogFolder",
+            Self::SetLanguage(language) => return write!(f, "SetLanguage({language:?})"),
+        })
+    }
+}
+
+/// What has to happen outside the model.
+///
+/// `Debug` shows neither the invite nor the code: both are in types that leave
+/// themselves out.
+#[derive(Debug)]
+pub enum Effect {
+    /// Start a host with the setup text in force. Answered with
+    /// [`Report::StartFailed`], or with the events of the host and, after the
+    /// last of them, [`Report::HostClosed`].
+    StartHost,
+    /// Answer the approval request.
+    Decide(Decision),
+    /// Disconnect the host, or drop its start if that is still under way.
+    /// Answered with [`Report::HostClosed`] in either case: until then no other
+    /// host can be started.
+    Disconnect,
+    /// Put the invite on the clipboard.
+    CopyInvite(Zeroizing<String>),
+    /// Show this folder.
+    ShowFolder(PathBuf),
+    /// Bring the window to the front and ask for attention.
+    RaiseWindow,
+    /// Remember the language.
+    StoreLanguage(Language),
+    /// Close the window and end the program.
+    Exit,
+}
+
+/// What came of an effect that was carried out outside. A text in it is what the
+/// system said.
+#[derive(Debug)]
+pub enum Report {
+    /// The host did not start; nothing of it is running.
+    StartFailed(HostError),
+    /// The host is closed, or it was waited for and is not. Comes after its last
+    /// event.
+    HostClosed {
+        /// Whether it closed in the time it has for that.
+        in_time: bool,
+    },
+    /// Whether the language was stored. If not it is the system's again at the
+    /// next start; there is nothing to say of it.
+    LanguageStored(Result<(), String>),
+    /// Whether the folder was shown. If not, its path is on the screen all the
+    /// same.
+    FolderShown(Result<(), String>),
+}
+
+/// What the model knows of the host outside it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum HostIs {
+    /// There is none.
+    Absent,
+    /// It was started, and nobody told it to end.
+    Running,
+    /// It was told to disconnect and is not closed yet.
+    Ending,
+    /// It was not closed in time, and may still be there.
+    Overdue,
+}
+
+/// The app without its window.
+///
+/// Every method that takes the time brings what the screen shows of it up to
+/// date first, so an action is judged by the moment it was made and not by the
+/// last tick.
+pub struct App {
+    start: Start,
+    language: Language,
+    screen: Screen,
+    revision: u64,
+    host: HostIs,
+    /// What the host found when it started, for the screens that show it.
+    notes: Vec<Note>,
+    /// When what the screen counts from happened: the invite, the request or the
+    /// begin of the session came.
+    counts_from: Option<Instant>,
+    /// How long the invite was usable when it came.
+    expires_in: Duration,
+    /// When the invite was copied, until that is no longer said.
+    copied_at: Option<Instant>,
+    /// Whether the open request was answered, or withdrawn. It takes no further
+    /// decision then.
+    answered: bool,
+}
+
+impl App {
+    /// The app as it is first shown.
+    #[must_use]
+    pub fn new(start: Start, now: Instant) -> Self {
+        let mut app = Self::with_screen(first_screen(&start), start);
+        app.counts_from = Some(now);
+        app
+    }
+
+    /// A second start while the app is open: one sentence and Close. Nothing
+    /// else is ever offered, so nothing here can start a host.
+    #[must_use]
+    pub fn already_open(language: Language) -> Self {
+        let start = Start {
+            language,
+            setup: SetupAtStart::Missing,
+            beside_note: None,
+            elevated: false,
+            can_elevate: false,
+            can_show_folder: false,
+            log_folder: PathBuf::new(),
+            version: env!("CARGO_PKG_VERSION"),
+        };
+        Self::with_screen(Screen::AlreadyOpen, start)
+    }
+
+    fn with_screen(screen: Screen, start: Start) -> Self {
+        Self {
+            language: start.language,
+            start,
+            screen,
+            revision: 0,
+            host: HostIs::Absent,
+            notes: Vec::new(),
+            counts_from: None,
+            expires_in: Duration::ZERO,
+            copied_at: None,
+            answered: false,
+        }
+    }
+
+    /// What the window shows.
+    #[must_use]
+    pub fn screen(&self) -> &Screen {
+        &self.screen
+    }
+
+    /// The language of its sentences.
+    #[must_use]
+    pub fn language(&self) -> Language {
+        self.language
+    }
+
+    /// Raised by every event, and by every action, tick and report that changes
+    /// what [`screen`](Self::screen), [`offers`](Self::offers) or
+    /// [`language`](Self::language) gives. A window that has drawn this revision
+    /// shows what is so.
+    #[must_use]
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// The controls of the screen, in reading order. An action whose control is
+    /// not among them, or not enabled, does nothing.
+    #[must_use]
+    pub fn offers(&self) -> Vec<Offer> {
+        let offer = |control, enabled| Offer { control, enabled };
+        let mut offers = vec![offer(Control::LanguageSwitch, true)];
+        // One host at a time: what the last one still says must not be taken
+        // for the next one's.
+        let can_start = self.host == HostIs::Absent;
+        let log_folder = offer(Control::ShowLogFolder, self.start.can_show_folder);
+        match &self.screen {
+            Screen::Setup(_) | Screen::Closing => {}
+            Screen::Start(_) => offers.push(offer(Control::GetHelp, can_start)),
+            Screen::Starting => offers.push(offer(Control::Cancel, true)),
+            Screen::Invite(invite) => {
+                if matches!(invite.state, InviteState::Ready { .. }) {
+                    offers.push(offer(Control::CopyInvite, true));
+                }
+                offers.push(offer(Control::Cancel, true));
+            }
+            Screen::Approval(approval) => {
+                let six = approval.digits.len() == CODE_DIGITS;
+                offers.extend([
+                    offer(Control::CodeBoxes, approval.takes_keys && !self.answered),
+                    // Always: it is the way out of this screen.
+                    offer(Control::Deny, true),
+                    offer(Control::Allow, six && !self.answered),
+                ]);
+            }
+            Screen::Live(live) => {
+                offers.extend([offer(Control::Disconnect, !live.disconnecting), log_folder]);
+            }
+            Screen::Ended(_) => offers.extend([
+                log_folder,
+                offer(Control::Close, true),
+                offer(Control::NewInvite, can_start),
+            ]),
+            Screen::AlreadyOpen => offers = vec![offer(Control::Close, true)],
+        }
+        offers
+    }
+
+    /// Takes what the host core said.
+    ///
+    /// A host that was cancelled, or whose window is closing, is no longer
+    /// listened to: a helper that got in at that moment is on no screen, and the
+    /// host has been told to disconnect.
+    pub fn event(&mut self, event: HostEvent, now: Instant) -> Vec<Effect> {
+        self.revision = self.revision.saturating_add(1);
+        self.refresh(now);
+        match event {
+            HostEvent::LeftoversRemain {
+                directory,
+                entry,
+                reason,
+            } => {
+                let rows = vec![path(&directory), path(&entry), shown_line(&reason)];
+                self.note(Text::LeftoversRemain, rows);
+            }
+            HostEvent::CleanUpUnavailable { directory } => {
+                self.note(Text::CleanUpUnavailable, vec![path(&directory)]);
+            }
+            HostEvent::RelayConnecting { relay } => {
+                if let Some(invite) = self.before_the_helper() {
+                    invite.relay = shown_line(&relay);
+                }
+            }
+            HostEvent::RelayUnreachable { error } => {
+                if let Some(invite) = self.before_the_helper() {
+                    match &mut invite.state {
+                        InviteState::Ready { relay_trouble, .. } => {
+                            *relay_trouble = Some(why(&error));
+                        }
+                        state => *state = InviteState::Unreachable(why(&error)),
+                    }
+                }
+            }
+            HostEvent::RelayRestored => {
+                if let Screen::Invite(InviteScreen {
+                    state: InviteState::Ready { relay_trouble, .. },
+                    ..
+                }) = &mut self.screen
+                {
+                    *relay_trouble = None;
+                }
+            }
+            HostEvent::InviteReady { invite, expires_in } => {
+                if let Some(screen) = self.before_the_helper() {
+                    screen.state = InviteState::Ready {
+                        invite,
+                        left: expires_in,
+                        relay_trouble: None,
+                    };
+                    self.expires_in = expires_in;
+                    self.counts_from = Some(now);
+                }
+            }
+            HostEvent::ApprovalRequested {
+                label,
+                device,
+                elevated,
+            } => {
+                // Never in place of a live view: that has the only Disconnect.
+                if matches!(
+                    self.screen,
+                    Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
+                ) {
+                    self.answered = false;
+                    self.counts_from = Some(now);
+                    self.screen = Screen::Approval(ApprovalScreen {
+                        label: shown_label(&label),
+                        device: device.to_string(),
+                        elevated,
+                        digits: Vec::with_capacity(CODE_DIGITS),
+                        left: APPROVAL_TIMEOUT,
+                        takes_keys: false,
+                    });
+                    return vec![Effect::RaiseWindow];
+                }
+            }
+            HostEvent::SessionActive { audit_log } => self.session(audit_log, now),
+            HostEvent::CommandStarted { .. } => {
+                if let Screen::Live(live) = &mut self.screen {
+                    live.commands = live.commands.saturating_add(1);
+                }
+            }
+            HostEvent::TransferStarted { .. } => {
+                if let Screen::Live(live) = &mut self.screen {
+                    live.files = live.files.saturating_add(1);
+                }
+            }
+            // The request is withdrawn. The screen waits for `InviteSpent`,
+            // which says how it ended.
+            HostEvent::SessionEnded { .. } => self.answered = true,
+            HostEvent::RelayFailed { .. } => {
+                // The host core sends it only without a helper. If one were
+                // there, this must not take the way out from the screen.
+                if matches!(self.screen, Screen::Starting | Screen::Invite(_)) {
+                    self.screen = Screen::Ended(EndedScreen {});
+                }
+            }
+            HostEvent::InviteSpent { .. } => {
+                let had_an_invite = match &self.screen {
+                    Screen::Invite(invite) => matches!(invite.state, InviteState::Ready { .. }),
+                    Screen::Approval(_) | Screen::Live(_) => true,
+                    _ => false,
+                };
+                if had_an_invite {
+                    self.screen = Screen::Ended(EndedScreen {});
+                }
+            }
+            // Rows of the live view, and the reason for an end, which follow
+            // later in milestone 3.
+            HostEvent::CommandOutput { .. }
+            | HostEvent::CommandFinished { .. }
+            | HostEvent::TransferFinished { .. }
+            | HostEvent::InfoSent { .. }
+            | HostEvent::AuditLogUnavailable { .. } => {}
+        }
+        Vec::new()
+    }
+
+    /// Takes what a person did. Nothing happens if the control it comes from is
+    /// not offered or not enabled: whatever the window sends, what it may do is
+    /// decided here.
+    pub fn action(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+        self.refresh(now);
+        if let Some(control) = action.control() {
+            let usable = Offer {
+                control,
+                enabled: true,
+            };
+            if !self.offers().contains(&usable) {
+                return Vec::new();
+            }
+        }
+        match action {
+            Action::GetHelp | Action::NewInvite => {
+                self.host = HostIs::Running;
+                self.notes.clear();
+                self.show(Screen::Starting);
+                vec![Effect::StartHost]
+            }
+            Action::Cancel => {
+                self.host = HostIs::Ending;
+                self.show(first_screen(&self.start));
+                vec![Effect::Disconnect]
+            }
+            Action::CopyInvite => self.copy_invite(now),
+            Action::Digit(digit) => {
+                self.edit_digits(|digits| {
+                    if digit < 10 && digits.len() < CODE_DIGITS {
+                        digits.push(digit);
+                    }
+                });
+                Vec::new()
+            }
+            Action::EraseDigit => {
+                self.edit_digits(|digits| {
+                    digits.pop();
+                });
+                Vec::new()
+            }
+            Action::PasteCode(text) => {
+                if let Some(pasted) = pasted_code(&Zeroizing::new(text)) {
+                    self.edit_digits(|digits| {
+                        digits.clear();
+                        digits.extend(pasted.iter());
+                    });
+                }
+                Vec::new()
+            }
+            Action::ClickInWindow => {
+                if let Screen::Approval(approval) = &mut self.screen
+                    && !approval.takes_keys
+                {
+                    approval.takes_keys = true;
+                    self.raise();
+                }
+                Vec::new()
+            }
+            Action::Allow => self.allow(),
+            Action::Deny => self.deny(),
+            Action::Disconnect => {
+                self.host = HostIs::Ending;
+                if let Screen::Live(live) = &mut self.screen {
+                    live.disconnecting = true;
+                }
+                self.raise();
+                vec![Effect::Disconnect]
+            }
+            Action::CloseWindow | Action::Close => self.close(),
+            Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
+            Action::SetLanguage(language) => {
+                if language == self.language {
+                    return Vec::new();
+                }
+                self.language = language;
+                self.raise();
+                vec![Effect::StoreLanguage(language)]
+            }
+        }
+    }
+
+    /// Lets time pass, about once a second.
+    pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
+        self.refresh(now);
+        Vec::new()
+    }
+
+    /// Takes what came of an effect.
+    pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
+        self.refresh(now);
+        match report {
+            Report::StartFailed(_) => match self.screen {
+                Screen::Starting | Screen::Start(_) | Screen::Closing => {
+                    self.host_is_over(HostIs::Absent)
+                }
+                // It said something, so it did start.
+                _ => Vec::new(),
+            },
+            Report::HostClosed { in_time: true } => self.host_is_over(HostIs::Absent),
+            Report::HostClosed { in_time: false } => {
+                // Only a host that is to end can be late. Of any other this is
+                // wrong, and its screen keeps its way out.
+                if self.host == HostIs::Running && !matches!(self.screen, Screen::Ended(_)) {
+                    return Vec::new();
+                }
+                self.host_is_over(HostIs::Overdue)
+            }
+            // There is no sentence for either; see the variants.
+            Report::LanguageStored(_) | Report::FolderShown(_) => Vec::new(),
+        }
+    }
+
+    fn raise(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+    }
+
+    fn show(&mut self, screen: Screen) {
+        self.screen = screen;
+        self.raise();
+    }
+
+    /// Brings what the screen shows of the time up to date.
+    fn refresh(&mut self, now: Instant) {
+        let since = |from: Option<Instant>| {
+            from.map_or(Duration::ZERO, |from| now.saturating_duration_since(from))
+        };
+        let passed = since(self.counts_from);
+        let mut changed = false;
+        let mut set = |old: &mut Duration, new: Duration| {
+            changed |= *old != new;
+            *old = new;
+        };
+        match &mut self.screen {
+            Screen::Invite(invite) => {
+                if let InviteState::Ready { left, .. } = &mut invite.state {
+                    set(left, self.expires_in.saturating_sub(passed));
+                }
+                if self.copied_at.is_some() && since(self.copied_at) >= COPIED_FOR {
+                    self.copied_at = None;
+                    invite.copied = false;
+                    changed = true;
+                }
+            }
+            Screen::Approval(approval) => {
+                set(&mut approval.left, APPROVAL_TIMEOUT.saturating_sub(passed));
+                if !approval.takes_keys && passed >= KEYS_AFTER {
+                    approval.takes_keys = true;
+                    changed = true;
+                }
+            }
+            Screen::Live(live) => set(&mut live.since, passed),
+            _ => {}
+        }
+        if changed {
+            self.raise();
+        }
+    }
+
+    /// The invite screen, which the first word of a host that is starting
+    /// brings. None once a helper asked, and for a host nobody listens to.
+    fn before_the_helper(&mut self) -> Option<&mut InviteScreen> {
+        if matches!(self.screen, Screen::Starting) {
+            self.copied_at = None;
+            self.screen = Screen::Invite(InviteScreen {
+                relay: match &self.start.setup {
+                    SetupAtStart::Ready(relay) => relay.host_and_port.clone(),
+                    SetupAtStart::Missing | SetupAtStart::Problem { .. } => Shown::new(),
+                },
+                state: InviteState::Connecting,
+                notes: self.notes.clone(),
+                copied: false,
+            });
+        }
+        match &mut self.screen {
+            Screen::Invite(invite) => Some(invite),
+            _ => None,
+        }
+    }
+
+    /// Keeps a note for the screens that show it. It comes before the host says
+    /// anything of the relay, so as a rule there is no invite screen yet.
+    fn note(&mut self, sentence: Text, rows: Vec<Shown>) {
+        let note = Note { sentence, rows };
+        if let Screen::Invite(invite) = &mut self.screen {
+            invite.notes.push(note.clone());
+        }
+        self.notes.push(note);
+    }
+
+    fn session(&mut self, audit_log: Option<PathBuf>, now: Instant) {
+        let label = match &self.screen {
+            Screen::Approval(approval) => approval.label.clone(),
+            // The host core asks first. A session it says is active gets its
+            // live view and Disconnect whatever it left out.
+            Screen::Starting | Screen::Invite(_) => Shown::new(),
+            _ => return,
+        };
+        self.counts_from = Some(now);
+        self.screen = Screen::Live(LiveScreen {
+            label,
+            since: Duration::ZERO,
+            commands: 0,
+            files: 0,
+            disconnecting: self.host == HostIs::Ending,
+            audit_log,
+        });
+    }
+
+    fn copy_invite(&mut self, now: Instant) -> Vec<Effect> {
+        let Screen::Invite(screen) = &mut self.screen else {
+            return Vec::new();
+        };
+        let InviteState::Ready { invite, .. } = &screen.state else {
+            return Vec::new();
+        };
+        let effects = vec![Effect::CopyInvite(invite.clone())];
+        screen.copied = true;
+        self.copied_at = Some(now);
+        self.raise();
+        effects
+    }
+
+    fn edit_digits(&mut self, edit: impl FnOnce(&mut Vec<u8>)) {
+        if let Screen::Approval(approval) = &mut self.screen {
+            let before = Zeroizing::new(approval.digits.clone());
+            edit(&mut approval.digits);
+            if approval.digits != *before {
+                self.raise();
+            }
+        }
+    }
+
+    /// Answers with the typed code. That there are six digits and that nothing
+    /// was answered yet is what enables the control.
+    fn allow(&mut self) -> Vec<Effect> {
+        let Screen::Approval(approval) = &self.screen else {
+            return Vec::new();
+        };
+        let typed: Zeroizing<String> = Zeroizing::new(
+            approval
+                .digits
+                .iter()
+                .filter_map(|digit| char::from_digit(u32::from(*digit), 10))
+                .collect(),
+        );
+        let Ok(code) = typed.parse::<VerificationCode>() else {
+            return Vec::new();
+        };
+        self.answered = true;
+        self.raise();
+        vec![Effect::Decide(Decision::Code(code))]
+    }
+
+    /// Refuses. Once the request has its one answer the button is still the way
+    /// out of the screen, and then it disconnects.
+    fn deny(&mut self) -> Vec<Effect> {
+        if self.answered {
+            self.host = HostIs::Ending;
+            return vec![Effect::Disconnect];
+        }
+        self.answered = true;
+        self.raise();
+        vec![Effect::Decide(Decision::Deny)]
+    }
+
+    /// Closing the window ends the host first, and the program once it is over.
+    fn close(&mut self) -> Vec<Effect> {
+        let effects = match self.host {
+            HostIs::Absent | HostIs::Overdue => return vec![Effect::Exit],
+            HostIs::Running => vec![Effect::Disconnect],
+            HostIs::Ending => Vec::new(),
+        };
+        self.host = HostIs::Ending;
+        if !matches!(self.screen, Screen::Closing) {
+            self.show(Screen::Closing);
+        }
+        effects
+    }
+
+    /// The host is gone, or was waited for long enough.
+    fn host_is_over(&mut self, host: HostIs) -> Vec<Effect> {
+        if self.host == HostIs::Absent {
+            return Vec::new();
+        }
+        self.host = host;
+        self.raise();
+        match self.screen {
+            Screen::Closing => return vec![Effect::Exit],
+            // As a rule its last event has brought the end screen already.
+            Screen::Starting | Screen::Invite(_) | Screen::Approval(_) | Screen::Live(_) => {
+                self.screen = Screen::Ended(EndedScreen {});
+            }
+            // Cancelled. Only one that may still be there is worth a word.
+            Screen::Start(_) if host == HostIs::Overdue => {
+                self.screen = Screen::Ended(EndedScreen {});
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+}
+
+/// Start; or Setup, which has no control that starts a host, as long as there is
+/// no relay to start it with.
+fn first_screen(start: &Start) -> Screen {
+    let problem = match &start.setup {
+        SetupAtStart::Ready(relay) => {
+            return Screen::Start(StartScreen {
+                relay: relay.clone(),
+                elevated: start.elevated,
+                problem: None,
+            });
+        }
+        SetupAtStart::Missing => None,
+        SetupAtStart::Problem { sentence, rows } => Some((*sentence, rows.clone())),
+    };
+    Screen::Setup(SetupScreen { problem })
+}
+
+/// A path the host core names. A command can have chosen the last part of it.
+fn path(path: &Path) -> Shown {
+    shown_name(&path.to_string_lossy())
+}
+
+/// The sentence for an error of the relay. The words the error itself carries
+/// are English and are left out: the kind says as much.
+fn why(error: &ConnectorError) -> Text {
+    match error {
+        ConnectorError::Unauthorized => Text::RelayRefusedAccess,
+        ConnectorError::Conflict => Text::RelayConflict,
+        ConnectorError::Closed => Text::RelayClosed,
+        ConnectorError::Unavailable(trouble, _) => match trouble {
+            Trouble::NameNotFound => Text::TroubleNameNotFound,
+            Trouble::CertificateNotTrusted => Text::TroubleCertificateNotTrusted,
+            Trouble::NotARelay => Text::TroubleNotARelay,
+            Trouble::NoConnection => Text::TroubleNoConnection,
+            Trouble::NoAnswer => Text::TroubleNoAnswer,
+            Trouble::TooManyConnections => Text::TroubleTooManyConnections,
+            Trouble::Other => Text::TroubleOther,
+        },
+    }
+}
+
+/// The digits of a pasted code: exactly six, spaces and hyphens aside.
+fn pasted_code(text: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut digits = Zeroizing::new(Vec::with_capacity(CODE_DIGITS));
+    for c in text.chars().filter(|c| !matches!(c, ' ' | '-')) {
+        digits.push(u8::try_from(c.to_digit(10)?).ok()?);
+    }
+    (digits.len() == CODE_DIGITS).then_some(digits)
+}
+
+#[cfg(test)]
+mod tests {
+    use reach_host::{ConnectorError, EndReason, SpendReason, Trouble};
+    use reach_proto::ids::DeviceKeyFingerprint;
+    use reach_proto::limits::APPROVAL_TIMEOUT;
+    use reach_text::shown_label;
+
+    use super::*;
+    use crate::screen::{Source, title};
+
+    const INVITE: &str = "rs1.the-invite";
+    const EXPIRES_IN: Duration = Duration::from_secs(600);
+
+    fn secs(seconds: u64) -> Duration {
+        Duration::from_secs(seconds)
+    }
+
+    fn start() -> Start {
+        Start {
+            language: Language::En,
+            setup: SetupAtStart::Ready(Relay {
+                host_and_port: shown_line("relay.example:443"),
+                has_token: true,
+                source: Source::Stored,
+            }),
+            beside_note: None,
+            elevated: false,
+            can_elevate: false,
+            can_show_folder: true,
+            log_folder: PathBuf::from("/logs"),
+            version: "0.1.0",
+        }
+    }
+
+    fn at_start(now: Instant) -> App {
+        App::new(start(), now)
+    }
+
+    fn starting(now: Instant) -> App {
+        let mut app = at_start(now);
+        assert!(matches!(
+            app.action(Action::GetHelp, now)[..],
+            [Effect::StartHost]
+        ));
+        app
+    }
+
+    fn connecting(now: Instant) -> App {
+        let mut app = starting(now);
+        app.event(
+            HostEvent::RelayConnecting {
+                relay: "relay.example:443".into(),
+            },
+            now,
+        );
+        app
+    }
+
+    fn invite_ready() -> HostEvent {
+        HostEvent::InviteReady {
+            invite: INVITE.to_owned().into(),
+            expires_in: EXPIRES_IN,
+        }
+    }
+
+    fn at_invite(now: Instant) -> App {
+        let mut app = connecting(now);
+        app.event(invite_ready(), now);
+        app
+    }
+
+    fn request(label: &str) -> HostEvent {
+        HostEvent::ApprovalRequested {
+            label: label.into(),
+            device: DeviceKeyFingerprint([7; 32]),
+            elevated: false,
+        }
+    }
+
+    /// At the approval, with boxes that take keys.
+    fn at_approval(now: Instant) -> App {
+        let mut app = at_invite(now);
+        app.event(request("anna"), now);
+        app.action(Action::ClickInWindow, now);
+        app
+    }
+
+    fn at_live(now: Instant) -> App {
+        let mut app = at_approval(now);
+        app.event(active(), now);
+        app
+    }
+
+    fn active() -> HostEvent {
+        HostEvent::SessionActive {
+            audit_log: Some("/logs/one.jsonl".into()),
+        }
+    }
+
+    fn spent(reason: SpendReason) -> HostEvent {
+        HostEvent::InviteSpent { reason }
+    }
+
+    fn at_end(now: Instant) -> App {
+        let mut app = at_live(now);
+        app.event(
+            HostEvent::SessionEnded {
+                reason: EndReason::HelperDisconnected,
+            },
+            now,
+        );
+        app.event(spent(SpendReason::SessionEnded), now);
+        app
+    }
+
+    fn closing(now: Instant) -> App {
+        let mut app = at_live(now);
+        app.action(Action::CloseWindow, now);
+        app
+    }
+
+    fn without_setup(now: Instant) -> App {
+        let setup = SetupAtStart::Missing;
+        App::new(Start { setup, ..start() }, now)
+    }
+
+    /// The app in every screen there is.
+    fn on_every_screen(now: Instant) -> Vec<App> {
+        let all = vec![
+            without_setup(now),
+            at_start(now),
+            starting(now),
+            at_invite(now),
+            at_approval(now),
+            at_live(now),
+            closing(now),
+            at_end(now),
+            App::already_open(Language::En),
+        ];
+        // Does not compile while a screen is missing here.
+        for app in &all {
+            match app.screen() {
+                Screen::Setup(_)
+                | Screen::Start(_)
+                | Screen::Starting
+                | Screen::Invite(_)
+                | Screen::Approval(_)
+                | Screen::Live(_)
+                | Screen::Closing
+                | Screen::Ended(_)
+                | Screen::AlreadyOpen => {}
+            }
+        }
+        let kinds: Vec<_> = all
+            .iter()
+            .map(|app| std::mem::discriminant(app.screen()))
+            .collect();
+        for (at, kind) in kinds.iter().enumerate() {
+            assert!(!kinds[..at].contains(kind), "{:?}", all[at].screen());
+        }
+        all
+    }
+
+    fn type_digits(app: &mut App, digits: &str, now: Instant) {
+        for digit in digits.bytes() {
+            assert!(app.action(Action::Digit(digit - b'0'), now).is_empty());
+        }
+    }
+
+    fn offer(app: &App, control: Control) -> Option<bool> {
+        app.offers()
+            .into_iter()
+            .find(|offer| offer.control == control)
+            .map(|offer| offer.enabled)
+    }
+
+    fn invite(app: &App) -> &InviteScreen {
+        match app.screen() {
+            Screen::Invite(invite) => invite,
+            other => panic!("not the invite: {other:?}"),
+        }
+    }
+
+    fn approval(app: &App) -> &ApprovalScreen {
+        match app.screen() {
+            Screen::Approval(approval) => approval,
+            other => panic!("not the approval: {other:?}"),
+        }
+    }
+
+    fn live(app: &App) -> &LiveScreen {
+        match app.screen() {
+            Screen::Live(live) => live,
+            other => panic!("not the live view: {other:?}"),
+        }
+    }
+
+    fn unreachable(trouble: Trouble) -> HostEvent {
+        HostEvent::RelayUnreachable {
+            error: ConnectorError::Unavailable(trouble, "words of the system".into()),
+        }
+    }
+
+    // Start and invite.
+
+    #[test]
+    fn get_help_starts_a_host_and_shows_starting() {
+        let now = Instant::now();
+        let mut app = at_start(now);
+        assert!(matches!(app.screen(), Screen::Start(start) if !start.elevated));
+        let effects = app.action(Action::GetHelp, now);
+        assert!(matches!(effects[..], [Effect::StartHost]), "{effects:?}");
+        assert!(matches!(app.screen(), Screen::Starting));
+        // A second click starts no second host.
+        assert!(app.action(Action::GetHelp, now).is_empty());
+    }
+
+    #[test]
+    fn without_a_usable_setup_text_no_host_can_be_started() {
+        let now = Instant::now();
+        let problem = SetupAtStart::Problem {
+            sentence: Text::SetupDamaged,
+            rows: vec![shown_line("/config/relay_setup")],
+        };
+        for (setup, shown) in [
+            (SetupAtStart::Missing, None),
+            (problem, Some(Text::SetupDamaged)),
+        ] {
+            let mut app = App::new(Start { setup, ..start() }, now);
+            let Screen::Setup(setup) = app.screen() else {
+                panic!("{:?}", app.screen());
+            };
+            assert_eq!(setup.problem.as_ref().map(|problem| problem.0), shown);
+            assert_eq!(offer(&app, Control::GetHelp), None);
+            assert!(app.action(Action::GetHelp, now).is_empty());
+        }
+    }
+
+    #[test]
+    fn cancel_while_starting_returns_to_start() {
+        let now = Instant::now();
+        let mut app = starting(now);
+        let effects = app.action(Action::Cancel, now);
+        assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+        assert!(matches!(app.screen(), Screen::Start(_)));
+    }
+
+    /// What the host before still says must not be taken for the next one's.
+    #[test]
+    fn after_cancel_a_host_starts_only_once_the_one_before_is_closed() {
+        let now = Instant::now();
+        for mut app in [starting(now), connecting(now), at_invite(now)] {
+            app.action(Action::Cancel, now);
+            assert_eq!(offer(&app, Control::GetHelp), Some(false));
+            for event in [
+                invite_ready(),
+                request("late"),
+                active(),
+                spent(SpendReason::HostClosed),
+            ] {
+                assert!(app.event(event, now).is_empty());
+                assert!(matches!(app.screen(), Screen::Start(_)));
+            }
+            assert!(app.action(Action::GetHelp, now).is_empty());
+            app.report(Report::HostClosed { in_time: true }, now);
+            assert!(matches!(app.screen(), Screen::Start(_)));
+            assert_eq!(offer(&app, Control::GetHelp), Some(true));
+        }
+    }
+
+    #[test]
+    fn connecting_shows_the_relay_in_a_field_of_its_own() {
+        let now = Instant::now();
+        let mut app = starting(now);
+        let relay = "relay.example:443\u{202e}".into();
+        app.event(HostEvent::RelayConnecting { relay }, now);
+        assert_eq!(invite(&app).relay, shown_line("relay.example:443\u{202e}"));
+        assert!(matches!(invite(&app).state, InviteState::Connecting));
+        assert_eq!(offer(&app, Control::CopyInvite), None);
+        assert_eq!(offer(&app, Control::Cancel), Some(true));
+    }
+
+    #[test]
+    fn an_unreachable_relay_before_the_invite_says_why_and_goes_on() {
+        let now = Instant::now();
+        let mut app = connecting(now);
+        for (error, sentence) in [
+            (Trouble::NameNotFound, Text::TroubleNameNotFound),
+            (
+                Trouble::CertificateNotTrusted,
+                Text::TroubleCertificateNotTrusted,
+            ),
+            (Trouble::NotARelay, Text::TroubleNotARelay),
+            (Trouble::NoConnection, Text::TroubleNoConnection),
+            (Trouble::NoAnswer, Text::TroubleNoAnswer),
+            (Trouble::TooManyConnections, Text::TroubleTooManyConnections),
+            (Trouble::Other, Text::TroubleOther),
+        ]
+        .map(|(kind, text)| (ConnectorError::Unavailable(kind, "why".into()), text))
+        .into_iter()
+        .chain([
+            (ConnectorError::Conflict, Text::RelayConflict),
+            (ConnectorError::Unauthorized, Text::RelayRefusedAccess),
+            (ConnectorError::Closed, Text::RelayClosed),
+        ]) {
+            let effects = app.event(HostEvent::RelayUnreachable { error }, now);
+            assert!(effects.is_empty());
+            assert!(
+                matches!(invite(&app).state, InviteState::Unreachable(text) if text == sentence),
+                "{sentence:?}"
+            );
+            assert_eq!(offer(&app, Control::Cancel), Some(true));
+        }
+        app.event(invite_ready(), now);
+        assert!(matches!(
+            invite(&app).state,
+            InviteState::Ready {
+                relay_trouble: None,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn an_unreachable_relay_after_the_invite_is_a_notice_and_the_invite_stays() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        let shown = |app: &App| match &invite(app).state {
+            InviteState::Ready {
+                invite,
+                relay_trouble,
+                ..
+            } => (invite.to_string(), *relay_trouble),
+            other => panic!("{other:?}"),
+        };
+        app.event(unreachable(Trouble::NoAnswer), now);
+        assert_eq!(shown(&app), (INVITE.into(), Some(Text::TroubleNoAnswer)));
+        app.event(HostEvent::RelayRestored, now);
+        assert_eq!(shown(&app), (INVITE.into(), None));
+    }
+
+    #[test]
+    fn the_countdown_follows_expires_in() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        let left = |app: &App| match invite(app).state {
+            InviteState::Ready { left, .. } => left,
+            ref other => panic!("{other:?}"),
+        };
+        assert_eq!(left(&app), EXPIRES_IN);
+        app.tick(now + secs(18));
+        assert_eq!(left(&app), secs(582));
+        app.tick(now + EXPIRES_IN + secs(1));
+        assert_eq!(left(&app), Duration::ZERO);
+    }
+
+    #[test]
+    fn copy_says_copied_for_two_seconds() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        assert!(!invite(&app).copied);
+        let effects = app.action(Action::CopyInvite, now);
+        assert!(
+            matches!(&effects[..], [Effect::CopyInvite(text)] if text.as_str() == INVITE),
+            "{effects:?}"
+        );
+        assert!(invite(&app).copied);
+        // A second press starts the two seconds again.
+        app.action(Action::CopyInvite, now + secs(1));
+        app.tick(now + secs(1) + COPIED_FOR - Duration::from_millis(1));
+        assert!(invite(&app).copied);
+        app.tick(now + secs(1) + COPIED_FOR);
+        assert!(!invite(&app).copied);
+    }
+
+    #[test]
+    fn leftovers_are_a_note_with_rows_of_their_own() {
+        let now = Instant::now();
+        // They come before anything else, so while the host is starting.
+        let mut app = starting(now);
+        app.event(
+            HostEvent::LeftoversRemain {
+                directory: "/run".into(),
+                entry: "/run/a\nb ".into(),
+                reason: "denied\u{1b}[2J".into(),
+            },
+            now,
+        );
+        assert!(matches!(app.screen(), Screen::Starting));
+        let relay = "relay.example:443".into();
+        app.event(HostEvent::RelayConnecting { relay }, now);
+        app.event(invite_ready(), now);
+        let [note] = &invite(&app).notes[..] else {
+            panic!("{:?}", invite(&app).notes);
+        };
+        assert_eq!(note.sentence, Text::LeftoversRemain);
+        let rows: Vec<_> = note.rows.iter().map(Shown::as_str).collect();
+        assert_eq!(
+            rows,
+            ["/run", "/run/a\u{fffd}b\u{fffd}", "denied\u{fffd}[2J"]
+        );
+    }
+
+    #[test]
+    fn clean_up_unavailable_is_a_note() {
+        let now = Instant::now();
+        let mut app = connecting(now);
+        let directory = "/run".into();
+        app.event(HostEvent::CleanUpUnavailable { directory }, now);
+        let [note] = &invite(&app).notes[..] else {
+            panic!("{:?}", invite(&app).notes);
+        };
+        assert_eq!(note.sentence, Text::CleanUpUnavailable);
+        assert_eq!(note.rows, [shown_line("/run")]);
+        // The next host tells its own.
+        app.action(Action::Cancel, now);
+        app.report(Report::HostClosed { in_time: true }, now);
+        app.action(Action::GetHelp, now);
+        app.event(invite_ready(), now);
+        assert!(invite(&app).notes.is_empty());
+    }
+
+    #[test]
+    fn a_relay_that_will_not_take_the_host_ends_the_attempt() {
+        let now = Instant::now();
+        for mut app in [connecting(now), at_invite(now)] {
+            let error = ConnectorError::Unauthorized;
+            app.event(HostEvent::RelayFailed { error }, now);
+            assert!(matches!(app.screen(), Screen::Ended(_)));
+            assert_eq!(offer(&app, Control::NewInvite), Some(false));
+            app.event(spent(SpendReason::HostClosed), now);
+            app.report(Report::HostClosed { in_time: true }, now);
+            assert!(matches!(app.screen(), Screen::Ended(_)));
+            assert_eq!(offer(&app, Control::NewInvite), Some(true));
+        }
+    }
+
+    /// The table of events: nothing if no invite was ever shown.
+    #[test]
+    fn a_spent_invite_that_was_never_shown_ends_nothing_by_itself() {
+        let now = Instant::now();
+        for mut app in [starting(now), connecting(now)] {
+            app.event(spent(SpendReason::HostClosed), now);
+            assert_eq!(offer(&app, Control::Cancel), Some(true));
+            app.report(Report::HostClosed { in_time: true }, now);
+            assert!(matches!(app.screen(), Screen::Ended(_)));
+        }
+    }
+
+    #[test]
+    fn without_a_host_nothing_is_heard_of_its_end() {
+        let now = Instant::now();
+        let mut app = at_start(now);
+        for in_time in [true, false] {
+            app.report(Report::HostClosed { in_time }, now);
+            assert!(matches!(app.screen(), Screen::Start(_)));
+            assert_eq!(offer(&app, Control::GetHelp), Some(true));
+        }
+    }
+
+    // The approval.
+
+    #[test]
+    fn allow_is_enabled_only_with_six_digits() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        for digit in 0..6 {
+            assert_eq!(offer(&app, Control::Allow), Some(false), "{digit} digits");
+            assert!(app.action(Action::Allow, now).is_empty(), "{digit} digits");
+            app.action(Action::Digit(digit), now);
+        }
+        assert_eq!(offer(&app, Control::Allow), Some(true));
+        let effects = app.action(Action::Allow, now);
+        let [Effect::Decide(Decision::Code(code))] = effects[..] else {
+            panic!("{effects:?}");
+        };
+        assert_eq!(code.to_string(), "012345");
+    }
+
+    #[test]
+    fn the_sixth_digit_sends_nothing() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        assert!(app.tick(now + secs(1)).is_empty());
+        // Nor does a seventh, which changes nothing, or what is no digit.
+        type_digits(&mut app, "7", now);
+        assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5, 6]);
+        app.action(Action::EraseDigit, now);
+        app.action(Action::Digit(10), now);
+        assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5]);
+        assert_eq!(offer(&app, Control::Allow), Some(false));
+    }
+
+    #[test]
+    fn a_paste_of_six_digits_counts_spaces_and_hyphens_aside() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "99", now);
+        for refused in [
+            "",
+            "12345",
+            "1234567",
+            "12a456",
+            "123_456",
+            "123456\u{663}",
+            "١٢٣٤٥٦",
+        ] {
+            assert!(
+                app.action(Action::PasteCode(refused.into()), now)
+                    .is_empty()
+            );
+            assert_eq!(approval(&app).digits, [9, 9], "{refused:?}");
+        }
+        for good in ["123 456", "123-456", " 123456 "] {
+            type_digits(&mut app, "9", now);
+            assert!(app.action(Action::PasteCode(good.into()), now).is_empty());
+            assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5, 6], "{good:?}");
+        }
+    }
+
+    #[test]
+    fn keys_wait_for_a_click_or_one_second() {
+        let now = Instant::now();
+        let asked = || {
+            let mut app = at_invite(now);
+            app.event(request("anna"), now);
+            app
+        };
+        let mut app = asked();
+        let just_before = now + KEYS_AFTER - Duration::from_millis(1);
+        assert!(!approval(&app).takes_keys);
+        assert_eq!(offer(&app, Control::CodeBoxes), Some(false));
+        app.action(Action::Digit(1), just_before);
+        app.action(Action::PasteCode("123456".into()), just_before);
+        assert!(approval(&app).digits.is_empty());
+        app.action(Action::Digit(2), now + KEYS_AFTER);
+        assert!(approval(&app).takes_keys);
+        assert_eq!(approval(&app).digits, [2]);
+
+        let mut app = asked();
+        app.action(Action::ClickInWindow, now);
+        assert_eq!(offer(&app, Control::CodeBoxes), Some(true));
+        app.action(Action::Digit(3), now);
+        assert_eq!(approval(&app).digits, [3]);
+    }
+
+    #[test]
+    fn the_request_raises_the_window() {
+        let now = Instant::now();
+        let mut app = starting(now);
+        let relay = "relay.example:443".into();
+        let quiet = |effects: Vec<Effect>| assert!(effects.is_empty(), "{effects:?}");
+        quiet(app.event(HostEvent::RelayConnecting { relay }, now));
+        quiet(app.event(unreachable(Trouble::Other), now));
+        quiet(app.event(invite_ready(), now));
+        quiet(app.event(HostEvent::RelayRestored, now));
+        let effects = app.event(request("anna"), now);
+        assert!(matches!(effects[..], [Effect::RaiseWindow]), "{effects:?}");
+        quiet(app.event(active(), now));
+        quiet(app.event(HostEvent::InfoSent { seq: 1 }, now));
+        let reason = EndReason::HelperDisconnected;
+        quiet(app.event(HostEvent::SessionEnded { reason }, now));
+        quiet(app.event(spent(SpendReason::SessionEnded), now));
+    }
+
+    #[test]
+    fn exactly_one_decision_is_sent_for_a_request() {
+        let now = Instant::now();
+        for first in [Action::Allow, Action::Deny] {
+            let mut app = at_approval(now);
+            type_digits(&mut app, "123456", now);
+            let effects = app.action(first, now);
+            assert!(matches!(effects[..], [Effect::Decide(_)]), "{effects:?}");
+            assert_eq!(offer(&app, Control::Allow), Some(false));
+            assert_eq!(offer(&app, Control::CodeBoxes), Some(false));
+            assert!(app.action(Action::Allow, now).is_empty());
+            app.action(Action::EraseDigit, now);
+            assert_eq!(approval(&app).digits.len(), 6);
+            // The way out stays, and is no second decision.
+            assert_eq!(offer(&app, Control::Deny), Some(true));
+            let effects = app.action(Action::Deny, now);
+            assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+        }
+    }
+
+    #[test]
+    fn a_withdrawn_request_takes_no_decision() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        let reason = EndReason::ConnectionLost;
+        app.event(HostEvent::SessionEnded { reason }, now);
+        assert!(matches!(app.screen(), Screen::Approval(_)));
+        assert_eq!(offer(&app, Control::Allow), Some(false));
+        assert!(app.action(Action::Allow, now).is_empty());
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+    }
+
+    #[test]
+    fn a_new_request_begins_without_digits() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.event(request("ben"), now);
+        assert!(approval(&app).digits.is_empty());
+        assert!(!approval(&app).takes_keys);
+        app.action(Action::ClickInWindow, now);
+        type_digits(&mut app, "654321", now);
+        assert_eq!(offer(&app, Control::Allow), Some(true));
+    }
+
+    #[test]
+    fn a_long_label_is_shown_by_the_rule_of_terminal_mode() {
+        let now = Instant::now();
+        let long = format!("code 123456 \u{202e}\"{}", "x".repeat(200));
+        let mut app = at_invite(now);
+        app.event(request(&long), now);
+        let label = &approval(&app).label;
+        assert_eq!(*label, shown_label(&long));
+        assert!(!label.as_str().contains(|c: char| c.is_ascii_digit()));
+        // The live view has the same.
+        app.event(active(), now);
+        assert_eq!(live(&app).label, shown_label(&long));
+    }
+
+    /// The fingerprint is made by the host core from the device key: nothing in
+    /// it is the helper's to write.
+    #[test]
+    fn the_device_is_the_whole_fingerprint_and_nothing_else() {
+        let now = Instant::now();
+        let app = at_approval(now);
+        let device = &approval(&app).device;
+        assert_eq!(*device, DeviceKeyFingerprint([7; 32]).to_string());
+        let digest = device.strip_prefix("SHA256:").unwrap();
+        assert_eq!(digest.len(), 43);
+        assert!(
+            digest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+        );
+    }
+
+    #[test]
+    fn the_time_left_counts_from_the_requests_arrival() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        let asked = now + secs(100);
+        app.event(request("anna"), asked);
+        assert_eq!(approval(&app).left, APPROVAL_TIMEOUT);
+        app.tick(asked + secs(18));
+        assert_eq!(approval(&app).left, APPROVAL_TIMEOUT - secs(18));
+        app.tick(asked + APPROVAL_TIMEOUT + secs(1));
+        assert_eq!(approval(&app).left, Duration::ZERO);
+    }
+
+    #[test]
+    fn a_pasted_code_is_in_no_debug_output() {
+        let now = Instant::now();
+        let paste = Action::PasteCode("123456".into());
+        assert!(!format!("{paste:?}").contains("123456"));
+        // A code can be put together from its digits as well.
+        assert!(!format!("{:?}", Action::Digit(7)).contains('7'));
+        let mut app = at_approval(now);
+        app.action(paste, now);
+        let screen = format!("{:?}", app.screen());
+        assert!(!screen.contains("123456") && !screen.contains("1, 2, 3"));
+        assert!(!format!("{:?}", app.action(Action::Allow, now)).contains("123456"));
+    }
+
+    #[test]
+    fn the_invite_is_in_no_debug_output() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        assert!(!format!("{:?}", app.screen()).contains(INVITE));
+        let effects = app.action(Action::CopyInvite, now);
+        assert!(!format!("{effects:?}").contains(INVITE));
+    }
+
+    // The session, and what is on every screen.
+
+    #[test]
+    fn a_session_is_counted_in_the_live_view() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        let command = |seq| HostEvent::CommandStarted {
+            seq,
+            shell: reach_proto::exec::Shell::Bash,
+            text: "ls".into(),
+        };
+        app.event(command(1), now);
+        app.event(command(2), now);
+        let transfer = HostEvent::TransferStarted {
+            seq: 3,
+            direction: reach_proto::transfer::Direction::ToHost,
+            path: "/a".into(),
+            size: Some(1),
+            force: false,
+        };
+        app.event(transfer, now + secs(4));
+        let shown = live(&app);
+        assert_eq!((shown.commands, shown.files), (2, 1));
+        assert_eq!(shown.since, secs(4));
+        assert_eq!(shown.audit_log, Some("/logs/one.jsonl".into()));
+    }
+
+    #[test]
+    fn disconnect_is_pressed_once_and_the_live_view_stays() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        let effects = app.action(Action::Disconnect, now);
+        assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+        assert!(live(&app).disconnecting);
+        assert_eq!(offer(&app, Control::Disconnect), Some(false));
+        assert!(app.action(Action::Disconnect, now).is_empty());
+    }
+
+    /// Nothing but the end of the session takes its live view away.
+    #[test]
+    fn a_live_view_stays_whatever_else_is_said() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        let error = ConnectorError::Closed;
+        app.event(HostEvent::RelayFailed { error }, now);
+        app.event(request("ben"), now);
+        app.event(invite_ready(), now);
+        app.report(Report::StartFailed(HostError::Randomness), now);
+        // Nobody asked the host to close, so this is not the end of it.
+        app.report(Report::HostClosed { in_time: false }, now);
+        assert_eq!(offer(&app, Control::Disconnect), Some(true));
+        assert_eq!(live(&app).label, shown_label("anna"));
+        // This is: the host is gone, and with it every way to be told.
+        app.report(Report::HostClosed { in_time: true }, now);
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+    }
+
+    #[test]
+    fn closing_the_window_disconnects_and_exits_once_the_host_is_closed() {
+        let now = Instant::now();
+        for mut app in [
+            starting(now),
+            at_invite(now),
+            at_approval(now),
+            at_live(now),
+        ] {
+            let effects = app.action(Action::CloseWindow, now);
+            assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+            assert!(matches!(app.screen(), Screen::Closing));
+            assert!(app.action(Action::CloseWindow, now).is_empty());
+            assert!(app.event(request("late"), now).is_empty());
+            assert!(matches!(app.screen(), Screen::Closing));
+            let effects = app.report(Report::HostClosed { in_time: true }, now);
+            assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+        }
+        for mut app in [without_setup(now), at_start(now)] {
+            let effects = app.action(Action::CloseWindow, now);
+            assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+        }
+        // Cancelled, and not closed yet: it has been told already.
+        let mut app = at_invite(now);
+        app.action(Action::Cancel, now);
+        assert!(app.action(Action::CloseWindow, now).is_empty());
+        assert!(matches!(app.screen(), Screen::Closing));
+        let effects = app.report(Report::HostClosed { in_time: false }, now);
+        assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+    }
+
+    #[test]
+    fn a_host_that_did_not_start_leaves_a_way_on() {
+        let now = Instant::now();
+        let failed = || Report::StartFailed(HostError::Randomness);
+        let mut app = starting(now);
+        assert!(app.report(failed(), now).is_empty());
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+        assert_eq!(offer(&app, Control::NewInvite), Some(true));
+        // Cancelled before it failed.
+        let mut app = starting(now);
+        app.action(Action::Cancel, now);
+        app.report(failed(), now);
+        assert!(matches!(app.screen(), Screen::Start(_)));
+        assert_eq!(offer(&app, Control::GetHelp), Some(true));
+        // Closed before it failed.
+        let mut app = starting(now);
+        app.action(Action::CloseWindow, now);
+        assert!(matches!(app.report(failed(), now)[..], [Effect::Exit]));
+    }
+
+    #[test]
+    fn a_host_that_did_not_close_in_time_lets_no_other_start() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        app.action(Action::Cancel, now);
+        app.report(Report::HostClosed { in_time: false }, now);
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+        assert_eq!(offer(&app, Control::NewInvite), Some(false));
+        assert!(app.action(Action::NewInvite, now).is_empty());
+        // Closing does not wait for it a second time.
+        assert!(matches!(app.action(Action::Close, now)[..], [Effect::Exit]));
+        app.report(Report::HostClosed { in_time: true }, now);
+        assert_eq!(offer(&app, Control::NewInvite), Some(true));
+    }
+
+    #[test]
+    fn a_second_start_offers_close_and_nothing_else() {
+        let now = Instant::now();
+        let mut app = App::already_open(Language::De);
+        let only_close = [Offer {
+            control: Control::Close,
+            enabled: true,
+        }];
+        assert_eq!(app.language(), Language::De);
+        for action in [
+            Action::GetHelp,
+            Action::NewInvite,
+            Action::Cancel,
+            Action::CopyInvite,
+            Action::Digit(1),
+            Action::ClickInWindow,
+            Action::Allow,
+            Action::Deny,
+            Action::Disconnect,
+            Action::ShowLogFolder,
+            Action::SetLanguage(Language::En),
+        ] {
+            let effects = app.action(action.clone(), now);
+            assert!(effects.is_empty(), "{action:?}: {effects:?}");
+            assert_eq!(app.offers(), only_close);
+        }
+        app.event(request("anna"), now);
+        assert!(matches!(app.screen(), Screen::AlreadyOpen));
+        assert_eq!(app.offers(), only_close);
+        for action in [Action::Close, Action::CloseWindow] {
+            assert!(matches!(app.action(action, now)[..], [Effect::Exit]));
+        }
+    }
+
+    #[test]
+    fn the_title_is_one_of_three() {
+        for app in on_every_screen(Instant::now()) {
+            let expected = match app.screen() {
+                Screen::Approval(_) => Text::TitleRequest,
+                Screen::Live(_) => Text::TitleSession,
+                _ => Text::Title,
+            };
+            assert_eq!(title(app.screen()), expected, "{:?}", app.screen());
+        }
+    }
+
+    #[test]
+    fn show_log_folder_is_offered_disabled_without_a_file_manager() {
+        let now = Instant::now();
+        for can_show_folder in [true, false] {
+            let mut app = at_live(now);
+            app.start.can_show_folder = can_show_folder;
+            assert_eq!(offer(&app, Control::ShowLogFolder), Some(can_show_folder));
+            let effects = app.action(Action::ShowLogFolder, now);
+            if can_show_folder {
+                assert!(
+                    matches!(&effects[..], [Effect::ShowFolder(path)] if path.as_os_str() == "/logs"),
+                    "{effects:?}"
+                );
+            } else {
+                assert!(effects.is_empty(), "{effects:?}");
+            }
+        }
+    }
+
+    /// But the one of a second start, which has nothing but Close.
+    #[test]
+    fn the_language_switch_is_offered_on_every_screen() {
+        let now = Instant::now();
+        for mut app in on_every_screen(now) {
+            if matches!(app.screen(), Screen::AlreadyOpen) {
+                continue;
+            }
+            assert_eq!(offer(&app, Control::LanguageSwitch), Some(true));
+            let effects = app.action(Action::SetLanguage(Language::De), now);
+            assert!(
+                matches!(effects[..], [Effect::StoreLanguage(Language::De)]),
+                "{effects:?}"
+            );
+            assert_eq!(app.language(), Language::De);
+            // The one that is set already is not stored again.
+            assert!(
+                app.action(Action::SetLanguage(Language::De), now)
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn the_revision_rises_with_every_event_and_not_without_a_change() {
+        let now = Instant::now();
+        for mut app in on_every_screen(now) {
+            let before = app.revision();
+            app.event(HostEvent::RelayRestored, now);
+            assert!(app.revision() > before, "{:?}", app.screen());
+            let before = app.revision();
+            app.tick(now);
+            app.action(Action::EraseDigit, now);
+            assert_eq!(app.revision(), before, "{:?}", app.screen());
+        }
+    }
+}

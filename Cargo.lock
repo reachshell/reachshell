@@ -2815,9 +2815,12 @@ dependencies = [
 name = "reach-app"
 version = "0.1.0"
 dependencies = [
+ "proptest",
+ "reach-audit",
  "reach-host",
  "reach-proto",
  "reach-text",
+ "zeroize",
 ]
 
 [[package]]

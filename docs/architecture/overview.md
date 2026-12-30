@@ -299,9 +299,12 @@ crates/
                the lines, markers and wrapping of the terminal over the rules of
                `reach-text`. Its sanitiser and `reach-text`'s size form also serve
                what `reachshell` prints of a host, which gets both through it.
-  reach-app       the app without its window, and without a window toolkit. So far
-               its sentences in English and German, and the program's own values
-               that go into them (milestone 3).
+  reach-app       the app without its window, and without a window toolkit: its
+               screens as a state machine, which takes the events of
+               `reach-host`, what a person does and the time, and says what the
+               window shows, which controls it has and what is to be done
+               outside; its sentences in English and German. No I/O, no clock.
+               So far from Start to the approval (milestone 3).
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. So far it opens an empty window (milestone 3).
@@ -314,7 +317,7 @@ Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → no other crate of the workspace yet; `reach-host` later in milestone 3, never `reach-term`
-- `reach-app` → `reach-text` and `reach-proto` so far; no window toolkit, and never `reach-term`
+- `reach-app` → `reach-host`, `reach-text`, and `reach-proto` for the types the events carry; no window toolkit, and never `reach-term`
 - `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only
@@ -323,7 +326,7 @@ Dependency direction, top to bottom:
 
 This is what is built into the program. Nothing depends on `reachshell` or `reach-gui`, and only `reachshell` depends on `reach-term`. `reach-host` and `reach-client` do not depend on each other.
 
-Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` drive it with `reach-client`, those of `reach-app` look at the types of `reach-host`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
+Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` drive it with `reach-client`, those of `reach-app` make its events with the types of `reach-audit`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
 
 Platform-specific code sits in a `platform` module inside the crate that needs it, with one file per operating system; the one for the system is chosen when the crate is built, and the rest of the crate sees the same names whichever it is. In the runner of `reach-host` those names are a trait that each file implements; in `reach-transfer`, `reach-client`, `reach-audit` and the rest of `reach-host` each file has types and functions of the same names, which the module re-exports.
 

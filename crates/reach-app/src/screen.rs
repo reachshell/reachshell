@@ -1,0 +1,209 @@
+//! What each screen of the app shows.
+//!
+//! Text of foreign origin is a [`Shown`]; everything else is a sentence of the
+//! program or a value it made itself.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use reach_text::Shown;
+use zeroize::Zeroizing;
+
+use crate::Text;
+
+/// The relay a host would use, as far as a screen may know it: no field can
+/// hold the access token.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    /// Its host and port.
+    pub host_and_port: Shown,
+    /// Whether the setup text carries an access token.
+    pub has_token: bool,
+    /// Where the setup text came from.
+    pub source: Source,
+}
+
+/// Where the setup text in force came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// It was pasted once and stored.
+    Stored,
+    /// It is in the file beside the program.
+    BesideProgram,
+}
+
+/// The one screen the window shows.
+///
+/// `Debug` leaves out the invite and the digits that were typed.
+#[derive(Clone, Debug)]
+pub enum Screen {
+    /// There is no usable setup text, and so no relay to start a host with.
+    Setup(SetupScreen),
+    /// "What would you like to do?"
+    Start(StartScreen),
+    /// The host is being started and has said nothing yet.
+    Starting,
+    /// The invite, or why there is none yet.
+    Invite(InviteScreen),
+    /// A helper signed in and waits for the host person.
+    Approval(ApprovalScreen),
+    /// A session is active.
+    Live(LiveScreen),
+    /// The window is to close, and waits for the host to be closed.
+    Closing,
+    /// The host is over, however far it got.
+    Ended(EndedScreen),
+    /// The app is open already, in another window.
+    AlreadyOpen,
+}
+
+/// Setup. So far only what is wrong; the field for the setup text follows later
+/// in milestone 3.
+#[derive(Clone, Debug)]
+pub struct SetupScreen {
+    /// Why the setup text that is there cannot be used, and what belongs to it
+    /// on rows of its own. None if there is no setup text.
+    pub problem: Option<(Text, Vec<Shown>)>,
+}
+
+/// Start.
+#[derive(Clone, Debug)]
+pub struct StartScreen {
+    /// The relay a host would use.
+    pub relay: Relay,
+    /// Whether the app, and so every command, has administrator rights.
+    pub elevated: bool,
+    /// What went wrong, and what belongs to it on rows of its own. Nothing sets
+    /// it yet: it is for a restart as administrator that failed.
+    pub problem: Option<(Text, Vec<Shown>)>,
+}
+
+/// The time before a helper connects.
+#[derive(Clone, Debug)]
+pub struct InviteScreen {
+    /// The relay's host and port, for a widget of their own.
+    pub relay: Shown,
+    /// How far the invite is.
+    pub state: InviteState,
+    /// What the host found when it started.
+    pub notes: Vec<Note>,
+    /// Whether the invite was copied a moment ago.
+    pub copied: bool,
+}
+
+/// How far the invite is.
+#[derive(Clone)]
+pub enum InviteState {
+    /// The host is taking its place at the relay.
+    Connecting,
+    /// The relay cannot be used, for this reason. The host goes on trying for as
+    /// long as this is the state, so [`Text::StillTrying`] belongs beside it.
+    Unreachable(Text),
+    /// The invite can be handed on.
+    Ready {
+        /// The invite. A secret until it is spent.
+        invite: Zeroizing<String>,
+        /// How long it stays usable.
+        left: Duration,
+        /// Why the relay cannot be used at the moment. As with
+        /// [`Unreachable`](Self::Unreachable), the host goes on trying.
+        relay_trouble: Option<Text>,
+    },
+}
+
+impl std::fmt::Debug for InviteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connecting => f.write_str("Connecting"),
+            Self::Unreachable(why) => f.debug_tuple("Unreachable").field(why).finish(),
+            Self::Ready {
+                left,
+                relay_trouble,
+                ..
+            } => f
+                .debug_struct("Ready")
+                .field("left", left)
+                .field("relay_trouble", relay_trouble)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// A helper waits for an answer.
+#[derive(Clone)]
+pub struct ApprovalScreen {
+    /// What the helper calls itself, for a widget of its own with
+    /// [`Text::NotVerified`] beside it.
+    pub label: Shown,
+    /// The whole fingerprint of the device key. A plain text because the host
+    /// core computes it: `SHA256:` and base64, nothing the helper can write.
+    pub device: String,
+    /// Whether commands will have administrator rights.
+    pub elevated: bool,
+    /// What the code boxes hold, at most six, each 0 to 9.
+    pub digits: Vec<u8>,
+    /// How long there is to answer.
+    pub left: Duration,
+    /// Whether the code boxes take keys yet.
+    pub takes_keys: bool,
+}
+
+impl std::fmt::Debug for ApprovalScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The typed code is, as a rule, the real one.
+        f.debug_struct("ApprovalScreen")
+            .field("label", &self.label)
+            .field("device", &self.device)
+            .field("elevated", &self.elevated)
+            .field("digits", &self.digits.len())
+            .field("left", &self.left)
+            .field("takes_keys", &self.takes_keys)
+            .finish()
+    }
+}
+
+/// The bar of the live view.
+#[derive(Clone, Debug)]
+pub struct LiveScreen {
+    /// What the helper calls itself, as on the approval.
+    pub label: Shown,
+    /// How long the session has been active.
+    pub since: Duration,
+    /// The commands so far.
+    pub commands: u64,
+    /// The transfers so far.
+    pub files: u64,
+    /// Whether the host was told to disconnect.
+    pub disconnecting: bool,
+    /// The audit log of this session.
+    pub audit_log: Option<PathBuf>,
+}
+
+/// The end. What it says of the session follows later in milestone 3.
+#[derive(Clone, Debug)]
+pub struct EndedScreen {}
+
+/// A sentence of the program with foreign text on rows of its own below it.
+#[derive(Clone, Debug)]
+pub struct Note {
+    /// The sentence.
+    pub sentence: Text,
+    /// The rows.
+    pub rows: Vec<Shown>,
+}
+
+/// The title of the window: one of three, and never anything foreign.
+#[must_use]
+pub fn title(screen: &Screen) -> Text {
+    match screen {
+        Screen::Approval(_) => Text::TitleRequest,
+        Screen::Live(_) => Text::TitleSession,
+        Screen::Setup(_)
+        | Screen::Start(_)
+        | Screen::Starting
+        | Screen::Invite(_)
+        | Screen::Closing
+        | Screen::Ended(_)
+        | Screen::AlreadyOpen => Text::Title,
+    }
+}

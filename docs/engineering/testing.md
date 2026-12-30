@@ -18,7 +18,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 | Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step and at given bytes of a transfer, a link that is slow, every place taken, content that looks like the protocol | `crates/reach-e2e/tests/adversarial.rs` | every push |
 | Fuzz | Every parser of this workspace that reads bytes from outside: invite, setup text, relay path, headers and plain requests, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log; and the step from untrusted text to what a screen shows (`shown_text`) (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
-| GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` | every push |
+| GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-app` | every push |
 | CLI | The executable's arguments, output and exit codes | `crates/reachshell/tests/` | every push |
 
 ## Rules
