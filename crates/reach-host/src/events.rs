@@ -64,9 +64,12 @@ pub enum HostEvent {
     },
     /// A helper signed in. The front end asks for the verification code and
     /// answers with exactly one [`Decision`](crate::Decision). It is not told
-    /// the code, so it cannot show it before it is typed.
+    /// the code, but `label` can spell it out.
     ApprovalRequested {
-        /// What the helper calls itself: untrusted, for display only.
+        /// What the helper calls itself. Untrusted, for display only, and only
+        /// through `reach_text::shown_label`: the helper chooses the
+        /// verification code too and can write it here, for the person to read
+        /// off the screen.
         label: String,
         /// The device key it proved to hold.
         device: DeviceKeyFingerprint,
@@ -313,13 +316,12 @@ impl std::fmt::Debug for HostEvent {
                 label,
                 device,
                 elevated,
-                ..
             } => f
                 .debug_struct("ApprovalRequested")
                 .field("label", label)
                 .field("device", device)
                 .field("elevated", elevated)
-                .finish_non_exhaustive(),
+                .finish(),
             Self::SessionActive => f.write_str("SessionActive"),
             Self::CommandStarted { seq, shell, .. } => f
                 .debug_struct("CommandStarted")
