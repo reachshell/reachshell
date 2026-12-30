@@ -15,8 +15,9 @@ use crate::ids::{
 };
 use crate::limits::MAX_INVITE_LEN;
 use crate::pasted::{self, Fault, Fields, Stopped};
+use crate::setup::SETUP_PREFIX;
 
-const PREFIX: &str = "rs1.";
+pub(crate) const PREFIX: &str = "rs1.";
 const VERSION: u8 = 1;
 
 /// Everything the helper needs to reach and authenticate one host.
@@ -40,6 +41,11 @@ pub enum InviteError {
     /// Something else was pasted: the text does not start like an invite.
     #[error("this is not a reachshell invite")]
     NotAnInvite,
+    /// A setup text was pasted.
+    #[error(
+        "this is a setup text, not an invite; ask the person at the host for the invite, which starts with rs1."
+    )]
+    ASetupText,
     /// Changed or cut off on the way.
     #[error("the invite is damaged; copy the whole text and try again")]
     Damaged,
@@ -89,6 +95,9 @@ impl Invite {
     /// invisible characters that chat and mail programs add.
     pub fn decode(text: &str) -> Result<Invite, InviteError> {
         let (cleaned, stopped) = pasted::clean(text, MAX_INVITE_LEN);
+        if cleaned.starts_with(SETUP_PREFIX) {
+            return Err(InviteError::ASetupText);
+        }
         let encoded = cleaned.strip_prefix(PREFIX);
         match stopped {
             Some(Stopped::TooLong) => return Err(InviteError::TooLong),
@@ -352,6 +361,12 @@ mod tests {
         ] {
             assert_eq!(Invite::decode(text), Err(InviteError::Damaged), "{text}");
         }
+    }
+
+    #[test]
+    fn a_foreign_character_behind_a_whole_invite_is_damage() {
+        let text = format!("{}é", &sample().encode()[..]);
+        assert_eq!(Invite::decode(&text), Err(InviteError::Damaged));
     }
 
     #[test]

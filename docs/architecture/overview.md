@@ -271,7 +271,7 @@ It bounds how long a side waits, how long a session lasts and how many bytes it 
 
 ```
 crates/
-  reach-proto     invite codec, relay frame format, verification code,
+  reach-proto     invite and setup text codecs, relay frame format, verification code,
                channel headers, shared types and limits. Pure: no I/O, no
                async, no clock.
   reach-text      the rules for untrusted text: which characters may be shown and

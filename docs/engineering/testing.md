@@ -10,13 +10,13 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 
 | Layer | What it covers | Where | Runs |
 |---|---|---|---|
-| Unit | Pure logic: invite codec, frame format, verification code, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
+| Unit | Pure logic: invite and setup text codecs, frame format, verification code, log chaining, state machines | `#[cfg(test)]` beside the code | every push |
 | Property | Round-trips and invariants over generated input (`proptest`): `decode(encode(x)) == x`, decoders reject or accept but never panic, a log with any record altered fails verification | beside the code | every push |
 | Component | One crate against in-memory fakes: host core over a duplex stream, relay with fake sockets, session process over in-memory IPC | `crates/*/tests/` | every push |
 | End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes, files both ways, both audit logs compared | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
 | Security invariants | One named test per invariant in the [threat model](../architecture/threat-model.md) | `crates/reach-e2e/tests/invariants.rs` | every push, all three OS (invariant 10, `invariant_10_a_lower_integrity_client_cannot_open_the_session_pipe`, is one of Windows and runs there only) |
 | Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step and at given bytes of a transfer, a link that is slow, every place taken, content that looks like the protocol | `crates/reach-e2e/tests/adversarial.rs` | every push |
-| Fuzz | Every parser of this workspace that reads bytes from outside: invite, relay path and headers, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log; and the step from untrusted text to what a screen shows (`shown_text`) (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
+| Fuzz | Every parser of this workspace that reads bytes from outside: invite, setup text, relay path and headers, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log; and the step from untrusted text to what a screen shows (`shown_text`) (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
 | GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` | every push |
 | CLI | The executable's arguments, output and exit codes | `crates/reachshell/tests/` | every push |

@@ -28,6 +28,7 @@ use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::IPC_REQUEST_TIMEOUT;
 use reach_proto::limits::{MAX_IPC_CONNECTIONS, MAX_TRANSFER_PATH_LEN};
 use reach_proto::relay::Role;
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 #[cfg(unix)]
 use reach_proto::transfer::HostInfo;
@@ -165,6 +166,15 @@ fn connect_with_damaged_invite_exits_125_with_message() {
     assert!(!text(&output.stderr).contains(&damaged[damaged.len() - 20..]));
     let output = world.run(&["connect", "nonsense"]);
     assert_own_failure(&output, "not a reachshell invite");
+    let setup = RelaySetup {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: Some(AccessToken::parse("setup-token").unwrap()),
+    };
+    let setup = setup.encode();
+    let output = world.run_with(&["connect", "-"], setup.as_bytes());
+    assert_own_failure(&output, "this is a setup text, not an invite");
+    let said = text(&output.stderr);
+    assert!(!said.contains(&setup[5..25]) && !said.contains("setup-token"));
     let bad_name = ["connect", "-", "--name", "Not/A Name"];
     let output = world.run_with(&bad_name, host.invite.as_bytes());
     assert_own_failure(&output, "session name");

@@ -69,22 +69,26 @@ pub(crate) fn clean(text: &str, limit: usize) -> (Zeroizing<String>, Option<Stop
 
 /// Writes the fields, one after the other, as a text with the prefix.
 pub(crate) fn seal(prefix: &str, fields: &[&[u8]]) -> Zeroizing<String> {
-    let len = fields.iter().map(|field| field.len()).sum::<usize>() + CHECKSUM_LEN;
+    let bytes = with_checksum(fields);
     // Sized once: a growing buffer would leave copies of the secret behind.
+    let mut text = Zeroizing::new(String::with_capacity(
+        prefix.len() + BASE64URL_NOPAD.encode_len(bytes.len()),
+    ));
+    text.push_str(prefix);
+    BASE64URL_NOPAD.encode_append(&bytes, &mut text);
+    text
+}
+
+fn with_checksum(fields: &[&[u8]]) -> Zeroizing<Vec<u8>> {
+    let len = fields.iter().map(|field| field.len()).sum::<usize>() + CHECKSUM_LEN;
+    // Sized once, for the same reason.
     let mut bytes = Zeroizing::new(Vec::with_capacity(len));
     for field in fields {
         bytes.extend_from_slice(field);
     }
     let digest = Sha256::digest(bytes.as_slice());
     bytes.extend(digest.iter().take(CHECKSUM_LEN));
-
-    // Sized once, for the same reason.
-    let mut text = Zeroizing::new(String::with_capacity(
-        prefix.len() + BASE64URL_NOPAD.encode_len(len),
-    ));
-    text.push_str(prefix);
-    BASE64URL_NOPAD.encode_append(&bytes, &mut text);
-    text
+    bytes
 }
 
 /// The bytes behind the prefix, without the checksum, which held. Nothing of
@@ -130,6 +134,9 @@ impl<'a> Fields<'a> {
     pub(crate) fn relay_at_the_end(mut self) -> Result<(RelayUrl, Option<AccessToken>), Fault> {
         let [token_len] = *self.array()?;
         let token_len = usize::from(token_len);
+        // `AccessToken::parse` refuses a longer one too, with the same result,
+        // so no test can tell whether this is here. It keeps the rule that a
+        // length is checked before it is used.
         if token_len > MAX_ACCESS_TOKEN_LEN {
             return Err(Fault::Damaged);
         }
@@ -152,4 +159,20 @@ impl<'a> Fields<'a> {
 
 fn utf8(bytes: &[u8]) -> Result<&str, Fault> {
     core::str::from_utf8(bytes).map_err(|_| Fault::Damaged)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A buffer that had to grow has another capacity than the one asked for,
+    /// and has left a copy of what was in it behind.
+    #[test]
+    fn no_buffer_with_a_secret_grows() {
+        let bytes = with_checksum(&[&[1; 3], &[2; 50], &[3; 20]]);
+        assert_eq!((bytes.len(), bytes.capacity()), (77, 77));
+        let (cleaned, stopped) = clean(&"a".repeat(101), 100);
+        assert_eq!((cleaned.len(), cleaned.capacity()), (100, 100));
+        assert_eq!(stopped, Some(Stopped::TooLong));
+    }
 }

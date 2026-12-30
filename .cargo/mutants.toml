@@ -30,7 +30,7 @@ exclude_re = [
     # throughput and patience. The bounds that protect something are pinned in
     # limits.rs and stay in the run. Named by line, as a constant has no other
     # name here: if the lines move, the two come back and this is updated.
-    'reach-proto/src/limits\.rs:(115|125):\d+: replace \* with [+/]$',
+    'reach-proto/src/limits\.rs:(118|128):\d+: replace \* with [+/]$',
     # reach-proto: a longer password is refused all the same by the check of
     # the two parts' lengths, and so is a shorter one. The first check only
     # spares the search for the dot.

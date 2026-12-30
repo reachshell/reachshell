@@ -105,3 +105,10 @@ path = "fuzz_targets/shown_text.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "setup_text"
+path = "fuzz_targets/setup_text.rs"
+test = false
+doc = false
+bench = false
