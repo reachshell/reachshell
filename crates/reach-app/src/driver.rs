@@ -1,0 +1,593 @@
+//! The driver: holds the model against a host of the host core.
+//!
+//! One task takes the events of the host, lets the time pass once a second and
+//! carries out what the model asks for. The window's thread calls [`Driver`],
+//! which waits for nothing but the model's lock, and gets a copy to draw from.
+//!
+//! What must hold, whatever the window's thread does:
+//!
+//! - **The driver never waits for the window**: neither for a place in its channel
+//!   nor for the function that wakes it, which runs on a thread of its own. So
+//!   events are taken and ticks come while the window hangs, and the watch over
+//!   its frames can end the session.
+//! - **The model's lock is held for one thing at a time**: one event, one action,
+//!   one tick or one copy of at most [`FRAME_ROWS`](crate::FRAME_ROWS) rows. The
+//!   longest is the event of a command, whose text can have 1 MiB. Whoever waits is
+//!   next, so an action or a tick waits for one of them and not for a backlog.
+//! - **Every time is taken under that lock**, so the model never sees one that is
+//!   older than the last.
+//! - **[`Driver::disconnect_now`] takes only the lock of the host's place**, which
+//!   nobody holds while doing anything.
+//!
+//! The order of the locks is gate, model, place. No lock is held while a host is
+//! disconnected or the window is woken.
+
+mod for_window;
+mod hosts;
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+use std::pin::pin;
+use std::sync::mpsc::SyncSender;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use reach_host::{Decision, HostError, HostEvent, HostHandle};
+use reach_proto::setup::RelaySetup;
+use tokio::sync::mpsc;
+use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep_until};
+
+use crate::{Action, App, CLOSE_TIMEOUT, Effect, Frame, Presence, Report, Screen};
+use for_window::ForWindow;
+pub use hosts::{Events, Hosts, RealHosts};
+
+/// How often the driver lets time pass for the model.
+pub const TICK: Duration = Duration::from_secs(1);
+
+/// Orders that wait for the task. The model asks for one start at a time, one
+/// answer to a request and at most two disconnects of a host, and the task takes
+/// them before anything else.
+const ORDERS: usize = 8;
+
+/// The app with its host. Cheap to clone; every clone is the same app.
+#[derive(Clone)]
+pub struct Driver(Arc<Shared>);
+
+impl Driver {
+    /// Drives this app. Needs a tokio runtime with time enabled, and for real hosts
+    /// with I/O, that lives until [`wait_closed`](Self::wait_closed) has returned.
+    ///
+    /// `to_window` gets the effects the window carries out; the window has to take
+    /// all that wait before it reports a frame as drawn. `wake` asks the window to
+    /// look: for them, and for a new [`frame`](Self::frame). It is called on a
+    /// thread of its own, so it may block, and calls it has no time for are one.
+    #[must_use]
+    pub fn spawn<H: Hosts>(
+        app: App,
+        hosts: H,
+        setup: Option<RelaySetup>,
+        to_window: mpsc::Sender<Effect>,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
+        let (shared, orders) = Shared::new(app, setup, to_window, wake);
+        let shared = Arc::new(shared);
+        tokio::spawn(Task::new(shared.clone(), orders).run(hosts));
+        Self(shared)
+    }
+
+    /// What the window draws now, with these rows of the live view, or those of
+    /// them that there are: at most [`FRAME_ROWS`](crate::FRAME_ROWS).
+    #[must_use]
+    pub fn frame(&self, rows: Range<usize>) -> Frame {
+        let (model, _) = self.0.model();
+        Frame::of(&model.app, rows)
+    }
+
+    /// Takes what a person did, or what the window says of itself. A disconnect
+    /// has killed everything when this returns, for which it can take a second, as
+    /// [`HostHandle::disconnect_now`] says.
+    pub fn act(&self, action: Action) {
+        self.0.change(|model, now| {
+            if let Action::Window(presence) = action {
+                model.presence_is(presence);
+            }
+            model.app.action(action, now)
+        });
+    }
+
+    /// The window drew the [`Frame`] of this revision, and this is what the system
+    /// says of the window. Every frame says so. It does not wake the window.
+    pub fn drawn(&self, revision: u64, presence: Presence) {
+        let (mut model, now) = self.0.model();
+        model.presence_is(presence);
+        model.drew_since_back = presence == Presence::Asked;
+        model.app.drawn(revision, presence, now);
+    }
+
+    /// Takes what came of an effect the window carried out. How a host ended is
+    /// nothing the window can know, so such a report is not taken: it would open
+    /// the way to a second host beside one that runs.
+    pub fn report(&self, report: Report) {
+        match report {
+            Report::StartFailed(_) | Report::HostClosed { .. } => {}
+            Report::LanguageStored(_) | Report::FolderShown(_) => {
+                self.0.change(|model, now| model.app.report(report, now));
+            }
+        }
+    }
+
+    /// The setup text for the next host.
+    pub fn set_setup(&self, setup: Option<RelaySetup>) {
+        self.0.model().0.setup = setup.map(Arc::new);
+    }
+
+    /// Disconnects the host there is, or drops the one that is starting: from any
+    /// thread, any number of times, also in a panic hook or while the process
+    /// exits, whatever the model or the window does at that moment. See
+    /// [`HostHandle::disconnect_now`] for what it waits for.
+    pub fn disconnect_now(&self) {
+        let host = {
+            let mut place = lock(&self.0.place);
+            match &place.slot {
+                Slot::Running(handle) => Some(handle.clone()),
+                Slot::Starting => {
+                    place.slot = Slot::Ended;
+                    None
+                }
+                Slot::Empty | Slot::Ended => None,
+            }
+        };
+        if let Some(host) = host {
+            host.disconnect_now();
+        }
+    }
+
+    /// Blocks until there is no host any more, for at most `limit`. Whether that is
+    /// so. It tells no host to end: call [`disconnect_now`](Self::disconnect_now)
+    /// first. Not for a thread of the runtime.
+    #[must_use]
+    pub fn wait_closed(&self, limit: Duration) -> bool {
+        let place = lock(&self.0.place);
+        let (place, _) = self
+            .0
+            .is_empty
+            .wait_timeout_while(place, limit, |place| !matches!(place.slot, Slot::Empty))
+            .unwrap_or_else(PoisonError::into_inner);
+        matches!(place.slot, Slot::Empty)
+    }
+
+    /// Whether there is a host, or one that is starting or ending.
+    #[must_use]
+    pub fn has_host(&self) -> bool {
+        !matches!(lock(&self.0.place).slot, Slot::Empty)
+    }
+}
+
+/// Also after a panic of whoever held it: a session must stay in sight and be
+/// ended by its Disconnect all the same.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Which host something is said of. One that is over must never be taken for the
+/// one after it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HostNumber(u64);
+
+/// The one place for a host.
+struct Place {
+    /// Of the host in it, or of the last one.
+    number: HostNumber,
+    slot: Slot,
+}
+
+enum Slot {
+    Empty,
+    /// Its start is under way.
+    Starting,
+    Running(HostHandle),
+    /// Its start is under way, and it is to end as soon as it is there.
+    Ended,
+}
+
+/// What the task is to do.
+enum Order {
+    Start(HostNumber, Arc<RelaySetup>),
+    Decide(Decision),
+    /// This host was told to end. From now on it has [`CLOSE_TIMEOUT`].
+    Closing(HostNumber),
+}
+
+/// What telling the host to end came to.
+enum Told {
+    /// It is to be disconnected, once no lock is held.
+    Running(HostHandle),
+    /// Its start is dropped, or was already.
+    Starting,
+    /// There is none.
+    Nobody,
+}
+
+struct Model {
+    app: App,
+    setup: Option<Arc<RelaySetup>>,
+    for_window: ForWindow,
+    presence: Presence,
+    /// Whether the window drew since the system last began to ask it to. Only then
+    /// is a channel it does not empty a sign that it hangs: before that the channel
+    /// can have filled while it was away.
+    drew_since_back: bool,
+}
+
+impl Model {
+    fn presence_is(&mut self, presence: Presence) {
+        if self.presence != presence {
+            self.presence = presence;
+            self.drew_since_back = false;
+        }
+    }
+}
+
+struct Shared {
+    /// Held while waiting for the model, by whoever is next. A mutex alone goes to
+    /// whoever comes at the right moment, and that is the task, which comes back
+    /// for its next event at once.
+    gate: Mutex<()>,
+    model: Mutex<Model>,
+    place: Mutex<Place>,
+    /// Signalled when the place is empty again.
+    is_empty: Condvar,
+    to_window: mpsc::Sender<Effect>,
+    orders: mpsc::Sender<Order>,
+    wake: SyncSender<()>,
+}
+
+impl Shared {
+    fn new(
+        app: App,
+        setup: Option<RelaySetup>,
+        to_window: mpsc::Sender<Effect>,
+        wake: impl Fn() + Send + 'static,
+    ) -> (Self, mpsc::Receiver<Order>) {
+        let (orders, taken) = mpsc::channel(ORDERS);
+        // One wake that waits is as good as many.
+        let (waker, wakes) = std::sync::mpsc::sync_channel(1);
+        // Without the thread nobody wakes the window. It then draws too rarely for a
+        // live view, which ends its session: nothing to add here.
+        let _ = std::thread::Builder::new()
+            .name("wake the window".to_owned())
+            .spawn(move || wakes.iter().for_each(|()| wake()));
+        let shared = Self {
+            gate: Mutex::new(()),
+            model: Mutex::new(Model {
+                app,
+                setup: setup.map(Arc::new),
+                for_window: ForWindow::default(),
+                presence: Presence::Asked,
+                drew_since_back: false,
+            }),
+            place: Mutex::new(Place {
+                number: HostNumber(0),
+                slot: Slot::Empty,
+            }),
+            is_empty: Condvar::new(),
+            to_window,
+            orders,
+            wake: waker,
+        };
+        (shared, taken)
+    }
+
+    /// The model, and the time. The one place where a time is taken: under the
+    /// lock, since one that was taken before waiting for it would be older than
+    /// what the model has seen by then.
+    fn model(&self) -> (MutexGuard<'_, Model>, Instant) {
+        let next = lock(&self.gate);
+        let model = lock(&self.model);
+        drop(next);
+        (model, tokio::time::Instant::now().into_std())
+    }
+
+    /// Changes the model and carries out what it asks for.
+    fn change(&self, change: impl FnOnce(&mut Model, Instant) -> Vec<Effect>) {
+        let (mut model, now) = self.model();
+        let before = model.app.revision();
+        let effects = change(&mut model, now);
+        let (host, sent) = self.carry_out(&mut model, effects, now);
+        let changed = sent || model.app.revision() != before;
+        drop(model);
+        // Here and not by the task: the kill waits for nobody's turn.
+        if let Some(host) = host {
+            host.disconnect_now();
+        }
+        if changed {
+            // Full means that a wake is on its way.
+            let _ = self.wake.try_send(());
+        }
+    }
+
+    /// Carries out effects, up to those that need no lock to be held: gives the host
+    /// to disconnect, and whether the window has something to take. Under the
+    /// model's lock, so that what another thread does next finds the host as the
+    /// model has it.
+    fn carry_out(
+        &self,
+        model: &mut Model,
+        mut effects: Vec<Effect>,
+        now: Instant,
+    ) -> (Option<HostHandle>, bool) {
+        let (mut host, mut sent) = (None, false);
+        let closed = |app: &mut App| app.report(Report::HostClosed { in_time: true }, now);
+        loop {
+            let mut further = Vec::new();
+            for effect in effects {
+                match effect {
+                    Effect::StartHost => {
+                        if !self.start(model.setup.clone()) {
+                            further.extend(closed(&mut model.app));
+                        }
+                    }
+                    // Lost only if the task is gone, and the host with it.
+                    Effect::Decide(decision) => drop(self.order(Order::Decide(decision))),
+                    Effect::Disconnect => match self.end() {
+                        Told::Running(handle) => host = Some(handle),
+                        Told::Starting => {}
+                        Told::Nobody => further.extend(closed(&mut model.app)),
+                    },
+                    Effect::CopyInvite(_)
+                    | Effect::ShowFolder(_)
+                    | Effect::RaiseWindow
+                    | Effect::StoreLanguage(_)
+                    | Effect::Exit => model.for_window.keep(effect),
+                }
+            }
+            if !matches!(model.app.screen(), Screen::Invite(_)) {
+                model.for_window.forget_invite();
+            }
+            let offered = model.for_window.offer(&self.to_window);
+            sent |= offered.sent;
+            if offered.full && model.drew_since_back {
+                further.extend(model.app.window_is_full(now));
+            }
+            if further.is_empty() {
+                return (host, sent);
+            }
+            effects = further;
+        }
+    }
+
+    /// Gives an order to the task, without waiting. Whether it will be carried out.
+    fn order(&self, order: Order) -> bool {
+        self.orders.try_send(order).is_ok()
+    }
+
+    /// Has a host started with this setup. False if none is: there is no setup, or
+    /// a host is there already, which must not lose its place to another.
+    fn start(&self, setup: Option<Arc<RelaySetup>>) -> bool {
+        let Some(setup) = setup else { return false };
+        let mut place = lock(&self.place);
+        if !matches!(place.slot, Slot::Empty) {
+            return false;
+        }
+        let number = HostNumber(place.number.0.saturating_add(1));
+        if !self.order(Order::Start(number, setup)) {
+            return false;
+        }
+        *place = Place {
+            number,
+            slot: Slot::Starting,
+        };
+        true
+    }
+
+    /// Tells the host to end, as the model wants it.
+    fn end(&self) -> Told {
+        let mut place = lock(&self.place);
+        let told = match &place.slot {
+            Slot::Empty => return Told::Nobody,
+            Slot::Running(handle) => Told::Running(handle.clone()),
+            Slot::Starting | Slot::Ended => {
+                place.slot = Slot::Ended;
+                Told::Starting
+            }
+        };
+        self.order(Order::Closing(place.number));
+        told
+    }
+
+    /// The start came to a host. False if nobody waits for it any more.
+    fn arrived(&self, number: HostNumber, host: &HostHandle) -> bool {
+        let mut place = lock(&self.place);
+        let wanted = place.number == number && matches!(place.slot, Slot::Starting);
+        if wanted {
+            place.slot = Slot::Running(host.clone());
+        }
+        wanted
+    }
+
+    /// Whether this host has the place.
+    fn is_there(&self, number: HostNumber) -> bool {
+        let place = lock(&self.place);
+        place.number == number && !matches!(place.slot, Slot::Empty)
+    }
+
+    fn event(&self, number: HostNumber, event: HostEvent) {
+        self.change(|model, now| {
+            if self.is_there(number) {
+                model.app.event(event, now)
+            } else {
+                Vec::new()
+            }
+        });
+    }
+
+    /// Nothing of this host is running any more, and its last event is in the
+    /// model. `failed` is why it did not start, if it did not. Said once of a host:
+    /// it has no place afterwards.
+    fn closed(&self, number: HostNumber, failed: Option<HostError>) {
+        self.change(|model, now| {
+            if !self.is_there(number) {
+                return Vec::new();
+            }
+            let was = std::mem::replace(&mut lock(&self.place).slot, Slot::Empty);
+            self.is_empty.notify_all();
+            let report = match (failed, was) {
+                (Some(error), Slot::Starting) => Report::StartFailed(error),
+                // A start that was dropped is answered as any host that was told to
+                // end, whatever came of it.
+                _ => Report::HostClosed { in_time: true },
+            };
+            model.app.report(report, now)
+        });
+    }
+
+    /// This host has had its [`CLOSE_TIMEOUT`].
+    fn not_closed(&self, number: HostNumber) {
+        self.change(|model, now| {
+            if self.is_there(number) {
+                model.app.report(Report::HostClosed { in_time: false }, now)
+            } else {
+                Vec::new()
+            }
+        });
+    }
+
+    fn tick(&self) {
+        self.change(|model, now| {
+            // A window that dropped its end of the channel is closed, whether it
+            // said so or not, and a host has nothing to be seen in.
+            if self.to_window.is_closed() {
+                model.app.action(Action::CloseWindow, now)
+            } else {
+                model.app.tick(now)
+            }
+        });
+    }
+}
+
+/// What the task does beside waiting for the host.
+enum Step {
+    Order(Order),
+    Tick,
+    NotClosed,
+}
+
+/// The task of the driver. If it ends, the events of its host are dropped, for
+/// which the host core ends the host.
+struct Task {
+    shared: Arc<Shared>,
+    orders: mpsc::Receiver<Order>,
+    ticks: Interval,
+    /// The start that was asked for.
+    asked: Option<(HostNumber, Arc<RelaySetup>)>,
+    /// The host this task is at, from its start until it is closed.
+    number: Option<HostNumber>,
+    host: Option<HostHandle>,
+    /// When the host has had its time to close.
+    closed_by: Option<tokio::time::Instant>,
+}
+
+impl Task {
+    fn new(shared: Arc<Shared>, orders: mpsc::Receiver<Order>) -> Self {
+        let mut ticks = interval_at(tokio::time::Instant::now() + TICK, TICK);
+        // After a gap one tick says as much as all that were missed.
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self {
+            shared,
+            orders,
+            ticks,
+            asked: None,
+            number: None,
+            host: None,
+            closed_by: None,
+        }
+    }
+
+    async fn run<H: Hosts>(mut self, mut hosts: H) {
+        loop {
+            let Some((number, setup)) = self.asked.take() else {
+                let step = self.step().await;
+                self.take(step).await;
+                continue;
+            };
+            self.number = Some(number);
+            let failed = match self.meanwhile(hosts.start(&setup)).await {
+                Ok((host, events)) => {
+                    self.run_host(number, host, events).await;
+                    None
+                }
+                Err(error) => Some(error),
+            };
+            (self.number, self.host, self.closed_by) = (None, None, None);
+            self.shared.closed(number, failed);
+        }
+    }
+
+    /// From the start of a host until it is closed.
+    async fn run_host(&mut self, number: HostNumber, host: HostHandle, mut events: impl Events) {
+        if !self.shared.arrived(number, &host) {
+            host.disconnect_now();
+        }
+        self.host = Some(host.clone());
+        while let Some(event) = self.meanwhile(events.next_event()).await {
+            self.shared.event(number, event);
+            // The clock of the ticks goes on only while a worker waits.
+            tokio::task::yield_now().await;
+        }
+        // As a rule it is over. If not, nobody can see what it does.
+        host.disconnect_now();
+        self.meanwhile(host.closed()).await;
+    }
+
+    /// Waits for `what`, and does everything else meanwhile, before it.
+    async fn meanwhile<T>(&mut self, what: impl Future<Output = T>) -> T {
+        let mut what = pin!(what);
+        loop {
+            let step = tokio::select! {
+                biased;
+                step = self.step() => step,
+                value = &mut what => return value,
+            };
+            self.take(step).await;
+        }
+    }
+
+    /// The next thing to do. Cancel safe.
+    async fn step(&mut self) -> Step {
+        let closed_by = self.closed_by;
+        tokio::select! {
+            biased;
+            Some(order) = self.orders.recv() => Step::Order(order),
+            _ = self.ticks.tick() => Step::Tick,
+            () = sleep_until(closed_by.unwrap_or_else(tokio::time::Instant::now)),
+                if closed_by.is_some() => Step::NotClosed,
+        }
+    }
+
+    async fn take(&mut self, step: Step) {
+        match step {
+            Step::Order(Order::Start(number, setup)) => self.asked = Some((number, setup)),
+            Step::Order(Order::Decide(decision)) => {
+                if let Some(host) = &self.host {
+                    // It waits for nothing.
+                    host.decide(decision).await;
+                }
+            }
+            // One can still wait when its host is closed, and would count for the
+            // next one.
+            Step::Order(Order::Closing(number)) if self.number != Some(number) => {}
+            Step::Order(Order::Closing(_)) => {
+                self.closed_by
+                    .get_or_insert_with(|| tokio::time::Instant::now() + CLOSE_TIMEOUT);
+            }
+            Step::Tick => self.shared.tick(),
+            Step::NotClosed => {
+                self.closed_by = None;
+                if let Some(number) = self.number {
+                    self.shared.not_closed(number);
+                }
+            }
+        }
+    }
+}

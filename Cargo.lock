@@ -2817,9 +2817,12 @@ version = "0.1.0"
 dependencies = [
  "proptest",
  "reach-audit",
+ "reach-client",
  "reach-host",
  "reach-proto",
  "reach-text",
+ "tempfile",
+ "tokio",
  "zeroize",
 ]
 

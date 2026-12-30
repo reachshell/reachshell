@@ -398,6 +398,11 @@ impl App {
         self.language
     }
 
+    /// Where the audit logs are.
+    pub(crate) fn log_folder(&self) -> &Path {
+        &self.start.log_folder
+    }
+
     /// Raised by every event, and by every action, tick and report that changes
     /// what [`screen`](Self::screen), [`view`](Self::view),
     /// [`offers`](Self::offers) or [`language`](Self::language) gives. A window

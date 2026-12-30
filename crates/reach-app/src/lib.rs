@@ -1,9 +1,13 @@
 //! The app without its window: its screens as state, its sentences in English
 //! and German, and the values the program itself puts into them. No window
-//! toolkit, no I/O and no clock: whoever calls passes the time in.
+//! toolkit. The model, [`App`], does no I/O and has no clock: whoever calls passes
+//! the time in. That is the [`Driver`], which holds the model against a host of
+//! the host core.
 #![forbid(unsafe_code)]
 
+mod driver;
 mod ended;
+mod frame;
 mod model;
 mod screen;
 mod text;
@@ -11,6 +15,8 @@ mod value;
 mod view;
 mod watch;
 
+pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
+pub use frame::{FRAME_ROWS, Frame};
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report,
     SetupAtStart, Start,
