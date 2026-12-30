@@ -685,10 +685,15 @@ fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
             }
         };
         let failed = |size| part(Failed(Failure::Mismatch), size);
+        // Only a helper that sends can have sent a block that it did not count.
+        let ahead = match direction {
+            ToHost => BLOCK,
+            FromHost => 0,
+        };
         for (sent, received) in [
             (base, base),
             (base, base - UNACKNOWLEDGED),
-            (base, base + BLOCK),
+            (base, base + ahead),
         ] {
             let found = compared(failed(sent), failed(received));
             assert_eq!(found.differences, [], "{direction:?} {sent} {received}");
@@ -696,7 +701,7 @@ fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
         }
         for (sent, received) in [
             (failed(base), failed(base - UNACKNOWLEDGED - 1)),
-            (failed(base), failed(base + BLOCK + 1)),
+            (failed(base), failed(base + ahead + 1)),
             (
                 failed(base),
                 moved(Failed(Failure::Mismatch), base, "other"),
@@ -729,9 +734,28 @@ fn two_failed_ends_cannot_be_further_apart_than_what_was_on_the_way() {
     }
 }
 
-/// A host that failed at its own file had counted all it sent, and a helper that
-/// wrote all of that had no block left to fail on. Only a host that was
-/// interrupted can have sent a block that it did not count.
+/// The helper pulls a small file, gets all of it and breaks off before the hash.
+/// A host that then logs that nothing was sent is not one that was interrupted.
+#[test]
+fn a_host_cannot_leave_out_a_block_that_the_helper_got() {
+    use Failure::{Mismatch, Stalled};
+    let pull = |reason, size| [transfer(FromHost), part(Failed(reason), size)];
+    for helper in [Mismatch, Stalled] {
+        for host in [Mismatch, Stalled] {
+            for size in [1, BLOCK] {
+                let content = D::Content { seq: 1 };
+                differ(&pull(helper, size), &pull(host, 0), content);
+            }
+            noted(&pull(helper, BLOCK), &pull(host, BLOCK), CUT_SHORT);
+            // One that the host counted can have been lost on its way.
+            noted(&pull(helper, 0), &pull(host, BLOCK), CUT_SHORT);
+        }
+    }
+}
+
+/// A host counts all it sends, whether it failed at its own file or was
+/// interrupted, and a helper that wrote all of what an uninterrupted one sent had
+/// no block left to fail on.
 #[test]
 fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
     use Failure::{Denied, Io, Mismatch, NoSpace, NotFound, Stalled};
@@ -761,12 +785,15 @@ fn a_host_that_failed_to_read_sent_no_more_than_it_says() {
     }
     differ(&pull(Mismatch, 1), &pull(NotFound, 0), content.clone());
     for reason in [Mismatch, Stalled] {
-        // The block that the host did not count is the one the helper could not
-        // write, or one it wrote before it was interrupted too.
+        // The helper wrote all that the host sent, or could not write any of it.
         for size in [0, BLOCK] {
             noted(&pull(NoSpace, size), &pull(reason, size), CUT_SHORT);
         }
-        noted(&pull(Mismatch, 2 * BLOCK), &pull(reason, BLOCK), CUT_SHORT);
+        differ(
+            &pull(Mismatch, 2 * BLOCK),
+            &pull(reason, BLOCK),
+            content.clone(),
+        );
         differ(&pull(NoSpace, BLOCK), &pull(reason, 0), content.clone());
     }
 }
