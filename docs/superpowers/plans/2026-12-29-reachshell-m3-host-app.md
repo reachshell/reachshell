@@ -1176,3 +1176,5 @@ Facts:
 - *Once there is an archive:* a double-click on the downloaded program, on each system.
 - *macOS, once there is a bundle (Task 3):* download it, so that it is quarantined, allow it, and start it by double-click, on the oldest macOS at hand. Does the window open? Old systems passed an argument `-psn_…` at such a start, which the app would refuse with exit code 2. If one still does, `ps -o args= -p <pid>` of any other quarantined app at its first start shows it.
 - *Not reachable with `probe`:* a lost graphics device.
+- *Windows and Linux test machines, without `probe` (Task 9):* connect to a relay address whose certificate has expired, and to one whose certificate names another host. Which kind does the system's verifier give it? Expected: `CertificateNotTrusted` for both.
+- *Windows, without `probe` (Task 7):* is `setup-text --output <path>` refused where the path is a symlink? Which access list does the file get inside the user profile, and outside it?
