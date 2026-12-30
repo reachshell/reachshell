@@ -5,12 +5,15 @@
 //! them. It never looks into those messages: an end-to-end SSH connection runs
 //! inside, and this crate has no SSH code (invariant 8).
 //!
-//! The listener speaks plain WebSocket. TLS is terminated in front of it.
+//! The listener speaks plain WebSocket. TLS is terminated in front of it. A
+//! request that is no WebSocket upgrade gets a fixed answer: `/health` says that
+//! the relay is there, anything else is not found.
 #![forbid(unsafe_code)]
 
 mod address;
 mod admission;
 mod limits;
+mod plain;
 mod platform;
 mod server;
 mod table;
@@ -30,6 +33,13 @@ pub fn parse_headers(
         address::forwarded_address(headers),
         server::bearer_token(headers),
     )
+}
+
+/// What the relay answers to these bytes if the WebSocket handshake turned them
+/// down, for its fuzz target.
+#[doc(hidden)]
+pub fn plain_answer(taken: &[u8]) -> Option<String> {
+    plain::plain_request(taken).map(|request| request.answer)
 }
 
 #[cfg(test)]

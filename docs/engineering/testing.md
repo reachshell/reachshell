@@ -16,7 +16,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 | End-to-end | Relay, host and helper together in one process over loopback, real SSH, real child processes, files both ways, both audit logs compared | `crates/reach-e2e/tests/e2e.rs` | every push, all three OS |
 | Security invariants | One named test per invariant in the [threat model](../architecture/threat-model.md) | `crates/reach-e2e/tests/invariants.rs` | every push, all three OS (invariant 10, `invariant_10_a_lower_integrity_client_cannot_open_the_session_pipe`, is one of Windows and runs there only) |
 | Adversarial | A hostile peer in each position: lying relay, wrong host key, wrong secret, key-exchange downgrade, oversized lengths, second helper, replayed invite, connection cut at every protocol step and at given bytes of a transfer, a link that is slow, every place taken, content that looks like the protocol | `crates/reach-e2e/tests/adversarial.rs` | every push |
-| Fuzz | Every parser of this workspace that reads bytes from outside: invite, setup text, relay path and headers, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log; and the step from untrusted text to what a screen shows (`shown_text`) (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
+| Fuzz | Every parser of this workspace that reads bytes from outside: invite, setup text, relay path, headers and plain requests, helper label, authentication password, command header, channel header of every operation, IPC frames, note of an ended session, audit log; and the step from untrusted text to what a screen shows (`shown_text`) (`cargo-fuzz`) | `fuzz/` | 60 s per target per push, 30 min nightly, Linux only |
 | Platform | Shell selection, quoting, exit codes, encodings, process-tree kill, file permissions, per OS | `crates/reach-host/tests/` | every push, all three OS |
 | GUI | View logic as plain state transitions (event in, view model out). No pixel tests. | `crates/reach-gui` | every push |
 | CLI | The executable's arguments, output and exit codes | `crates/reachshell/tests/` | every push |
@@ -49,7 +49,7 @@ They do have a few entry points that are public only for tests and fuzz targets,
 | `reach_host::Runner::in_directory` | run directories under a parent of the test's own, which has to be as private as the usual one |
 | `reach_host::HostConfig::command_files` | the same for a whole host; no test writes into the user's own directories |
 | `reach_tunnel::{connect_with, register_with}` | another limit on reaching the relay |
-| `reach_host::fuzzing::{exec_header, helper_label}`, `reach_relay::parse_headers`, `reach_client::ipc::frame::decode_reply`, `reach_client::ipc::parse_note`, `reach_audit::verify_reader` | fuzz targets |
+| `reach_host::fuzzing::{exec_header, helper_label}`, `reach_relay::{parse_headers, plain_answer}`, `reach_client::ipc::frame::decode_reply`, `reach_client::ipc::parse_note`, `reach_audit::verify_reader` | fuzz targets |
 | `reach_gui::testing::search_system_libraries_only` | a program that then asks for a planted library (Windows) |
 | `reach_gui::testing::renderer_setup` | printing how the app sets up its renderer, with and without variables in the environment |
 

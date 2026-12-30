@@ -967,6 +967,303 @@ async fn racing_deadlines_never_split_a_pair() {
     assert_eq!(core.usage(), Usage::default());
 }
 
+/// The whole answer to a health check.
+const HEALTHY: &str = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 3\r\n\
+                       Cache-Control: no-store\r\nConnection: close\r\n\r\nok\n";
+/// The whole answer to any other request that is not a WebSocket upgrade.
+const NOTHING_HERE: &str = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\n\
+                            Content-Length: 10\r\nCache-Control: no-store\r\n\
+                            Connection: close\r\n\r\nnot found\n";
+/// What makes a request a WebSocket upgrade.
+const UPGRADE: &str = "Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+                       Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\n";
+
+fn with_token(token: &str) -> RelayCore {
+    let token = AccessToken::parse(token).unwrap();
+    RelayCore::new(Arc::new(TokenAdmission(token)), RelayLimits::default())
+}
+
+/// Sends these bytes and returns all that comes back until the relay closes.
+async fn exchange(core: &RelayCore, request: &str) -> String {
+    let mut stream = serve_duplex(core, PEER);
+    // The relay may stop reading before everything is written.
+    let _ = stream.write_all(request.as_bytes()).await;
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    answer
+}
+
+/// A request without a body, with these header lines.
+async fn ask(core: &RelayCore, line: &str, headers: &str) -> String {
+    exchange(
+        core,
+        &format!("{line}\r\nHost: relay.test\r\n{headers}\r\n"),
+    )
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_health_check_gets_the_same_bytes_whatever_the_relay_holds_and_whatever_the_token() {
+    let started = Instant::now();
+    let idle = open(RelayLimits::default());
+    let busy = open(RelayLimits::default());
+    let _pair = pair(&busy, sid(1)).await;
+    let _waiting = join(&busy, sid(2), Role::Host).await;
+    for core in [idle, busy, with_token("secret")] {
+        for headers in [
+            "",
+            "Authorization: Bearer secret\r\n",
+            "Authorization: Bearer wrong\r\n",
+            "Authorization: Basic x\r\nAuthorization: y\r\n",
+            "Connection: keep-alive\r\nX-Forwarded-For: 203.0.113.1\r\n",
+        ] {
+            for line in ["GET /health HTTP/1.1", "GET /health HTTP/1.0"] {
+                assert_eq!(ask(&core, line, headers).await, HEALTHY, "{line} {headers}");
+            }
+        }
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO, "closed at once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_other_plain_request_gets_one_and_the_same_not_found() {
+    let started = Instant::now();
+    let token = "Authorization: Bearer secret\r\n";
+    let core = with_token("secret");
+    let mut request = url(sid(1), Role::Host).into_client_request().unwrap();
+    let value = HeaderValue::from_static("Bearer secret");
+    request.headers_mut().insert(AUTHORIZATION, value);
+    let mut host = upgrade(serve_duplex(&core, PEER), request).await;
+    settle().await;
+
+    let (taken, free) = (sid(1), sid(9));
+    for path in [
+        "/",
+        "*",
+        "/health/",
+        "/health/x",
+        "/health?",
+        "/health?x=1",
+        "/healthy",
+        "/Health",
+        "//health",
+        "/%68ealth",
+        "http://relay.test/health",
+        // Targets that are no URI to the HTTP library.
+        "/<x>",
+        "/?q=<a>",
+        "/?q=\"a\"",
+        "/health?<",
+        "/`x`",
+        "http://",
+        "/v1/session/",
+        &relay_path(&taken, Role::Host),
+        &relay_path(&taken, Role::Helper),
+        &relay_path(&free, Role::Host),
+        &relay_path(&free, Role::Helper),
+    ] {
+        for headers in ["", token, "Authorization: Bearer wrong\r\n"] {
+            let answer = ask(&core, &format!("GET {path} HTTP/1.1"), headers).await;
+            assert_eq!(answer, NOTHING_HERE, "{path} {headers}");
+        }
+    }
+    for method in ["POST", "PUT", "DELETE", "OPTIONS", "get", "BREW"] {
+        for path in ["/health", "/", &relay_path(&taken, Role::Helper)] {
+            // An upgrade is a GET.
+            for headers in ["", token, UPGRADE] {
+                let answer = ask(&core, &format!("{method} {path} HTTP/1.1"), headers).await;
+                assert_eq!(answer, NOTHING_HERE, "{method} {path} {headers}");
+            }
+        }
+    }
+    assert!(host.next().now_or_never().is_none(), "the host still waits");
+    assert_eq!(started.elapsed(), Duration::ZERO, "closed at once");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_head_request_gets_the_answer_to_get_without_its_body() {
+    let core = open(RelayLimits::default());
+    let health = ask(&core, "HEAD /health HTTP/1.1", "").await;
+    assert_eq!(health, HEALTHY.strip_suffix("ok\n").unwrap());
+    let session = format!("HEAD {} HTTP/1.1", relay_path(&sid(1), Role::Host));
+    for line in ["HEAD / HTTP/1.1", "HEAD /health?x HTTP/1.1", &session] {
+        let answer = ask(&core, line, "").await;
+        assert_eq!(answer, NOTHING_HERE.strip_suffix("not found\n").unwrap());
+    }
+}
+
+/// The relay answers on the head of the request and waits for nothing more.
+#[tokio::test(start_paused = true)]
+async fn a_body_is_not_waited_for() {
+    let started = Instant::now();
+    let core = open(RelayLimits::default());
+    for (line, expected) in [
+        ("GET /health HTTP/1.1", HEALTHY),
+        ("POST /health HTTP/1.1", NOTHING_HERE),
+        ("GET / HTTP/1.1", NOTHING_HERE),
+    ] {
+        for begun in ["", "abc", "\r\n\r\n"] {
+            let request = format!("{line}\r\nContent-Length: 1000\r\n\r\n{begun}");
+            assert_eq!(exchange(&core, &request).await, expected, "{request}");
+        }
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+}
+
+/// What an upgrade gets has not changed with the answers to plain requests.
+#[tokio::test(start_paused = true)]
+async fn an_upgrade_on_the_health_path_is_an_unknown_path() {
+    let core = with_token("secret");
+    for path in ["/health", "/", "/health/x", "/v1/session/00?role=host"] {
+        for token in ["", "Authorization: Bearer secret\r\n"] {
+            let headers = format!("{UPGRADE}{token}");
+            let answer = ask(&core, &format!("GET {path} HTTP/1.1"), &headers).await;
+            assert_eq!(answer, "HTTP/1.1 404 Not Found\r\n\r\n", "{path}");
+        }
+    }
+}
+
+/// An upgrade that lacks something is no upgrade, on whatever path.
+#[tokio::test(start_paused = true)]
+async fn an_incomplete_upgrade_is_a_plain_request() {
+    let core = open(RelayLimits::default());
+    for missing in UPGRADE.split_inclusive("\r\n") {
+        let headers = UPGRADE.replace(missing, "");
+        let line = format!("GET {} HTTP/1.1", relay_path(&sid(1), Role::Host));
+        assert_eq!(ask(&core, &line, &headers).await, NOTHING_HERE);
+        let health = ask(&core, "GET /health HTTP/1.1", &headers).await;
+        assert_eq!(health, HEALTHY);
+    }
+    // Nor is one in HTTP/1.0, which has none.
+    let health = ask(&core, "GET /health HTTP/1.0", UPGRADE).await;
+    assert_eq!(health, HEALTHY);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_no_whole_request_within_the_limits_is_closed_without_an_answer() {
+    let core = open(RelayLimits::default());
+    let started = Instant::now();
+    let session = relay_path(&sid(1), Role::Host);
+    for request in [
+        // Over 64 KiB in all, and over 124 header lines.
+        format!("GET /health HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(65_536)),
+        format!("GET /health HTTP/1.1\r\n{}\r\n", "X: y\r\n".repeat(125)),
+        // No HTTP/1.
+        "GET /health\r\n\r\n".to_owned(),
+        "GET /health HTTP/2.0\r\n\r\n".to_owned(),
+        "\u{16}\u{3}\u{1}\r\n\r\n".to_owned(),
+        // An upgrade whose target is no URI.
+        format!("GET /<x> HTTP/1.1\r\n{UPGRADE}\r\n"),
+        format!("GET /health?< HTTP/1.1\r\n{UPGRADE}\r\n"),
+        // An upgrade that goes on before it was answered.
+        format!("GET {session} HTTP/1.1\r\n{UPGRADE}\r\nearly"),
+        format!("GET /health HTTP/1.1\r\n{UPGRADE}\r\nearly"),
+    ] {
+        let begins: String = request.chars().take(60).collect();
+        assert_eq!(exchange(&core, &request).await, "", "{begins}");
+    }
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    let slow = exchange(&core, "GET /health HTTP/1.1\r\nHost: relay.test\r\n").await;
+    assert_eq!(slow, "");
+    assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+}
+
+/// Reading a head in pieces costs the relay more than sending it does.
+#[tokio::test(start_paused = true)]
+async fn a_head_in_very_many_small_pieces_is_closed_without_an_answer() {
+    let core = open(RelayLimits::default());
+    let request = format!("GET /health HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(100));
+    let mut stream = serve_duplex(&core, PEER);
+    for byte in request.as_bytes() {
+        if stream.write_all(&[*byte]).await.is_err() {
+            break;
+        }
+        settle().await;
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert_eq!(answer, "");
+}
+
+/// A health check whose answer is not taken, so that it holds its places.
+async fn stuck_health_check(core: &RelayCore, peer: IpAddr, client: &str) -> DuplexStream {
+    let mut stream = serve_pipe(core, peer, 16);
+    let request = format!("GET /health HTTP/1.1\r\nX-Forwarded-For: {client}\r\n\r\n");
+    stream.write_all(request.as_bytes()).await.unwrap();
+    settle().await;
+    stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_plain_request_counts_against_its_client_until_it_is_over() {
+    const CLIENT: &str = "203.0.113.1";
+    for client_address in [ClientAddress::Peer, ClientAddress::ForwardedFor] {
+        let core = one_per_address(client_address);
+        let began = Instant::now();
+        let _stuck = stuck_health_check(&core, PEER, CLIENT).await;
+        assert_eq!(core.usage().addresses, 1);
+        assert!(admitted(&core, PEER, 1, &[CLIENT]).await.is_none());
+        let _other = admitted(&core, OTHER_PEER, 2, &["203.0.113.2"])
+            .await
+            .expect("another client is not affected");
+
+        // One over the limit gets the same answer, which says nothing of it; so
+        // many are being told that the next one is dropped.
+        let health = format!("GET /health HTTP/1.1\r\nX-Forwarded-For: {CLIENT}\r\n\r\n");
+        assert_eq!(exchange(&core, &health).await, HEALTHY);
+        settle().await;
+        let _over = stuck_health_check(&core, PEER, CLIENT).await;
+        assert_eq!(exchange(&core, &health).await, "");
+
+        // Not taking the answer does not keep the place.
+        assert_eq!(began.elapsed(), Duration::ZERO);
+        advance(CONNECT_TIMEOUT).await;
+        settle().await;
+        assert_eq!(core.usage().connections, 1);
+        admitted(&core, PEER, 3, &[CLIENT])
+            .await
+            .expect("its place is free again");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn plain_requests_count_against_the_total() {
+    let core = open(RelayLimits {
+        max_connections: 1,
+        ..RelayLimits::default()
+    });
+    let stuck = stuck_health_check(&core, PEER, "203.0.113.1").await;
+    let mut dropped = serve_duplex(&core, OTHER_PEER);
+    assert_eq!(dropped.read(&mut [0; 1]).await.unwrap(), 0);
+    drop(stuck);
+    settle().await;
+    assert_eq!(core.usage(), Usage::default());
+    assert_eq!(ask(&core, "GET /health HTTP/1.1", "").await, HEALTHY);
+    settle().await;
+    assert_eq!(core.usage(), Usage::default());
+}
+
+#[tokio::test]
+async fn plain_requests_are_answered_and_closed_over_tcp() {
+    let relay = start(RelayLimits::default()).await;
+    for (line, expected) in [
+        ("GET /health HTTP/1.1", HEALTHY),
+        ("GET / HTTP/1.1", NOTHING_HERE),
+    ] {
+        let mut stream = TcpStream::connect(relay.addr).await.unwrap();
+        let request = format!("{line}\r\nHost: relay.test\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut answer = String::new();
+        let reading = stream.read_to_string(&mut answer);
+        tokio::time::timeout(CONNECT_TIMEOUT / 2, reading)
+            .await
+            .expect("the relay closes")
+            .unwrap();
+        assert_eq!(answer, expected);
+    }
+}
+
 /// Invariant 8: the relay cannot parse what it carries, because it does not
 /// even link the code that could.
 #[test]
