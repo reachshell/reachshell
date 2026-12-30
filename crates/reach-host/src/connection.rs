@@ -282,12 +282,14 @@ where
 
     let mut finished = None;
     let mut admission = None;
+    let mut timed_out = false;
     tokio::select! {
         () = stopped(&mut link.stop) => {}
         ended = &mut session => finished = Some(ended),
-        waited = timeout_at(deadline, &mut admitted) => {
-            admission = waited.ok().and_then(Result::ok);
-        }
+        waited = timeout_at(deadline, &mut admitted) => match waited {
+            Ok(signal) => admission = signal.ok(),
+            Err(_) => timed_out = true,
+        },
     }
     // A helper can be admitted in the same moment in which the connection ends
     // or the deadline passes. It still counts: its invite is claimed.
@@ -300,8 +302,10 @@ where
                 ended?;
                 Ok(Ended::Unadmitted(EndReason::HelperDisconnected))
             }
-            // The deadline has passed, or the handler is gone, so that the
-            // connection is ending.
+            // The session is not to be polled again: it could take the secret,
+            // and spend the invite, with nobody left to ask the host person.
+            None if timed_out => Err(HostError::AuthTimedOut),
+            // The handler is gone, so the connection is ending.
             None => {
                 timeout_at(deadline, session)
                     .await
