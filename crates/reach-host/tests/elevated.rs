@@ -342,6 +342,8 @@ fn as_elevated_a_planted_program_is_not_run_by_its_bare_name() {
         .args(["--ignored", "--nocapture"])
         .env("USERPROFILE", &home)
         .env(PLANTED_HOME, &home)
+        // Git's shell has a `whoami` of its own before the system's.
+        .env("PATH", &system)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stdout).into_owned();
