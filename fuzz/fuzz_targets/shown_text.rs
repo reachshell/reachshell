@@ -4,9 +4,19 @@
 
 use libfuzzer_sys::fuzz_target;
 use reach_text::{
-    COMMAND_BYTE_COST, Kind, LineStep, OUTPUT_BYTE_COST, Piece, TEXT_FIXED_COST, Utf8, cost,
-    printable,
+    COMMAND_BYTE_COST, Kind, LineStep, OUTPUT_BYTE_COST, Piece, Shown, TEXT_FIXED_COST, Utf8,
+    combining, cost, printable, shown_label, shown_line, shown_name,
 };
+
+/// Every character may be shown, and none carries more than two marks.
+fn check(shown: &Shown) {
+    let mut marks = 0;
+    for c in shown.as_str().chars() {
+        assert!(printable(c), "{shown:?}");
+        marks = if combining(c) { marks + 1 } else { 0 };
+        assert!(marks <= 2, "{shown:?}");
+    }
+}
 
 /// The text of all parts, and what is shown of it.
 fn show(kind: Kind, parts: &[&[u8]]) -> (String, Vec<Piece>) {
@@ -38,9 +48,14 @@ fuzz_target!(|data: &[u8]| {
     ] {
         let (text, pieces) = show(kind, &[head, tail]);
         for piece in &pieces {
+            // A run follows its begin, so nothing here is before its marks.
             if let Piece::Run(run) = piece {
-                assert!(run.as_str().chars().all(printable), "{kind:?}: {run:?}");
+                check(run);
+                assert!(!run.as_str().starts_with(combining), "{kind:?}: {run:?}");
             }
+        }
+        for shown in [shown_line(&text), shown_name(&text), shown_label(&text)] {
+            check(&shown);
         }
         assert!(cost(&pieces) <= TEXT_FIXED_COST + text.len() * per_byte);
         assert_eq!(show(kind, &[bytes]).1, pieces, "{kind:?}");

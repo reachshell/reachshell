@@ -4,8 +4,8 @@ use crate::chars::REPLACEMENT;
 
 /// Bytes that arrive in pieces, read as UTF-8. What is not UTF-8 is replaced,
 /// so that a raw C1 byte never reaches a screen. The result is still untrusted;
-/// it has to pass [`Marks`](crate::Marks) or [`in_line`](crate::in_line)
-/// before it is shown.
+/// it has to pass [`LineStep`](crate::LineStep), [`in_line`](crate::in_line) or
+/// [`Marks`](crate::Marks) before it is shown.
 #[derive(Default)]
 pub struct Utf8 {
     /// The start of a character whose rest has not arrived.

@@ -2,10 +2,10 @@
 
 use std::ops::Range;
 
-use crate::chars::{Marks, REPLACEMENT, in_line, odd_space};
+use crate::chars::{Marks, REPLACEMENT, combining, in_line, odd_space};
 
 /// Text that may be drawn: every character of it is
-/// [`printable`](crate::printable).
+/// [`printable`](crate::printable), and none carries more than two marks.
 ///
 /// There is no way in for text that did not go through the rules: no public
 /// constructor takes one, and there is no conversion from a string. So what
@@ -36,17 +36,31 @@ impl Shown {
         self.0.is_empty()
     }
 
-    /// Joins shown text to the end of this one, which gives shown text. The
-    /// characters are not looked at again: marks that begin `more` because
-    /// [`part`](Self::part) cut them from their character come on top of those
-    /// at the end of this text.
+    /// Joins shown text to the end of this one, which gives shown text.
+    ///
+    /// Marks that begin `more`, cut from their character by
+    /// [`part`](Self::part) or by taking the pieces of a
+    /// [`LineStep`](crate::LineStep) one by one, are counted with those at the
+    /// end of this text, and one too many is a sign. So is each of them if this
+    /// text is empty: they have nothing to sit on, as in terminal mode, where a
+    /// mark never starts a line.
+    ///
+    /// Consecutive parts of one text join to that text again. Otherwise a sign
+    /// can be a byte longer than its mark, and `more` begins with at most two:
+    /// the length grows by at most `more.len() + 2`.
     pub fn push(&mut self, more: &Self) {
-        self.0.push_str(&more.0);
+        let rest = more.0.trim_start_matches(combining);
+        let mut marks = Marks::at_end_of(&self.0);
+        for mark in more.0.chars().take_while(|c| combining(*c)) {
+            self.show(&mut marks, mark);
+        }
+        self.0.push_str(rest);
     }
 
     /// A copy of these bytes, each end moved back to the start of the character
     /// it is in and into the text; empty if the end is not behind the start. It
-    /// may begin with a mark whose character is before the cut.
+    /// may begin with up to two marks whose character is before the cut; joined
+    /// to an empty text they become signs (see [`push`](Self::push)).
     #[must_use]
     pub fn part(&self, bytes: Range<usize>) -> Self {
         let from = self.0.floor_char_boundary(bytes.start);
@@ -97,6 +111,33 @@ mod tests {
         ] {
             assert_eq!(shown_name(name).as_str(), shown, "{name:?}");
         }
+    }
+
+    #[test]
+    fn joined_parts_stack_no_marks() {
+        let marks = shown_line("a\u{301}\u{302}").part(1..5);
+        assert_eq!(marks.as_str(), "\u{301}\u{302}");
+        let mut text = shown_line("a");
+        for _ in 0..5 {
+            text.push(&marks);
+        }
+        let signs = "\u{fffd}\u{fffd}";
+        assert_eq!(
+            text.as_str(),
+            format!("a\u{301}\u{302}{signs}\u{301}\u{302}{signs}\u{301}\u{302}")
+        );
+        // One mark leaves room for one more.
+        let mut text = shown_line("a\u{301}");
+        text.push(&marks);
+        assert_eq!(text.as_str(), "a\u{301}\u{301}\u{fffd}");
+    }
+
+    /// Terminal mode shows a sign for a mark that would start a line.
+    #[test]
+    fn a_mark_that_starts_a_text_is_a_sign() {
+        let mut text = Shown::new();
+        text.push(&shown_line("a\u{301}\u{302}b\u{301}").part(1..99));
+        assert_eq!(text.as_str(), "\u{fffd}\u{fffd}b\u{301}");
     }
 
     #[test]

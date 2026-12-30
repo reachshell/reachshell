@@ -71,6 +71,21 @@ pub struct Marks {
 }
 
 impl Marks {
+    /// As they are at the end of text that was shown.
+    pub(crate) fn at_end_of(shown: &str) -> Self {
+        let mut carried = 0;
+        for c in shown.chars().rev() {
+            if carried == MAX_MARKS || !combining(c) {
+                break;
+            }
+            carried += 1;
+        }
+        Self {
+            base: !shown.is_empty(),
+            carried,
+        }
+    }
+
     /// What is shown for `c`, which follows what was passed before.
     pub fn show(&mut self, c: char) -> char {
         if !printable(c) {

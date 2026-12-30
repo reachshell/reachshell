@@ -18,7 +18,8 @@ pub(crate) const ISOLATE: char = '\u{2068}';
 pub(crate) const END_ISOLATE: char = '\u{2069}';
 
 /// Most bytes of a text that are taken through the line step at once, so that
-/// the lines of a long one are not all held beside it.
+/// the lines of a long one are not all held beside it. No test sees this one:
+/// the text on the screen is the same without it, and only memory would show it.
 const STEP: usize = 4096;
 
 /// The most columns a character takes. Which characters beyond ASCII are wide

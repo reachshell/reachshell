@@ -8,8 +8,8 @@
 
 use proptest::prelude::*;
 use reach_text::{
-    COMMAND_BYTE_COST, Kind, LineStep, OUTPUT_BYTE_COST, Piece, TEXT_FIXED_COST, cost, printable,
-    shown_label, shown_line, shown_name,
+    COMMAND_BYTE_COST, Kind, LineStep, OUTPUT_BYTE_COST, Piece, Shown, TEXT_FIXED_COST, combining,
+    cost, printable, shown_label, shown_line, shown_name,
 };
 
 const KINDS: [Kind; 3] = [Kind::Output, Kind::CommandText, Kind::Name];
@@ -23,16 +23,32 @@ fn hostile_char() -> impl Strategy<Value = char> {
         2 => Just(' '),
         1 => (0u8..0x20).prop_map(char::from),
         2 => prop::sample::select(vec![
-            '\u{7f}', '\u{9b}', '\u{a0}', '\u{3000}', '\u{301}', '\u{302}', '\u{200b}',
+            '\u{7f}', '\u{9b}', '\u{a0}', '\u{3000}', '\u{200b}',
             '\u{202e}', '\u{2066}', '\u{2069}', '\u{5d0}', '"', '1', '\u{663}',
         ]),
+        5 => prop::sample::select(vec!['\u{301}', '\u{302}', '\u{20dd}', '\u{e000}']),
         2 => prop::char::range('a', 'z'),
         1 => any::<char>(),
     ]
 }
 
 fn hostile_text() -> impl Strategy<Value = String> {
-    prop::collection::vec(hostile_char(), 0..120).prop_map(|chars| chars.into_iter().collect())
+    prop_oneof![
+        3 => prop::collection::vec(hostile_char(), 0..120)
+            .prop_map(|chars| chars.into_iter().collect()),
+        // Only one that repeats costs as much for every byte as any can.
+        1 => (hostile_char(), 0usize..120).prop_map(|(c, n)| c.to_string().repeat(n)),
+    ]
+}
+
+/// Most marks in a row, each on the one before it.
+fn stacked(text: &Shown) -> usize {
+    let (mut most, mut now) = (0, 0);
+    for c in text.as_str().chars() {
+        now = if combining(c) { now + 1 } else { 0 };
+        most = most.max(now);
+    }
+    most
 }
 
 fn pieces<'a>(kind: Kind, parts: impl IntoIterator<Item = &'a str>) -> Vec<Piece> {
@@ -71,10 +87,15 @@ proptest! {
     ) {
         let mut shown = vec![shown_line(&text), shown_name(&text), shown_label(&text)];
         for kind in KINDS {
+            let mut begun = false;
             for piece in pieces(kind, [text.as_str()]) {
                 if let Piece::Run(run) = piece {
                     prop_assert!(!run.is_empty());
+                    prop_assert!(!begun || !run.as_str().starts_with(combining), "{:?}", run);
                     shown.push(run);
+                    begun = false;
+                } else {
+                    begun = true;
                 }
             }
         }
@@ -86,7 +107,42 @@ proptest! {
         shown.push(joined);
         for text in shown {
             prop_assert!(text.as_str().chars().all(printable), "{:?}", text);
+            prop_assert!(stacked(&text) <= 2, "{:?}", text);
         }
+    }
+
+    #[test]
+    fn parts_joined_in_any_order_stay_shown_text(
+        texts in prop::collection::vec(hostile_text(), 1..4),
+        cuts in prop::collection::vec((any::<prop::sample::Index>(), 0usize..60, 0usize..12), 0..20),
+    ) {
+        let texts: Vec<Shown> = texts.iter().map(|text| shown_line(text)).collect();
+        let mut joined = Shown::new();
+        for (which, from, length) in cuts {
+            let part = which.get(&texts).part(from..from + length);
+            prop_assert!(stacked(&part) <= 2);
+            let sum = joined.len() + part.len();
+            joined.push(&part);
+            // Two marks of two bytes that became signs of three.
+            prop_assert!(joined.len() <= sum + 2);
+        }
+        prop_assert!(joined.as_str().chars().all(printable), "{:?}", joined);
+        prop_assert!(stacked(&joined) <= 2, "{:?}", joined);
+    }
+
+    #[test]
+    fn a_text_joined_from_its_parts_in_order_is_the_same(
+        text in hostile_text(),
+        mut cuts in prop::collection::vec(0usize..400, 0..8),
+    ) {
+        let text = shown_line(&text);
+        cuts.extend([0, text.len()]);
+        cuts.sort_unstable();
+        let mut joined = Shown::new();
+        for ends in cuts.windows(2) {
+            joined.push(&text.part(ends[0]..ends[1]));
+        }
+        prop_assert_eq!(joined, text);
     }
 
     #[test]

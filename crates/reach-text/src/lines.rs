@@ -16,8 +16,7 @@ pub const COMMAND_BYTE_COST: usize = 7;
 /// The same for a [`Kind::Output`]: a tab, or the begin of a line.
 pub const OUTPUT_BYTE_COST: usize = 4;
 
-/// What a text costs beside its bytes: its first line, and for a name the empty
-/// line after a newline at its end.
+/// What a text costs beside its bytes: its first line, and four bytes to spare.
 pub const TEXT_FIXED_COST: usize = 8;
 
 /// What a text is, which decides what of it leaves a sign.
@@ -84,7 +83,9 @@ impl LineStep {
 
     /// Appends to `out` what `text` adds. However a text is split, the pieces
     /// are the same: a [`Piece::Run`] is joined to one that ends `out`, which
-    /// therefore takes the pieces of one text at a time.
+    /// therefore takes the pieces of one text at a time. The pieces of a long
+    /// text take many times its size, so it is better pushed in parts, with the
+    /// pieces taken out of `out` after each.
     pub fn push(&mut self, text: &str, out: &mut Vec<Piece>) {
         for c in text.chars() {
             if self.kind == Kind::Name && c == ' ' {
@@ -105,16 +106,21 @@ impl LineStep {
         self.next.is_some()
     }
 
-    /// Appends what is still to be shown once the text is over.
+    /// Appends what is still to be shown once the text is over. What is pushed
+    /// after that is another text.
     pub fn finish(&mut self, out: &mut Vec<Piece>) {
-        if self.kind != Kind::Name {
-            return;
+        if self.kind == Kind::Name {
+            self.finish_name(out);
         }
+        *self = Self::new(self.kind);
+    }
+
+    fn finish_name(&mut self, out: &mut Vec<Piece>) {
         for _ in 0..std::mem::take(&mut self.spaces) {
             // A tab leaves the sign that a space at the end has to leave.
             self.step('\t', out);
         }
-        if self.last.take() == Some('\n') {
+        if self.last == Some('\n') {
             self.open(out);
         }
     }
@@ -168,8 +174,9 @@ impl LineStep {
     }
 }
 
-/// What these pieces take to keep: the bytes of every run, and four for every
-/// begin of a line.
+/// What these pieces cost once they are kept as one text with the place where
+/// each line begins: the bytes of every run, and four for every begin. The
+/// pieces themselves take far more, as each run is an allocation of its own.
 #[must_use]
 pub fn cost(pieces: &[Piece]) -> usize {
     pieces
@@ -342,6 +349,57 @@ mod tests {
             pieces(Kind::Output, &["a\n\u{301}"]),
             [LINE, run("a"), LINE, run("\u{fffd}")]
         );
+    }
+
+    /// The worst texts there are for each kind, and their neighbours: a sign or
+    /// four spaces for each byte, and a line that begins for each byte. Costs
+    /// and bounds are literals, so that no constant can move unseen.
+    #[test]
+    fn the_worst_texts_cost_exactly_this_much() {
+        const N: usize = 1000;
+        for (kind, unit, one, many) in [
+            // Four spaces each, all in one line.
+            (Kind::Output, "\t", 8, 4004),
+            // Each tab in a line of its own.
+            (Kind::Output, "\n\t", 12, 8004),
+            (Kind::Output, "\n", 4, 4000),
+            // Goes back over nothing.
+            (Kind::Output, "\r", 0, 0),
+            (Kind::Output, "\u{1b}", 7, 3004),
+            // A sign each, and a line that begins after it.
+            (Kind::CommandText, "\r", 7, 7000),
+            (Kind::CommandText, "\n\r", 11, 7004),
+            (Kind::CommandText, "\r\t", 15, 11_004),
+            (Kind::CommandText, "\n", 4, 4000),
+            (Kind::CommandText, "\t", 8, 4004),
+            (Kind::CommandText, "\u{a0}", 7, 3004),
+            // The same, and the empty line at the end.
+            (Kind::Name, "\n", 11, 7004),
+            (Kind::Name, "\r", 7, 7000),
+            (Kind::Name, "\r\n", 14, 10_004),
+            (Kind::Name, "\t", 7, 3004),
+            (Kind::Name, " ", 7, 3004),
+        ] {
+            assert_eq!(cost(&pieces(kind, &[unit])), one, "{kind:?} {unit:?}");
+            let text = unit.repeat(N);
+            assert_eq!(cost(&pieces(kind, &[&text])), many, "{kind:?} {unit:?}");
+        }
+        // What is allowed for the worst of each: the 4004 and 7004 above, and
+        // four bytes that no text needs.
+        assert_eq!(TEXT_FIXED_COST + N * OUTPUT_BYTE_COST, 4008);
+        assert_eq!(TEXT_FIXED_COST + N * COMMAND_BYTE_COST, 7008);
+    }
+
+    #[test]
+    fn a_step_starts_afresh_once_it_is_finished() {
+        for kind in [Kind::Output, Kind::CommandText, Kind::Name] {
+            let mut step = LineStep::new(kind);
+            step.push("a\u{301}\r", &mut Vec::new());
+            step.finish(&mut Vec::new());
+            let mut out = Vec::new();
+            step.push("\u{301}b", &mut out);
+            assert_eq!(out, [LINE, run("\u{fffd}b")], "{kind:?}");
+        }
     }
 
     #[test]
