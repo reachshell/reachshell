@@ -192,6 +192,15 @@ fn a_failed_test_shows_no_secret_of_the_screen() {
         "It works once:\r\n <an invite or setup text>\r\n\"<an invite or setup text> 48392 \
          <a code>\r\n<a token> 1234567 end"
     );
+    // Ordinary text stays as it is, sizes and short numbers too.
+    let ordinary = "Connected to rs1 at 10.0.0.1:443,\r\n  12345 of 1234567 bytes\r\n";
+    assert_eq!(quiet(ordinary), ordinary);
+    // It goes by words: of an invite that a narrow screen broke, only the part
+    // with its beginning is known for one. The rest is shown.
+    assert_eq!(
+        quiet("rs1.AbC\r\ndEf 48"),
+        "<an invite or setup text>\r\ndEf 48"
+    );
 }
 
 #[test]
