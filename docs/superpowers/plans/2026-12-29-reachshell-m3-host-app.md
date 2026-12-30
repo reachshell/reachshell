@@ -569,15 +569,17 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
       + OUTPUT_SHOWN * OUTPUT_KEPT_PER_BYTE + 2 * TEXT_FIXED_COST + ENTRY_COST) <= VIEW_KEPT_BYTES);
   #[derive(Clone, Copy, PartialEq, Eq, Debug)]
   pub enum Margin { Text, Output, Error, Rest, Return, Program }     // '>', ' ', '!', '+', '^', none
-  #[derive(Clone, Debug, PartialEq)] pub struct Row { pub margin: Margin, pub of: Margin, pub text: RowText }   // of: Text, Output, Error or Program, also in a Rest or Return row
+  #[derive(Clone, Debug, PartialEq)] pub struct Row { pub margin: Margin, pub of: Margin, pub text: RowText, pub id: RowId }   // of: Text, Output, Error or Program, also in a Rest or Return row
   #[derive(Clone, Debug, PartialEq)] pub enum RowText { Foreign(Shown), Program(Filled) }
   pub struct View;
   impl View { pub fn rows(&self) -> usize; pub fn copy_rows(&self, rows: Range<usize>) -> Vec<Row>;
               pub fn kept_bytes(&self) -> usize; pub fn dropped_entries(&self) -> u64; pub fn follows_end(&self) -> bool }
   impl App { pub fn view(&self) -> Option<&View>; }                  // Some while the screen is Live
-  // Control gains: NewActivity.   Action gains: Scrolled { at_end: bool, top: usize }, FollowEnd (the action of NewActivity)
+  #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub struct RowId(/* private */);   // which row it is, wherever it stands; also of notes and of "Earlier entries ..."
+  // Control gains: NewActivity.   Action gains: Scrolled { at_end: bool, top: Option<RowId> }, FollowEnd (the action of NewActivity)
+  // Scrolled up, the view is frozen until the next Scrolled or FollowEnd: rows() and copy_rows() give what there was then; only dropping changes that
   // View::top(&self) -> Option<usize>: the row to keep at the top while scrolled up, by its place now; None while following. O(1).
-  // It is the row given with Scrolled, wherever growth or dropping above it has moved it; the row "Earlier entries ..." once its entry was dropped
+  // It is the row given with Scrolled, wherever dropping above it has moved it; the row "Earlier entries ..." once its entry was dropped
   ```
   A hash is a `Foreign` row of its own (`shown_line` of the host core's hex), never part of a sentence.
   What the line step asks of this task (Task 5):
@@ -667,6 +669,7 @@ Does not start before Task 1's Step 4 is answered and, if it ended in the propos
   pub struct Frame { pub screen: Screen, pub offers: Vec<Offer>, pub language: Language, pub title: Text, pub revision: u64,
                      pub rows: Vec<Row>, pub first_row: usize, pub total_rows: usize, pub follows_end: bool,
                      pub top: Option<usize> }              // View::top, from the same lock as the rows
+  // rows carry their RowId; total_rows is View::rows, which stands still while scrolled up
   #[derive(Clone)] pub struct Driver;
   impl Driver {
       pub fn spawn<H: Hosts>(app: App, hosts: H, setup: Option<RelaySetup>,
@@ -753,7 +756,7 @@ No host is started by the window in this task or the next: both draw `Frame`s ma
 - [ ] **Step 1: Failing tests:** `only_visible_rows_are_asked_for_and_laid_out` (a view of 200 000 rows: the range asked for is under 200 rows, and so is the count of widgets made in one frame); `the_bar_does_not_scroll_and_disconnect_does_not_move` (the button's rectangle is equal before and after 1000 new rows); `each_margin_is_drawn_by_the_program` (`>`, blank, `!`, `+`, `^`; a foreign row whose text starts with `> ` or `! ` still has its own margin beside it); `standard_error_is_told_by_its_margin_not_only_its_colour`; `scrolled_up_the_view_stands_still_and_new_activity_brings_it_back`; `a_character_the_fonts_lack_is_a_box_not_nothing` (the galley of a row of CJK text has one glyph of non-zero width for each character); `a_path_with_right_to_left_controls_is_drawn_as_signs`; `without_a_file_manager_show_log_folder_is_drawn_disabled_and_the_path_stays`; `the_session_is_in_the_title_and_the_label_is_not`.
   `invariant_5_the_window_is_built_visible_and_shows_itself`, extended: over a scripted run through every screen, `commands_for` gives `first_frame_commands()` once, then `Visible(true)`, `Minimized(false)`, `Focus` (or the attention request where Task 1 found no raising) only for `Effect::RaiseWindow`; never `Visible(false)`, never `Minimized(true)`.
 - [ ] **Step 2:** Run. Expected: no `live` module.
-- [ ] **Step 3:** Implement with a viewport-driven scroll area; row heights kept per width. While scrolled up, the first visible row is `Frame::top`, not the last scroll offset; `Scrolled { at_end, top }` is sent only when the person scrolls, never because the rows moved. Test: output of an older command above the visible rows leaves the drawn rows where they are.
+- [ ] **Step 3:** Implement with a viewport-driven scroll area; row heights kept per width. While scrolled up, the first visible row is `Frame::top`, not the last scroll offset; `Scrolled { at_end, top }` is sent only when the person scrolls, never because the rows moved, and `top` is the `Row::id` of the first visible row as it was drawn. The model shows nothing new while scrolled up, so new rows appear with the next `Scrolled`: the last row shown is then not the end if `NewActivity` is offered, and `at_end` is true only if there is nothing below it. Tests: output of an older command above the visible rows leaves the drawn rows where they are; scrolling down to the last row shown, with new activity, brings the new rows and does not lose the place.
 - [ ] **Step 4:** Run: pass. Guard seen red: asking for all rows fails the first test.
 - [ ] **Step 5: Documents.** ADR 0012 and ADR 0015 as the design words them (0015 with the three guarantees, what is left to the person, and why the stricter reading was not taken). Invariant 5 reworded: "on a terminal or in a window", the program never hides the window, a person can minimise or cover it as a terminal, a window that should draw and does not for 10 seconds ends the session, a window reported away that then hangs is not noticed until it is asked to draw; and, if the Wayland fallback applies, what it is. The tests by name. A new threat beside threat 24 for the window, with its residual risks. Overview: two executables; a section "The app" (screens, bounds, the frame watch, closing, the copy a frame draws from); connection step 1 says where each program takes its relay from (`reachshell host`: option or variable; the app: the stored setup text, else the file beside it). `testing.md`: the GUI row for `reach-gui`. Commit `feat(reach-gui): the live view, drawn`.
 

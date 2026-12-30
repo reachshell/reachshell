@@ -165,7 +165,7 @@ impl Act {
             Self::Allow => Action::Allow,
             Self::Deny => Action::Deny,
             Self::Disconnect => Action::Disconnect,
-            Self::Scrolled(at_end, top) => Action::Scrolled { at_end, top },
+            Self::Scrolled(at_end, _) => Action::Scrolled { at_end, top: None },
             Self::FollowEnd => Action::FollowEnd,
             Self::CloseWindow => Action::CloseWindow,
             Self::Close => Action::Close,
@@ -278,6 +278,13 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
     let said = |fine: bool| if fine { Ok(()) } else { Err("why".to_owned()) };
     match input {
         Input::Event(kind, pick) => app.event(event(*kind, *pick), now),
+        Input::Act(Act::Scrolled(at_end, row)) => {
+            let row = app
+                .view()
+                .and_then(|view| view.copy_rows(*row..row + 1).pop());
+            let (at_end, top) = (*at_end, row.map(|row| row.id));
+            app.action(Action::Scrolled { at_end, top }, now)
+        }
         Input::Act(act) => app.action(act.action(), now),
         Input::Tick => app.tick(now),
         Input::StartFailed => app.report(Report::StartFailed(HostError::Randomness), now),
@@ -635,7 +642,10 @@ fn lines_of(text: &str) -> Vec<(Margin, String)> {
 fn texts(view: &View) -> Vec<(u64, Vec<(Margin, String)>)> {
     let mut texts: Vec<(u64, Vec<(Margin, String)>)> = Vec::new();
     for from in (0..view.rows()).step_by(512) {
-        for Row { margin, of, text } in view.copy_rows(from..from + 512) {
+        for Row {
+            margin, of, text, ..
+        } in view.copy_rows(from..from + 512)
+        {
             match (text, of) {
                 (RowText::Program((Text::CommandHead, values)), _) => {
                     let Some((_, reach_app::Value::Number(seq))) = values.first() else {

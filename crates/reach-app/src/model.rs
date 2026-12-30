@@ -20,7 +20,7 @@ use crate::screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
     SetupScreen, StartScreen,
 };
-use crate::view::View;
+use crate::view::{RowId, View};
 use crate::{Language, Text};
 
 /// How long the code boxes take no keys after a request appeared, unless the
@@ -146,9 +146,10 @@ pub enum Action {
     Scrolled {
         /// Whether its last row is in sight now.
         at_end: bool,
-        /// The first row in sight, by its place in the [`View`]. It stays in
-        /// sight from then on, see [`View::top`]; it means nothing at the end.
-        top: usize,
+        /// The first row in sight, by the [`Row::id`](crate::Row::id) it was
+        /// drawn with, so that it is the row the person saw whatever came
+        /// since. None if there is none; it means nothing at the end.
+        top: Option<RowId>,
     },
     /// "New activity below".
     FollowEnd,
@@ -198,7 +199,7 @@ impl std::fmt::Debug for Action {
             Self::Allow => "Allow",
             Self::Deny => "Deny",
             Self::Disconnect => "Disconnect",
-            Self::Scrolled { at_end, top } => return write!(f, "Scrolled({at_end}, {top})"),
+            Self::Scrolled { at_end, top } => return write!(f, "Scrolled({at_end}, {top:?})"),
             Self::FollowEnd => "FollowEnd",
             Self::CloseWindow => "CloseWindow",
             Self::Close => "Close",
@@ -653,8 +654,8 @@ impl App {
                 self.raise();
                 vec![Effect::Disconnect]
             }
-            Action::Scrolled { at_end: false, top } => self.scrolled(Some(top)),
-            Action::Scrolled { at_end: true, .. } | Action::FollowEnd => self.scrolled(None),
+            Action::Scrolled { at_end: false, top } => self.scrolled_up(top),
+            Action::Scrolled { at_end: true, .. } | Action::FollowEnd => self.follow_end(),
             Action::CloseWindow | Action::Close => self.close(),
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
@@ -733,8 +734,16 @@ impl App {
         }
     }
 
-    fn scrolled(&mut self, top: Option<usize>) -> Vec<Effect> {
-        if self.view.as_mut().is_some_and(|view| view.scrolled(top)) {
+    fn scrolled_up(&mut self, top: Option<RowId>) -> Vec<Effect> {
+        if let Some(view) = &mut self.view {
+            view.stand_still(top);
+            self.raise();
+        }
+        Vec::new()
+    }
+
+    fn follow_end(&mut self) -> Vec<Effect> {
+        if self.view.as_mut().is_some_and(View::follow_end) {
             self.raise();
         }
         Vec::new()

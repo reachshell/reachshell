@@ -101,6 +101,25 @@ pub struct Row {
     pub of: Margin,
     /// What it says.
     pub text: RowText,
+    /// Which row it is, wherever it stands.
+    pub id: RowId,
+}
+
+/// Which row of a live view a row is. It stays the same while its place changes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RowId(Place);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Place {
+    /// Among the notes, which come first and never go.
+    Note(usize),
+    /// The row that says how many entries were dropped.
+    Dropped,
+    /// In an entry, by its number and the place in it. Output goes behind these.
+    Entry(u64, usize),
+    /// The last row of an entry, that said how long it had been running. Output
+    /// goes before it.
+    Last(u64),
 }
 
 /// What a row says.
@@ -243,18 +262,34 @@ impl Body {
         start(row).unwrap_or(self.text.len())..start(row + 1).unwrap_or(self.text.len())
     }
 
-    fn row(&self, row: usize) -> Option<Row> {
+    /// A row, of the text up to `end`.
+    fn row(&self, row: usize, end: usize, id: RowId) -> Option<Row> {
         let (margin, of) = self.rows.get(row)?.margins();
         // Not the part itself: a mark that was cut from its character is a sign
         // here, as at the start of a wrapped line in terminal mode.
         let mut text = Shown::new();
-        text.push(&self.text.part(self.bytes(row)));
+        let bytes = self.bytes(row);
+        text.push(&self.text.part(bytes.start..bytes.end.min(end)));
         Some(Row {
             margin,
             of,
             text: RowText::Foreign(text),
+            id,
         })
     }
+}
+
+/// How much of an entry is shown.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// Rows of the body, and bytes of its text.
+    rows: usize,
+    bytes: usize,
+    /// Whether output was over the bound.
+    hidden: bool,
+    /// Whether the end is shown, if there is one.
+    end: bool,
+    now: Instant,
 }
 
 /// Goes over rows in their order and copies those of a range.
@@ -264,10 +299,31 @@ struct Walk {
     /// Rows still to be copied.
     left: usize,
     rows: Vec<Row>,
+    /// The next row.
+    at: Place,
 }
 
 impl Walk {
+    fn new(rows: Range<usize>) -> Self {
+        Self {
+            skip: rows.start,
+            left: rows.len(),
+            rows: Vec::new(),
+            at: Place::Note(0),
+        }
+    }
+
+    /// Goes on by so many rows and gives the first of them.
+    fn step(&mut self, rows: usize) -> Place {
+        let first = self.at;
+        if let Place::Note(row) | Place::Entry(_, row) = &mut self.at {
+            *row += rows;
+        }
+        first
+    }
+
     fn program(&mut self, filled: impl FnOnce() -> Filled) {
+        let id = RowId(self.step(1));
         if self.skip > 0 {
             self.skip -= 1;
         } else if self.left > 0 {
@@ -276,18 +332,22 @@ impl Walk {
                 margin: Margin::Program,
                 of: Margin::Program,
                 text: RowText::Program(filled()),
+                id,
             });
         }
     }
 
-    fn body(&mut self, body: &Body, rows: Range<usize>) {
+    /// Copies rows of a body whose text is shown up to `end`.
+    fn body(&mut self, body: &Body, rows: Range<usize>, end: usize) {
         let passed = self.skip.min(rows.len());
         self.skip -= passed;
         let copied = self.left.min(rows.len() - passed);
         self.left -= copied;
-        let from = rows.start + passed;
-        self.rows
-            .extend((from..from + copied).filter_map(|row| body.row(row)));
+        self.step(passed);
+        for row in (rows.start + passed..).take(copied) {
+            let id = RowId(self.step(1));
+            self.rows.extend(body.row(row, end, id));
+        }
     }
 }
 
@@ -403,7 +463,7 @@ impl Command {
         self.end = Some((exit, now.saturating_duration_since(self.began)));
     }
 
-    fn walk(&self, seq: u64, body: &Body, now: Instant, to: &mut Walk) {
+    fn walk(&self, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
         let long = self.bytes > LONG_COMMAND;
         let size = || {
             [
@@ -420,19 +480,22 @@ impl Command {
             let shell = ("shell", Value::Shell(self.shell));
             (Text::CommandHead, vec![number.clone(), shell])
         });
-        to.body(body, 0..self.text_rows);
+        to.body(body, 0..self.text_rows, seen.bytes);
         if long {
             to.program(|| {
                 let values = std::iter::once(number.clone()).chain(size()).collect();
                 (Text::LongCommandBehind, values)
             });
         }
-        to.body(body, self.text_rows..body.rows.len());
-        if self.hidden > 0 {
+        to.body(body, self.text_rows..seen.rows, seen.bytes);
+        if seen.hidden {
             to.program(|| (Text::OutputNotShown, Vec::new()));
         }
-        let Some((exit, took)) = &self.end else {
-            let passed = now.saturating_duration_since(self.began).as_secs();
+        let Some((exit, took)) = self.end.as_ref().filter(|_| seen.end) else {
+            if let Place::Entry(id, _) = to.at {
+                to.at = Place::Last(id);
+            }
+            let passed = seen.now.saturating_duration_since(self.began).as_secs();
             return to.program(|| n(Text::CommandRunning, passed));
         };
         if self.hidden > 0 {
@@ -480,7 +543,7 @@ impl Transfer {
         self.end = Some(TransferEnd::Said(result.clone(), size));
     }
 
-    fn walk(&self, seq: u64, body: &Body, to: &mut Walk) {
+    fn walk(&self, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
         to.program(|| {
             let number = ("n", Value::Number(seq));
             let size = ("size", Value::Size(self.size));
@@ -492,8 +555,10 @@ impl Transfer {
                 }
             }
         });
-        to.body(body, 0..self.path_rows);
-        let Some(end) = &self.end else { return };
+        to.body(body, 0..self.path_rows, seen.bytes);
+        let Some(end) = self.end.as_ref().filter(|_| seen.end) else {
+            return;
+        };
         to.program(|| match end {
             TransferEnd::Unsaid => (Text::FileEndNotSaid, Vec::new()),
             // Without the size: of a failed one it can be more than what left.
@@ -514,7 +579,7 @@ impl Transfer {
         if left && self.direction == Direction::FromHost {
             to.program(|| (Text::FileMayHaveLeft, Vec::new()));
         }
-        to.body(body, self.path_rows..body.rows.len());
+        to.body(body, self.path_rows..seen.rows, seen.bytes);
     }
 }
 
@@ -550,6 +615,16 @@ struct Entry {
     seq: u64,
     what: What,
     body: Body,
+    /// Set while the view stands still, if more can come.
+    still: Option<Still>,
+}
+
+/// What a view that stands still shows of an entry.
+enum Still {
+    /// It ran: what there was of it. Apart from the entry, since few run.
+    Ran(Box<Seen>),
+    /// It began since: nothing.
+    Unseen,
 }
 
 impl Entry {
@@ -561,21 +636,35 @@ impl Entry {
         }
     }
 
-    fn walk(&self, now: Instant, to: &mut Walk) {
+    /// All there is of it now.
+    fn all(&self, now: Instant) -> Seen {
+        Seen {
+            rows: self.body.rows.len(),
+            bytes: self.body.text.len(),
+            hidden: matches!(&self.what, What::Command(command) if command.hidden > 0),
+            end: true,
+            now,
+        }
+    }
+
+    fn walk(&self, id: u64, now: Instant, to: &mut Walk) {
+        let seen = match &self.still {
+            None => self.all(now),
+            Some(Still::Ran(seen)) => **seen,
+            Some(Still::Unseen) => return,
+        };
+        to.at = Place::Entry(id, 0);
         match &self.what {
-            What::Command(command) => command.walk(self.seq, &self.body, now, to),
-            What::Transfer(transfer) => transfer.walk(self.seq, &self.body, to),
+            What::Command(command) => command.walk(self.seq, &self.body, seen, to),
+            What::Transfer(transfer) => transfer.walk(self.seq, &self.body, seen, to),
             What::Info => to.program(|| (Text::InfoAsked, Vec::new())),
         }
     }
 
+    /// How many rows are shown.
     fn rows(&self, now: Instant) -> usize {
-        let mut walk = Walk {
-            skip: usize::MAX,
-            left: 0,
-            rows: Vec::new(),
-        };
-        self.walk(now, &mut walk);
+        let mut walk = Walk::new(usize::MAX..usize::MAX);
+        self.walk(0, now, &mut walk);
         usize::MAX - walk.skip
     }
 
@@ -584,34 +673,33 @@ impl Entry {
     }
 }
 
-/// The row that stays at the top of what the person reads while the view does not
-/// follow its end.
-struct Anchor {
-    at: Place,
+/// The view while it does not follow its end.
+struct Standing {
+    /// The row at the top.
+    top: Place,
     /// Where that row is now. Kept with every change above it, so that a frame
     /// does not have to look for it.
-    top: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Place {
-    /// Among the notes, which only ever get more behind them.
-    Notes,
-    /// The row that says how many entries were dropped.
-    Dropped,
-    /// In an entry. Its rows stay where they are in it, except the last one of a
-    /// command that runs, which output pushes down.
-    Entry { id: u64, last_of_running: bool },
+    row: usize,
+    /// The entries that ran when it began to stand.
+    ran: Vec<u64>,
+    /// The first entry that is not shown.
+    unseen: u64,
 }
 
 /// The rows of a session, the oldest first.
 ///
 /// An entry is a command, a transfer or a question about the computer, and all
 /// its rows stand together, in the order in which the entries began.
+///
+/// While the person has scrolled up, the view stands still: it shows what there
+/// was when they last scrolled, and only the oldest entries can still go from it,
+/// for the bound.
 pub struct View {
     /// What the host found when it started. Never dropped: the log has none of
     /// it.
     notes: Vec<(Text, Body)>,
+    /// How many of them are shown.
+    notes_shown: usize,
     /// By a number of their own, which rises.
     entries: BTreeMap<u64, Entry>,
     next: u64,
@@ -627,7 +715,7 @@ pub struct View {
     dropped: u64,
     now: Instant,
     /// None while the view follows its end.
-    anchor: Option<Anchor>,
+    standing: Option<Standing>,
     /// Whether anything happened since the view stopped following.
     news: bool,
     /// Whether the session has ended.
@@ -638,6 +726,7 @@ impl View {
     pub(crate) fn new(notes: &[Note], now: Instant) -> Self {
         let mut view = Self {
             notes: Vec::new(),
+            notes_shown: 0,
             entries: BTreeMap::new(),
             next: 0,
             running: Vec::new(),
@@ -647,7 +736,7 @@ impl View {
             most_kept: VIEW_KEPT_BYTES,
             dropped: 0,
             now,
-            anchor: None,
+            standing: None,
             news: false,
             over: false,
         };
@@ -657,33 +746,37 @@ impl View {
         view
     }
 
-    /// How many rows there are now.
+    /// How many rows are shown now.
     #[must_use]
     pub fn rows(&self) -> usize {
         self.rows_above_entries() + self.entry_rows
     }
 
+    /// The notes that are shown.
+    fn shown_notes(&self) -> impl Iterator<Item = &(Text, Body)> {
+        self.notes.iter().take(self.notes_shown)
+    }
+
     fn note_rows(&self) -> usize {
-        self.notes.iter().map(|(_, body)| 1 + body.rows.len()).sum()
+        self.shown_notes()
+            .map(|(_, body)| 1 + body.rows.len())
+            .sum()
     }
 
     fn rows_above_entries(&self) -> usize {
         self.note_rows() + usize::from(self.dropped > 0)
     }
 
-    /// A copy of these rows, or of those of them that there are.
+    /// A copy of these rows, or of those of them that are shown.
     #[must_use]
     pub fn copy_rows(&self, rows: Range<usize>) -> Vec<Row> {
-        let mut walk = Walk {
-            skip: rows.start,
-            left: rows.len(),
-            rows: Vec::new(),
-        };
-        for (sentence, body) in &self.notes {
+        let mut walk = Walk::new(rows);
+        for (sentence, body) in self.shown_notes() {
             walk.program(|| (*sentence, Vec::new()));
-            walk.body(body, 0..body.rows.len());
+            walk.body(body, 0..body.rows.len(), body.text.len());
         }
         if self.dropped > 0 {
+            walk.at = Place::Dropped;
             let n = ("n", Value::Count(self.dropped));
             walk.program(|| (Text::EarlierNotShown, vec![n]));
         }
@@ -692,18 +785,19 @@ impl View {
                 walk.skip -= rows;
                 continue;
             }
-            for (_, entry) in self.entries.range(group * GROUP..(group + 1) * GROUP) {
+            for (&id, entry) in self.entries.range(group * GROUP..(group + 1) * GROUP) {
                 if walk.left == 0 {
                     return walk.rows;
                 }
-                entry.walk(self.now, &mut walk);
+                entry.walk(id, self.now, &mut walk);
             }
         }
         walk.rows
     }
 
-    /// What is kept: the bytes of every text, [`ROW_COST`] for each row of it and
-    /// [`ENTRY_COST`] for each entry. Never more than [`VIEW_KEPT_BYTES`].
+    /// What is kept, shown or not: the bytes of every text, [`ROW_COST`] for
+    /// each row of it and [`ENTRY_COST`] for each entry. Never more than
+    /// [`VIEW_KEPT_BYTES`].
     #[must_use]
     pub fn kept_bytes(&self) -> usize {
         self.kept
@@ -718,18 +812,17 @@ impl View {
     /// Whether the window keeps the last row in sight.
     #[must_use]
     pub fn follows_end(&self) -> bool {
-        self.anchor.is_none()
+        self.standing.is_none()
     }
 
     /// The row to keep at the top of the window while the view stands still, by
     /// its place now; none while it follows the end.
     ///
-    /// It is the row that was at the top when the person scrolled, wherever that
-    /// is after rows came or went above it. If its entry was dropped, it is the
-    /// row that says how many were.
+    /// It is the row that was at the top when the person scrolled. If its entry
+    /// was dropped, it is the row that says how many were.
     #[must_use]
     pub fn top(&self) -> Option<usize> {
-        self.anchor.as_ref().map(|anchor| anchor.top)
+        self.standing.as_ref().map(|standing| standing.row)
     }
 
     /// Whether something happened below while the view stood still.
@@ -737,51 +830,81 @@ impl View {
         self.news
     }
 
-    /// The person scrolled: this row is at the top now, or none is as the end is
-    /// in sight. Gives whether that changed anything.
-    pub(crate) fn scrolled(&mut self, top: Option<usize>) -> bool {
-        let before = (self.top(), self.news);
-        self.anchor = top.map(|top| {
-            let top = top.min(self.rows().saturating_sub(1));
-            let at = self.place(top);
-            Anchor { at, top }
-        });
-        self.news &= self.anchor.is_some();
-        before != (self.top(), self.news)
-    }
-
-    /// What is at a row. A view without rows gets its first one where notes are.
-    fn place(&self, row: usize) -> Place {
-        let Some(mut row) = row.checked_sub(self.rows_above_entries()) else {
-            return if row < self.note_rows() {
-                Place::Notes
-            } else {
-                Place::Dropped
-            };
-        };
-        for (group, rows) in &self.groups {
-            if row >= *rows {
-                row -= rows;
-                continue;
-            }
-            for (&id, entry) in self.entries.range(group * GROUP..(group + 1) * GROUP) {
-                let rows = entry.rows(self.now);
-                if row < rows {
-                    let command = matches!(entry.what, What::Command(_));
-                    return Place::Entry {
-                        id,
-                        last_of_running: command && entry.runs() && row + 1 == rows,
-                    };
-                }
-                row -= rows;
+    /// The person scrolled, and this row is at the top now. The view shows what
+    /// there is at this moment, and stands still from then on.
+    pub(crate) fn stand_still(&mut self, top: Option<RowId>) {
+        self.let_go();
+        let top = top.map_or(Place::Note(0), |RowId(place)| place);
+        let (top, row) = self.find(top);
+        for id in &self.running {
+            if let Some(entry) = self.entries.get_mut(id) {
+                let seen = Seen {
+                    end: false,
+                    ..entry.all(self.now)
+                };
+                entry.still = Some(Still::Ran(Box::new(seen)));
             }
         }
-        Place::Notes
+        self.standing = Some(Standing {
+            top,
+            row,
+            ran: self.running.clone(),
+            unseen: self.next,
+        });
+    }
+
+    /// The person went back to the end. Gives whether they were away from it.
+    pub(crate) fn follow_end(&mut self) -> bool {
+        self.news = false;
+        self.let_go()
+    }
+
+    /// Shows everything there is. Gives whether the view stood still.
+    fn let_go(&mut self) -> bool {
+        let Some(standing) = self.standing.take() else {
+            return false;
+        };
+        self.notes_shown = self.notes.len();
+        let since = self.entries.range(standing.unseen..).map(|(id, _)| *id);
+        let ids: Vec<u64> = standing.ran.into_iter().chain(since).collect();
+        for id in ids {
+            let Some(entry) = self.entries.get_mut(&id) else {
+                continue;
+            };
+            let before = (entry.rows(self.now), 0);
+            entry.still = None;
+            let after = (entry.rows(self.now), 0);
+            self.count(id, before, after);
+        }
+        true
+    }
+
+    /// Where a row is now. A row of an entry that was dropped is the one that
+    /// says so. One that was drawn in an earlier session names no row here, but
+    /// never gives a place behind the last one.
+    fn find(&self, place: Place) -> (Place, usize) {
+        let (id, row) = match place {
+            Place::Note(row) => return (place, row.min(self.rows().saturating_sub(1))),
+            Place::Dropped => return (place, self.note_rows()),
+            Place::Entry(id, row) => (id, Some(row)),
+            Place::Last(id) => (id, None),
+        };
+        let Some(entry) = self.entries.get(&id) else {
+            let row = self.note_rows().min(self.rows().saturating_sub(1));
+            return (Place::Dropped, row);
+        };
+        let group = id / GROUP;
+        let groups: usize = self.groups.range(..group).map(|(_, rows)| rows).sum();
+        let before = self.entries.range(group * GROUP..id);
+        let entries: usize = before.map(|(_, entry)| entry.rows(self.now)).sum();
+        let last = entry.rows(self.now).saturating_sub(1);
+        let row = row.map_or(last, |row| row.min(last));
+        (place, self.rows_above_entries() + groups + entries + row)
     }
 
     /// Something is new that the person may have to scroll to.
     fn happened(&mut self) {
-        self.news = self.anchor.is_some();
+        self.news = self.standing.is_some();
     }
 
     pub(crate) fn set_time(&mut self, now: Instant) {
@@ -797,12 +920,11 @@ impl View {
         }
         body.close();
         self.kept += ENTRY_COST + body.cost();
-        if let Some(anchor) = &mut self.anchor
-            && anchor.at != Place::Notes
-        {
-            anchor.top += 1 + body.rows.len();
-        }
         self.notes.push((note.sentence, body));
+        if self.standing.is_none() {
+            self.notes_shown = self.notes.len();
+        }
+        self.happened();
         self.make_room();
     }
 
@@ -873,7 +995,13 @@ impl View {
     }
 
     fn add(&mut self, seq: u64, what: What, body: Body) {
-        let entry = Entry { seq, what, body };
+        let still = self.standing.as_ref().map(|_| Still::Unseen);
+        let entry = Entry {
+            seq,
+            what,
+            body,
+            still,
+        };
         let id = self.next;
         self.next += 1;
         if entry.runs() {
@@ -902,7 +1030,9 @@ impl View {
             return;
         };
         let before = (entry.rows(self.now), entry.cost());
+        let hidden = entry.all(self.now).hidden;
         change(&mut entry.what, &mut entry.body);
+        let changed = hidden != entry.all(self.now).hidden;
         let ended = !entry.runs();
         if ended {
             entry.body.close();
@@ -910,7 +1040,7 @@ impl View {
         }
         let after = (entry.rows(self.now), entry.cost());
         self.count(id, before, after);
-        if ended || before != after {
+        if ended || changed || before != after {
             self.happened();
         }
         self.make_room();
@@ -937,14 +1067,12 @@ impl View {
         }
         self.entry_rows = self.entry_rows + after.0 - before.0;
         self.kept = self.kept + after.1 - before.1;
-        if let Some(anchor) = &mut self.anchor
-            && let Place::Entry {
-                id: anchored,
-                last_of_running,
-            } = anchor.at
-            && (id < anchored || (id == anchored && last_of_running))
+        if let Some(standing) = &mut self.standing
+            && let Place::Entry(top, _) | Place::Last(top) = standing.top
+            && id < top
         {
-            anchor.top = anchor.top + after.0 - before.0;
+            // Only a drop: nothing else changes what is shown of one.
+            standing.row = standing.row + after.0 - before.0;
         }
     }
 
@@ -958,17 +1086,15 @@ impl View {
             self.entries.remove(&id);
             self.dropped = self.dropped.saturating_add(1);
             let said_at = self.note_rows();
-            if let Some(anchor) = &mut self.anchor
-                && let Place::Entry { id: anchored, .. } = anchor.at
+            if let Some(standing) = &mut self.standing
+                && let Place::Entry(top, _) | Place::Last(top) = standing.top
             {
-                if anchored == id {
-                    *anchor = Anchor {
-                        at: Place::Dropped,
-                        top: said_at,
-                    };
+                if top == id {
+                    standing.top = Place::Dropped;
+                    standing.row = said_at;
                 } else if self.dropped == 1 {
                     // The row that says so is new above it.
-                    anchor.top += 1;
+                    standing.row += 1;
                 }
             }
             self.count(id, size, (0, 0));
@@ -1019,14 +1145,23 @@ mod tests {
         }
     }
 
-    fn up(top: usize) -> Action {
-        Action::Scrolled { at_end: false, top }
+    /// Scrolls up, to the row that is at this place now.
+    fn up(app: &mut App, top: usize) {
+        let id = view(app).copy_rows(top..top + 1)[0].id;
+        up_to(app, id);
+    }
+
+    fn up_to(app: &mut App, id: RowId) {
+        let now = view(app).now;
+        let top = Some(id);
+        app.action(Action::Scrolled { at_end: false, top }, now);
+        assert!(!view(app).follows_end());
     }
 
     fn to_end() -> Action {
         Action::Scrolled {
             at_end: true,
-            top: 0,
+            top: None,
         }
     }
 
@@ -1543,7 +1678,7 @@ mod tests {
         let mut app = at_live(now);
         app.event(started(1, "a"), now);
         app.event(output(1, false, vec![b'x'; OUTPUT_SHOWN + 1]), now);
-        app.action(up(0), now);
+        up(&mut app, 0);
         for event in [
             output(9, false, "of nothing"),
             finished(9, Exit::Code(0)),
@@ -1736,7 +1871,7 @@ mod tests {
         assert!(view(&app).follows_end());
         assert_eq!(news(&app), None);
         let before = app.revision();
-        app.action(up(0), now);
+        up(&mut app, 0);
         assert!(app.revision() > before);
         assert!(!view(&app).follows_end());
         // Nothing is new yet, and time that passes is nothing new.
@@ -1751,7 +1886,7 @@ mod tests {
             finished(1, Exit::Code(0)),
             HostEvent::InfoSent { seq: 3 },
         ] {
-            app.action(up(0), now + secs(2));
+            up(&mut app, 0);
             app.event(event, now + secs(2));
             assert_eq!(news(&app), Some(true));
             assert!(!view(&app).follows_end());
@@ -1762,7 +1897,7 @@ mod tests {
             app.action(Action::FollowEnd, now + secs(2));
             assert!(view(&app).follows_end());
             assert_eq!(news(&app), None);
-            app.action(up(0), now + secs(2));
+            up(&mut app, 0);
             app.event(output(2, false, "d"), now + secs(2));
             app.action(to_end(), now + secs(2));
             assert!(view(&app).follows_end());
@@ -1779,71 +1914,213 @@ mod tests {
         draw(&view(app).copy_rows(top..top + 1)[0])
     }
 
+    fn all_drawn_from(app: &App, row: usize) -> Vec<String> {
+        drawn(app).split_off(row)
+    }
+
+    /// The top is inside an older command that writes on, and the person reads
+    /// what is below that.
     #[test]
-    fn growth_above_and_below_moves_nothing_for_the_reader() {
+    fn scrolled_up_nothing_that_is_shown_moves_or_changes() {
         let now = Instant::now();
         let mut app = at_live(now);
-        app.event(started(1, "a"), now);
+        app.event(started(1, "a\nb"), now);
+        app.event(output(1, false, "half a line"), now);
         app.event(started(2, "read me"), now);
-        assert_eq!(view(&app).top(), None);
-        app.action(up(4), now);
-        assert_eq!(view(&app).top(), Some(4));
-        let below = view(&app).copy_rows(3..5);
-        app.event(output(1, false, "x\ny\nz"), now);
-        assert_eq!(view(&app).top(), Some(7));
-        assert_eq!(view(&app).copy_rows(6..8), below);
-        // Its own entry grows below it, and another one begins.
-        app.event(output(2, false, "p\nq"), now);
-        app.event(started(3, "c"), now);
-        assert_eq!(top(&app), "> read me");
-        // One row becomes two above it.
-        let end = HostEvent::CommandFinished {
-            seq: 1,
-            exit: Exit::Code(0),
-            output_skipped: 5,
-        };
-        app.event(end, now);
-        assert_eq!(top(&app), "> read me");
-        assert_eq!(view(&app).top(), Some(8));
-        // Scrolled on, it is the other row.
-        app.action(up(9), now);
-        assert_eq!(top(&app), "  p");
-        // Either way to the end lets go of it.
-        for back in [Action::FollowEnd, to_end()] {
-            app.action(up(3), now);
-            app.event(output(2, false, "r"), now);
-            app.action(back, now);
+        app.event(push(3, "/a", false), now);
+        for top in 0..view(&app).rows() {
+            up(&mut app, top);
+            let (rows, seen) = (view(&app).rows(), all(&app));
+            assert_eq!(view(&app).top(), Some(top));
+            let kept = view(&app).kept_bytes();
+            let later = now + secs(60);
+            for event in [
+                output(1, false, " goes on\nx\ny\nz"),
+                output(2, true, "p"),
+                started(10 + top as u64, "new"),
+                output(10 + top as u64, false, "of it"),
+                HostEvent::InfoSent { seq: 4 },
+                finished(10 + top as u64, Exit::Code(0)),
+            ] {
+                app.event(event, later);
+                assert_eq!(view(&app).rows(), rows);
+                assert_eq!(all(&app), seen);
+                assert_eq!(view(&app).top(), Some(top));
+                assert_eq!(offer(&app, Control::NewActivity), Some(true));
+            }
+            // It is all there, and counted.
+            assert!(view(&app).kept_bytes() > kept + 2 * ENTRY_COST);
+            app.action(Action::FollowEnd, later);
+            assert!(view(&app).rows() > rows);
             assert_eq!(view(&app).top(), None);
-            assert!(view(&app).follows_end());
         }
-        // Past the last row there is none to stay at.
-        app.action(up(usize::MAX), now);
-        assert_eq!(view(&app).top(), Some(view(&app).rows() - 1));
+        // Ends too, and output over the bound.
+        up(&mut app, 0);
+        let seen = all(&app);
+        app.event(output(1, false, vec![b'x'; OUTPUT_SHOWN]), now);
+        app.event(finished(1, Exit::Code(0)), now);
+        app.event(transferred(3, TransferResult::Done), now);
+        let reason = EndReason::ConnectionLost;
+        app.event(HostEvent::SessionEnded { reason }, now);
+        assert_eq!(all(&app), seen);
+        app.action(to_end(), now);
+        let shown = drawn(&app);
+        for row in [
+            "# the rest of its output is not shown here",
+            "# ended with code 0 · 0.0 s",
+            "# written",
+            "# stopped",
+        ] {
+            assert!(shown.contains(&row.to_owned()), "{row}");
+        }
     }
 
-    /// Output comes above how long a command runs, so that row is the last one
-    /// all the time, and then the end.
+    /// The row that says so is not shown, and nothing else has changed.
     #[test]
-    fn the_last_row_of_a_command_that_runs_stays_in_sight() {
+    fn output_that_is_over_the_bound_is_news_also_without_a_row() {
         let now = Instant::now();
         let mut app = at_live(now);
         app.event(started(1, "a"), now);
-        app.action(up(2), now);
-        app.event(output(1, false, "x\ny"), now);
-        assert_eq!(top(&app), "# running for 0 s …");
-        app.event(finished(1, Exit::Killed), now);
-        assert_eq!(top(&app), "# stopped");
-        assert_eq!(view(&app).top(), Some(4));
-        // It goes as any other does, here from the very top.
-        let view = app.view_mut().unwrap();
-        view.most_kept = 0;
-        view.make_room();
-        assert_eq!(view.top(), Some(0));
-        assert!(top(&app).starts_with("# Earlier entries"));
+        app.event(output(1, false, vec![b'x'; OUTPUT_SHOWN]), now);
+        up(&mut app, 0);
+        let kept = view(&app).kept_bytes();
+        app.event(output(1, false, "y"), now);
+        assert_eq!(view(&app).kept_bytes(), kept);
+        assert_eq!(offer(&app, Control::NewActivity), Some(true));
     }
 
     #[test]
-    fn what_goes_above_the_reader_moves_nothing_and_what_is_read_can_go() {
+    fn a_note_that_comes_late_moves_nothing_either() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(started(1, "a"), now);
+        up(&mut app, 1);
+        let seen = all(&app);
+        let directory = "/late".into();
+        app.event(HostEvent::CleanUpUnavailable { directory }, now);
+        assert_eq!((all(&app), view(&app).top()), (seen, Some(1)));
+        assert_eq!(offer(&app, Control::NewActivity), Some(true));
+        // The next time the person scrolls it is there, above the same row.
+        up(&mut app, 1);
+        assert_eq!(top(&app), "> a");
+        assert_eq!(drawn(&app)[1], "> /late");
+        assert_eq!(view(&app).top(), Some(3));
+        // A row of a note is found again too.
+        up(&mut app, 1);
+        assert_eq!(top(&app), "> /late");
+    }
+
+    /// What the person saw counts, not what has its place now.
+    #[test]
+    fn a_row_is_the_one_that_was_drawn_whatever_came_since() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(started(1, "runs"), now);
+        for seq in 2..=4 {
+            app.event(started(seq, format!("text {seq}")), now);
+            app.event(finished(seq, Exit::Code(0)), now);
+        }
+        let ids: Vec<_> = all(&app).iter().map(|row| row.id).collect();
+        // Three rows for each entry.
+        let (first_row, running, second, third) = (ids[0], ids[2], ids[4], ids[7]);
+        app.event(output(1, false, "x\ny"), now);
+        up_to(&mut app, third);
+        assert_eq!((top(&app), view(&app).top()), ("> text 3".into(), Some(9)));
+        // Scrolled on while it stands, with more behind what is shown.
+        app.event(output(1, false, "\nz"), now);
+        up_to(&mut app, second);
+        assert_eq!((top(&app), view(&app).top()), ("> text 2".into(), Some(7)));
+        // Output goes before this one, and it stays the last.
+        up_to(&mut app, running);
+        assert_eq!(top(&app), "# running for 0 s …");
+        assert_eq!(view(&app).top(), Some(5));
+        app.action(Action::FollowEnd, now);
+        make_room(&mut app, 1);
+        up_to(&mut app, third);
+        assert_eq!((top(&app), view(&app).top()), ("> text 3".into(), Some(8)));
+        // Its entry went before the person scrolled to it.
+        up_to(&mut app, second);
+        let gone = "# Earlier entries that are no longer shown here: 1. The log has them.";
+        assert_eq!((top(&app), view(&app).top()), (gone.into(), Some(0)));
+        // That row can be scrolled to like any other.
+        let said = all(&app)[0].id;
+        up_to(&mut app, first_row);
+        assert_eq!(view(&app).top(), Some(1));
+        up_to(&mut app, said);
+        assert_eq!(top(&app), gone);
+        app.event(finished(1, Exit::Killed), now);
+        up_to(&mut app, running);
+        assert_eq!(top(&app), "# stopped");
+        // With no row there is nothing to name.
+        let mut app = at_live(now);
+        let nowhere = Action::Scrolled {
+            at_end: false,
+            top: None,
+        };
+        app.action(nowhere, now);
+        assert_eq!(view(&app).top(), Some(0));
+        app.event(started(1, "a"), now);
+        assert_eq!(view(&app).rows(), 0);
+        assert_eq!(offer(&app, Control::NewActivity), Some(true));
+    }
+
+    /// The window can still have a frame of the session before.
+    #[test]
+    fn a_row_of_another_session_gives_no_place_behind_the_last_one() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(started(1, "a"), now);
+        for place in [
+            Place::Note(9),
+            Place::Entry(0, 9),
+            Place::Entry(9, 0),
+            Place::Last(9),
+        ] {
+            up_to(&mut app, RowId(place));
+            assert!(view(&app).top() < Some(3), "{place:?}");
+        }
+        let mut app = at_approval(now);
+        let directory = "/run".into();
+        app.event(HostEvent::CleanUpUnavailable { directory }, now);
+        app.event(active(), now);
+        up_to(&mut app, RowId(Place::Entry(9, 0)));
+        assert_eq!(view(&app).top(), Some(1));
+    }
+
+    /// Drops this many of the oldest entries that have ended.
+    fn make_room(app: &mut App, entries: usize) {
+        let view = app.view_mut().unwrap();
+        let ended = view.entries.values().filter(|entry| !entry.runs());
+        let cost: usize = ended.take(entries).map(Entry::cost).sum();
+        view.most_kept = view.kept - cost;
+        view.make_room();
+        view.most_kept = VIEW_KEPT_BYTES;
+    }
+
+    /// An older one can go after it, if it ran longer.
+    #[test]
+    fn scrolled_to_a_row_that_is_gone_the_row_that_says_so_stays_at_the_top() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        let directory = "/run".into();
+        app.event(HostEvent::CleanUpUnavailable { directory }, now);
+        app.event(active(), now);
+        app.event(started(1, "runs"), now);
+        app.event(started(2, "goes"), now);
+        app.event(finished(2, Exit::Code(0)), now);
+        let id = all(&app)[2 + 3 + 1].id;
+        make_room(&mut app, 1);
+        up_to(&mut app, id);
+        assert_eq!(view(&app).top(), Some(2));
+        app.event(finished(1, Exit::Code(0)), now);
+        make_room(&mut app, 1);
+        assert_eq!(view(&app).top(), Some(2));
+        let gone = "# Earlier entries that are no longer shown here: 2. The log has them.";
+        assert_eq!(top(&app), gone);
+    }
+
+    #[test]
+    fn what_is_dropped_goes_also_while_the_view_stands_still() {
         let now = Instant::now();
         let mut app = at_approval(now);
         let directory = "/run".into();
@@ -1855,36 +2132,36 @@ mod tests {
             app.event(finished(seq, Exit::Code(0)), now);
         }
         // Two rows of notes, and three for each entry.
-        app.action(up(2 + 6 + 1), now);
+        up(&mut app, 2 + 6 + 1);
         assert_eq!(top(&app), "> text 3");
-        let room = |app: &mut App, entries: usize| {
-            let view = app.view_mut().unwrap();
-            view.most_kept = view.kept - entries * (ENTRY_COST + "text 2".len() + ROW_COST);
-            view.make_room();
-        };
+        let below = all_drawn_from(&app, 9);
         // The first that goes brings the row that says so.
-        room(&mut app, 1);
+        make_room(&mut app, 1);
         assert_eq!(view(&app).dropped_entries(), 1);
-        assert_eq!(top(&app), "> text 3");
         assert_eq!(view(&app).top(), Some(2 + 1 + 3 + 1));
-        room(&mut app, 1);
-        assert_eq!(view(&app).dropped_entries(), 2);
+        assert_eq!(all_drawn_from(&app, 7), below);
+        make_room(&mut app, 1);
         let gone = "# Earlier entries that are no longer shown here: 2. The log has them.";
         assert_eq!(top(&app), gone);
         assert_eq!(view(&app).top(), Some(2));
-        assert!(!view(&app).follows_end());
-        // And stays there, whatever comes.
+        // One that ran when the person scrolled, and one that is not shown.
+        up(&mut app, 3);
         app.event(output(1, false, "x\ny"), now);
-        room(&mut app, 1);
-        assert_eq!(view(&app).top(), Some(2));
+        app.event(finished(1, Exit::Code(0)), now);
+        app.event(HostEvent::InfoSent { seq: 9 }, now);
+        assert_eq!(top(&app), "# #1 · powershell");
+        make_room(&mut app, 1);
         assert_eq!(top(&app), gone.replace('2', "3"));
-        // A note that comes late stands above it.
-        let directory = "/late".into();
-        app.event(HostEvent::CleanUpUnavailable { directory }, now);
-        assert_eq!(top(&app), gone.replace('2', "3"));
-        app.action(up(3), now);
-        app.event(output(1, false, "x\ny"), now);
-        assert_eq!(top(&app), "> /late");
+        assert_eq!(drawn(&app)[3..], below[2..]);
+        make_room(&mut app, 2);
+        assert_eq!(view(&app).dropped_entries(), 5);
+        assert_eq!(view(&app).rows(), 3);
+        app.action(Action::FollowEnd, now);
+        assert_eq!(view(&app).rows(), 3);
+        assert_eq!(
+            view(&app).kept_bytes(),
+            ENTRY_COST + ROW_COST + "/run".len()
+        );
     }
 
     /// A step of a session: what happens to which of the places.
@@ -1974,78 +2251,79 @@ mod tests {
         }
     }
 
-    /// The entry a row is of, looked for one by one; none for those above all.
-    fn entry_at(view: &View, row: usize) -> Option<u64> {
-        let mut end = view.rows_above_entries();
-        if row < end {
-            return None;
-        }
-        for (id, entry) in &view.entries {
-            end += entry.rows(view.now);
-            if row < end {
-                return Some(*id);
-            }
-        }
-        panic!("no such row");
+    fn from(view: &View, row: usize) -> Vec<Row> {
+        view.copy_rows(row..usize::MAX)
     }
 
-    fn is_said(row: &Row, texts: &[Text]) -> bool {
-        matches!(&row.text, RowText::Program((text, _)) if texts.contains(text))
+    fn is_said(row: &Row) -> bool {
+        row.id == RowId(Place::Dropped)
     }
 
-    /// Whether `now` is what `before` can have become without another row in its
-    /// place: a line that goes on, a number that counts, or how a command ended.
-    fn still(before: &Row, now: &Row) -> bool {
-        const ENDS: &[Text] = &[
-            Text::CommandRunning,
-            Text::CommandEnded,
-            Text::CommandStopped,
-        ];
-        match (&before.text, &now.text) {
-            (RowText::Foreign(before), RowText::Foreign(now)) => {
-                now.as_str().starts_with(before.as_str())
-            }
-            (RowText::Program((text, _)), RowText::Program((other, _))) if text == other => true,
-            _ => is_said(before, &ENDS[..1]) && is_said(now, ENDS),
+    /// Whether the row can be there still.
+    fn is_kept(view: &View, row: &Row) -> bool {
+        match row.id.0 {
+            Place::Entry(id, _) | Place::Last(id) => view.entries.contains_key(&id),
+            Place::Note(_) | Place::Dropped => true,
         }
     }
 
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(192))]
 
-        /// Against a small bound too. The row at the top is looked at after every
-        /// step, whatever is above it and wherever it is.
+        /// Against a small bound too. Every row from the one at the top on is
+        /// compared after every step, by which it is and by what it says.
         #[test]
-        fn scrolled_up_the_row_at_the_top_stays(
+        fn scrolled_up_every_row_in_sight_stays(
             first in prop::collection::vec(step(), 1..15),
-            top in any::<prop::sample::Index>(),
-            then in prop::collection::vec(step(), 1..30),
+            rounds in prop::collection::vec(
+                (any::<prop::sample::Index>(), prop::collection::vec(step(), 0..8)),
+                1..6,
+            ),
             most_kept in prop_oneof![1 => Just(usize::MAX), 3 => 0usize..40_000],
         ) {
             let now = Instant::now();
             let mut view = View::new(&[], now);
             view.most_kept = most_kept;
             let mut places = Places::default();
-            let last = first.len() as u64;
-            for (seq, step) in (1..).zip(first) {
-                play(&mut view, &mut places, seq, step);
+            let mut seqs = 1..;
+            for step in first {
+                play(&mut view, &mut places, seqs.next().unwrap(), step);
             }
-            prop_assume!(view.rows() > 0);
-            let mut top = top.index(view.rows());
-            view.scrolled(Some(top));
-            prop_assert_eq!(view.top(), Some(top));
-            for (seq, step) in (last + 1..).zip(then) {
-                let row = view.copy_rows(top..top + 1).remove(0);
-                let entry = entry_at(&view, top);
-                play(&mut view, &mut places, seq, step);
-                prop_assert!(!view.follows_end());
-                top = view.top().unwrap();
-                let now = view.copy_rows(top..top + 1).remove(0);
-                if entry.is_none_or(|entry| view.entries.contains_key(&entry)) {
-                    prop_assert_eq!(entry_at(&view, top), entry);
-                    prop_assert!(still(&row, &now), "{:?} became {:?}", row, now);
-                } else {
-                    prop_assert!(is_said(&now, &[Text::EarlierNotShown]), "{:?}", now);
+            for (at, steps) in rounds {
+                // By a frame that was drawn a step ago.
+                let drawn = from(&view, 0);
+                play(&mut view, &mut places, seqs.next().unwrap(), Step::Info);
+                let Some(row) = drawn.get(at.index(drawn.len().max(1))) else {
+                    continue;
+                };
+                view.stand_still(Some(row.id));
+                let named = from(&view, view.top().unwrap()).remove(0);
+                match row.id.0 {
+                    _ if !is_kept(&view, row) => prop_assert!(is_said(&named)),
+                    // It has ended since, so its last row is another one.
+                    Place::Last(id) if !view.running.contains(&id) => {
+                        let rows = view.entries[&id].rows(view.now);
+                        prop_assert_eq!(named.id, RowId(Place::Entry(id, rows - 1)));
+                    }
+                    _ => prop_assert_eq!(named.id, row.id),
+                }
+                for step in steps {
+                    let before = from(&view, view.top().unwrap());
+                    view.set_time(view.now + secs(1));
+                    play(&mut view, &mut places, seqs.next().unwrap(), step);
+                    let mut after = from(&view, view.top().unwrap());
+                    if is_kept(&view, &before[0]) {
+                        prop_assert_eq!(after[0].id, before[0].id);
+                    } else {
+                        // What stood above the one that went can be behind this.
+                        prop_assert!(is_said(&after[0]));
+                        after.retain(|row| before.iter().any(|old| old.id == row.id));
+                    }
+                    // Its number counts, and it can be new behind a note.
+                    let mut before = before;
+                    before.retain(|row| !is_said(row) && is_kept(&view, row));
+                    after.retain(|row| !is_said(row));
+                    prop_assert_eq!(after, before);
                 }
             }
         }
