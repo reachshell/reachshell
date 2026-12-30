@@ -1076,6 +1076,38 @@ mod lock_tests {
         assert!(!of(Errno::NOLCK) && !of(Errno::INTR) && !of(Errno::IO));
     }
 
+    /// Hosts that start at the same moment do not clear away each other's
+    /// directory while it is being made, and none counts what another is just
+    /// removing as left behind.
+    ///
+    /// They get far more time than [`CLEAN_UP_LIMIT`]. That limit is for the
+    /// person who starts a host: whatever was planted holds the start up no longer
+    /// than that. It says nothing about hosts beside each other, and where the file
+    /// system is busy with other things one of eight can take longer over a listing,
+    /// which then is reported as time that was over. Here only an entry that stays, or an
+    /// error that does not pass, is a failure. That the time ends a clean-up is what
+    /// `nothing_is_cleared_once_the_time_is_up` and the two beside it show.
+    #[test]
+    fn runners_that_start_together_all_start() {
+        const ENOUGH: Duration = Duration::from_secs(60);
+        let temp = tempfile::tempdir().expect("a directory");
+        let parent = temp.path().join("command_files");
+        drop(Runner::in_directory(&parent).expect("a runner"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..300 {
+                        let runner = Runner::open_within(&parent, File::try_lock, ENOUGH);
+                        let runner = runner.expect("it starts");
+                        assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
+                        assert_eq!(runner.not_cleared(), None);
+                    }
+                });
+            }
+        });
+        assert_eq!(names(&parent), Vec::<String>::new());
+    }
+
     /// Without locks nobody can tell what is left behind, so nothing is removed.
     #[test]
     fn a_host_that_cannot_lock_starts_and_clears_nothing() {

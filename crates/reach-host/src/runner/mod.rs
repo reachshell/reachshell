@@ -255,7 +255,7 @@ impl Runner {
     /// [`Runner::not_cleared`].
     pub fn new() -> Result<Self, RunError> {
         let prepared = Os::default_parent().map_err(RunError::CommandFiles)?;
-        Self::open_prepared(prepared, File::try_lock)
+        Self::open_prepared(prepared, File::try_lock, CLEAN_UP_LIMIT)
     }
 
     /// [`Runner::new`] with another parent of the run directories, for tests.
@@ -267,8 +267,18 @@ impl Runner {
 
     /// [`Runner::in_directory`] with the call that locks a file.
     fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
+        Self::open_within(parent, try_lock, CLEAN_UP_LIMIT)
+    }
+
+    /// [`Runner::open`] with another limit for the clean-up than
+    /// [`CLEAN_UP_LIMIT`].
+    fn open_within(
+        parent: &Path,
+        try_lock: run_dir::TryLock,
+        limit: Duration,
+    ) -> Result<Self, RunError> {
         let prepared = Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
-        Self::open_prepared(prepared, try_lock)
+        Self::open_prepared(prepared, try_lock, limit)
     }
 
     /// A runner in a parent that was prepared, by the path that came with it and
@@ -276,6 +286,7 @@ impl Runner {
     fn open_prepared(
         (parent, held): (PathBuf, <Os as platform::OperatingSystem>::Parent),
         try_lock: run_dir::TryLock,
+        limit: Duration,
     ) -> Result<Self, RunError> {
         let parent = parent.as_path();
         let scripts = RunDir::create(parent, held, try_lock).map_err(|error| {
@@ -285,7 +296,7 @@ impl Runner {
         // Before this runner can run anything. Without locks there is no
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();
-        let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
+        let deadline = std::time::Instant::now() + limit;
         let leftover = if cannot_lock {
             None
         } else {

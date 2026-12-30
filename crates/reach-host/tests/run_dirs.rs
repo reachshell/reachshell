@@ -372,25 +372,6 @@ fn a_refusal_names_the_directory_and_the_reason() {
     assert!(said.contains("others have access"), "{said}");
 }
 
-/// Hosts that start at the same moment do not clear away each other's
-/// directory while it is being made.
-#[test]
-fn runners_that_start_together_all_start() {
-    let parent = parent();
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                for _ in 0..300 {
-                    let runner = Runner::in_directory(&parent.path).unwrap();
-                    assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
-                    assert_eq!(runner.not_cleared(), None);
-                }
-            });
-        }
-    });
-    assert_eq!(entries(&parent.path), Vec::<PathBuf>::new());
-}
-
 /// While hosts live, the directory and the lock of each of them are there. A
 /// host that clears away may take a lock file in the moment between its making
 /// and its locking; the runner that made it has to notice and take another

@@ -11,7 +11,6 @@
 )]
 
 use std::fs::{self, File, OpenOptions};
-use std::io;
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -23,29 +22,10 @@ use reach_proto::exec::Shell;
 use reach_transfer::windows::{Label, NO_READ_UP, NO_WRITE_UP, hold_dir, label_of, own_level};
 use tokio::sync::mpsc;
 
-/// Says that a test did its checks, or that it did not, past the capture of the
-/// test runner.
-fn elevated() -> bool {
-    let elevated = is_elevated();
-    let asked = std::env::var_os("REQUIRE_ELEVATED_TESTS").is_some();
-    assert!(elevated || !asked, "this process is not elevated");
-    let said: &[u8] = if elevated {
-        b"as elevated: checked\n"
-    } else {
-        b"SKIPPED: this process is not elevated\n"
-    };
-    io::Write::write_all(&mut io::stderr(), said).unwrap();
-    elevated
-}
+use common::{elevated, junction};
 
-fn junction(at: &Path, to: &Path) {
-    let made = Command::new("cmd")
-        .args(["/C", "mklink", "/J"])
-        .args([at, to])
-        .output()
-        .unwrap();
-    assert!(made.status.success(), "{made:?}");
-}
+#[path = "common/elevated.rs"]
+mod common;
 
 /// The run directory in `folder`, in which one runner lives.
 fn run_dir(folder: &Path) -> PathBuf {
@@ -70,7 +50,7 @@ fn waiting(go: &Path) -> CommandSpec {
 
 #[tokio::test]
 async fn as_elevated_the_command_files_are_in_a_folder_labelled_with_this_level() {
-    if !elevated() {
+    if !elevated(is_elevated()) {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -103,7 +83,7 @@ async fn as_elevated_the_command_files_are_in_a_folder_labelled_with_this_level(
 /// hand on it.
 #[test]
 fn as_elevated_a_folder_without_the_label_is_refused_and_named() {
-    if !elevated() {
+    if !elevated(is_elevated()) {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -131,7 +111,7 @@ fn as_elevated_a_folder_without_the_label_is_refused_and_named() {
 /// refused.
 #[test]
 fn as_elevated_a_link_in_its_place_is_refused() {
-    if !elevated() {
+    if !elevated(is_elevated()) {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
@@ -256,7 +236,7 @@ async fn as_elevated_a_lowered_token_cannot_create_or_change_a_command_file() {
         "rename the run directory",
         "list the folder",
     ];
-    if !elevated() {
+    if !elevated(is_elevated()) {
         return;
     }
     let temp = tempfile::tempdir().unwrap();
