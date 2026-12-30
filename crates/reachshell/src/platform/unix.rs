@@ -221,6 +221,26 @@ mod tests {
 
     use super::*;
 
+    /// A session process that is stuck still has the invite. This one is not
+    /// started by `spawn_detached`, which marks the descriptors of all tests.
+    #[tokio::test]
+    async fn a_session_process_that_is_stuck_is_ended() {
+        let child = Command::new("sleep")
+            .arg("600")
+            .kill_on_drop(true)
+            .spawn()
+            .expect("started");
+        let mut stuck = Detached {
+            child,
+            input: None,
+            output: None,
+        };
+        stuck.kill().expect("ended");
+        let patience = std::time::Duration::from_secs(60);
+        let ended = tokio::time::timeout(patience, stuck.child.wait()).await;
+        assert!(!ended.expect("it goes on").expect("a status").success());
+    }
+
     /// A descriptor that a new program would inherit, as a caller hands one
     /// down.
     fn inherited() -> std::fs::File {

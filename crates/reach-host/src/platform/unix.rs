@@ -151,6 +151,9 @@ fn trusted_path(assumed: &Path, directory: &Path, trusted: u32, create: bool) ->
             fs::symlink_metadata(&at).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if create && missing {
             match DirBuilder::new().mode(0o700).create(&at) {
+                // One that another host made meanwhile is judged below like any
+                // other. No test: it takes another process between the look and
+                // this call, and nothing that stays is seen by only one of them.
                 Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
                     return Err(unusable(&at, error));
                 }

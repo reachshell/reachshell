@@ -114,10 +114,13 @@ mod tests {
     /// The invite is shown only once there is a place at the relay.
     #[tokio::test]
     async fn no_place_is_had_at_a_relay_that_is_not_there() {
-        // Nothing listens on this port of this computer.
-        let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+        // Nothing listens on this port any more.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let relay = RelayUrl::parse(&format!("ws://{address}")).unwrap();
         let mut connector = RelayConnector::new(relay, None, SessionId::from_bytes([1; 16]));
-        assert_eq!(connector.place().as_deref(), Some("127.0.0.1:1"));
+        assert_eq!(connector.place().as_deref(), Some(address.as_str()));
         let refused = connector.register().await;
         assert!(
             matches!(refused, Err(ConnectorError::Unavailable(_))),

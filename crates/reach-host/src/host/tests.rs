@@ -23,7 +23,6 @@ use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
 use reach_audit::Record;
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
-use reach_proto::limits::HELPER_NOTICE_TIMEOUT;
 use reach_proto::transfer::{PushHeader, Request, encode_request};
 use sha2::{Digest, Sha256};
 use tokio::io::DuplexStream;
@@ -340,13 +339,17 @@ async fn an_end_that_cannot_be_recorded_still_reaches_a_helper_that_lags() {
         timeout(PATIENCE, stalled.wait()).await.unwrap().unwrap();
         tokio::time::sleep(STALL).await;
         let mut behind = start(&client, header_of_it, sent).await;
-        while !matches!(
-            rig.event().await,
-            HostEvent::CommandFinished { seq: 2, .. } | HostEvent::TransferFinished { seq: 2, .. }
-        ) {}
-        // The session is ending now, and nothing gets past the output of the
-        // first command until that is read.
-        tokio::time::sleep(HELPER_NOTICE_TIMEOUT / 4).await;
+        // The first command is killed because the session is ending. Nothing
+        // gets past its output until that is read.
+        let (mut first, mut second) = (false, false);
+        while !(first && second) {
+            match rig.event().await {
+                HostEvent::CommandFinished { seq: 1, .. } => first = true,
+                HostEvent::CommandFinished { seq: 2, .. }
+                | HostEvent::TransferFinished { seq: 2, .. } => second = true,
+                _ => {}
+            }
+        }
         let reading = tokio::spawn(async move { while stalled.wait().await.is_some() {} });
         let reply = collect(&mut behind).await;
         assert_eq!(reply.exit, Some(status), "{header_of_it}");

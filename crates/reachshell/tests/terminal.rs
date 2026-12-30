@@ -797,6 +797,12 @@ mod root {
         let connected = Connected::read(&text(&output.stdout));
         world.remember(&connected.name);
         terminal.until("Type the six-digit code");
+        // The host person is to know what they approve.
+        let screen = text(&terminal.shown);
+        assert!(
+            screen.contains("This program has administrator rights"),
+            "{screen}"
+        );
         let keyboard = terminal.keyboard.as_mut().unwrap();
         writeln!(keyboard, "{}", connected.code).unwrap();
         terminal.until("Session active.");

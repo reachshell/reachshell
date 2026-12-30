@@ -613,6 +613,9 @@ impl Core {
         drop(waiting);
         drop(connector);
         others.shutdown().await;
+        // No test can miss this: nobody can use the invite any more, as the
+        // connector is gone and no connection is served from here on. It is so
+        // that the invite does not look usable whatever is added below.
         self.spend(reason);
         let announce = async {
             if let Some(end) = session_end {

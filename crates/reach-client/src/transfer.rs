@@ -1012,18 +1012,18 @@ mod tests {
                 Some(Err(mismatch)),
             ),
         ];
-        let dir = tempfile::tempdir().unwrap();
-        let (session, _server, _) = crate::ssh::tests::counted(dir.path()).await;
+        // A session for each: this server floods every further channel.
+        let session = async || {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, server, _) = crate::ssh::tests::counted(dir.path()).await;
+            (dir, session, server)
+        };
         let begin = |seq| (Record::InfoSent { seq }, Request::Info(InfoHeader { seq }));
-        let begun = session.begin(Acknowledged::new(1), begin).await;
-        let (_, mut talk) = begun.unwrap();
         for (said, settled) in cases {
             let shown = format!("{said:?}");
-            talk.output = Acknowledged::new(1);
-            (talk.broken, talk.status) = (None, None);
-            talk.error.clear();
-            (talk.accepted, talk.refused) = (false, false);
-            (talk.ended, talk.over) = (false, false);
+            let (_dir, session, _server) = session().await;
+            let begun = session.begin(Acknowledged::new(1), begin).await;
+            let (_, mut talk) = begun.unwrap();
             for message in said {
                 talk.apply(Some(message));
             }
@@ -1032,13 +1032,15 @@ mod tests {
         }
         // So does that nothing was sent, whatever comes then, nothing included.
         for message in [data(b""), data(b"x"), line(257)] {
-            talk.output = Acknowledged::new(1);
+            let (_dir, session, _server) = session().await;
+            let begun = session.begin(Acknowledged::new(1), begin).await;
+            let (_, mut talk) = begun.unwrap();
             talk.broken = Some(TransferError::Lost);
             talk.apply(Some(message));
             assert_eq!(talk.broken, Some(TransferError::Lost));
+            // Gone with the connection.
+            talk.apply(None);
+            assert!(talk.over);
         }
-        // Gone with the connection.
-        talk.apply(None);
-        assert!(talk.over);
     }
 }

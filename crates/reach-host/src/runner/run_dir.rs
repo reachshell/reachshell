@@ -354,6 +354,8 @@ pub(super) fn clear_left_behind(
                     }
                 }
             }
+            // The parent went while it was listed. No test: a listing cannot be
+            // made to fail once it has begun.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 first.get_or_insert_with(|| leftover(parent.to_owned(), error.to_string()));
@@ -685,10 +687,13 @@ mod tests {
         };
         // Its names can be read, and nothing else.
         mode(0o400);
-        let soon = Instant::now() + Duration::from_millis(100);
+        let soon = Instant::now() + Duration::from_secs(1);
         let cleared = clear_left_behind(temp.path(), soon, any_owner);
         mode(0o700);
-        assert!(cleared.is_err());
+        let left = cleared.expect_err("reported");
+        // One of the entries and why, not that the time ran out.
+        assert_eq!(left.path.parent(), Some(temp.path()));
+        assert!(left.reason.contains("denied"), "{}", left.reason);
     }
 
     /// Only a lock that is not there says that nobody holds the directory.

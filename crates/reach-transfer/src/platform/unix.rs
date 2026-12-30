@@ -489,16 +489,19 @@ mod tests {
             assert!(is_unsupported(&error));
             assert!(!is_unsupported(&plain));
             assert_eq!(failure(&error), failure(&plain), "{link}");
+            let said = error.to_string();
+            assert!(said.contains("no rename that does not replace"), "{said}");
         }
     }
 
+    /// The host starts shells while it reads a file for the helper.
     #[test]
-    fn a_missing_way_to_rename_is_told_from_a_failure() {
-        let missing = unsupported(Errno::PERM);
-        assert!(is_unsupported(&missing));
-        assert_eq!(missing.kind(), io::ErrorKind::PermissionDenied);
-        let said = missing.to_string();
-        assert!(said.contains("no rename that does not replace"), "{said}");
-        assert!(!is_unsupported(&Errno::PERM.into()));
+    fn a_file_that_is_read_is_not_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        fs::write(&path, "").unwrap();
+        let file = open_regular(&path).unwrap();
+        let flags = rustix::io::fcntl_getfd(&file).unwrap();
+        assert!(flags.contains(rustix::io::FdFlags::CLOEXEC));
     }
 }
