@@ -249,7 +249,7 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
     assert!(connect.contains("process list") && connect.contains("history"));
     assert!(connect.contains("standard input"));
     let exec = help(&["exec", "--help"]);
-    for says in ["124", "125", "quoting", "byte for byte"] {
+    for says in ["124", "125", "quoting", "byte for byte", "del \"%~f0\""] {
         assert!(exec.contains(says), "{says}: {exec}");
     }
 }
