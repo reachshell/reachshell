@@ -86,7 +86,7 @@ pub struct AuthPasswordError;
 pub struct AuthPassword {
     /// The secret from the invite.
     pub secret: OneTimeSecret,
-    /// The code the host person is asked to pick.
+    /// The code the host person is asked to type.
     pub code: VerificationCode,
 }
 

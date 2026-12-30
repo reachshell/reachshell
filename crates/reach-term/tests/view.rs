@@ -60,7 +60,6 @@ fn request(label: &str, elevated: bool) -> HostEvent {
     HostEvent::ApprovalRequested {
         label: label.to_owned(),
         device: DeviceKeyFingerprint([7; 32]),
-        candidates: ["111111", "222222", "333333"].map(|c| c.parse().unwrap()),
         elevated,
     }
 }

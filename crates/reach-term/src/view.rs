@@ -235,7 +235,6 @@ impl View {
                 label,
                 device,
                 elevated,
-                candidates: _,
             } => approval(&mut out, label, device, *elevated),
             HostEvent::SessionActive => line(&mut out, ACTIVE),
             HostEvent::CommandStarted { seq, shell, text } => {
@@ -586,7 +585,6 @@ mod tests {
         let shown = render(&HostEvent::ApprovalRequested {
             label: "anna".to_owned(),
             device: DeviceKeyFingerprint([7; 32]),
-            candidates: ["111111", "222222", "333333"].map(|c| c.parse().unwrap()),
             elevated: false,
         });
         assert!(shown.ends_with(&format!("{PROMPT}\n")), "{shown}");

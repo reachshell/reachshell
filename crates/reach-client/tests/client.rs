@@ -151,7 +151,7 @@ impl Rig {
             next(&mut self.events).await,
             HostEvent::ApprovalRequested { .. }
         ));
-        self.handle.decide(Decision::Pick(pending.code())).await;
+        self.handle.decide(Decision::Code(pending.code())).await;
         let session = timeout(PATIENCE, pending.approved(&self.helper_dir()))
             .await
             .unwrap()
@@ -258,18 +258,18 @@ async fn opens_and_reports_a_code_the_host_received() {
     let mut rig = Rig::new().await;
     let pending = rig.pending().await;
     match next(&mut rig.events).await {
-        HostEvent::ApprovalRequested {
-            label,
-            device,
-            candidates,
-            ..
-        } => {
+        HostEvent::ApprovalRequested { label, device, .. } => {
             assert_eq!(label, LABEL);
             assert_eq!(device, rig.key().fingerprint());
-            assert!(candidates.contains(&pending.code()));
         }
         other => panic!("expected an approval request, got {other:?}"),
     }
+    // The code it reports is the one that approves.
+    rig.handle.decide(Decision::Code(pending.code())).await;
+    assert!(matches!(
+        next(&mut rig.events).await,
+        HostEvent::SessionActive
+    ));
 }
 
 /// A raw SSH server that counts every authentication attempt.
@@ -806,10 +806,10 @@ async fn wrong_secret_is_authentication_failed() {
 }
 
 #[tokio::test]
-async fn approved_resolves_after_pick_and_refused_after_deny() {
-    let mut picked = Rig::new().await;
-    picked.active().await.disconnect().await;
-    let (_, reason) = picked.end().await;
+async fn approved_resolves_after_the_code_and_refused_after_deny() {
+    let mut typed = Rig::new().await;
+    typed.active().await.disconnect().await;
+    let (_, reason) = typed.end().await;
     // The host may still be answering the approval channel when the helper
     // leaves, and a failed write then tells it "connection lost" before it has
     // read the goodbye.
@@ -820,7 +820,7 @@ async fn approved_resolves_after_pick_and_refused_after_deny() {
         ),
         "{reason:?}"
     );
-    let written = records(&picked.helper_dir(), "-helper.jsonl");
+    let written = records(&typed.helper_dir(), "-helper.jsonl");
     assert!(matches!(
         written.first(),
         Some(Record::SessionOpened {
@@ -1461,7 +1461,7 @@ async fn a_helper_whose_log_others_could_replace_by_then_gets_no_session() {
     .await
     .unwrap();
     std::fs::set_permissions(&logs, std::fs::Permissions::from_mode(0o777)).unwrap();
-    rig.handle.decide(Decision::Pick(code)).await;
+    rig.handle.decide(Decision::Code(code)).await;
     let failed = timeout(PATIENCE, approved)
         .await
         .unwrap()

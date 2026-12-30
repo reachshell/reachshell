@@ -9,7 +9,6 @@ use tokio::sync::{Semaphore, mpsc};
 
 use bytes::Bytes;
 use reach_audit::{Exit, TransferResult};
-use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::Direction;
@@ -20,8 +19,8 @@ use crate::invite_state::SpendReason;
 
 /// One thing that happened, for the front end to show.
 ///
-/// `Debug` leaves out the invite, the candidates, everything a command said and
-/// the path of a transfer.
+/// `Debug` leaves out the invite, everything a command said and the path of a
+/// transfer.
 pub enum HostEvent {
     /// Files of earlier commands, left by a host that was stopped hard, could
     /// not all be removed. Sent at most once, before anything else.
@@ -63,15 +62,14 @@ pub enum HostEvent {
         /// How long it stays usable.
         expires_in: Duration,
     },
-    /// A helper signed in. The front end shows the candidates and answers with
-    /// exactly one [`Decision`](crate::Decision).
+    /// A helper signed in. The front end asks for the verification code and
+    /// answers with exactly one [`Decision`](crate::Decision). It is not told
+    /// the code, so it cannot show it before it is typed.
     ApprovalRequested {
         /// What the helper calls itself: untrusted, for display only.
         label: String,
         /// The device key it proved to hold.
         device: DeviceKeyFingerprint,
-        /// The helper's verification code and two decoys, in random order.
-        candidates: [VerificationCode; 3],
         /// Whether commands will run with elevated privileges.
         elevated: bool,
     },
@@ -430,7 +428,6 @@ mod tests {
 
     #[test]
     fn debug_leaves_out_secrets_and_command_data() {
-        let code: VerificationCode = "483921".parse().unwrap();
         let events = [
             HostEvent::InviteReady {
                 invite: Zeroizing::new("hunter2".to_owned()),
@@ -439,7 +436,6 @@ mod tests {
             HostEvent::ApprovalRequested {
                 label: "anna".to_owned(),
                 device: DeviceKeyFingerprint([0; 32]),
-                candidates: [code; 3],
                 elevated: false,
             },
             HostEvent::CommandStarted {
@@ -462,10 +458,7 @@ mod tests {
         ];
         for event in events {
             let text = format!("{event:?}");
-            assert!(
-                !text.contains("483921") && !text.contains("hunter2"),
-                "{text}"
-            );
+            assert!(!text.contains("hunter2"), "{text}");
         }
     }
 }

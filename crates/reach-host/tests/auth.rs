@@ -239,20 +239,20 @@ async fn key_then_secret_authenticates() {
 
     let event = host.received.recv().await.unwrap();
     assert!(!format!("{event:?}").contains("483921"));
-    let HostEvent::ApprovalRequested {
-        label,
-        device,
-        candidates,
-        ..
-    } = event
-    else {
+    let HostEvent::ApprovalRequested { label, device, .. } = event else {
         panic!("{event:?}");
     };
     assert_eq!(label, "anna@laptop");
-    assert!(candidates.contains(&"483921".parse::<VerificationCode>().unwrap()));
     // SHA-256 of the SSH wire form of the public key.
     assert_eq!(device.0, <[u8; 32]>::from(Sha256::digest(&blob)));
     assert_eq!(host.spent(), None, "the session is running");
+
+    // The code that came with the secret is the one that approves.
+    let code: VerificationCode = "483921".parse().unwrap();
+    let decisions = host.decisions.lock().unwrap()[0].clone();
+    decisions.send(Decision::Code(code)).await.unwrap();
+    let event = host.received.recv().await.unwrap();
+    assert!(matches!(event, HostEvent::SessionActive), "{event:?}");
 }
 
 /// The host person is shown one key and one label, so they have to be those of

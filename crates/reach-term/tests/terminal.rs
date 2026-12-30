@@ -8,14 +8,12 @@
 )]
 
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use reach_audit::TransferResult;
 use reach_client::{Chunk, DeviceKey, PendingSession, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
-use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
@@ -42,26 +40,18 @@ impl Connector for Streams {
     }
 }
 
-/// The host's events, noting the codes that must never be shown.
+/// The host's events, handing on the invite.
 struct Tapped {
     events: HostEvents,
-    candidates: Arc<Mutex<Vec<String>>>,
     invite: Option<oneshot::Sender<Invite>>,
 }
 
 impl Events for Tapped {
     async fn next_event(&mut self) -> Option<HostEvent> {
         let event = self.events.recv().await?;
-        match &event {
-            HostEvent::ApprovalRequested { candidates, .. } => {
-                let codes = candidates.iter().map(VerificationCode::to_string);
-                self.candidates.lock().unwrap().extend(codes);
-            }
-            HostEvent::InviteReady { invite, .. } => {
-                let told = self.invite.take().unwrap();
-                told.send(Invite::decode(invite).unwrap()).ok().unwrap();
-            }
-            _ => {}
+        if let HostEvent::InviteReady { invite, .. } = &event {
+            let told = self.invite.take().unwrap();
+            told.send(Invite::decode(invite).unwrap()).ok().unwrap();
         }
         Some(event)
     }
@@ -77,7 +67,6 @@ struct Rig {
     front_end: JoinHandle<io::Result<()>>,
     connector: mpsc::Sender<DuplexStream>,
     invite: oneshot::Receiver<Invite>,
-    candidates: Arc<Mutex<Vec<String>>>,
     dir: TempDir,
 }
 
@@ -98,10 +87,8 @@ impl Rig {
         let (connector, streams) = mpsc::channel(4);
         let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
         let (told, invite) = oneshot::channel();
-        let candidates = Arc::default();
         let events = Tapped {
             events,
-            candidates: Arc::clone(&candidates),
             invite: Some(told),
         };
         let (keyboard, input) = tokio::io::duplex(64 * 1024);
@@ -127,7 +114,6 @@ impl Rig {
             front_end,
             connector,
             invite,
-            candidates,
             dir,
         }
     }
@@ -255,7 +241,7 @@ async fn the_events_of_a_host_reach_the_screen() {
 }
 
 #[tokio::test]
-async fn typed_code_becomes_pick_and_deny_becomes_deny() {
+async fn typed_code_becomes_code_and_deny_becomes_deny() {
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
     let code = pending.code().to_string();
@@ -331,23 +317,6 @@ async fn garbage_input_reprompts_without_deciding() {
         .unwrap()
         .unwrap();
     session.disconnect().await;
-    rig.finished().await.0.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn candidates_are_never_printed() {
-    let mut rig = Rig::new().await;
-    let pending = rig.helper().await;
-    rig.shows(PROMPT, 1).await;
-    rig.types("what are they?").await;
-    rig.shows(REPROMPT, 1).await;
-    let candidates = rig.candidates.lock().unwrap().clone();
-    assert_eq!(candidates.len(), 3);
-    for code in &candidates {
-        assert!(!rig.text().contains(code), "{}", rig.text());
-    }
-    drop(pending);
-    rig.handle.disconnect().await;
     rig.finished().await.0.unwrap();
 }
 

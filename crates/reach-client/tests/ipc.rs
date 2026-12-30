@@ -193,7 +193,7 @@ impl Rig {
             next(&mut self.events).await,
             HostEvent::ApprovalRequested { .. }
         ));
-        self.handle.decide(Decision::Pick(code)).await;
+        self.handle.decide(Decision::Code(code)).await;
         assert_eq!(
             all(sockets, name, Request::Wait).await,
             vec![Reply::Approved]
@@ -588,7 +588,7 @@ async fn status_wait_exec_disconnect_round_trip() {
         let sockets = sockets.clone();
         async move { all(&sockets, "one", Request::Wait).await }
     });
-    rig.handle.decide(Decision::Pick(code)).await;
+    rig.handle.decide(Decision::Code(code)).await;
     assert_eq!(waiting.await.unwrap(), vec![Reply::Approved]);
     assert!(matches!(
         next(&mut rig.events).await,
@@ -787,7 +787,7 @@ async fn a_shutdown_ends_an_active_session_on_the_host() {
         next(&mut rig.events).await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code)).await;
+    rig.handle.decide(Decision::Code(code)).await;
     assert_eq!(
         all(&sockets, "one", Request::Wait).await,
         vec![Reply::Approved]

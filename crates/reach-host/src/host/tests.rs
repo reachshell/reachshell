@@ -122,7 +122,7 @@ impl Rig {
             self.event().await,
             HostEvent::ApprovalRequested { .. }
         ));
-        self.handle.decide(Decision::Pick(code())).await;
+        self.handle.decide(Decision::Code(code())).await;
         assert!(matches!(self.event().await, HostEvent::SessionActive));
         client
     }
@@ -195,7 +195,7 @@ async fn a_log_that_cannot_be_made_is_reported_with_the_reason() {
     std::fs::remove_dir(&folder).unwrap();
     let expected = std::fs::read_dir(&folder).unwrap_err().raw_os_error();
     let expected = std::io::Error::from_raw_os_error(expected.unwrap()).to_string();
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     match rig.event().await {
         HostEvent::AuditLogUnavailable { reason } => assert_eq!(reason, expected),
         other => panic!("expected the reason, got {other:?}"),

@@ -271,18 +271,18 @@ impl Rig {
         event
     }
 
-    /// The candidates of the approval request, which must be the next event.
-    pub async fn approval_request(&mut self) -> [VerificationCode; 3] {
+    /// Takes the approval request, which must be the next event.
+    pub async fn approval_request(&mut self) {
         match self.event().await {
-            HostEvent::ApprovalRequested { candidates, .. } => candidates,
+            HostEvent::ApprovalRequested { .. } => {}
             other => panic!("expected an approval request, got {other:?}"),
         }
     }
 
-    /// The host person picks `code`, and the session becomes active.
+    /// The host person types `code`, and the session becomes active.
     pub async fn approve(&mut self, code: VerificationCode) {
         self.approval_request().await;
-        self.handle.decide(Decision::Pick(code)).await;
+        self.handle.decide(Decision::Code(code)).await;
         match self.event().await {
             HostEvent::SessionActive => {}
             other => panic!("expected an active session, got {other:?}"),

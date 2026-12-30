@@ -1,4 +1,4 @@
-//! The approval gate (security invariant 1): until the host person has picked
+//! The approval gate (security invariant 1): until the host person has typed
 //! the helper's verification code, no channel is opened.
 //!
 //! The gate is made of types. A channel open that russh hands over is wrapped in
@@ -11,27 +11,22 @@ use reach_proto::code::VerificationCode;
 use russh::ChannelOpenFailure;
 use russh::server::ChannelOpenHandle;
 
-use crate::entropy::{EntropyError, random};
 use crate::invite_state::SpendReason;
-
-/// Most draws of four random bytes for one set of candidates. Three are needed
-/// and a redraw is rare, so a source that wants more is broken.
-const MAX_ENTROPY_DRAWS: u32 = 64;
 
 /// What the host person answers to an approval request.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
-    /// The code they picked.
-    Pick(VerificationCode),
+    /// The code they typed.
+    Code(VerificationCode),
     /// They refuse.
     Deny,
 }
 
 impl std::fmt::Debug for Decision {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // The picked code is, as a rule, the real one.
+        // The typed code is, as a rule, the real one.
         f.write_str(match self {
-            Decision::Pick(_) => "Pick(<redacted>)",
+            Decision::Code(_) => "Code(<redacted>)",
             Decision::Deny => "Deny",
         })
     }
@@ -73,12 +68,12 @@ impl Pending {
     ///
     /// # Errors
     ///
-    /// [`SpendReason::WrongCode`] for a pick that is not `real`,
+    /// [`SpendReason::WrongCode`] for a code that is not `real`,
     /// [`SpendReason::Denied`] for [`Decision::Deny`].
     pub fn decide(self, d: Decision, real: VerificationCode) -> Result<Active, SpendReason> {
         match d {
-            Decision::Pick(picked) if picked.ct_eq(&real) => Ok(Active(())),
-            Decision::Pick(_) => Err(SpendReason::WrongCode),
+            Decision::Code(typed) if typed.ct_eq(&real) => Ok(Active(())),
+            Decision::Code(_) => Err(SpendReason::WrongCode),
             Decision::Deny => Err(SpendReason::Denied),
         }
     }
@@ -181,22 +176,6 @@ impl Gate {
     }
 }
 
-/// The helper's code among two decoys, in random order.
-pub(crate) fn candidates(real: VerificationCode) -> Result<[VerificationCode; 3], EntropyError> {
-    candidates_from(real, || random::<4>().map(|bytes| *bytes))
-}
-
-fn candidates_from(
-    real: VerificationCode,
-    mut source: impl FnMut() -> Result<[u8; 4], EntropyError>,
-) -> Result<[VerificationCode; 3], EntropyError> {
-    let mut draws_left = MAX_ENTROPY_DRAWS;
-    VerificationCode::try_candidates(real, || {
-        draws_left = draws_left.checked_sub(1).ok_or(EntropyError)?;
-        source()
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -206,11 +185,11 @@ mod tests {
     }
 
     #[test]
-    fn only_the_right_pick_activates() {
+    fn only_the_right_code_activates() {
         let decide = |d| Pending::new().decide(d, code("483921")).map(|_| ());
-        assert_eq!(decide(Decision::Pick(code("483921"))), Ok(()));
+        assert_eq!(decide(Decision::Code(code("483921"))), Ok(()));
         assert_eq!(
-            decide(Decision::Pick(code("483920"))),
+            decide(Decision::Code(code("483920"))),
             Err(SpendReason::WrongCode)
         );
         assert_eq!(decide(Decision::Deny), Err(SpendReason::Denied));
@@ -218,28 +197,7 @@ mod tests {
 
     #[test]
     fn a_decision_does_not_print_the_code() {
-        let text = format!("{:?}", Decision::Pick(code("483921")));
+        let text = format!("{:?}", Decision::Code(code("483921")));
         assert!(!text.contains("483921"), "{text}");
-    }
-
-    #[test]
-    fn candidates_from_the_operating_system() {
-        let real = code("483921");
-        let got = candidates(real).unwrap();
-        assert_eq!(got.iter().filter(|c| **c == real).count(), 1);
-    }
-
-    #[test]
-    fn a_failing_source_is_an_error() {
-        let got = candidates_from(code("483921"), || Err(EntropyError));
-        assert_eq!(got, Err(EntropyError));
-    }
-
-    #[test]
-    fn a_stuck_source_is_an_error_and_not_a_loop() {
-        for stuck in [[0; 4], [0xff; 4]] {
-            let got = candidates_from(code("483921"), || Ok(stuck));
-            assert_eq!(got, Err(EntropyError));
-        }
     }
 }

@@ -152,7 +152,7 @@ impl Rig {
             HostEvent::ApprovalRequested { .. } => {}
             other => panic!("expected an approval request, got {other:?}"),
         }
-        self.handle.decide(Decision::Pick(code())).await;
+        self.handle.decide(Decision::Code(code())).await;
         assert!(matches!(self.event().await, HostEvent::SessionActive));
     }
 

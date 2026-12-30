@@ -162,7 +162,7 @@ async fn invariant_1_exec_for_an_unconfirmed_channel_runs_nothing() {
     assert_eq!(until_pong(&mut raw).await, [], "the host answered a guess");
 
     // The host is still there, and the same packets work once approved.
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     assert!(matches!(rig.event().await, HostEvent::SessionActive));
     let theirs = match within("the channel", raw.message()).await {
         SshMessage::Opened { channel: 0, theirs } => theirs,

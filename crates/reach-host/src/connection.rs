@@ -22,7 +22,7 @@ use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout, timeout_at};
 
-use crate::approval::{Decision, Gate, candidates};
+use crate::approval::{Decision, Gate};
 use crate::audit::{AuditFailed, AuditLog, Clock};
 use crate::channels::{Channels, Request};
 use crate::events::{Backlog, EndReason, HostEvent};
@@ -70,7 +70,7 @@ pub enum HostError {
 /// [`HostEvent::ApprovalRequested`] is sent. Answer it with exactly one
 /// [`Decision`] on `decisions`; no answer within [`APPROVAL_TIMEOUT`] is a
 /// denial. Anything sent before the request or after the answer is ignored.
-/// Only [`Decision::Pick`] of the helper's code makes the session *active*:
+/// Only [`Decision::Code`] of the helper's code makes the session *active*:
 /// [`HostEvent::SessionActive`] is sent and then, not before, session channels
 /// are accepted.
 ///
@@ -482,10 +482,6 @@ impl FrontEnd<'_> {
             code,
         } = admission;
         let deadline = Instant::now() + APPROVAL_TIMEOUT;
-        let Ok(candidates) = candidates(code) else {
-            tracing::error!("no randomness for the decoys, approval denied");
-            return Outcome::refused(SpendReason::Denied);
-        };
         // Room for the request first: waiting for it must come before the drain,
         // or what is sent meanwhile would answer a request nobody has seen.
         let Ok(Ok(slot)) = timeout(EVENT_SEND_TIMEOUT, self.events.reserve()).await else {
@@ -499,7 +495,6 @@ impl FrontEnd<'_> {
         slot.send(HostEvent::ApprovalRequested {
             label: label.clone(),
             device,
-            candidates,
             elevated,
         });
 

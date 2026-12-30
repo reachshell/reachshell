@@ -422,7 +422,7 @@ async fn a_push_before_approval_writes_nothing() {
         assert!(early.is_err(), "answered before approval: {early:?}");
         assert_eq!(names(dir.path()), [""; 0]);
         if approved {
-            rig.handle.decide(Decision::Pick(code())).await;
+            rig.handle.decide(Decision::Code(code())).await;
             // The next event: nothing of the push was shown before it.
             assert!(matches!(rig.event().await, HostEvent::SessionActive));
             assert_eq!(pushed.await.unwrap().exit, Some(0));

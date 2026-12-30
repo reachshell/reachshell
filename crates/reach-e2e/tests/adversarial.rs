@@ -347,11 +347,18 @@ async fn stranger_with_session_id_only_cannot_authenticate_and_costs_at_most_fiv
     assert_eq!(rig.no_stream().await, TunnelError::NoHost);
 }
 
+/// Another code: the last digit is one higher, and 0 after 9.
+fn last_digit_changed(code: VerificationCode) -> VerificationCode {
+    let mut digits = code.to_string();
+    let last = digits.pop().unwrap().to_digit(10).unwrap();
+    format!("{digits}{}", (last + 1) % 10).parse().unwrap()
+}
+
 #[tokio::test]
-async fn leaked_invite_attacker_needs_the_pick() {
-    // What the host person can be made to choose without the attacker's code:
-    // one of the decoys, or the code the real helper does not have.
-    for told_a_decoy in [true, false] {
+async fn leaked_invite_attacker_needs_the_code() {
+    // What the host person can type without the attacker's code: one that is a
+    // digit off, or one that has nothing to do with it.
+    for one_digit_off in [true, false] {
         let mut rig = Rig::start().await;
         let stream = rig.tunnel().await;
         let attacker = within(
@@ -364,23 +371,18 @@ async fn leaked_invite_attacker_needs_the_pick() {
         // The real helper finds nobody, and so has no code to tell.
         assert_eq!(rig.tunnel_once().await.err(), Some(TunnelError::NoHost));
 
-        let candidates = rig.approval_request().await;
-        assert_eq!(
-            candidates.iter().filter(|c| **c == attacker.code()).count(),
-            1
-        );
-        let pick = if told_a_decoy {
-            candidates
-                .into_iter()
-                .find(|candidate| *candidate != attacker.code())
-                .unwrap()
+        rig.approval_request().await;
+        let near = last_digit_changed(attacker.code());
+        let typed = if one_digit_off {
+            near
         } else {
             (0..)
                 .map(|n| format!("{n:06}").parse::<VerificationCode>().unwrap())
-                .find(|other| !candidates.contains(other))
+                .find(|other| ![attacker.code(), near].contains(other))
                 .unwrap()
         };
-        rig.handle.decide(Decision::Pick(pick)).await;
+        assert_ne!(typed, attacker.code());
+        rig.handle.decide(Decision::Code(typed)).await;
 
         // The end follows, and the invite is gone: nothing else first.
         loop {
@@ -390,7 +392,7 @@ async fn leaked_invite_attacker_needs_the_pick() {
                     break;
                 }
                 HostEvent::SessionEnded { .. } => {}
-                other => panic!("the wrong pick was followed by {other:?}"),
+                other => panic!("the wrong code was followed by {other:?}"),
             }
         }
         let refused = within("the refusal", attacker.approved(&rig.helper_logs()))
@@ -474,7 +476,7 @@ async fn cut_at(rig: &mut Rig, cut: Cut) -> Vec<u32> {
     if cut == Cut::WhilePending {
         return Vec::new();
     }
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     assert!(matches!(rig.event().await, HostEvent::SessionActive));
     let theirs = loop {
         match within("the channel", raw.message()).await {

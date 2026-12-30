@@ -550,7 +550,7 @@ async fn second_connection_while_pending_is_refused() {
     ));
     let mut second = rig.client().await;
     assert!(!sign_in(&mut second, rig.secret()).await);
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     assert!(matches!(rig.event().await, HostEvent::SessionActive));
 }
 
@@ -1545,7 +1545,7 @@ async fn a_session_whose_log_cannot_be_opened_does_not_become_active() {
         rig.event().await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
         .await;
     assert!(client.channel_open_session().await.is_err());
@@ -1567,7 +1567,7 @@ async fn a_session_whose_log_others_could_replace_by_then_does_not_become_active
         rig.event().await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
         .await;
     assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
@@ -1683,7 +1683,7 @@ async fn a_session_through_the_relay() {
         next(&mut events).await,
         HostEvent::ApprovalRequested { .. }
     ));
-    handle.decide(Decision::Pick(code())).await;
+    handle.decide(Decision::Code(code())).await;
     assert!(matches!(next(&mut events).await, HostEvent::SessionActive));
     // The relay answers the host's further registrations with a conflict,
     // which must not end the session. The wait covers the first ones.

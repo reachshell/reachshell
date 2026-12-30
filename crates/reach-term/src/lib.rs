@@ -82,7 +82,7 @@ impl Events for mpsc::Receiver<HostEvent> {
 /// and disconnects when `interrupt` resolves (Ctrl-C and the signals of the
 /// embedding program). Returns once the host is closed.
 ///
-/// While an approval request is open, a line with six digits picks a code and
+/// While an approval request is open, a line with six digits is the code and
 /// `deny` refuses; any other line decides nothing. At other times what is typed
 /// is ignored.
 ///
@@ -275,7 +275,7 @@ impl FrontEnd {
         let decision = if line.eq_ignore_ascii_case("deny") {
             Some(Decision::Deny)
         } else {
-            line.parse::<VerificationCode>().ok().map(Decision::Pick)
+            line.parse::<VerificationCode>().ok().map(Decision::Code)
         };
         if let Some(decision) = decision {
             self.asking = false;
