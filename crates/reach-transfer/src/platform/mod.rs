@@ -5,12 +5,17 @@
 //! in it; `Beside`, the file beside it, removed on drop unless it was renamed;
 //! `Rights`, what a replaced file hands on; `take_rights` and `open_regular`; and
 //! `is_unsupported`, whether a rename to a free name failed because there is none.
+//!
+//! [`for_windows`] is another thing: what the two cores share of Windows, which
+//! has nothing to do with a transfer and is here because this module may have
+//! `unsafe` in it already and both cores depend on the crate.
 
 use std::ffi::OsStr;
 use std::path::{Path, is_separator};
 
 use reach_proto::transfer::Failure;
 
+mod label;
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, test))]
@@ -22,6 +27,16 @@ pub(crate) use unix::{Beside, Rights, Target, is_unsupported, open_regular, take
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{Beside, Rights, Target, open_regular, take_rights};
+
+/// Integrity labels, and directories by their handles. Elsewhere than on Windows
+/// it has only the data, for the tests of what decides by it.
+pub mod for_windows {
+    pub use super::label::{Label, NO_READ_UP, NO_WRITE_UP};
+    #[cfg(windows)]
+    pub use super::windows::{
+        create_dir_in, create_labelled_dir, hold_dir, label_of, labels_of, own_level, resolved_path,
+    };
+}
 
 /// Never on Windows: not to replace is what its rename does unless it is told
 /// otherwise, so there is no file system that has only the replacing one.

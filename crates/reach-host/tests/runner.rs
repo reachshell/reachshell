@@ -763,7 +763,13 @@ async fn elevation_is_what_the_system_says() {
 #[cfg(windows)]
 fn assert_in_the_profile(dir: &Path) {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let base = local.join("reachshell").join("run").canonicalize().unwrap();
+    let folder = if reach_host::is_elevated() {
+        "run-elevated"
+    } else {
+        "run"
+    };
+    let base = local.join("reachshell").join(folder);
+    let base = base.canonicalize().unwrap();
     let dir = dir.canonicalize().unwrap();
     assert!(dir.starts_with(&base), "{}", dir.display());
 }

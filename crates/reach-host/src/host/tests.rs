@@ -15,6 +15,7 @@ mod slow_disk;
 
 use crate::HostEvents;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -488,7 +489,10 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
 #[tokio::test]
 async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
     let temp = tempfile::tempdir().unwrap();
-    let parent = temp.path().join("command_files");
+    // An elevated host on Windows says where the directory really is.
+    let place = temp.path().canonicalize().unwrap();
+    let place = place.to_str().unwrap();
+    let parent = Path::new(place.strip_prefix(r"\\?\").unwrap_or(place)).join("command_files");
     // A directory in a run directory is left as it is, by every account.
     let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("planted");
     // Private from the start, as the host insists on Unix.

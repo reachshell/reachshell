@@ -69,9 +69,13 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
-    fn default_parent() -> io::Result<PathBuf> {
+    /// Nobody but this user can move it.
+    type Parent = ();
+
+    fn default_parent() -> io::Result<(PathBuf, ())> {
         if let Some(system) = system_directories() {
-            return prepare_system_directory(Path::new(root_base(system)), "command_files");
+            let parent = prepare_system_directory(Path::new(root_base(system)), "command_files")?;
+            return Self::prepare_parent(&parent);
         }
         // Absolute, because the shell starts in another directory.
         let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
@@ -81,14 +85,15 @@ impl OperatingSystem for Os {
             absolute(std::env::home_dir()),
         )?;
         Self::prepare_parent(&own)?;
-        Ok(own.join("command_files"))
+        Self::prepare_parent(&own.join("command_files"))
     }
 
-    fn prepare_parent(parent: &Path) -> io::Result<()> {
-        private_directory(parent)
+    fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, ())> {
+        private_directory(parent)?;
+        Ok((parent.to_owned(), ()))
     }
 
-    fn create_run_dir(path: &Path) -> io::Result<()> {
+    fn create_run_dir((): &(), path: &Path) -> io::Result<()> {
         DirBuilder::new().mode(0o700).create(path)
     }
 

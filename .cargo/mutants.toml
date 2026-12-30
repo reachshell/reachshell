@@ -5,6 +5,7 @@
 # changed without being compiled, and every change reported as unnoticed.
 exclude_globs = [
     "**/platform/windows.rs",
+    "**/platform/windows/*.rs",
     "crates/reachshell/src/platform/command_line.rs",
     "crates/reachshell/src/platform/handle_list.rs",
     "crates/reachshell/src/platform/breakaway.rs",

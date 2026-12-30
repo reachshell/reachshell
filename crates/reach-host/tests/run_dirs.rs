@@ -23,7 +23,10 @@ struct Parent {
 fn parent() -> Parent {
     // Private on Unix from the start.
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("command_files");
+    // An elevated host on Windows says where the directory really is.
+    let place = temp.path().canonicalize().unwrap();
+    let place = place.to_str().unwrap();
+    let path = Path::new(place.strip_prefix(r"\\?\").unwrap_or(place)).join("command_files");
     drop(Runner::in_directory(&path).unwrap());
     Parent { _temp: temp, path }
 }

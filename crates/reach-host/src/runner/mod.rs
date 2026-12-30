@@ -28,7 +28,10 @@
 //! On Windows the file is then held open, compared with the text through that
 //! handle, and kept until the shell has exited: until then nobody can write,
 //! rename, replace or remove it. A file that cannot be held is not run. What
-//! that leaves open is in the threat model, threat 19.
+//! that leaves open is in the threat model, threat 19. An elevated host on
+//! Windows moreover keeps its files in a folder with an integrity label, which
+//! programs of the same user that are not elevated can neither write nor read,
+//! holds that folder, and names every file by where the held folder really is.
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
 //! host's user, and the environment is that of the host program, unchanged: a
@@ -217,16 +220,20 @@ pub struct Runner {
 #[cfg(test)]
 pub(crate) type SlowStart = std::sync::Arc<dyn Fn() + Send + Sync>;
 
-/// What a test has put before every attempt to hold a command file, which is
-/// closed by then. It is given the file's path.
+/// What a test has put before a step with a command file, whose path it is given.
 #[cfg(test)]
-type BeforeHold = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+type BeforeStep = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
+    /// Before every attempt to hold a command file, which is closed by then.
     /// Of one test only: the test and its runs share a thread. A run hands it on
     /// to the thread that writes the file.
-    static BEFORE_HOLD: std::cell::RefCell<Option<BeforeHold>> =
+    static BEFORE_HOLD: std::cell::RefCell<Option<BeforeStep>> =
+        const { std::cell::RefCell::new(None) };
+    /// Before a shell is started, whose command file is held by then. Of one test
+    /// only, whose runtime has one thread.
+    static BEFORE_SPAWN: std::cell::RefCell<Option<BeforeStep>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -236,16 +243,19 @@ impl Runner {
     ///
     /// The directories are in `reachshell/command_files`, under
     /// `$XDG_RUNTIME_DIR` or, without it, `~/.local/state` on Unix, and in
-    /// `%LOCALAPPDATA%\reachshell\run` on Windows.
+    /// `%LOCALAPPDATA%\reachshell\run` on Windows. An elevated host on Windows has
+    /// them in `run-elevated` beside that, which programs of the same user that
+    /// are not elevated can neither write nor read, and looks at nothing in `run`.
     ///
     /// # Errors
     ///
     /// [`RunError::CommandFiles`] if there is no directory that only this user
-    /// can use.
+    /// can use, and on Windows, for an elevated host, only elevated programs.
     /// Failing to remove what was left behind is no error; see
     /// [`Runner::not_cleared`].
     pub fn new() -> Result<Self, RunError> {
-        Self::in_directory(&Os::default_parent().map_err(RunError::CommandFiles)?)
+        let prepared = Os::default_parent().map_err(RunError::CommandFiles)?;
+        Self::open_prepared(prepared, File::try_lock)
     }
 
     /// [`Runner::new`] with another parent of the run directories, for tests.
@@ -257,8 +267,18 @@ impl Runner {
 
     /// [`Runner::in_directory`] with the call that locks a file.
     fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
-        Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
-        let scripts = RunDir::create(parent, try_lock).map_err(|error| {
+        let prepared = Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
+        Self::open_prepared(prepared, try_lock)
+    }
+
+    /// A runner in a parent that was prepared, by the path that came with it and
+    /// no other.
+    fn open_prepared(
+        (parent, held): (PathBuf, <Os as platform::OperatingSystem>::Parent),
+        try_lock: run_dir::TryLock,
+    ) -> Result<Self, RunError> {
+        let parent = parent.as_path();
+        let scripts = RunDir::create(parent, held, try_lock).map_err(|error| {
             let named = format!("{}: {error}", parent.display());
             RunError::CommandFiles(io::Error::other(named))
         })?;
@@ -418,6 +438,10 @@ impl Runner {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(test)]
+        if let Some(before) = BEFORE_SPAWN.with_borrow(Clone::clone) {
+            before(&script.path);
+        }
         let mut running = self.start(command)?;
         let id = running.id;
         let (stdout, stderr) = running.process.take_output().map_err(RunError::Spawn)?;

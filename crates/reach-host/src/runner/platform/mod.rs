@@ -16,6 +16,8 @@ pub(super) use unix::{Os, Process};
 
 #[cfg(windows)]
 mod windows;
+#[cfg(all(windows, test))]
+pub(super) use windows::{AFTER_CHECK, default_parent_from};
 #[cfg(windows)]
 pub(super) use windows::{Os, Process};
 
@@ -31,21 +33,35 @@ pub(super) trait OperatingSystem {
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;
 
-    /// The usual parent of the run directories, which hold command files.
+    /// What keeps the parent of the run directories in its place while a runner
+    /// lives, if anything has to. Windows: the open directory, for an elevated
+    /// host.
+    type Parent: Send + Sync;
+
+    /// The usual parent of the run directories, which hold command files, as
+    /// [`OperatingSystem::prepare_parent`] gives it.
     ///
     /// Unix: `reachshell/command_files` under `$XDG_RUNTIME_DIR`, or under
     /// `~/.local/state` without it, as the local sockets of a helper are.
-    /// Windows: `%LOCALAPPDATA%\reachshell\run`, inside the user's profile.
-    fn default_parent() -> io::Result<PathBuf>;
+    /// Windows: `%LOCALAPPDATA%\reachshell\run`, inside the user's profile, and
+    /// `run-elevated` beside it for an elevated host.
+    fn default_parent() -> io::Result<(PathBuf, Self::Parent)>;
 
-    /// Creates the parent if need be. Fails unless other users have no access
-    /// to it: on Unix it must be a directory, not a link, of this user with no
-    /// access for group and others; on Windows the access list it inherits is
-    /// what protects it.
-    fn prepare_parent(parent: &Path) -> io::Result<()>;
+    /// Creates the parent if need be, and gives back the path that everything
+    /// in it is to be named by, with what keeps it there. Fails unless other
+    /// users have no access to it: on Unix it must be a directory, not a link,
+    /// of this user with no access for group and others; on Windows the access
+    /// list it inherits is what protects it.
+    ///
+    /// Windows, elevated: programs of the same user that are not elevated are
+    /// kept out as well, by an integrity label. The parent is created with it, or
+    /// is there and has it; no link; and held. The path is where the held
+    /// directory really is, without a link or junction in it.
+    fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, Self::Parent)>;
 
-    /// Creates a run directory for this user only. Fails if it exists.
-    fn create_run_dir(path: &Path) -> io::Result<()>;
+    /// Creates a run directory for this user only. Fails if it exists. `path` is
+    /// a name in the path that came with `parent`.
+    fn create_run_dir(parent: &Self::Parent, path: &Path) -> io::Result<()>;
 
     /// Whether an entry, described without following a link, is this user's.
     /// Windows cannot tell; there the parent is what keeps others out.

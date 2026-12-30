@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_LEFT_COMMAND_FILES};
 
-use super::platform::{OperatingSystem as _, Os};
+use super::platform::{OperatingSystem, Os};
 
 /// How the name of a run directory begins; [`RANDOM_LEN`] letters and digits
 /// follow.
@@ -65,13 +65,17 @@ pub(super) struct RunDir {
     /// The lock file, held until the directory is gone. None on a file system
     /// that cannot lock.
     lock: Option<(File, PathBuf)>,
+    /// Goes last: the parent stays where it is until all else is gone.
+    _parent: Parent,
 }
+
+type Parent = <Os as OperatingSystem>::Parent;
 
 impl RunDir {
     /// A new directory in `parent`, locked if the file system can.
-    /// `parent` has been
-    /// [prepared](super::platform::OperatingSystem::prepare_parent).
-    pub(super) fn create(parent: &Path, try_lock: TryLock) -> io::Result<Self> {
+    /// `parent` and `held` are what
+    /// [preparing](super::platform::OperatingSystem::prepare_parent) it gave.
+    pub(super) fn create(parent: &Path, held: Parent, try_lock: TryLock) -> io::Result<Self> {
         let (path, lock) = match lock_in(parent, try_lock)? {
             // The lock's name without its ending.
             Locked::Held(file, path) => (path.with_extension(""), Some((file, path))),
@@ -79,13 +83,17 @@ impl RunDir {
                 (parent.join(format!("{UNLOCKED_PREFIX}{random}")), None)
             }
         };
-        if let Err(error) = Os::create_run_dir(&path) {
+        if let Err(error) = Os::create_run_dir(&held, &path) {
             if let Some((_, lock_path)) = &lock {
                 let _ = fs::remove_file(lock_path);
             }
             return Err(error);
         }
-        Ok(Self { path, lock })
+        Ok(Self {
+            path,
+            lock,
+            _parent: held,
+        })
     }
 
     pub(super) fn is_locked(&self) -> bool {
@@ -1036,6 +1044,8 @@ mod lock_tests {
     fn parent() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().expect("a directory");
         let parent = temp.path().join("command_files");
+        // By the name that the runner will use.
+        let (parent, _) = Os::prepare_parent(&parent).expect("a parent");
         drop(Runner::in_directory(&parent).expect("a runner"));
         fs::create_dir(parent.join(STALE)).expect("a stale directory");
         fs::write(parent.join(format!("{STALE}.lock")), "").expect("its lock");

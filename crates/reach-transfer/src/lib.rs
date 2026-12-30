@@ -11,6 +11,9 @@
 //! [`Failure`](reach_proto::transfer::Failure): neither a path nor a text of the
 //! operating system is in it.
 //!
+//! [`windows`] has no part in that: it is the code for Windows that the host and
+//! the helper core share.
+//!
 //! This crate logs nothing.
 // Not `forbid`: the Windows platform module has to allow it for itself.
 #![deny(unsafe_code)]
@@ -27,6 +30,7 @@ use reach_proto::transfer::Failure;
 
 pub use incoming::Incoming;
 pub use outgoing::Outgoing;
+pub use platform::for_windows as windows;
 pub use stream::Credit;
 
 /// The path that `named` means: itself if it is absolute, otherwise under

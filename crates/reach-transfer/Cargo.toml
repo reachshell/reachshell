@@ -33,9 +33,13 @@ rustix = { workspace = true, features = ["fs"] }
 # What kind of thing an open handle is, and where it is without links; and to
 # rename and remove a file through its handle. The rename is the kernel's own
 # call (`Wdk_…`, with `Win32_System_IO` for its status block): only that one
-# takes a bare name as one in the directory of the file.
+# takes a bare name as one in the directory of the file. The other call of the
+# kernel makes a directory in one that is held (`Wdk_Foundation`). `Threading`
+# opens the token of this process, for its integrity level.
 windows-sys = { workspace = true, features = [
+    "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Threading",
 ] }
