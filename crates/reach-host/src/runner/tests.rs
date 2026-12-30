@@ -13,8 +13,10 @@ use tokio::task::JoinHandle;
 
 use super::{Chunk, CommandSpec, RunError, Runner, START_WAIT};
 
-/// Longest a test waits for anything before it counts as hung.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(60);
+/// Longest a test waits for anything before it counts as hung: the bound of the
+/// tests that start real processes for the app, its `VIEW_DEADLINE` of 10 s and
+/// 3 s more.
+pub(crate) const PATIENCE: Duration = Duration::from_secs(13);
 
 /// A command that writes which processes it is, itself and a child of it, into
 /// `file`, and stays.
@@ -72,15 +74,15 @@ fn alive(pid: u32) -> bool {
 
 /// Waits, blocking the thread, until none of them is left.
 pub(crate) fn all_gone(pids: &[u32]) {
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + PATIENCE;
     while let Some(pid) = pids.iter().find(|&&pid| alive(pid)) {
         assert!(Instant::now() < deadline, "process {pid} is still alive");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// Holds the next start of a process, once that process is there, until it is
-/// let go.
+/// Holds every start of a process from now on, once that process is there. Each
+/// [`HeldStart::let_go`] lets one go on, and dropping this lets all of them.
 pub(crate) struct HeldStart {
     held: Mutex<threads::Receiver<()>>,
     go_on: threads::Sender<()>,
@@ -102,7 +104,7 @@ impl HeldStart {
         }
     }
 
-    /// Waits, blocking the thread, until the start is held.
+    /// Waits, blocking the thread, until a start is held.
     pub(crate) fn is_held(&self) {
         let held = self.held.lock().unwrap();
         held.recv_timeout(PATIENCE).expect("a process is started");
@@ -133,7 +135,8 @@ fn start(runner: &Arc<Runner>, file: &Path) -> (Run, mpsc::Receiver<Chunk>) {
         seq: 1,
         shell: Some(shell),
         text,
-        timeout: PATIENCE,
+        // Never what ends it here.
+        timeout: Duration::from_secs(600),
     };
     let runner = Arc::clone(runner);
     (
@@ -160,7 +163,7 @@ async fn invariant_6_a_command_that_is_being_started_does_not_escape_kill_all() 
     let killer = Arc::clone(&runner);
     let returned = on_a_plain_thread(move || killer.kill_all());
     returned
-        .recv_timeout(Duration::from_secs(10))
+        .recv_timeout(PATIENCE)
         .expect("a start that takes long holds nobody up");
     all_gone(&running);
     assert!(starting.iter().all(|&pid| alive(pid)), "{starting:?}");
@@ -208,7 +211,7 @@ async fn the_wait_for_a_start_is_bounded() {
         waiter.kill_all();
         waiter.wait_for_starts();
     });
-    let returned = returned.recv_timeout(START_WAIT + Duration::from_secs(10));
+    let returned = returned.recv_timeout(PATIENCE);
     let took = began.elapsed();
     slow.let_go();
     returned.expect("the wait ends");

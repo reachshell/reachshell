@@ -9,7 +9,9 @@ use tokio::time::timeout;
 
 use super::Rig;
 use super::common::{header_for, start};
-use crate::runner::tests::{HeldStart, all_gone, both_run, on_a_plain_thread, two_processes};
+use crate::runner::tests::{
+    HeldStart, PATIENCE, all_gone, both_run, on_a_plain_thread, two_processes,
+};
 use crate::{EndReason, SpendReason};
 
 /// Security invariant 6. The program may end as soon as the call returns (a
@@ -28,6 +30,9 @@ async fn invariant_6_disconnect_now_returns_once_a_starting_command_is_killed() 
     slow.is_held();
     let pids = both_run(&file);
 
+    // Far beyond what this test takes, so that only the start can end the wait,
+    // however slowly the test runs. The limit has a test of its own.
+    rig.handle.runner.wait_for_starts_at_most(PATIENCE * 10);
     let let_go = Arc::new(AtomicBool::new(false));
     let (handle, seen) = (rig.handle.clone(), let_go.clone());
     let (told, tells) = std::sync::mpsc::channel();
@@ -38,13 +43,13 @@ async fn invariant_6_disconnect_now_returns_once_a_starting_command_is_killed() 
     // The session is told to end before the call waits.
     let mut stop = rig.handle.stop.subscribe();
     let told_to_end = crate::connection::stopped(&mut stop);
-    let told_to_end = timeout(Duration::from_secs(10), told_to_end).await;
+    let told_to_end = timeout(PATIENCE, told_to_end).await;
     told_to_end.expect("the session is told to end while the start is held");
-    // Well within the wait, and long enough for a call that does not wait.
+    // Long enough for a call that does not wait to have come back.
     std::thread::sleep(Duration::from_millis(200));
     let_go.store(true, Ordering::SeqCst);
     slow.let_go();
-    returned.recv_timeout(Duration::from_secs(10)).unwrap();
+    returned.recv_timeout(PATIENCE).unwrap();
     assert!(tells.recv().unwrap(), "it did not wait for the start");
     all_gone(&pids);
 

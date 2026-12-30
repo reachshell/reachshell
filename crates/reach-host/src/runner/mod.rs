@@ -193,6 +193,9 @@ pub struct Runner {
     /// Called when a process was started and its group is not known yet.
     #[cfg(test)]
     before_known: Mutex<Option<SlowStart>>,
+    /// In place of [`START_WAIT`], for a test that must not run into it.
+    #[cfg(test)]
+    start_wait: Mutex<Option<Duration>>,
 }
 
 /// What a test has put after the start of every process.
@@ -250,6 +253,8 @@ impl Runner {
             cannot_lock,
             #[cfg(test)]
             before_known: Mutex::default(),
+            #[cfg(test)]
+            start_wait: Mutex::default(),
         })
     }
 
@@ -346,9 +351,25 @@ impl Runner {
     /// For a caller after which the program may end: on Unix nobody would be
     /// left to kill what was just started.
     pub(crate) fn wait_for_starts(&self) {
+        let limit = START_WAIT;
+        #[cfg(test)]
+        let limit = self
+            .start_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(limit);
         let _ = self
             .started
-            .wait_timeout_while(self.groups(), START_WAIT, |groups| groups.starting > 0);
+            .wait_timeout_while(self.groups(), limit, |groups| groups.starting > 0);
+    }
+
+    /// Another limit than [`START_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn wait_for_starts_at_most(&self, limit: Duration) {
+        *self
+            .start_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(limit);
     }
 
     async fn execute(
