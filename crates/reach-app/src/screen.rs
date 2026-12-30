@@ -3,7 +3,6 @@
 //! Text of foreign origin is a [`Shown`]; everything else is a sentence of the
 //! program or a value it made itself.
 
-use std::path::PathBuf;
 use std::time::Duration;
 
 use reach_text::Shown;
@@ -97,7 +96,8 @@ pub enum InviteState {
     /// The host is taking its place at the relay.
     Connecting,
     /// The relay cannot be used, for this reason. The host goes on trying for as
-    /// long as this is the state, so [`Text::StillTrying`] belongs beside it.
+    /// long as this is the state, so [`Text::StillTrying`] belongs beside it:
+    /// when it stops, it says `RelayFailed`, which ends this screen.
     Unreachable(Text),
     /// The invite can be handed on.
     Ready {
@@ -136,12 +136,15 @@ pub struct ApprovalScreen {
     /// [`Text::NotVerified`] beside it.
     pub label: Shown,
     /// The whole fingerprint of the device key. A plain text because the host
-    /// core computes it: `SHA256:` and base64, nothing the helper can write.
+    /// core computes it: `SHA256:` and base64, so it holds nothing that could
+    /// steer a screen. A helper cannot write it, but it can try keys until it
+    /// likes the first characters, a code of six digits among them (threat 24).
     pub device: String,
     /// Whether commands will have administrator rights.
     pub elevated: bool,
-    /// What the code boxes hold, at most six, each 0 to 9.
-    pub digits: Vec<u8>,
+    /// What the code boxes hold, at most six, each 0 to 9. Wiped on drop, in
+    /// every copy.
+    pub digits: Zeroizing<Vec<u8>>,
     /// How long there is to answer.
     pub left: Duration,
     /// Whether the code boxes take keys yet.
@@ -175,8 +178,8 @@ pub struct LiveScreen {
     pub files: u64,
     /// Whether the host was told to disconnect.
     pub disconnecting: bool,
-    /// The audit log of this session.
-    pub audit_log: Option<PathBuf>,
+    /// The path of the audit log of this session, on a row of its own.
+    pub audit_log: Option<Shown>,
 }
 
 /// The end. What it says of the session follows later in milestone 3.

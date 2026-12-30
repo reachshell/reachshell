@@ -22,6 +22,8 @@ use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::Direction;
 
 const EVENTS: usize = 18;
+const RELAY_FAILED: usize = 14;
+const INVITE_SPENT: usize = 17;
 
 /// The event of a number, one for each variant.
 fn event(kind: usize) -> HostEvent {
@@ -79,7 +81,7 @@ fn event(kind: usize) -> HostEvent {
             sha256: "00".into(),
         },
         13 => HostEvent::InfoSent { seq: 3 },
-        14 => HostEvent::RelayFailed { error },
+        RELAY_FAILED => HostEvent::RelayFailed { error },
         15 => HostEvent::AuditLogUnavailable {
             reason: "why".into(),
         },
@@ -264,7 +266,7 @@ fn enabled(offers: &[Offer], control: Control) -> bool {
 /// Everything a window draws, with what `Debug` leaves out.
 fn look(app: &App) -> String {
     let left_out = match app.screen() {
-        Screen::Approval(approval) => format!("{:?}", approval.digits),
+        Screen::Approval(approval) => format!("{:?}", *approval.digits),
         Screen::Invite(screen) => match &screen.state {
             InviteState::Ready { invite, .. } => invite.to_string(),
             _ => String::new(),
@@ -320,11 +322,20 @@ proptest! {
     fn invariant_5_disconnect_is_offered_wherever_a_helper_is_connected(inputs in inputs()) {
         let mut now = Instant::now();
         let mut app = app(now);
-        // A host that was started, and that neither side has ended.
+        // A host that was started and not told to disconnect, and that nothing
+        // said is over. Judged by what went in, never by the screen that came of
+        // it: a screen that is wrong must not excuse itself.
         let mut runs = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
+            let ends = matches!(
+(input, app.screen()),
+                (Input::Event(INVITE_SPENT) | Input::HostClosed(true), _)
+                | (Input::StartFailed, Screen::Starting)
+                | (Input::Event(RELAY_FAILED), Screen::Starting | Screen::Invite(_))
+);
             let effects = feed(&mut app, input, now);
+            runs &= !ends;
             for effect in &effects {
                 match effect {
                     Effect::StartHost => runs = true,
@@ -343,7 +354,6 @@ proptest! {
                     // Only a disconnect takes the control away.
                     prop_assert!(!(runs && live.disconnecting));
                 }
-                Screen::Ended(_) => runs = false,
                 other => prop_assert!(!runs, "a host behind {:?}", other),
             }
         }

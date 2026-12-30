@@ -493,8 +493,8 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   pub struct StartScreen { pub relay: Relay, pub elevated: bool, pub problem: Option<(Text, Vec<Shown>)> }
   pub struct InviteScreen { pub relay: Shown, pub state: InviteState, pub notes: Vec<Note>, pub copied: bool }
   pub enum InviteState { Connecting, Unreachable(Text), Ready { invite: Zeroizing<String>, left: Duration, relay_trouble: Option<Text> } }
-  pub struct ApprovalScreen { pub label: Shown, pub device: String, pub elevated: bool, pub digits: Vec<u8>, pub left: Duration, pub takes_keys: bool }
-  pub struct LiveScreen { pub label: Shown, pub since: Duration, pub commands: u64, pub files: u64, pub disconnecting: bool, pub audit_log: Option<PathBuf> }
+  pub struct ApprovalScreen { pub label: Shown, pub device: String, pub elevated: bool, pub digits: Zeroizing<Vec<u8>>, pub left: Duration, pub takes_keys: bool }
+  pub struct LiveScreen { pub label: Shown, pub since: Duration, pub commands: u64, pub files: u64, pub disconnecting: bool, pub audit_log: Option<Shown> }   // a path is shown by `shown_name`
   pub struct EndedScreen { /* Task 13 */ }
   pub struct Note { pub sentence: Text, pub rows: Vec<Shown> }
   pub fn title(screen: &Screen) -> Text;           // one of three, never anything foreign
@@ -523,7 +523,7 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
 - Produces:
   ```rust
   pub struct EndedScreen { pub sentence: Text, pub detail: Vec<Shown>, pub summary: Option<Summary>, pub offers_settings: bool }
-  pub struct Summary { pub label: Shown, pub duration: Duration, pub commands: u64, pub stopped: u64, pub sent: u64, pub received: u64, pub audit_log: Option<PathBuf> }
+  pub struct Summary { pub label: Shown, pub duration: Duration, pub commands: u64, pub stopped: u64, pub sent: u64, pub received: u64, pub audit_log: Option<Shown> }
   ```
 
 - [ ] **Step 1: Failing tests,** one for each row of the design's table of end sentences, each fed the order of events the host core really sends:
@@ -631,7 +631,7 @@ Does not start before Task 1's Step 4 is answered and, if it ended in the propos
   #[test] fn a_full_channel_to_the_window_ends_the_session()
   #[test] fn where_the_watch_is_off_the_settings_will_say_so()              // watch_frames false: no Disconnect ever; watches_frames() false
   #[test] fn close_with_a_host_shows_closing_and_disconnects_without_asking()
-      // CloseWindow on Starting, Invite, Approval, Live -> [Disconnect], Screen::Closing, offers() empty
+      // CloseWindow on Starting, Invite, Approval, Live -> [Disconnect], Screen::Closing, no control but the language switch
   #[test] fn close_without_a_host_exits()                                   // Start, Ended, AlreadyOpen -> [Exit]
   #[test] fn closing_ends_when_the_host_is_closed_or_after_30_seconds()     // HostClosed{in_time:true} -> [Exit]; false -> NotClosedInTime
   #[test] fn disconnect_is_shown_as_disconnecting_and_rows_go_on_arriving()

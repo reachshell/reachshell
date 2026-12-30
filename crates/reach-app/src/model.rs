@@ -225,7 +225,14 @@ pub enum Report {
     /// The host did not start; nothing of it is running.
     StartFailed(HostError),
     /// The host is closed, or it was waited for and is not. Comes after its last
-    /// event.
+    /// event, and as the answer to every [`Effect::Disconnect`]. After one with
+    /// `in_time: false` a second one with `true` may follow, once it is closed
+    /// after all; until then no other host can be started.
+    ///
+    /// It does not say which host it is of. One that comes for a host that was
+    /// neither told to disconnect nor said its last ends the screen of that host
+    /// and gives an [`Effect::Disconnect`], so that a report gone astray cannot
+    /// leave a host running without its screen.
     HostClosed {
         /// Whether it closed in the time it has for that.
         in_time: bool,
@@ -233,8 +240,8 @@ pub enum Report {
     /// Whether the language was stored. If not it is the system's again at the
     /// next start; there is nothing to say of it.
     LanguageStored(Result<(), String>),
-    /// Whether the folder was shown. If not, its path is on the screen all the
-    /// same.
+    /// Whether the folder was shown. Nothing on the screen says so yet if it was
+    /// not.
     FolderShown(Result<(), String>),
 }
 
@@ -245,6 +252,8 @@ enum HostIs {
     Absent,
     /// It was started, and nobody told it to end.
     Running,
+    /// It said its last event, and is not closed yet.
+    Over,
     /// It was told to disconnect and is not closed yet.
     Ending,
     /// It was not closed in time, and may still be there.
@@ -360,11 +369,13 @@ impl App {
             }
             Screen::Approval(approval) => {
                 let six = approval.digits.len() == CODE_DIGITS;
+                // With no time left the host core has refused, or is about to.
+                let open = !self.answered && !approval.left.is_zero();
                 offers.extend([
-                    offer(Control::CodeBoxes, approval.takes_keys && !self.answered),
+                    offer(Control::CodeBoxes, approval.takes_keys && open),
                     // Always: it is the way out of this screen.
                     offer(Control::Deny, true),
-                    offer(Control::Allow, six && !self.answered),
+                    offer(Control::Allow, six && open),
                 ]);
             }
             Screen::Live(live) => {
@@ -451,7 +462,7 @@ impl App {
                         label: shown_label(&label),
                         device: device.to_string(),
                         elevated,
-                        digits: Vec::with_capacity(CODE_DIGITS),
+                        digits: Zeroizing::new(Vec::with_capacity(CODE_DIGITS)),
                         left: APPROVAL_TIMEOUT,
                         takes_keys: false,
                     });
@@ -480,6 +491,9 @@ impl App {
                 }
             }
             HostEvent::InviteSpent { .. } => {
+                if self.host == HostIs::Running {
+                    self.host = HostIs::Over;
+                }
                 let had_an_invite = match &self.screen {
                     Screen::Invite(invite) => matches!(invite.state, InviteState::Ready { .. }),
                     Screen::Approval(_) | Screen::Live(_) => true,
@@ -503,7 +517,13 @@ impl App {
     /// Takes what a person did. Nothing happens if the control it comes from is
     /// not offered or not enabled: whatever the window sends, what it may do is
     /// decided here.
-    pub fn action(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+    pub fn action(&mut self, mut action: Action, now: Instant) -> Vec<Effect> {
+        // Before anything can refuse it: a paste is wiped whether it counts or
+        // not. No test can look at memory that was given back.
+        let paste = Zeroizing::new(match &mut action {
+            Action::PasteCode(text) => std::mem::take(text),
+            _ => String::new(),
+        });
         self.refresh(now);
         if let Some(control) = action.control() {
             let usable = Offer {
@@ -541,8 +561,8 @@ impl App {
                 });
                 Vec::new()
             }
-            Action::PasteCode(text) => {
-                if let Some(pasted) = pasted_code(&Zeroizing::new(text)) {
+            Action::PasteCode(_) => {
+                if let Some(pasted) = pasted_code(&paste) {
                     self.edit_digits(|digits| {
                         digits.clear();
                         digits.extend(pasted.iter());
@@ -599,14 +619,22 @@ impl App {
                 // It said something, so it did start.
                 _ => Vec::new(),
             },
-            Report::HostClosed { in_time: true } => self.host_is_over(HostIs::Absent),
-            Report::HostClosed { in_time: false } => {
-                // Only a host that is to end can be late. Of any other this is
-                // wrong, and its screen keeps its way out.
-                if self.host == HostIs::Running && !matches!(self.screen, Screen::Ended(_)) {
-                    return Vec::new();
+            Report::HostClosed { in_time } => {
+                let expected =
+                    self.host != HostIs::Running || matches!(self.screen, Screen::Ended(_));
+                match (expected, in_time) {
+                    (true, true) => self.host_is_over(HostIs::Absent),
+                    (true, false) => self.host_is_over(HostIs::Overdue),
+                    // It died without a word, or this is of a host before it. As
+                    // that cannot be told from here, it is made true.
+                    (false, true) => {
+                        self.host_is_over(HostIs::Ending);
+                        vec![Effect::Disconnect]
+                    }
+                    // Only a host that is to end can be late. The screen of any
+                    // other keeps its way out.
+                    (false, false) => Vec::new(),
                 }
-                self.host_is_over(HostIs::Overdue)
             }
             // There is no sentence for either; see the variants.
             Report::LanguageStored(_) | Report::FolderShown(_) => Vec::new(),
@@ -705,7 +733,7 @@ impl App {
             commands: 0,
             files: 0,
             disconnecting: self.host == HostIs::Ending,
-            audit_log,
+            audit_log: audit_log.as_deref().map(path),
         });
     }
 
@@ -725,9 +753,9 @@ impl App {
 
     fn edit_digits(&mut self, edit: impl FnOnce(&mut Vec<u8>)) {
         if let Screen::Approval(approval) = &mut self.screen {
-            let before = Zeroizing::new(approval.digits.clone());
+            let before = approval.digits.clone();
             edit(&mut approval.digits);
-            if approval.digits != *before {
+            if approval.digits != before {
                 self.raise();
             }
         }
@@ -770,7 +798,7 @@ impl App {
     fn close(&mut self) -> Vec<Effect> {
         let effects = match self.host {
             HostIs::Absent | HostIs::Overdue => return vec![Effect::Exit],
-            HostIs::Running => vec![Effect::Disconnect],
+            HostIs::Running | HostIs::Over => vec![Effect::Disconnect],
             HostIs::Ending => Vec::new(),
         };
         self.host = HostIs::Ending;
@@ -820,7 +848,9 @@ fn first_screen(start: &Start) -> Screen {
     Screen::Setup(SetupScreen { problem })
 }
 
-/// A path the host core names. A command can have chosen the last part of it.
+/// A path the host core names, whole. By the rule for names, which is stricter
+/// than the one for a line: a blank that would make it another path leaves a
+/// sign. A command can have chosen the last part of it.
 fn path(path: &Path) -> Shown {
     shown_name(&path.to_string_lossy())
 }
@@ -845,12 +875,16 @@ fn why(error: &ConnectorError) -> Text {
 }
 
 /// The digits of a pasted code: exactly six, spaces and hyphens aside.
-fn pasted_code(text: &str) -> Option<Zeroizing<Vec<u8>>> {
-    let mut digits = Zeroizing::new(Vec::with_capacity(CODE_DIGITS));
+/// Reads no further than the seventh, and into a place that cannot grow and so
+/// leave a copy behind.
+fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
+    let mut digits = Zeroizing::new([0; CODE_DIGITS]);
+    let mut read = 0;
     for c in text.chars().filter(|c| !matches!(c, ' ' | '-')) {
-        digits.push(u8::try_from(c.to_digit(10)?).ok()?);
+        *digits.get_mut(read)? = u8::try_from(c.to_digit(10)?).ok()?;
+        read += 1;
     }
-    (digits.len() == CODE_DIGITS).then_some(digits)
+    (read == CODE_DIGITS).then_some(digits)
 }
 
 #[cfg(test)]
@@ -1297,8 +1331,11 @@ mod tests {
         for mut app in [starting(now), connecting(now)] {
             app.event(spent(SpendReason::HostClosed), now);
             assert_eq!(offer(&app, Control::Cancel), Some(true));
-            app.report(Report::HostClosed { in_time: true }, now);
+            // It has said its last, so its close is no surprise.
+            let effects = app.report(Report::HostClosed { in_time: true }, now);
+            assert!(effects.is_empty(), "{effects:?}");
             assert!(matches!(app.screen(), Screen::Ended(_)));
+            assert_eq!(offer(&app, Control::NewInvite), Some(true));
         }
     }
 
@@ -1340,10 +1377,10 @@ mod tests {
         assert!(app.tick(now + secs(1)).is_empty());
         // Nor does a seventh, which changes nothing, or what is no digit.
         type_digits(&mut app, "7", now);
-        assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5, 6]);
+        assert_eq!(*approval(&app).digits, [1, 2, 3, 4, 5, 6]);
         app.action(Action::EraseDigit, now);
         app.action(Action::Digit(10), now);
-        assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5]);
+        assert_eq!(*approval(&app).digits, [1, 2, 3, 4, 5]);
         assert_eq!(offer(&app, Control::Allow), Some(false));
     }
 
@@ -1365,13 +1402,50 @@ mod tests {
                 app.action(Action::PasteCode(refused.into()), now)
                     .is_empty()
             );
-            assert_eq!(approval(&app).digits, [9, 9], "{refused:?}");
+            assert_eq!(*approval(&app).digits, [9, 9], "{refused:?}");
         }
         for good in ["123 456", "123-456", " 123456 "] {
             type_digits(&mut app, "9", now);
             assert!(app.action(Action::PasteCode(good.into()), now).is_empty());
-            assert_eq!(approval(&app).digits, [1, 2, 3, 4, 5, 6], "{good:?}");
+            assert_eq!(*approval(&app).digits, [1, 2, 3, 4, 5, 6], "{good:?}");
         }
+    }
+
+    #[test]
+    fn a_huge_paste_changes_nothing_and_makes_no_room() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "99", now);
+        for huge in ["1".repeat(1 << 20), " ".repeat(1 << 20)] {
+            assert!(app.action(Action::PasteCode(huge), now).is_empty());
+            assert_eq!(*approval(&app).digits, [9, 9]);
+            assert_eq!(approval(&app).digits.capacity(), CODE_DIGITS);
+        }
+        // Nor does one that counts: a second buffer would leave the first behind.
+        app.action(Action::PasteCode("123456".into()), now);
+        assert_eq!(approval(&app).digits.capacity(), CODE_DIGITS);
+    }
+
+    #[test]
+    fn with_no_time_left_only_the_way_out_is_enabled() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        let over = now + APPROVAL_TIMEOUT;
+        app.tick(over - Duration::from_millis(1));
+        assert_eq!(offer(&app, Control::Allow), Some(true));
+        // Judged by the moment of the press, whether or not a tick came.
+        assert!(app.action(Action::Allow, over).is_empty());
+        app.action(Action::EraseDigit, over);
+        assert_eq!(approval(&app).digits.len(), 6);
+        assert_eq!(offer(&app, Control::Allow), Some(false));
+        assert_eq!(offer(&app, Control::CodeBoxes), Some(false));
+        assert_eq!(offer(&app, Control::Deny), Some(true));
+        let effects = app.action(Action::Deny, over);
+        assert!(
+            matches!(effects[..], [Effect::Decide(Decision::Deny)]),
+            "{effects:?}"
+        );
     }
 
     #[test]
@@ -1391,13 +1465,13 @@ mod tests {
         assert!(approval(&app).digits.is_empty());
         app.action(Action::Digit(2), now + KEYS_AFTER);
         assert!(approval(&app).takes_keys);
-        assert_eq!(approval(&app).digits, [2]);
+        assert_eq!(*approval(&app).digits, [2]);
 
         let mut app = asked();
         app.action(Action::ClickInWindow, now);
         assert_eq!(offer(&app, Control::CodeBoxes), Some(true));
         app.action(Action::Digit(3), now);
-        assert_eq!(approval(&app).digits, [3]);
+        assert_eq!(*approval(&app).digits, [3]);
     }
 
     #[test]
@@ -1481,8 +1555,8 @@ mod tests {
         assert_eq!(live(&app).label, shown_label(&long));
     }
 
-    /// The fingerprint is made by the host core from the device key: nothing in
-    /// it is the helper's to write.
+    /// The fingerprint is made by the host core from the device key, in a fixed
+    /// alphabet.
     #[test]
     fn the_device_is_the_whole_fingerprint_and_nothing_else() {
         let now = Instant::now();
@@ -1558,7 +1632,17 @@ mod tests {
         let shown = live(&app);
         assert_eq!((shown.commands, shown.files), (2, 1));
         assert_eq!(shown.since, secs(4));
-        assert_eq!(shown.audit_log, Some("/logs/one.jsonl".into()));
+        assert_eq!(shown.audit_log, Some(shown_line("/logs/one.jsonl")));
+    }
+
+    #[test]
+    fn the_path_of_the_audit_log_is_shown_as_a_name() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        let audit_log = Some("/logs/a\u{202e}\nb ".into());
+        app.event(HostEvent::SessionActive { audit_log }, now);
+        let shown = live(&app).audit_log.as_ref().map(Shown::as_str);
+        assert_eq!(shown, Some("/logs/a\u{fffd}\u{fffd}b\u{fffd}"));
     }
 
     #[test]
@@ -1586,9 +1670,50 @@ mod tests {
         app.report(Report::HostClosed { in_time: false }, now);
         assert_eq!(offer(&app, Control::Disconnect), Some(true));
         assert_eq!(live(&app).label, shown_label("anna"));
-        // This is: the host is gone, and with it every way to be told.
-        app.report(Report::HostClosed { in_time: true }, now);
-        assert!(matches!(app.screen(), Screen::Ended(_)));
+    }
+
+    /// A report does not say which host it is of. One that is not expected can be
+    /// a late word of the host before: the one that runs must not lose its screen
+    /// and go on.
+    #[test]
+    fn a_close_that_was_not_expected_disconnects_the_host_that_runs() {
+        let now = Instant::now();
+        for mut app in [
+            starting(now),
+            connecting(now),
+            at_invite(now),
+            at_approval(now),
+            at_live(now),
+        ] {
+            let closed = || Report::HostClosed { in_time: true };
+            let effects = app.report(closed(), now);
+            assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+            assert!(matches!(app.screen(), Screen::Ended(_)));
+            assert_eq!(offer(&app, Control::NewInvite), Some(false));
+            assert!(app.report(closed(), now).is_empty());
+            assert_eq!(offer(&app, Control::NewInvite), Some(true));
+        }
+        // After its last event it is expected.
+        let mut app = at_end(now);
+        assert!(
+            app.report(Report::HostClosed { in_time: true }, now)
+                .is_empty()
+        );
+        assert_eq!(offer(&app, Control::NewInvite), Some(true));
+    }
+
+    #[test]
+    fn close_disconnects_a_host_that_is_not_closed_yet() {
+        let now = Instant::now();
+        let mut failed = at_invite(now);
+        let error = ConnectorError::Unauthorized;
+        failed.event(HostEvent::RelayFailed { error }, now);
+        for mut app in [failed, at_end(now)] {
+            assert_eq!(offer(&app, Control::Close), Some(true));
+            let effects = app.action(Action::Close, now);
+            assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+            assert!(matches!(app.screen(), Screen::Closing));
+        }
     }
 
     #[test]
