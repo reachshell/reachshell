@@ -15,10 +15,10 @@ use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
 use reach_text::{Shown, shown_label, shown_line, shown_name};
 use zeroize::Zeroizing;
 
-use crate::ended::{Did, Heard};
+use crate::ended::{Did, Heard, Session};
 use crate::screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, StartScreen, Summary,
+    SetupScreen, StartScreen,
 };
 use crate::{Language, Text};
 
@@ -462,9 +462,10 @@ impl App {
                 ) {
                     self.answered = false;
                     self.heard.did = Did::Nothing;
+                    self.heard.label = shown_label(&label);
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
-                        label: shown_label(&label),
+                        label: self.heard.label.clone(),
                         device: device.to_string(),
                         elevated,
                         digits: Zeroizing::new(Vec::with_capacity(CODE_DIGITS)),
@@ -476,6 +477,7 @@ impl App {
             }
             HostEvent::SessionActive { audit_log } => self.session(audit_log, now),
             HostEvent::CommandStarted { .. } => {
+                self.heard.counts.command_began();
                 if let Screen::Live(live) = &mut self.screen {
                     live.commands = live.commands.saturating_add(1);
                 }
@@ -484,11 +486,13 @@ impl App {
             HostEvent::TransferStarted { seq, direction, .. } => {
                 if let Screen::Live(live) = &mut self.screen {
                     live.files = live.files.saturating_add(1);
-                    self.heard.counts.transfer_began(seq, direction);
                 }
+                self.heard.counts.transfer_began(seq, direction);
             }
-            HostEvent::TransferFinished { seq, result, .. } => {
-                self.heard.counts.transfer_ended(seq, &result);
+            HostEvent::TransferFinished {
+                seq, result, size, ..
+            } => {
+                self.heard.counts.transfer_ended(seq, &result, size);
             }
             HostEvent::AuditLogUnavailable { reason } => {
                 self.heard.no_log = Some(shown_line(&reason));
@@ -522,6 +526,11 @@ impl App {
             }
             // Rows of the live view, which follow later in milestone 3.
             HostEvent::CommandOutput { .. } | HostEvent::InfoSent { .. } => {}
+        }
+        // For a session that goes on behind the end screen, until the host is
+        // closed.
+        if let Screen::Ended(ended) = &mut self.screen {
+            ended.summary = self.heard.summary(now);
         }
         Vec::new()
     }
@@ -596,7 +605,9 @@ impl App {
             Action::Deny => self.deny(),
             Action::Disconnect => {
                 self.host = HostIs::Ending;
-                self.heard.did = Did::Disconnected;
+                if self.heard.end.is_none() {
+                    self.heard.did = Did::Disconnected;
+                }
                 if let Screen::Live(live) = &mut self.screen {
                     live.disconnecting = true;
                 }
@@ -759,21 +770,31 @@ impl App {
     }
 
     fn session(&mut self, audit_log: Option<PathBuf>, now: Instant) {
-        let label = match &self.screen {
-            Screen::Approval(approval) => approval.label.clone(),
+        let audit_log = audit_log.as_deref().map(path);
+        self.heard.session.get_or_insert_with(|| Session {
+            began: now,
+            audit_log: audit_log.clone(),
+        });
+        match &self.screen {
             // The host core asks first. A session it says is active gets its
             // live view and Disconnect whatever it left out.
-            Screen::Starting | Screen::Invite(_) => Shown::new(),
+            Screen::Approval(_) | Screen::Starting | Screen::Invite(_) => {}
+            // Of a host that was told to end after an unexpected report.
+            Screen::Ended(ended) if ended.summary.is_none() => {
+                let summary = self.heard.summary(now);
+                self.screen = Screen::Ended(ended.clone().session_began(summary));
+                return;
+            }
             _ => return,
-        };
+        }
         self.counts_from = Some(now);
         self.screen = Screen::Live(LiveScreen {
-            label,
+            label: self.heard.label.clone(),
             since: Duration::ZERO,
             commands: 0,
             files: 0,
             disconnecting: self.host == HostIs::Ending,
-            audit_log: audit_log.as_deref().map(path),
+            audit_log,
             folder: None,
         });
     }
@@ -890,28 +911,15 @@ impl App {
         let passed = self
             .counts_from
             .map_or(Duration::ZERO, |from| until.saturating_duration_since(from));
-        let (summary, folder) = match &self.screen {
-            Screen::Live(live) => {
-                let counts = &self.heard.counts;
-                let summary = Summary {
-                    label: live.label.clone(),
-                    duration: passed,
-                    commands: live.commands,
-                    stopped: counts.stopped_of(live.commands),
-                    sent: counts.sent(),
-                    received: counts.received(),
-                    audit_log: live.audit_log.clone(),
-                };
-                (Some(summary), live.folder.clone())
-            }
-            _ => (None, None),
-        };
         // The host core counts from before it sent the request, and that can have
         // waited this long for a place in the channel.
         let time_over = passed.saturating_add(EVENT_SEND_TIMEOUT) >= APPROVAL_TIMEOUT;
         EndedScreen {
-            folder,
-            ..self.heard.ended(summary, time_over)
+            folder: match &self.screen {
+                Screen::Live(live) => live.folder.clone(),
+                _ => None,
+            },
+            ..self.heard.ended(time_over, now)
         }
     }
 }

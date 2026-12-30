@@ -223,12 +223,17 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::CommandsStopped => "{n}, {stopped} of them stopped",
         Text::SummaryFiles => "Files",
         Text::FilesSentAndReceived => "{sent} sent from this computer, {received} received",
+        Text::FilesBrokenOff => {
+            "Broken off while being sent: {n}. Some or all of their content may have left this \
+             computer."
+        }
         Text::SummaryLog => "Log",
         Text::Close => "Close",
         Text::NewInvite => "New invite",
 
         // Why a session ended.
         Text::EndYouDisconnected => "You disconnected.",
+        Text::EndDisconnectedHere => "The connection was ended on this computer.",
         Text::EndHelperEnded => "The helper ended the session.",
         Text::EndConnectionLost => "The connection to the helper was lost.",
         Text::EndHelperStalled => "The helper stopped responding.",
@@ -236,7 +241,7 @@ pub(super) fn en(text: Text) -> &'static str {
             "The session ended because too many of the helper's commands were refused."
         }
         Text::EndNoLog => "The session did not begin because its log could not be made.",
-        Text::EndLogFailed => "The session ended because the log could no longer be written.",
+        Text::EndLogFailed => "The session has ended. Its log could not be completed.",
         Text::EndWindowCouldNotShow => {
             "The session ended because this window could no longer show what happens."
         }
@@ -264,7 +269,7 @@ pub(super) fn en(text: Text) -> &'static str {
             "The connection to the helper was lost before a session began. The invite cannot be \
              used again."
         }
-        Text::SpentLogFailed => "The log could not be written, and no session began.",
+        Text::SpentLogFailed => "No session began, and the log could not be completed.",
         Text::SpentWindowCouldNotShow => {
             "No session began because this window could no longer show what happens."
         }

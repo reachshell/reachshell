@@ -245,12 +245,17 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::CommandsStopped => "{n}, davon {stopped} abgebrochen",
         Text::SummaryFiles => "Dateien",
         Text::FilesSentAndReceived => "{sent} von diesem Computer gesendet, {received} empfangen",
+        Text::FilesBrokenOff => {
+            "Beim Senden abgebrochen: {n}. Ihr Inhalt kann diesen Computer ganz oder teilweise \
+             verlassen haben."
+        }
         Text::SummaryLog => "Protokoll",
         Text::Close => "Schließen",
         Text::NewInvite => "Neue Einladung",
 
         // Why a session ended.
         Text::EndYouDisconnected => "Du hast die Verbindung getrennt.",
+        Text::EndDisconnectedHere => "Die Verbindung wurde auf diesem Computer beendet.",
         Text::EndHelperEnded => "Der Helfer hat die Sitzung beendet.",
         Text::EndConnectionLost => "Die Verbindung zum Helfer ist abgebrochen.",
         Text::EndHelperStalled => "Der Helfer hat nicht mehr reagiert.",
@@ -261,7 +266,7 @@ pub(super) fn de(text: Text) -> &'static str {
             "Die Sitzung hat nicht begonnen, weil ihr Protokoll nicht angelegt werden konnte."
         }
         Text::EndLogFailed => {
-            "Die Sitzung wurde beendet, weil das Protokoll nicht mehr geschrieben werden konnte."
+            "Die Sitzung ist beendet. Ihr Protokoll konnte nicht vollständig geschrieben werden."
         }
         Text::EndWindowCouldNotShow => {
             "Die Sitzung wurde beendet, weil dieses Fenster nicht mehr zeigen konnte, was passiert."
@@ -302,7 +307,8 @@ pub(super) fn de(text: Text) -> &'static str {
              Einladung kann nicht noch einmal verwendet werden."
         }
         Text::SpentLogFailed => {
-            "Das Protokoll konnte nicht geschrieben werden, und es hat keine Sitzung begonnen."
+            "Es hat keine Sitzung begonnen, und das Protokoll konnte nicht vollständig geschrieben \
+             werden."
         }
         Text::SpentWindowCouldNotShow => {
             "Es hat keine Sitzung begonnen, weil dieses Fenster nicht mehr zeigen konnte, was \

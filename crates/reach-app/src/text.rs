@@ -243,6 +243,8 @@ texts! {
     CommandsStopped,
     SummaryFiles,
     FilesSentAndReceived,
+    /// Below it, if there are any.
+    FilesBrokenOff,
     /// The path of the audit log stands beside it.
     SummaryLog,
     Close,
@@ -250,12 +252,15 @@ texts! {
 
     // Why a session ended.
     EndYouDisconnected,
+    /// This side disconnected and nobody pressed anything.
+    EndDisconnectedHere,
     EndHelperEnded,
     EndConnectionLost,
     EndHelperStalled,
     EndTooManyRefusals,
     /// What the system said is on a row of its own.
     EndNoLog,
+    /// Not a reason: the host core says this in place of the one there was.
     EndLogFailed,
     EndWindowCouldNotShow,
     /// For an end the host core gave no reason for that can be true. Stands under

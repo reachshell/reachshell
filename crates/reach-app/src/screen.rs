@@ -222,6 +222,9 @@ pub struct Summary {
     pub stopped: u64,
     /// The files sent whole from this computer.
     pub sent: u64,
+    /// The files that were being sent and did not go over whole. Some or all of
+    /// their content may have left this computer.
+    pub broken_off: u64,
     /// The files received whole.
     pub received: u64,
     /// The path of its audit log, on a row of its own.

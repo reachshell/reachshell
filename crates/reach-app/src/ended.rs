@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use reach_audit::{Exit, TransferResult};
 use reach_host::{EndReason, HostError, SpendReason};
-use reach_proto::transfer::Direction;
+use reach_proto::transfer::{Direction, Failure};
 use reach_text::{Shown, shown_line};
 
 use crate::Text;
@@ -36,13 +36,44 @@ pub(crate) struct Heard {
     /// Why there is no audit log.
     pub(crate) no_log: Option<Shown>,
     pub(crate) did: Did,
+    /// What the helper that asked calls itself.
+    pub(crate) label: Shown,
+    /// Set once a session became active, whatever screen was shown then.
+    pub(crate) session: Option<Session>,
     pub(crate) counts: Counts,
 }
 
+/// The begin of a session.
+pub(crate) struct Session {
+    pub(crate) began: Instant,
+    pub(crate) audit_log: Option<Shown>,
+}
+
 impl Heard {
-    /// The end of a host that did start. `summary` is of its session, if one
-    /// became active, and `time_over` whether the time to answer had run out.
-    pub(crate) fn ended(&self, summary: Option<Summary>, time_over: bool) -> EndedScreen {
+    /// The session until its end, or until now; none if none became active.
+    pub(crate) fn summary(&self, now: Instant) -> Option<Summary> {
+        let session = self.session.as_ref()?;
+        let until = self.end.map_or(now, |(_, at)| at);
+        Some(Summary {
+            label: self.label.clone(),
+            duration: until.saturating_duration_since(session.began),
+            commands: self.counts.commands,
+            // What still runs at the end is stopped by it.
+            stopped: self
+                .counts
+                .commands
+                .saturating_sub(self.counts.by_themselves),
+            sent: self.counts.sent,
+            broken_off: self.counts.broken_off(),
+            received: self.counts.received,
+            audit_log: session.audit_log.clone(),
+        })
+    }
+
+    /// The end of a host that did start. `time_over` is whether the time to
+    /// answer had run out.
+    pub(crate) fn ended(&self, time_over: bool, now: Instant) -> EndedScreen {
+        let summary = self.summary(now);
         let sentence = if summary.is_some() {
             self.why_the_session_ended()
         } else {
@@ -61,7 +92,10 @@ impl Heard {
     fn why_the_session_ended(&self) -> Text {
         match self.end {
             Some((reason, _)) => match reason {
-                EndReason::HostDisconnected => Text::EndYouDisconnected,
+                EndReason::HostDisconnected if self.did == Did::Disconnected => {
+                    Text::EndYouDisconnected
+                }
+                EndReason::HostDisconnected => Text::EndDisconnectedHere,
                 EndReason::HelperDisconnected => Text::EndHelperEnded,
                 EndReason::ConnectionLost => Text::EndConnectionLost,
                 EndReason::HostClosed => Text::EndWindowCouldNotShow,
@@ -85,7 +119,11 @@ impl Heard {
             Some(SpendReason::SessionEnded | SpendReason::HostClosed) | None => {}
         }
         match self.end.map(|(reason, _)| reason) {
-            Some(EndReason::HostDisconnected) => self.why_refused(time_over),
+            // The word that says which refusal it was is missing: it can have
+            // been a wrong code, so nothing is said of the time.
+            Some(EndReason::HostDisconnected) if self.spent.is_none() => self.why_refused(false),
+            // A refusal is spent as one.
+            Some(EndReason::HostDisconnected) => Text::EndProgramError,
             Some(EndReason::HelperDisconnected) => Text::SpentHelperLeft,
             Some(EndReason::ConnectionLost) => Text::SpentConnectionLost,
             Some(EndReason::HostClosed) => Text::SpentWindowCouldNotShow,
@@ -95,7 +133,7 @@ impl Heard {
             Some(EndReason::TooManyRefusals | EndReason::HelperStalled) => Text::EndProgramError,
             // Not told to end, it closes only because nobody takes its events.
             None if self.spent == Some(SpendReason::HostClosed) => Text::SpentWindowCouldNotShow,
-            None if self.did != Did::Nothing => self.why_refused(time_over),
+            None if self.spent.is_none() && self.did != Did::Nothing => self.why_refused(false),
             None => Text::EndProgramError,
         }
     }
@@ -115,15 +153,22 @@ impl Heard {
 /// What the summary counts beside what the live view does.
 #[derive(Default)]
 pub(crate) struct Counts {
+    commands: u64,
     /// Commands that ended by themselves.
     by_themselves: u64,
     sent: u64,
+    /// Files whose sending failed when some of it may have left.
+    broken_off: u64,
     received: u64,
     /// The transfers that are running. The host core bounds them.
     running: Vec<(u64, Direction)>,
 }
 
 impl Counts {
+    pub(crate) fn command_began(&mut self) {
+        self.commands = self.commands.saturating_add(1);
+    }
+
     pub(crate) fn command_ended(&mut self, exit: &Exit) {
         if matches!(exit, Exit::Code(_)) {
             self.by_themselves = self.by_themselves.saturating_add(1);
@@ -136,8 +181,9 @@ impl Counts {
 
     /// The end of a transfer names its number and not its way, and the helper
     /// chooses the numbers. If two under one number go both ways, a whole file
-    /// counts as sent: none that left this computer may be missing.
-    pub(crate) fn transfer_ended(&mut self, seq: u64, result: &TransferResult) {
+    /// counts as sent and a failed one as broken off: nothing that may have left
+    /// this computer is left out.
+    pub(crate) fn transfer_ended(&mut self, seq: u64, result: &TransferResult, size: u64) {
         let going = |way| self.running.iter().position(|one| *one == (seq, way));
         let from_here = going(Direction::FromHost);
         let Some(at) = going(Direction::ToHost).or(from_here) else {
@@ -145,7 +191,14 @@ impl Counts {
         };
         self.running.remove(at);
         match result {
-            TransferResult::Failed(_) => {}
+            TransferResult::Failed(failure) => {
+                // The size has a block only once it was handed over whole. These
+                // two can come in the middle of that.
+                let amid = matches!(failure, Failure::Mismatch | Failure::Stalled);
+                if from_here.is_some() && (size > 0 || amid) {
+                    self.broken_off = self.broken_off.saturating_add(1);
+                }
+            }
             TransferResult::Done if from_here.is_some() => self.sent = self.sent.saturating_add(1),
             TransferResult::Done | TransferResult::Replaced => {
                 self.received = self.received.saturating_add(1);
@@ -153,18 +206,13 @@ impl Counts {
         }
     }
 
-    /// Of so many commands those that did not end by themselves. What still runs
-    /// at the end is stopped by it.
-    pub(crate) fn stopped_of(&self, commands: u64) -> u64 {
-        commands.saturating_sub(self.by_themselves)
-    }
-
-    pub(crate) fn sent(&self) -> u64 {
-        self.sent
-    }
-
-    pub(crate) fn received(&self) -> u64 {
-        self.received
+    /// With those that never said how they ended: it is not known how far they
+    /// got.
+    fn broken_off(&self) -> u64 {
+        let running = self.running.iter();
+        let from_here = running.filter(|(_, way)| *way == Direction::FromHost);
+        self.broken_off
+            .saturating_add(u64::try_from(from_here.count()).unwrap_or(u64::MAX))
     }
 }
 
@@ -251,6 +299,19 @@ impl EndedScreen {
         }
     }
 
+    /// A session became active although this screen was up already. What it said
+    /// of an end without one is taken back.
+    pub(crate) fn session_began(self, summary: Option<Summary>) -> Self {
+        if self.heading == Text::NotClosedHeading {
+            return Self { summary, ..self };
+        }
+        Self {
+            access: None,
+            folder: self.folder,
+            ..Self::new(Text::EndProgramError, summary)
+        }
+    }
+
     /// The host is closed. After [`not_closed`](Self::not_closed) that changes
     /// nothing: its sentence asks the person to look for themselves, and the line
     /// about access would say that they need not.
@@ -281,7 +342,6 @@ mod tests {
 
     use reach_host::{ConnectorError, HostEvent, RunError, Trouble};
     use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
-    use reach_proto::transfer::Failure;
     use reach_text::shown_label;
 
     use super::*;
@@ -675,6 +735,7 @@ mod tests {
                     commands: 4,
                     stopped: 3,
                     sent: 1,
+                    broken_off: 1,
                     received: 2,
                     audit_log: Some(shown_line("/logs/one.jsonl")),
                 })
@@ -710,10 +771,14 @@ mod tests {
     }
 
     fn finished(seq: u64, result: TransferResult) -> HostEvent {
+        finished_after(seq, result, 1)
+    }
+
+    fn finished_after(seq: u64, result: TransferResult, size: u64) -> HostEvent {
         HostEvent::TransferFinished {
             seq,
             result,
-            size: 1,
+            size,
             sha256: "00".into(),
         }
     }
@@ -755,6 +820,160 @@ mod tests {
         }
     }
 
+    /// A helper that breaks off can have the whole file. The size counts a block
+    /// only once it is handed over, so a file of one block can have gone at 0.
+    #[test]
+    fn what_may_have_left_is_never_left_out() {
+        let now = Instant::now();
+        let (from, to) = (Direction::FromHost, Direction::ToHost);
+        for (way, end, broken_off) in [
+            (from, Some((Failure::Overrun, 1 << 20)), 1),
+            (from, Some((Failure::Io, 1)), 1),
+            (from, Some((Failure::Mismatch, 0)), 1),
+            (from, Some((Failure::Stalled, 0)), 1),
+            // Not known how far it got.
+            (from, None, 1),
+            // Nothing was read of it.
+            (from, Some((Failure::NotFound, 0)), 0),
+            (from, Some((Failure::Denied, 0)), 0),
+            (to, Some((Failure::Mismatch, 1)), 0),
+            (to, None, 0),
+        ] {
+            let mut app = at_live(now);
+            app.event(began(1, way), now);
+            if let Some((failure, size)) = end {
+                let result = TransferResult::Failed(failure);
+                app.event(finished_after(1, result, size), now);
+            }
+            let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+            finish(&mut app, end, why, now);
+            let summary = ended(&app).summary.as_ref().unwrap();
+            assert_eq!((summary.sent, summary.received), (0, 0));
+            assert_eq!(summary.broken_off, broken_off, "{way:?} {end:?}");
+        }
+    }
+
+    /// A signal, or the program itself.
+    #[test]
+    fn a_disconnect_nobody_pressed_is_not_called_yours() {
+        let now = Instant::now();
+        let (end, why) = (EndReason::HostDisconnected, SpendReason::SessionEnded);
+        let mut app = at_live(now);
+        finish(&mut app, end, why, now);
+        assert_eq!(ended(&app).sentence, Text::EndDisconnectedHere);
+        // Nor one that was pressed when it was over.
+        let mut app = at_live(now);
+        app.event(session_ended(end), now);
+        app.action(Action::Disconnect, now);
+        app.event(spent(why), now);
+        assert_eq!(ended(&app).sentence, Text::EndDisconnectedHere);
+    }
+
+    /// The host core puts this in place of the reason there was.
+    #[test]
+    fn a_log_that_failed_is_not_called_the_reason() {
+        for text in [Text::EndLogFailed, Text::SpentLogFailed] {
+            let english = text.in_language(crate::Language::En);
+            assert!(!english.contains("because"), "{english}");
+            let german = text.in_language(crate::Language::De);
+            assert!(!german.contains("weil"), "{german}");
+        }
+    }
+
+    /// After a stray report the host goes on for a moment, and its session can
+    /// begin then.
+    #[test]
+    fn a_session_that_begins_behind_the_end_screen_is_told() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.report(closed(true), now);
+        assert_eq!(ended(&app).heading, Text::NoSessionHeading);
+        app.event(active(), now + secs(1));
+        assert_eq!(ended(&app).heading, Text::EndedHeading);
+        assert_eq!(ended(&app).access, None);
+        command(&mut app, 1, None, now + secs(2));
+        app.event(began(2, Direction::FromHost), now + secs(2));
+        app.event(finished(2, TransferResult::Done), now + secs(2));
+        app.event(session_ended(EndReason::HostDisconnected), now + secs(3));
+        app.event(spent(SpendReason::SessionEnded), now + secs(4));
+        assert_eq!(ended(&app).access, None);
+        app.report(closed(true), now + secs(5));
+        let ended = ended(&app);
+        assert_eq!(ended.heading, Text::EndedHeading);
+        assert_eq!(ended.sentence, Text::EndProgramError);
+        assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+        assert_eq!(
+            ended.summary,
+            Some(Summary {
+                label: shown_label("anna"),
+                duration: secs(2),
+                commands: 1,
+                stopped: 1,
+                sent: 1,
+                broken_off: 0,
+                received: 0,
+                audit_log: Some(shown_line("/logs/one.jsonl")),
+            })
+        );
+    }
+
+    /// Nothing that was said of an end without one is left standing.
+    #[test]
+    fn a_session_after_any_end_screen_takes_its_claims_back() {
+        let now = Instant::now();
+        let mut refused_first = at_approval(now);
+        refused(&mut refused_first, SpendReason::Denied, now);
+        refused_first.report(closed(true), now);
+        let mut late = at_approval(now);
+        late.action(Action::Deny, now);
+        late.action(Action::Deny, now);
+        late.report(closed(false), now);
+        for (mut app, sentence, heading) in [
+            (refused_first, Text::EndProgramError, Text::EndedHeading),
+            (late, Text::NotClosedInTime, Text::NotClosedHeading),
+        ] {
+            app.event(active(), now);
+            let ended = ended(&app);
+            assert_eq!(ended.sentence, sentence);
+            assert_eq!(ended.heading, heading);
+            assert_eq!(ended.access, None);
+            assert!(ended.summary.is_some());
+        }
+    }
+
+    /// Of the two last events one can be missing. What it would have said is not
+    /// guessed.
+    #[test]
+    fn a_last_word_that_is_missing_is_not_made_up() {
+        let now = Instant::now();
+        // This spend reason is no refusal.
+        for why in [SpendReason::SessionEnded, SpendReason::HostClosed] {
+            for end in [None, Some(EndReason::HostDisconnected)] {
+                let mut app = at_approval(now);
+                app.action(Action::Deny, now);
+                if let Some(end) = end {
+                    app.event(session_ended(end), now);
+                }
+                app.event(spent(why), now);
+                let sentence = match (why, end) {
+                    (SpendReason::HostClosed, None) => Text::SpentWindowCouldNotShow,
+                    _ => Text::EndProgramError,
+                };
+                assert_no_session(&app, sentence);
+            }
+        }
+        // It may have been a wrong code.
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        let at = now + APPROVAL_TIMEOUT - secs(3);
+        app.action(Action::Allow, at);
+        app.event(session_ended(EndReason::HostDisconnected), at);
+        app.report(closed(true), at);
+        assert_eq!(ended(&app).sentence, Text::SpentRefused);
+    }
+
     /// The host ends as told, whichever it is told first.
     #[test]
     fn a_session_that_begins_after_a_disconnect_is_a_session() {
@@ -792,7 +1011,8 @@ mod tests {
         let ended = ended(&app);
         assert_eq!(ended.sentence, Text::EndLogFailed);
         assert!(ended.detail.is_empty());
-        assert_eq!(ended.summary.as_ref().unwrap().stopped, 1);
+        let summary = ended.summary.as_ref().unwrap();
+        assert_eq!((summary.commands, summary.stopped), (1, 1));
     }
 
     // What is not known.

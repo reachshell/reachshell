@@ -24,9 +24,31 @@ use reach_proto::transfer::Direction;
 const EVENTS: usize = 18;
 const RELAY_FAILED: usize = 14;
 const INVITE_SPENT: usize = 17;
+const SESSION_ACTIVE: usize = 7;
 
-/// The event of a number, one for each variant.
-fn event(kind: usize) -> HostEvent {
+const ENDS: [EndReason; 7] = [
+    EndReason::HostDisconnected,
+    EndReason::HelperDisconnected,
+    EndReason::ConnectionLost,
+    EndReason::HostClosed,
+    EndReason::AuditFailed,
+    EndReason::TooManyRefusals,
+    EndReason::HelperStalled,
+];
+const SPENT: [SpendReason; 6] = [
+    SpendReason::SessionEnded,
+    SpendReason::Denied,
+    SpendReason::WrongCode,
+    SpendReason::TooManyFailures,
+    SpendReason::Expired,
+    SpendReason::HostClosed,
+];
+/// A multiple of both numbers.
+const PICKS: usize = ENDS.len() * SPENT.len();
+
+/// The event of a number, one for each variant. `pick` chooses among the reasons
+/// of the two that have one.
+fn event(kind: usize, pick: usize) -> HostEvent {
     let error = ConnectorError::Unavailable(Trouble::NoAnswer, "why".into());
     match kind {
         0 => HostEvent::LeftoversRemain {
@@ -51,7 +73,7 @@ fn event(kind: usize) -> HostEvent {
             device: DeviceKeyFingerprint([7; 32]),
             elevated: true,
         },
-        7 => HostEvent::SessionActive { audit_log: None },
+        SESSION_ACTIVE => HostEvent::SessionActive { audit_log: None },
         8 => HostEvent::CommandStarted {
             seq: 1,
             shell: Shell::Bash,
@@ -86,17 +108,17 @@ fn event(kind: usize) -> HostEvent {
             reason: "why".into(),
         },
         16 => HostEvent::SessionEnded {
-            reason: EndReason::HostDisconnected,
+            reason: ENDS[pick % ENDS.len()],
         },
         _ => HostEvent::InviteSpent {
-            reason: SpendReason::Denied,
+            reason: SPENT[pick % SPENT.len()],
         },
     }
 }
 
 #[derive(Clone, Debug)]
 enum Input {
-    Event(usize),
+    Event(usize, usize),
     Act(Act),
     Tick,
     StartFailed,
@@ -188,9 +210,9 @@ fn act() -> impl Strategy<Value = Act> {
 
 fn input() -> impl Strategy<Value = Input> {
     prop_oneof![
-        6 => (0..EVENTS).prop_map(Input::Event),
+        6 => (0..EVENTS, 0..PICKS).prop_map(|(kind, pick)| Input::Event(kind, pick)),
         // Where a decision and a session are.
-        3 => prop::sample::select(vec![5usize, 6, 7]).prop_map(Input::Event),
+        3 => prop::sample::select(vec![5usize, 6, 7]).prop_map(|kind| Input::Event(kind, 0)),
         14 => act().prop_map(Input::Act),
         2 => Just(Input::Tick),
         1 => Just(Input::StartFailed),
@@ -211,8 +233,8 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
         1 => Just(vec![(Input::Act(Act::GetHelp), 0)]),
         2 => Just(vec![
             (Input::Act(Act::GetHelp), 0),
-            (Input::Event(5), 0),
-            (Input::Event(6), 0),
+            (Input::Event(5, 0), 0),
+            (Input::Event(6, 0), 0),
             (Input::Act(Act::ClickInWindow), 0),
         ]),
     ];
@@ -246,7 +268,7 @@ fn app(now: Instant) -> App {
 fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
     let said = |fine: bool| if fine { Ok(()) } else { Err("why".to_owned()) };
     match input {
-        Input::Event(kind) => app.event(event(*kind), now),
+        Input::Event(kind, pick) => app.event(event(*kind, *pick), now),
         Input::Act(act) => app.action(act.action(), now),
         Input::Tick => app.tick(now),
         Input::StartFailed => app.report(Report::StartFailed(HostError::Randomness), now),
@@ -261,6 +283,23 @@ fn enabled(offers: &[Offer], control: Control) -> bool {
         control,
         enabled: true,
     })
+}
+
+/// Whether the sentence is of the end of a session, or of there being none. None
+/// if it stands under both headings.
+fn speaks_of_a_session(sentence: Text) -> Option<bool> {
+    match sentence {
+        Text::EndYouDisconnected
+        | Text::EndDisconnectedHere
+        | Text::EndHelperEnded
+        | Text::EndConnectionLost
+        | Text::EndHelperStalled
+        | Text::EndTooManyRefusals
+        | Text::EndLogFailed
+        | Text::EndWindowCouldNotShow => Some(true),
+        Text::EndProgramError | Text::NotClosedInTime => None,
+        _ => Some(false),
+    }
 }
 
 /// Everything a window draws, with what `Debug` leaves out.
@@ -284,10 +323,10 @@ fn look(app: &App) -> String {
 #[test]
 fn the_numbers_name_every_event_once() {
     let kinds: Vec<_> = (0..EVENTS)
-        .map(|kind| std::mem::discriminant(&event(kind)))
+        .map(|kind| std::mem::discriminant(&event(kind, 0)))
         .collect();
     for (at, kind) in kinds.iter().enumerate() {
-        assert!(!kinds[..at].contains(kind), "{:?}", event(at));
+        assert!(!kinds[..at].contains(kind), "{:?}", event(at, 0));
     }
 }
 
@@ -330,9 +369,9 @@ proptest! {
             now += Duration::from_millis(*wait);
             let ends = matches!(
 (input, app.screen()),
-                (Input::Event(INVITE_SPENT) | Input::HostClosed(true), _)
+                (Input::Event(INVITE_SPENT, _) | Input::HostClosed(true), _)
                 | (Input::StartFailed, Screen::Starting)
-                | (Input::Event(RELAY_FAILED), Screen::Starting | Screen::Invite(_))
+                | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_))
 );
             let effects = feed(&mut app, input, now);
             runs &= !ends;
@@ -368,30 +407,37 @@ proptest! {
         // Judged by what went in, as above.
         let (mut told, mut over, mut closed, mut late) = (false, false, true, false);
         let mut session = false;
+        // A session began although the host was said to be closed.
+        let mut taken_back = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             match (input, app.screen()) {
-                (Input::Event(INVITE_SPENT), _)
-                | (Input::Event(RELAY_FAILED), Screen::Starting | Screen::Invite(_)) => over = true,
+                (Input::Event(INVITE_SPENT, _), _)
+                | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
                 (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
                 (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
                 (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
+                (Input::Event(SESSION_ACTIVE, _), screen) if !session => {
+                    session = true;
+                    taken_back = matches!(screen, Screen::Ended(_));
+                }
                 _ => {}
             }
             for effect in feed(&mut app, input, now) {
                 match effect {
                     Effect::StartHost => {
                         (told, over, closed, late) = (false, false, false, false);
-                        session = false;
+                        (session, taken_back) = (false, false);
                     }
                     Effect::Disconnect => told = true,
                     _ => {}
                 }
             }
-            match app.screen() {
-                Screen::Live(_) => session = true,
-                Screen::Ended(ended) => {
+            if let Screen::Ended(ended) = app.screen() {
                     prop_assert_eq!(ended.summary.is_some(), session);
+                    if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
+                        prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);
+                    }
                     let (heading, nobody) = if session {
                         (Text::EndedHeading, Text::NobodyHasAccess)
                     } else {
@@ -407,10 +453,8 @@ proptest! {
                             prop_assert_eq!(access, nobody);
                             prop_assert!(over, "a host that may still be there");
                         }
-                        prop_assert!(ended.access.is_some() || !closed);
+                        prop_assert!(ended.access.is_some() || !closed || taken_back);
                     }
-                }
-                _ => {}
             }
         }
     }
@@ -462,7 +506,7 @@ proptest! {
                         }
                     }
                     Effect::RaiseWindow => {
-                        prop_assert!(matches!(input, Input::Event(6)));
+                        prop_assert!(matches!(input, Input::Event(6, _)));
                         typed.clear();
                         decisions = 0;
                     }
@@ -494,7 +538,7 @@ proptest! {
             now += Duration::from_millis(*wait);
             let (before, revision) = (look(&app), app.revision());
             feed(&mut app, input, now);
-            if look(&app) != before || matches!(input, Input::Event(_)) {
+            if look(&app) != before || matches!(input, Input::Event(..)) {
                 prop_assert!(app.revision() > revision, "{:?}", input);
             }
         }

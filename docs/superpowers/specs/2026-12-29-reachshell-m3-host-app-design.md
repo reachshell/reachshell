@@ -253,17 +253,20 @@ The view follows the end. Scrolled up, it stands still, the bar goes on counting
 
 **6. Ended.** "The session has ended", the reason in one plain sentence, and "Nobody has access to this computer any more." Then: helper (label, "not verified"), duration, commands ("4, 1 of them stopped"), files ("1 sent from this computer, 0 received"), and the path of the audit log. "Show log folder", "Close", "New invite". Where no session became active, whatever the reason (an invite spent without one, a log that could not be made, a host that did not start, a relay that was not reached), the screen says "No session took place" (*Es gab keine Sitzung*), the reason, and "Nobody had access to this computer." (*Niemand hatte Zugriff auf diesen Computer.*), and has no summary.
 
-The line about access stands only once the host is known to be over. If the host did not close in time, the heading is "Closing took too long" (*Das Beenden hat zu lange gedauert*), the sentence is the last one of the table, and no line says that nobody has access, also when the host closes later after all. If the host closes without having said so and without having been told to, the app disconnects it, and the line appears once that is answered.
+The line about access stands only once the host is known to be over. If the host did not close in time, the heading is "Closing took too long" (*Das Beenden hat zu lange gedauert*), the sentence is the last one of the table, and no line says that nobody has access, also when the host closes later after all. If the host closes without having said so and without having been told to, the app disconnects it, and the line appears once that is answered. A session that becomes active behind the end screen then is told: the heading changes to "The session has ended", and the summary is there.
 
 If "Show log folder" fails, here or in the live view, the screen says "The folder could not be shown. Here are its place and the reason:" (*Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:*), with the folder and what the system said on rows of their own.
 
-"Stopped" counts every command that did not end by itself, also one that still ran at the end. "Sent" and "received" count the files that went over whole. The helper chooses the numbers of its transfers, and the end of one does not say which way it went; if two under one number go both ways, a file counts as sent, so that none that left this computer is missing.
+"Stopped" counts every command that did not end by itself, also one that still ran at the end. "Sent" and "received" count the files that went over whole. The helper chooses the numbers of its transfers, and the end of one does not say which way it went; if two under one number go both ways, a file counts as sent, and a failed one as broken off.
+
+A helper can take the whole content of a file and break off before the end, so a transfer from this computer that failed is not simply left out: "Broken off while being sent: 1. Some or all of their content may have left this computer." (*Beim Senden abgebrochen: 1. Ihr Inhalt kann diesen Computer ganz oder teilweise verlassen haben.*), on a row of its own if there are any. That counts every failed one of which bytes had been handed over, one that was cut short or stood still (a block can go before it is counted), and one whose end was never said. So whatever may have left is in "sent" or in "broken off"; a failure that came before anything was read is in neither.
 
 Which sentence: the model waits for `InviteSpent`, the last event. The host core sends `SessionEnded { HostDisconnected }` before it for a refusal, a wrong code and an unanswered request alike, so the end reason alone would say "You disconnected" of a wrong code. If the session never became active and the spend reason is not `SessionEnded`, the spend reason chooses the sentence; otherwise the end reason does (*author's call*). The end reasons that can come without a session have another sentence there, because the one for a session would be untrue.
 
 | What happened | Sentence |
 |---|---|
 | `HostDisconnected`, by the button or the window | You disconnected. |
+| `HostDisconnected`, and nobody pressed anything (a signal, or the program itself) | The connection was ended on this computer. (*Die Verbindung wurde auf diesem Computer beendet.*) |
 | `HelperDisconnected` | The helper ended the session. |
 | `HelperDisconnected`, no session (the helper left while the request was open, whatever was answered) | The helper left before a session began. The invite cannot be used again. (*Der Helfer ist gegangen, bevor eine Sitzung begonnen hat. Die Einladung kann nicht noch einmal verwendet werden.*) |
 | `ConnectionLost` | The connection to the helper was lost. |
@@ -271,8 +274,8 @@ Which sentence: the model waits for `InviteSpent`, the last event. The host core
 | `HelperStalled` | The helper stopped responding. |
 | `TooManyRefusals` | The session ended because too many of the helper's commands were refused. |
 | `AuditFailed`, after `AuditLogUnavailable` | The session did not begin because its log could not be made. Below it, on a row of its own, what the system said. |
-| `AuditFailed`, otherwise | The session ended because the log could no longer be written. (The host core gives no reason then.) |
-| `AuditFailed`, otherwise, no session (the window took neither the session nor the reason) | The log could not be written, and no session began. (*Das Protokoll konnte nicht geschrieben werden, und es hat keine Sitzung begonnen.*) |
+| `AuditFailed`, otherwise | The session has ended. Its log could not be completed. (*Die Sitzung ist beendet. Ihr Protokoll konnte nicht vollständig geschrieben werden.*) No cause is named: the host core puts this reason in place of any other if the log cannot be closed. |
+| `AuditFailed`, otherwise, no session (the window took neither the session nor the reason) | No session began, and the log could not be completed. (*Es hat keine Sitzung begonnen, und das Protokoll konnte nicht vollständig geschrieben werden.*) |
 | `HostClosed` | The session ended because this window could no longer show what happens. |
 | `HostClosed`, no session | No session began because this window could no longer show what happens. (*Es hat keine Sitzung begonnen, weil dieses Fenster nicht mehr zeigen konnte, was passiert.*) |
 | No reason, or one that cannot be (`TooManyRefusals` or `HelperStalled` without a session), or a host that closed without a word and without being told to | The reason is an error in this program. (*Der Grund ist ein Fehler in diesem Programm.*) |
@@ -291,7 +294,7 @@ Which sentence: the model waits for `InviteSpent`, the last event. The host core
 | `Host::start`: `Randomness` | This computer gave no random numbers, so no invite can be made. (*Dieser Computer hat keine Zufallszahlen geliefert; es kann keine Einladung erstellt werden.*) |
 | Not closed within 30 seconds | This program did not finish closing in time. Check that nothing the helper started is still running. |
 
-The host core does not say why it spent an invite as `Denied`; the model knows what it sent, and of that the first counts. Its clock starts later than the host core's: the request can wait up to `EVENT_SEND_TIMEOUT` (5 seconds) for its place among the events. So the time counts as over from 5 seconds before the end of the countdown.
+The host core does not say why it spent an invite as `Denied`; the model knows what it sent, and of that the first counts. Its clock starts later than the host core's: the request can wait up to `EVENT_SEND_TIMEOUT` (5 seconds) for its place among the events. So the time counts as over from 5 seconds before the end of the countdown. If one of the two last events is missing, no cause is guessed: without `InviteSpent` an unanswered request reads "The connection was refused.", since it can have been a wrong code, and a spend reason that is no refusal is never called one.
 
 ### Every event, and what the window shows
 
