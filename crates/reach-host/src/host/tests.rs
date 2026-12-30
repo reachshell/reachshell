@@ -455,21 +455,31 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
 
     let log = captured.text();
     for expected in ["helper authenticated", "session approved", "session ended"] {
-        assert!(log.contains(expected), "nothing captured: {log}");
+        assert!(log.contains(expected), "{expected:?} was not captured");
     }
     let invite = rig.invite.as_str();
-    let mut forbidden = vec![
-        invite.to_owned(),
-        invite.trim_start_matches("rs1.").to_owned(),
-        common::CODE.to_owned(),
-        TOKEN.to_owned(),
-        "marker-in".to_owned(),
-        "not a header".to_owned(),
+    let forbidden = [
+        ("the invite", vec![invite.to_owned()]),
+        (
+            "the invite without its prefix",
+            vec![invite.trim_start_matches("rs1.").to_owned()],
+        ),
+        ("the verification code", vec![common::CODE.to_owned()]),
+        ("the relay token", vec![TOKEN.to_owned()]),
+        ("a command or its output", vec!["marker-in".to_owned()]),
+        ("a refused header", vec!["not a header".to_owned()]),
+        ("the one-time secret", spellings(&SECRET)),
+        ("the host key", spellings(&HOST_KEY)),
     ];
-    forbidden.extend(spellings(&SECRET));
-    forbidden.extend(spellings(&HOST_KEY));
-    for secret in forbidden {
-        assert!(!log.contains(&secret), "{secret:?} is in the log:\n{log}");
+    // Says which and in which spelling, and shows neither it nor the log: the
+    // output of a failed test is a log too.
+    for (name, spellings) in forbidden {
+        for (n, spelling) in spellings.iter().enumerate() {
+            assert!(
+                !log.contains(spelling),
+                "{name} is in the log, spelling {n}"
+            );
+        }
     }
 }
 

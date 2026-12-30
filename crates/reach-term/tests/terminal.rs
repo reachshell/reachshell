@@ -230,7 +230,7 @@ async fn the_events_of_a_host_reach_the_screen() {
             .await
             .unwrap()
             .unwrap();
-        assert!(got > 0, "no invite in {:?}", plain(&shown));
+        assert!(got > 0, "the screen ended without an invite");
     }
     handle.disconnect().await;
     timeout(PATIENCE, front_end)
@@ -311,7 +311,7 @@ async fn garbage_input_reprompts_without_deciding() {
     rig.shows(REPROMPT, garbage.len() + 1).await;
     assert!(!rig.text().contains("77777") && !rig.text().contains("12345"));
     // Nobody has typed the code yet, so it is nowhere on the screen.
-    assert!(!rig.text().contains(&code), "{}", rig.text());
+    assert!(!rig.text().contains(&code), "the code is on the screen");
     // Still pending: the right code approves.
     rig.types(&code).await;
     let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))

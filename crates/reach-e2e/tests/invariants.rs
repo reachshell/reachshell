@@ -715,27 +715,38 @@ async fn invariant_7_no_secret_in_any_log() {
         );
     }
 
+    // No message from here on shows the text that was searched: it would put
+    // what was found into the log of the test run.
+
     // Our diagnostic log, every level: no secret, no token, no code, nothing
     // of a command or its output.
     for line in lines.iter().filter(|line| line.is_ours()) {
         for secret in never.iter().chain([&token]) {
             assert!(
                 !secret.found_in(&line.text),
-                "{} is in the log: {line:?}",
-                secret.name
+                "{} is in the log, in a line of {}",
+                secret.name,
+                line.target
             );
         }
-        for data in ["marker-in", &verification.to_string().replace(' ', "")] {
+        for (name, data) in [
+            ("a command or its output", "marker-in"),
+            (
+                "the verification code",
+                &verification.to_string().replace(' ', ""),
+            ),
+        ] {
             assert!(
                 !line.text.contains(data),
-                "{data:?} is in the log: {line:?}"
+                "{name} is in the log, in a line of {}",
+                line.target
             );
         }
     }
     // Error messages, as a person or an agent would see them.
-    for error in &errors {
+    for (n, error) in errors.iter().enumerate() {
         for secret in never.iter().chain([&token]) {
-            assert!(!secret.found_in(error), "{} is in: {error}", secret.name);
+            assert!(!secret.found_in(error), "{} is in error {n}", secret.name);
         }
     }
     // Both audit logs: the code and the commands belong there, secrets not.
@@ -743,16 +754,12 @@ async fn invariant_7_no_secret_in_any_log() {
     audit.append(&mut read_all(&rig.helper_logs()));
     assert_eq!(audit.len(), 2);
     for log in &audit {
-        assert!(log.contains(&verification.to_string()), "{log}");
-        assert!(log.contains("marker-in-output"), "{log}");
-        assert!(log.contains("marker-in-path"), "{log}");
-        assert!(!log.contains("marker-in-content"), "{log}");
+        assert!(log.contains(&verification.to_string()), "no code");
+        assert!(log.contains("marker-in-output"), "no output");
+        assert!(log.contains("marker-in-path"), "no path");
+        assert!(!log.contains("marker-in-content"), "content of a file");
         for secret in never.iter().chain([&token]) {
-            assert!(
-                !secret.found_in(log),
-                "{} is in an audit log: {log}",
-                secret.name
-            );
+            assert!(!secret.found_in(log), "{} is in an audit log", secret.name);
         }
     }
     // The libraries' lines, which no executable role writes anywhere: the host
@@ -764,8 +771,9 @@ async fn invariant_7_no_secret_in_any_log() {
         for secret in &never {
             assert!(
                 !secret.found_in(&line.text),
-                "{} is in a library's log: {line:?}",
-                secret.name
+                "{} is in a library's log, in a line of {}",
+                secret.name,
+                line.target
             );
         }
         let the_request = line.target == "tungstenite::handshake::client"
@@ -773,7 +781,8 @@ async fn invariant_7_no_secret_in_any_log() {
             && line.text.starts_with("TRACE Request: ");
         assert!(
             the_request || !token.found_in(&line.text),
-            "the access token is in a library's log: {line:?}"
+            "the access token is in a library's log, in a line of {}",
+            line.target
         );
     }
 
@@ -783,9 +792,10 @@ async fn invariant_7_no_secret_in_any_log() {
         .map(|line| line.text.as_str())
         .chain(errors.iter().map(String::as_str))
         .chain(audit.iter().map(String::as_str));
-    if let Some(text) = find_private_key(everything, &rig.invite.host_key) {
-        panic!("the host's private key is in: {text}");
-    }
+    assert!(
+        find_private_key(everything, &rig.invite.host_key).is_none(),
+        "the host's private key is in a log or an error"
+    );
 }
 
 /// The names of everything `reach-relay` ships with.

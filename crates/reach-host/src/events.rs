@@ -518,8 +518,8 @@ mod tests {
         ];
         for (event, name) in events.into_iter().zip(names) {
             let text = format!("{event:?}");
+            assert!(!text.contains("hunter2"), "{name} shows it");
             assert!(text.starts_with(name), "{text}");
-            assert!(!text.contains("hunter2"), "{text}");
         }
     }
 

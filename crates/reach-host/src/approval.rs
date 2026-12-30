@@ -198,7 +198,7 @@ mod tests {
     #[test]
     fn a_decision_does_not_print_the_code() {
         let text = format!("{:?}", Decision::Code(code("483921")));
-        assert!(!text.contains("483921"), "{text}");
+        assert!(!text.contains("483921"), "the code is shown");
         assert_eq!(text, "Code(<redacted>)");
         assert_eq!(format!("{:?}", Decision::Deny), "Deny");
     }

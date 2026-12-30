@@ -378,14 +378,17 @@ mod tests {
     #[test]
     fn chat_mangling_is_cleaned() {
         let text = sample().encode();
-        for mangled in [
+        for (n, mangled) in [
             format!("\"{}\"", &text[..]),
             format!("\u{201E}{}\u{201C}", &text[..]),
             format!("{}\r\n{}\n{}", &text[..2], &text[2..30], &text[30..]),
             format!("{}\u{200B}{}", &text[..20], &text[20..]),
             format!("{} ", &text[..]),
-        ] {
-            assert_eq!(RelaySetup::decode(&mangled), Ok(sample()), "{mangled:?}");
+        ]
+        .iter()
+        .enumerate()
+        {
+            assert_eq!(RelaySetup::decode(mangled), Ok(sample()), "way {n}");
         }
     }
 

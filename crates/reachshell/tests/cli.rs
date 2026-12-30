@@ -99,7 +99,7 @@ fn connect_prints_code_and_returns_while_pending() {
     world.remember(&connected.name);
     assert!(connected.name.starts_with("host-") && connected.name.len() == 9);
     let code = connected.code.as_bytes();
-    assert_eq!(code.len(), 7, "{}", connected.code);
+    assert_eq!(code.len(), 7);
     assert_eq!(code[3], b' ');
     host.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
 }
@@ -215,7 +215,7 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
         let output = finish(command, b"", PATIENCE);
         assert_eq!(output.status.code(), Some(0));
         let said = text(&output.stdout);
-        assert!(!said.contains("sekret-token-value"), "{said}");
+        assert!(!said.contains("sekret-token-value"), "the token is in it");
         // Wrapped or not.
         said.split_whitespace().collect::<Vec<_>>().join(" ")
     };
@@ -1200,6 +1200,11 @@ fn invariant_7_no_role_writes_a_library_log() {
     // Ends what it writes, so that all of it can be read.
     drop(relay);
     for line in relay_wrote.recv_timeout(PATIENCE).unwrap().lines() {
+        // First, so that no message below shows a token.
+        assert!(
+            !line.contains(TOKEN) && !line.contains("Bearer"),
+            "the relay wrote a token"
+        );
         // Its own events, `info` and above, and the warnings of the program.
         assert!(
             ["INFO ", "WARN ", "ERROR ", "reachshell: "]
@@ -1207,7 +1212,6 @@ fn invariant_7_no_role_writes_a_library_log() {
                 .any(|start| line.starts_with(start)),
             "the relay wrote: {line}"
         );
-        assert!(!line.contains(TOKEN) && !line.contains("Bearer"), "{line}");
     }
 }
 

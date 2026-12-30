@@ -338,9 +338,9 @@ fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
     terminal.until("the access token is missing or wrong");
     assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
     let screen = text(&terminal.shown);
+    assert!(!screen.contains("a-wrong-token"), "the token is shown");
+    assert!(!screen.contains("rs1."), "an invite is shown");
     assert!(!screen.contains("It works once"), "{screen}");
-    assert!(!screen.contains("rs1."), "{screen}");
-    assert!(!screen.contains("a-wrong-token"), "{screen}");
 }
 
 /// Assertions that something is not on the screen need all of the screen.
@@ -593,9 +593,9 @@ fn the_relay_token_of_the_host_reaches_no_command() {
     let output = world.run(&["exec", "--", "env"]);
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let said = text(&output.stdout);
-    assert!(said.contains("the-rest-is-inherited"), "{said}");
+    assert!(!said.contains("sekret-relay-token"), "the token is there");
     assert!(!said.contains("REACHSHELL_RELAY_TOKEN"), "{said}");
-    assert!(!said.contains("sekret-relay-token"), "{said}");
+    assert!(said.contains("the-rest-is-inherited"), "{said}");
 }
 
 /// A session process with a session, and its socket file.

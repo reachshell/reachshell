@@ -1017,9 +1017,9 @@ async fn a_command_does_not_inherit_the_relay_token() {
             let output = run(shell, list).await;
             assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
             let said = output.text();
+            assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
             // The rest of the environment is there.
             assert!(said.contains(CHILD), "{shell}: {said}");
-            assert!(!said.contains("sekret-relay-token"), "{shell}: {said}");
         }
         return;
     }

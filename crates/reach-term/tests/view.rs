@@ -480,8 +480,8 @@ fn the_invite_follows_the_warning() {
     });
     let warning = shown.find("Only continue if you know the person").unwrap();
     let invite = shown.find("\nreach1-abcdef\n").unwrap();
-    assert!(warning < invite, "{shown}");
-    assert!(shown.contains("15 minutes"), "{shown}");
+    assert!(warning < invite);
+    assert!(shown.contains("15 minutes"));
 }
 
 #[test]

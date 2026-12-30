@@ -285,7 +285,7 @@ async fn audit_log_verifies_and_has_expected_records() {
             assert_eq!(*host_key, rig.invite.host_key.to_string());
             assert!(device_key.starts_with("SHA256:"));
             assert_eq!(helper_label, USER);
-            assert_eq!(verification_code, common::CODE);
+            assert!(verification_code == common::CODE, "another code");
             assert_eq!(relay, "ws://127.0.0.1:1");
             // The host knows its own rights, unlike the helper.
             assert_eq!(*elevated, Some(reach_host::is_elevated()));

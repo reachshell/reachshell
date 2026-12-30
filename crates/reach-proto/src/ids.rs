@@ -397,10 +397,10 @@ mod tests {
     fn secret_debug_is_redacted() {
         let bytes = *b"QzJxKvWqYbZg0123456789!#$%&*+=^~";
         let shown = format!("{:?}", OneTimeSecret::from_bytes(bytes));
-        assert_eq!(shown, "OneTimeSecret(<redacted>)");
-        for leak in renderings(&bytes) {
-            assert!(!shown.contains(&leak), "leaked {leak}");
+        for (n, leak) in renderings(&bytes).iter().enumerate() {
+            assert!(!shown.contains(leak), "leaked, rendering {n}");
         }
+        assert_eq!(shown, "OneTimeSecret(<redacted>)");
         for byte in bytes {
             assert!(!shown.contains(&format!("{byte:02x}")));
         }
@@ -411,10 +411,10 @@ mod tests {
         let text = "QZ9-kvw_7Jq!";
         let token = AccessToken::parse(text).unwrap();
         let shown = format!("{token:?}");
-        assert_eq!(shown, "AccessToken(<redacted>)");
-        for leak in renderings(text.as_bytes()) {
-            assert!(!shown.contains(&leak), "leaked {leak}");
+        for (n, leak) in renderings(text.as_bytes()).iter().enumerate() {
+            assert!(!shown.contains(leak), "leaked, rendering {n}");
         }
+        assert_eq!(shown, "AccessToken(<redacted>)");
         for ch in "QZ9-_7J!".chars() {
             assert!(!shown.contains(ch), "leaked {ch}");
         }
