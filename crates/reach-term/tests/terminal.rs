@@ -140,9 +140,9 @@ impl Rig {
             let mut buffer = [0; 4096];
             let read = timeout(PATIENCE, self.screen.read(&mut buffer))
                 .await
-                .unwrap_or_else(|_| panic!("no {wanted:?} in {:?}", self.text()))
+                .unwrap_or_else(|_| panic!("no {wanted:?} in {:?}", quiet(&self.text())))
                 .unwrap();
-            assert!(read > 0, "no {wanted:?} in {:?}", self.text());
+            assert!(read > 0, "no {wanted:?} in {:?}", quiet(&self.text()));
             self.shown.extend_from_slice(&buffer[..read]);
         }
     }
@@ -177,6 +177,41 @@ impl Rig {
 /// What the screen says, without the isolates around untrusted text.
 fn plain(shown: &[u8]) -> String {
     String::from_utf8_lossy(shown).replace(['\u{2068}', '\u{2069}'], "")
+}
+
+/// What was on a screen, for the message of a failed test, which is a log too:
+/// an invite, a setup text, a token of these tests and a code are each only
+/// named.
+fn quiet(screen: &str) -> String {
+    let mut quiet = String::new();
+    for word in screen.split_inclusive(char::is_whitespace) {
+        let end = word.trim_end().len();
+        let (said, blank) = word.split_at(end);
+        // `rss1.` holds no `rs1.`.
+        let secret = ["rs1.", "rss1."].iter().find_map(|start| said.find(start));
+        if let Some(at) = secret {
+            quiet.push_str(&said[..at]);
+            quiet.push_str("<an invite or setup text>");
+        } else if said
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() == 6)
+        {
+            quiet.push_str("<a code>");
+        } else {
+            quiet.push_str(said);
+        }
+        quiet.push_str(blank);
+    }
+    quiet
+}
+
+#[test]
+fn a_failed_test_shows_no_secret_of_the_screen() {
+    let screen = "It works once:\n rs1.AbC-_9\n48392 483921 1234567 end";
+    assert_eq!(
+        quiet(screen),
+        "It works once:\n <an invite or setup text>\n48392 <a code> 1234567 end"
+    );
 }
 
 async fn refused(pending: PendingSession, rig: &Rig) {
@@ -259,15 +294,27 @@ async fn the_typed_code_approves_and_deny_or_a_wrong_code_refuses() {
     let (exit, ()) = tokio::join!(run, drain);
     exit.unwrap();
     rig.shows("(command 1 ended with exit code 0)", 1).await;
-    assert!(rig.text().contains("\n> echo hello\n"), "{}", rig.text());
-    assert!(rig.text().contains("\n    hello\n"), "{}", rig.text());
+    assert!(
+        rig.text().contains("\n> echo hello\n"),
+        "{}",
+        quiet(&rig.text())
+    );
+    assert!(
+        rig.text().contains("\n    hello\n"),
+        "{}",
+        quiet(&rig.text())
+    );
 
     // What is typed during the session decides and disconnects nothing.
     rig.types("deny").await;
     session.disconnect().await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("The helper ended the session."), "{shown}");
+    assert!(
+        shown.contains("The helper ended the session."),
+        "{}",
+        quiet(&shown)
+    );
 
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
@@ -276,7 +323,11 @@ async fn the_typed_code_approves_and_deny_or_a_wrong_code_refuses() {
     refused(pending, &rig).await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("You refused the helper."), "{shown}");
+    assert!(
+        shown.contains("You refused the helper."),
+        "{}",
+        quiet(&shown)
+    );
 
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
@@ -290,7 +341,11 @@ async fn the_typed_code_approves_and_deny_or_a_wrong_code_refuses() {
     refused(pending, &rig).await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("The code did not match."), "{shown}");
+    assert!(
+        shown.contains("The code did not match."),
+        "{}",
+        quiet(&shown)
+    );
 }
 
 #[tokio::test]
@@ -340,7 +395,8 @@ async fn interrupt_disconnects() {
     result.unwrap();
     assert!(
         shown.contains("This computer ended the session."),
-        "{shown}"
+        "{}",
+        quiet(&shown)
     );
 }
 

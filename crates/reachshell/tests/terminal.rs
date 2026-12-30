@@ -22,7 +22,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use common::{Connected, PATIENCE, World, spawn, text};
+use common::{Connected, PATIENCE, World, quiet, spawn, text};
 use reach_proto::ids::AccessToken;
 use reach_proto::invite::Invite;
 use reach_relay::{Relay, RelayLimits, TokenAdmission};
@@ -106,12 +106,17 @@ impl Terminal {
         }
     }
 
+    /// The screen, for the message of a failed test.
+    fn quiet(&self) -> String {
+        quiet(&text(&self.shown))
+    }
+
     fn until(&mut self, wanted: &str) {
         let by = Instant::now() + PATIENCE;
         while !text(&self.shown).contains(wanted) {
             let left = by.saturating_duration_since(Instant::now());
             let Ok(piece) = self.output.recv_timeout(left) else {
-                panic!("no {wanted:?} on the screen: {}", text(&self.shown));
+                panic!("no {wanted:?} on the screen: {}", self.quiet());
             };
             self.shown.extend(piece);
         }
@@ -153,7 +158,7 @@ impl Terminal {
                 // The reader has seen the end and is gone.
                 Err(mpsc::RecvTimeoutError::Disconnected) => return status,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    panic!("something still holds the terminal: {}", text(&self.shown))
+                    panic!("something still holds the terminal: {}", self.quiet())
                 }
             }
         }
@@ -176,6 +181,17 @@ fn host_with(world: &World, columns: u16, env: &[(&str, &str)]) -> Terminal {
     let args = ["host", "--no-gui", "--relay", &world.relay, "--audit-dir"];
     let args: Vec<&str> = args.into_iter().chain(logs.to_str()).collect();
     Terminal::start_with(world, &args, columns, env)
+}
+
+#[test]
+fn a_failed_test_shows_no_secret_of_the_screen() {
+    let screen = "It works once:\r\n rs1.AbC-_9\r\n\"rss1.xyz\" 48392 483921\r\n\
+                  TOKEN=a-wrong-token 1234567 end";
+    assert_eq!(
+        quiet(screen),
+        "It works once:\r\n <an invite or setup text>\r\n\"<an invite or setup text> 48392 \
+         <a code>\r\n<a token> 1234567 end"
+    );
 }
 
 #[test]
@@ -222,11 +238,15 @@ fn host_refuses_an_audit_directory_that_is_not_the_users_alone() {
             ("XDG_STATE_HOME", state.to_str().unwrap()),
         ];
         let mut terminal = Terminal::start_with(&world, &all, 200, &env);
-        assert!(!terminal.end().success(), "{}", text(&terminal.shown));
+        assert!(!terminal.end().success(), "{}", terminal.quiet());
         let screen = text(&terminal.shown);
         let wanted = format!("{}: {says}", directory.display());
-        assert!(screen.contains(&wanted), "no {wanted:?}: {screen}");
-        assert!(!screen.contains("invite"), "{screen}");
+        assert!(
+            screen.contains(&wanted),
+            "no {wanted:?}: {}",
+            terminal.quiet()
+        );
+        assert!(!screen.contains("invite"), "{}", terminal.quiet());
     };
     for (n, (unfit, says)) in common::UNFIT.into_iter().enumerate() {
         let named = world.dir.path().join(format!("named-{n}"));
@@ -283,7 +303,7 @@ fn a_signal_ends_a_host_that_is_still_clearing_away() {
         thread::sleep(Duration::from_millis(5));
     }
     terminal.signal(Signal::INT);
-    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    assert_eq!(terminal.end().code(), Some(2), "{}", terminal.quiet());
     assert!(left() > 0, "the signal waited for the clean-up to finish");
     assert!(!text(&terminal.shown).contains("Connecting"));
 }
@@ -307,11 +327,16 @@ fn host_without_a_reachable_relay_says_so_and_shows_no_invite() {
     terminal.until("could not connect");
     assert!(began.elapsed() < Duration::from_secs(20));
     terminal.signal(Signal::INT);
-    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    assert_eq!(terminal.end().code(), Some(2), "{}", terminal.quiet());
     let screen = text(&terminal.shown);
-    assert!(!screen.contains("It works once"), "{screen}");
-    assert!(!screen.contains("rs1."), "{screen}");
-    assert_eq!(screen.matches("could not connect").count(), 1, "{screen}");
+    assert!(!screen.contains("It works once"), "{}", terminal.quiet());
+    assert!(!screen.contains("rs1."), "{}", terminal.quiet());
+    assert_eq!(
+        screen.matches("could not connect").count(),
+        1,
+        "{}",
+        terminal.quiet()
+    );
 }
 
 #[test]
@@ -336,11 +361,11 @@ fn host_that_the_relay_refuses_shows_no_invite_and_fails() {
     let env = [("REACHSHELL_RELAY_TOKEN", "a-wrong-token")];
     let mut terminal = Terminal::start_with(&world, &args, 80, &env);
     terminal.until("the access token is missing or wrong");
-    assert_eq!(terminal.end().code(), Some(2), "{}", text(&terminal.shown));
+    assert_eq!(terminal.end().code(), Some(2), "{}", terminal.quiet());
     let screen = text(&terminal.shown);
     assert!(!screen.contains("a-wrong-token"), "the token is shown");
     assert!(!screen.contains("rs1."), "an invite is shown");
-    assert!(!screen.contains("It works once"), "{screen}");
+    assert!(!screen.contains("It works once"), "{}", terminal.quiet());
 }
 
 /// Assertions that something is not on the screen need all of the screen.
@@ -355,11 +380,7 @@ fn what_ends_has_all_it_wrote() {
     assert_eq!(terminal.end().code(), Some(0));
     let last = text(&whole);
     let last = last.trim_end().lines().last().unwrap();
-    assert!(
-        text(&terminal.shown).contains(last),
-        "{}",
-        text(&terminal.shown)
-    );
+    assert!(text(&terminal.shown).contains(last), "{}", terminal.quiet());
 }
 
 /// A terminal is where a text is read off and copied, so the person is told
@@ -526,7 +547,8 @@ fn invariant_7_the_host_writes_no_diagnostic_log() {
     ] {
         assert!(
             !screen.contains(sign),
-            "{sign:?} is on the screen: {screen}"
+            "{sign:?} is on the screen: {}",
+            terminal.quiet()
         );
     }
 }
@@ -594,8 +616,8 @@ fn the_relay_token_of_the_host_reaches_no_command() {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
     let said = text(&output.stdout);
     assert!(!said.contains("sekret-relay-token"), "the token is there");
-    assert!(!said.contains("REACHSHELL_RELAY_TOKEN"), "{said}");
-    assert!(said.contains("the-rest-is-inherited"), "{said}");
+    assert!(!said.contains("REACHSHELL_RELAY_TOKEN"), "{}", quiet(&said));
+    assert!(said.contains("the-rest-is-inherited"), "{}", quiet(&said));
 }
 
 /// A session process with a session, and its socket file.
@@ -811,7 +833,7 @@ mod root {
             "does not read REACHSHELL_RUNTIME_DIR, REACHSHELL_DEVICE_KEY, REACHSHELL_AUDIT_DIR",
             "The audit log of this host is kept in /var/lib/reachshell/audit.",
         ] {
-            assert!(screen.contains(said), "{screen}");
+            assert!(screen.contains(said), "{}", terminal.quiet());
         }
         let output = helper(&["connect", "-"], invite.as_bytes());
         assert!(text(&output.stderr).contains("does not read REACHSHELL_"));
@@ -822,7 +844,8 @@ mod root {
         let screen = text(&terminal.shown);
         assert!(
             screen.contains("This program has administrator rights"),
-            "{screen}"
+            "{}",
+            terminal.quiet()
         );
         let keyboard = terminal.keyboard.as_mut().unwrap();
         writeln!(keyboard, "{}", connected.code).unwrap();
@@ -862,7 +885,7 @@ mod root {
             );
             assert_eq!(terminal.end().code(), Some(2));
             let screen = text(&terminal.shown);
-            assert!(screen.contains(refused), "{screen}");
+            assert!(screen.contains(refused), "{}", terminal.quiet());
             assert!(!named.exists());
         }
         // For the step that asks: a test that skipped itself counts as passed.

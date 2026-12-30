@@ -54,6 +54,34 @@ pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// What was on a screen, for the message of a failed test, which is a log too:
+/// an invite, a setup text, a token of these tests and a code are each only
+/// named.
+pub fn quiet(screen: &str) -> String {
+    let mut quiet = String::new();
+    for word in screen.split_inclusive(char::is_whitespace) {
+        let end = word.trim_end().len();
+        let (said, blank) = word.split_at(end);
+        // `rss1.` holds no `rs1.`.
+        let secret = ["rs1.", "rss1."].iter().find_map(|start| said.find(start));
+        if let Some(at) = secret {
+            quiet.push_str(&said[..at]);
+            quiet.push_str("<an invite or setup text>");
+        } else if said.contains("-token") {
+            quiet.push_str("<a token>");
+        } else if said
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() == 6)
+        {
+            quiet.push_str("<a code>");
+        } else {
+            quiet.push_str(said);
+        }
+        quiet.push_str(blank);
+    }
+    quiet
+}
+
 /// Everything of one test: a relay, and the directories of one helper.
 pub struct World {
     pub runtime: Runtime,
@@ -317,13 +345,11 @@ impl Connected {
         let line = said.trim_end();
         let name = line.split('"').nth(1).unwrap().to_owned();
         let code = line.rsplit_once("this code: ").unwrap().1.to_owned();
-        assert_eq!(
-            line,
-            format!(
-                "Session \"{name}\" is waiting for approval. Tell the person at the host this \
-                 code: {code}"
-            )
+        let whole = format!(
+            "Session \"{name}\" is waiting for approval. Tell the person at the host this \
+             code: {code}"
         );
+        assert!(line == whole, "`connect` said something else as well");
         Self { name, code }
     }
 }
