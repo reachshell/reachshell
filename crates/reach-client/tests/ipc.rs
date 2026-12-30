@@ -488,6 +488,24 @@ fn frame_over_limit_is_refused() {
     ));
 }
 
+#[test]
+fn a_frame_of_exactly_the_limit_is_taken_and_one_byte_more_is_not() {
+    // What is around the text, without the four bytes of the length.
+    let around = encode(&exec("")).unwrap().len() - 4;
+    let longest = exec(&"a".repeat(MAX_IPC_MESSAGE - around));
+    let frame = encode(&longest).unwrap();
+    assert_eq!(frame.len(), 4 + MAX_IPC_MESSAGE);
+    assert_eq!(decode(&frame).unwrap(), longest);
+    let over = exec(&"a".repeat(MAX_IPC_MESSAGE - around + 1));
+    assert!(matches!(encode(&over), Err(IpcError::TooLong)));
+    // The same from somebody who does not count.
+    let mut frame = serde_json::to_vec(&over).unwrap();
+    assert_eq!(frame.len(), MAX_IPC_MESSAGE + 1);
+    let length = u32::try_from(frame.len()).unwrap().to_be_bytes();
+    frame.splice(..0, length);
+    assert!(matches!(decode(&frame), Err(IpcError::TooLong)));
+}
+
 /// JSON writes a control character as six bytes, the most a command byte can
 /// become.
 #[test]
@@ -506,6 +524,10 @@ async fn a_command_over_the_limit_is_refused_and_the_limit_named() {
     let error = sockets.request("one", request).await.map(drop).unwrap_err();
     assert!(matches!(error, IpcError::CommandTooLong), "{error:?}");
     assert!(error.to_string().contains(&MAX_COMMAND_LEN.to_string()));
+    // The longest one would be sent if there were a session.
+    let request = exec(&"a".repeat(MAX_COMMAND_LEN));
+    let error = sockets.request("one", request).await.map(drop).unwrap_err();
+    assert!(matches!(error, IpcError::NoSession), "{error:?}");
 }
 
 #[test]
@@ -1914,6 +1936,20 @@ fn a_note_that_is_no_note_is_removed_and_counts_as_none() {
         sockets.take_note("one"),
         Some((ErrorKind::Lost, "why".to_owned()))
     );
+}
+
+/// The fuzz target of the notes goes through this.
+#[test]
+fn a_note_as_it_is_written_is_parsed() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    let sockets = LocalSockets::at(&run);
+    sockets.runtime_dir().unwrap();
+    sockets.leave_note("one", ErrorKind::Lost, "gone").unwrap();
+    let written = std::fs::read(note_file(&run, "one")).unwrap();
+    let note = reach_client::ipc::parse_note(&written);
+    assert_eq!(note, Some((ErrorKind::Lost, "gone".to_owned())));
+    assert_eq!(reach_client::ipc::parse_note(b"{}"), None);
 }
 
 #[cfg(unix)]

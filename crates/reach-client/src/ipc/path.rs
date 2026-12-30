@@ -164,16 +164,6 @@ impl LocalSockets {
     }
 }
 
-/// The directory of the current user's local sockets; see
-/// [`LocalSockets::runtime_dir`].
-///
-/// # Errors
-///
-/// [`IpcError::UnsafeDirectory`] or [`IpcError::Io`].
-pub fn runtime_dir() -> Result<PathBuf, IpcError> {
-    LocalSockets::user()?.runtime_dir()
-}
-
 /// Checks a session name. It becomes part of a path or a pipe name, so nothing
 /// else than this gets there.
 ///
@@ -188,22 +178,4 @@ pub fn validate_name(name: &str) -> Result<(), IpcError> {
     } else {
         Err(IpcError::BadName)
     }
-}
-
-/// The names of the current user's running sessions.
-///
-/// # Errors
-///
-/// See [`LocalSockets::list_sessions`].
-pub fn list_sessions() -> Result<Vec<String>, IpcError> {
-    LocalSockets::user()?.list_sessions()
-}
-
-/// The given name, or the name of the current user's only running session.
-///
-/// # Errors
-///
-/// See [`LocalSockets::resolve`].
-pub fn resolve(name: Option<&str>) -> Result<String, IpcError> {
-    LocalSockets::user()?.resolve(name)
 }

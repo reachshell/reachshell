@@ -73,3 +73,17 @@ fn split(target: &Path) -> Result<(&Path, &OsStr), Failure> {
         _ => Err(Failure::IsADirectory),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_name_alone_is_in_the_working_directory() {
+        let name = Path::new("file");
+        assert_eq!(split(name), Ok((Path::new("."), name.as_os_str())));
+        let below = Path::new("directory").join(name);
+        let above = Path::new("directory");
+        assert_eq!(split(&below), Ok((above, name.as_os_str())));
+    }
+}

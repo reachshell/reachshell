@@ -594,8 +594,11 @@ impl Script {
 /// Where commands start, and what a relative path of a transfer is under: the
 /// home directory of the user, or the temporary one without it.
 pub(crate) fn working_directory() -> PathBuf {
-    std::env::home_dir()
-        .filter(|home| home.is_absolute() && home.is_dir())
+    usable_home(std::env::home_dir())
+}
+
+fn usable_home(home: Option<PathBuf>) -> PathBuf {
+    home.filter(|home| home.is_absolute() && home.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }
 

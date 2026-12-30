@@ -334,5 +334,7 @@ mod tests {
         assert_eq!(READ_AHEAD_LIMIT, 4 * MIB);
         assert_eq!(MAX_IPC_MESSAGE, 8 * MIB);
         assert_eq!(AUDIT_OUTPUT_CAP, MIB);
+        assert_eq!(TRANSFER_BLOCK, 64 * KIB);
+        assert_eq!(ENDED_NOTE_MAX_AGE, minutes(24 * 60));
     }
 }

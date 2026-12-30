@@ -607,6 +607,35 @@ fn invite_never_appears_in_daemon_arguments() {
     }
 }
 
+/// Without a variable that names it the device key is where the system keeps
+/// the settings of a user.
+#[cfg(unix)]
+#[test]
+fn the_device_key_is_kept_with_the_users_settings() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let settings = if cfg!(target_os = "macos") {
+        "Library/Application Support"
+    } else {
+        ".config"
+    };
+    let home = world.dir.path().join("home");
+    std::fs::create_dir(&home).unwrap();
+    let host = world.host();
+    let mut command = world.command(&["connect", "-"]);
+    command
+        .env("HOME", &home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("REACHSHELL_DEVICE_KEY")
+        .current_dir(world.dir.path());
+    let output = finish(command, host.invite.as_bytes(), PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    world.remember(&Connected::read(&text(&output.stdout)).name);
+    let key = home.join(settings).join("reachshell/device_key");
+    assert!(key.is_file(), "{}", key.display());
+}
+
 #[test]
 fn the_relay_token_is_not_in_the_session_process() {
     let Some(world) = World::new() else {
@@ -1032,6 +1061,41 @@ fn relay_token_can_come_from_environment() {
         );
         assert!(both.0.is_ok() && both.1.is_ok());
     });
+}
+
+/// Whoever runs a relay sees each session end, with what it carried.
+#[test]
+fn a_relay_says_one_line_for_each_session() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut command = world.command(&["relay", "--listen", "127.0.0.1:0"]);
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut relay = Guarded(spawn(&mut command));
+    let wrote = drain(relay.0.stderr.take().unwrap());
+    let line = first_line(relay.0.stdout.take().unwrap());
+    let address = line.trim_end().rsplit(' ').next().unwrap();
+    let url = RelayUrl::parse(&format!("ws://{address}")).unwrap();
+    let session = SessionId::from_bytes([7; 16]);
+    world.runtime.block_on(async {
+        let (host, helper) = tokio::join!(
+            reach_tunnel::connect(&url, None, &session, Role::Host),
+            reach_tunnel::connect(&url, None, &session, Role::Helper),
+        );
+        drop(helper.unwrap());
+        // The relay closes this end after it has written the line.
+        let mut host = host.unwrap();
+        let _ = tokio::io::AsyncReadExt::read_to_end(&mut host, &mut Vec::new()).await;
+    });
+    drop(relay);
+    let wrote = wrote.recv_timeout(PATIENCE).unwrap();
+    let lines: Vec<&str> = wrote.lines().filter(|l| l.starts_with("INFO ")).collect();
+    assert_eq!(lines.len(), 1, "{wrote}");
+    let id = session.to_string();
+    for says in [&format!("session={}", &id[..8]), " bytes=0", " code=1000"] {
+        assert!(lines[0].contains(says), "{says}: {wrote}");
+    }
+    assert!(!lines[0].contains("message="), "{wrote}");
 }
 
 /// An empty variable must not quietly open the relay to everyone.

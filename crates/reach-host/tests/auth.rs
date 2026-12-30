@@ -8,9 +8,12 @@
 )]
 
 use std::borrow::Cow;
+use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use reach_host::{
     Admission, AdmissionPolicy, Decision, EndReason, HostError, HostEvent, InvitePolicy,
@@ -26,6 +29,7 @@ use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKey};
 use russh::{Preferred, kex};
 use sha2::{Digest, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
@@ -146,7 +150,10 @@ impl Host {
         }
     }
 
-    fn serve(&self, stream: tokio::io::DuplexStream) -> Server {
+    fn serve<S>(&self, stream: S) -> Server
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
         let (decisions, taken) = mpsc::channel(1);
         self.decisions.lock().unwrap().push(decisions);
         tokio::spawn(serve(
@@ -542,6 +549,101 @@ async fn a_silent_peer_is_closed() {
     let (_near, far) = tokio::io::duplex(1024);
     let result = host.serve(far).await.unwrap();
     assert!(matches!(result, Err(HostError::AuthTimedOut)), "{result:?}");
+}
+
+/// A stream that keeps what has arrived to itself until a moment, once it is
+/// given one, and wakes nobody then: whoever reads has to come by.
+struct HeldBack {
+    inner: DuplexStream,
+    until: Arc<Mutex<Option<tokio::time::Instant>>>,
+}
+
+impl AsyncRead for HeldBack {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let until = *self.until.lock().unwrap();
+        if until.is_some_and(|until| tokio::time::Instant::now() < until) {
+            return Poll::Pending;
+        }
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HeldBack {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// The secret can be there in the very moment in which the time is up. The host
+/// looks at one of the two first, at random: either the host person is asked, or
+/// the invite is as good as before. It is never spent unasked.
+#[tokio::test(start_paused = true)]
+async fn a_sign_in_at_the_deadline_is_asked_about_or_leaves_the_invite() {
+    /// One of three goes to the deadline: that none does has a chance of less
+    /// than one in ten million.
+    const ROUNDS: usize = 40;
+    let (mut asked, mut too_late) = (0, 0);
+    for _ in 0..ROUNDS {
+        let mut host = Host::new();
+        let (near, far) = tokio::io::duplex(64 * 1024);
+        let until = Arc::default();
+        let deadline = tokio::time::Instant::now() + AUTH_TIMEOUT;
+        let server = host.serve(HeldBack {
+            inner: far,
+            until: Arc::clone(&until),
+        });
+        let recorder = Recorder(Negotiated::default());
+        let config = Arc::new(client_config(MLKEM));
+        let mut client = client::connect_stream(config, near, recorder)
+            .await
+            .unwrap();
+        // Something is heard often enough that no keepalive is due before.
+        for _ in 0..2 {
+            tokio::time::sleep(AUTH_TIMEOUT / 3).await;
+            assert!(partial_success(&prove(&mut client, USER, new_key()).await));
+        }
+        *until.lock().unwrap() = Some(deadline);
+        let offer = tokio::spawn(async move {
+            let _ = client.authenticate_password(USER, password(SECRET)).await;
+            // Kept, so that no goodbye of the helper ends the connection.
+            std::future::pending::<()>().await;
+        });
+
+        let soon = AUTH_TIMEOUT + Duration::from_secs(1);
+        match tokio::time::timeout(soon, host.received.recv()).await {
+            Ok(event) => {
+                assert!(
+                    matches!(event, Some(HostEvent::ApprovalRequested { .. })),
+                    "{event:?}"
+                );
+                asked += 1;
+            }
+            Err(_) => {
+                assert_eq!(host.spent(), None, "spent, and nobody was asked");
+                let result = server.await.unwrap();
+                assert!(matches!(result, Err(HostError::AuthTimedOut)), "{result:?}");
+                too_late += 1;
+            }
+        }
+        offer.abort();
+    }
+    assert!(asked > 0 && too_late > 0, "{asked} asked, {too_late} late");
 }
 
 #[tokio::test(start_paused = true)]

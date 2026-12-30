@@ -69,26 +69,17 @@ impl Outgoing {
         let left = self.size.saturating_sub(self.read);
         let most = usize::try_from(left).map_or(block.len(), |left| left.min(block.len()));
         let (block, _) = block.split_at_mut(most);
-        let read = self.read_file(block)?;
+        let read = read_some(&mut self.file, block)?;
         if read == 0 && left > 0 {
             return Err(Failure::Mismatch);
         }
         let (content, _) = block.split_at(read);
         self.hash.update(content);
         self.read = self.read.saturating_add(read as u64);
-        if self.read == self.size && self.read_file(&mut [0])? > 0 {
+        if self.read == self.size && read_some(&mut self.file, &mut [0])? > 0 {
             return Err(Failure::Mismatch);
         }
         Ok(read)
-    }
-
-    fn read_file(&mut self, block: &mut [u8]) -> Result<usize, Failure> {
-        loop {
-            match self.file.read(block) {
-                Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                result => return result.map_err(|error| read_failure(&error)),
-            }
-        }
     }
 
     /// How many bytes were read so far, and their SHA-256.
@@ -100,6 +91,16 @@ impl Outgoing {
     /// [`read`](Self::read) has returned [`size`](Self::size) bytes.
     pub fn finish(self) -> [u8; 32] {
         self.hash.finalize().into()
+    }
+}
+
+/// One read, begun again if a signal cut it short.
+fn read_some(from: &mut impl Read, block: &mut [u8]) -> Result<usize, Failure> {
+    loop {
+        match from.read(block) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            result => return result.map_err(|error| read_failure(&error)),
+        }
     }
 }
 
@@ -130,5 +131,30 @@ mod tests {
         ] {
             assert_eq!(read_failure(&kind.into()), expected, "{kind}");
         }
+    }
+
+    #[test]
+    fn a_read_goes_on_after_a_signal_and_after_nothing_else() {
+        /// Fails so once for each kind, and gives a byte after that.
+        struct Failing(Vec<ErrorKind>);
+
+        impl Read for Failing {
+            fn read(&mut self, block: &mut [u8]) -> io::Result<usize> {
+                match self.0.pop() {
+                    Some(kind) => Err(kind.into()),
+                    None => {
+                        block[0] = b'x';
+                        Ok(1)
+                    }
+                }
+            }
+        }
+
+        let mut byte = [0];
+        let mut interrupted = Failing(vec![ErrorKind::Interrupted; 2]);
+        assert_eq!(read_some(&mut interrupted, &mut byte), Ok(1));
+        assert_eq!(byte, *b"x");
+        let mut failing = Failing(vec![ErrorKind::PermissionDenied]);
+        assert_eq!(read_some(&mut failing, &mut byte), Err(Failure::Denied));
     }
 }

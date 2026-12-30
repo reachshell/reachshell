@@ -440,6 +440,44 @@ mod tests {
     }
 
     #[test]
+    fn output_takes_room_in_the_backlog() {
+        let event = HostEvent::CommandOutput {
+            seq: 1,
+            stderr: false,
+            bytes: Bytes::from_static(b"output"),
+        };
+        assert_eq!(weight(&event), 6);
+    }
+
+    /// The host learns at once that there is no live view any more, also while
+    /// it waits for room in it.
+    #[tokio::test(start_paused = true)]
+    async fn a_front_end_that_stops_ends_the_wait_for_room() {
+        for drops in [false, true] {
+            let (sender, received) = mpsc::channel(2);
+            let backlog = Backlog::default();
+            let mut events = HostEvents::new(received, backlog.clone());
+            let output = |length| HostEvent::CommandOutput {
+                seq: 1,
+                stderr: false,
+                bytes: vec![0; length].into(),
+            };
+            let full = output(MAX_EVENT_BACKLOG_BYTES);
+            assert!(backlog.send(&sender, full).await);
+            let mut waiting = Box::pin(backlog.send(&sender, output(1)));
+            let limit = Duration::from_secs(1);
+            assert!(tokio::time::timeout(limit, &mut waiting).await.is_err());
+            if drops {
+                drop(events);
+            } else {
+                events.close();
+            }
+            let sent = tokio::time::timeout(limit, waiting).await;
+            assert_eq!(sent, Ok(false));
+        }
+    }
+
+    #[test]
     fn debug_leaves_out_secrets_and_command_data() {
         let events = [
             HostEvent::InviteReady {
@@ -469,9 +507,30 @@ mod tests {
                 force: false,
             },
         ];
-        for event in events {
+        let names = [
+            "InviteReady",
+            "ApprovalRequested",
+            "CommandStarted",
+            "CommandOutput",
+            "TransferStarted",
+        ];
+        for (event, name) in events.into_iter().zip(names) {
             let text = format!("{event:?}");
+            assert!(text.starts_with(name), "{text}");
             assert!(!text.contains("hunter2"), "{text}");
         }
+    }
+
+    #[test]
+    fn debug_of_the_waiting_events_shows_none_of_them() {
+        let (sender, received) = mpsc::channel(1);
+        let sent = sender.try_send(HostEvent::CommandStarted {
+            seq: 1,
+            shell: Shell::Sh,
+            text: "hunter2".to_owned(),
+        });
+        assert!(sent.is_ok());
+        let events = HostEvents::new(received, Backlog::default());
+        assert_eq!(format!("{events:?}"), "HostEvents { .. }");
     }
 }

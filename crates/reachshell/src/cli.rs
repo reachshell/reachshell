@@ -467,6 +467,21 @@ mod tests {
     #[test]
     fn a_secret_does_not_show_in_debug_output() {
         let cli = Cli::try_parse_from(["reachshell", "connect", "RS1-very-secret"]).unwrap();
-        assert!(!format!("{cli:?}").contains("very-secret"));
+        let shown = format!("{cli:?}");
+        assert!(!shown.contains("very-secret"));
+        assert!(shown.contains("Secret(<redacted>)"), "{shown}");
+    }
+
+    #[test]
+    fn a_command_has_two_minutes_unless_it_is_given_a_time() {
+        let limit = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Command::Exec(args) => args.timeout,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(limit(&["reachshell", "exec", "--", "id"]), 120);
+        let given = ["reachshell", "exec", "--timeout", "86400", "--", "id"];
+        assert_eq!(limit(&given), 86400);
+        let over = ["reachshell", "exec", "--timeout", "86401", "--", "id"];
+        assert!(Cli::try_parse_from(over).is_err());
     }
 }

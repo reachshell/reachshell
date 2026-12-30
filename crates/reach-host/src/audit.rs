@@ -114,3 +114,53 @@ impl AuditLog {
         written.map(|_| ()).map_err(|_| AuditFailed)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use reach_audit::MAX_LINE_LEN;
+
+    use super::*;
+
+    async fn log() -> (tempfile::TempDir, Arc<AuditLog>) {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionId::from_bytes([7; 16]);
+        let clock: Clock = Arc::new(|| UNIX_EPOCH);
+        let log = AuditLog::create(dir.path(), &session, clock).await.unwrap();
+        (dir, log)
+    }
+
+    fn record(reason: &str) -> Record {
+        Record::SessionClosed {
+            reason: reason.to_owned(),
+        }
+    }
+
+    fn lines(dir: &tempfile::TempDir) -> usize {
+        let mut files = std::fs::read_dir(dir.path()).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        reach_audit::verify(&path).expect("the log verifies");
+        std::fs::read_to_string(path).unwrap().lines().count()
+    }
+
+    #[tokio::test]
+    async fn nothing_follows_the_last_record() {
+        let (dir, log) = log().await;
+        log.append(record("one")).await.unwrap();
+        log.close("two").await.unwrap();
+        assert_eq!(log.append(record("three")).await, Err(AuditFailed));
+        assert_eq!(log.close("four").await, Err(AuditFailed));
+        assert_eq!(lines(&dir), 2);
+    }
+
+    /// Also if the writer itself could go on: the record that is missing would
+    /// not show in the log.
+    #[tokio::test]
+    async fn nothing_follows_a_record_that_could_not_be_written() {
+        let (dir, log) = log().await;
+        log.append(record("one")).await.unwrap();
+        let too_long = "x".repeat(MAX_LINE_LEN);
+        assert_eq!(log.append(record(&too_long)).await, Err(AuditFailed));
+        assert_eq!(log.append(record("two")).await, Err(AuditFailed));
+        assert_eq!(lines(&dir), 1);
+    }
+}

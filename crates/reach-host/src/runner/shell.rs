@@ -89,4 +89,23 @@ mod tests {
         assert_eq!(find_on_path("sh", Some(&relative), |_| true), None);
         assert_eq!(find_on_path("sh", None, |_| true), None);
     }
+
+    /// What the command text says is all that runs: no profile and no start-up
+    /// command of the registry before it, and no question that waits for ever.
+    #[test]
+    fn shells_run_the_script_and_nothing_of_the_users_before_it() {
+        for shell in [Shell::Sh, Shell::Bash] {
+            assert!(arguments(shell).is_empty(), "{shell}");
+        }
+        for shell in [Shell::Pwsh, Shell::Powershell] {
+            let given = arguments(shell);
+            assert!(given.contains(&"-NoProfile"), "{shell}");
+            assert!(given.contains(&"-NonInteractive"), "{shell}");
+            // The path of the script comes next.
+            assert_eq!(given.last(), Some(&"-File"), "{shell}");
+        }
+        let given = arguments(Shell::Cmd);
+        assert!(given.contains(&"/D") && given.contains(&"/V:OFF"));
+        assert_eq!(given.last(), Some(&"/C"));
+    }
 }

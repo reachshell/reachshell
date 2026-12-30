@@ -282,3 +282,23 @@ impl Channels {
         self.slots().remove(&id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use russh::keys::ssh_encoding::{Decode, Decoder};
+
+    use super::*;
+
+    /// Only bytes that would be lost refuse the request after them.
+    #[test]
+    fn empty_data_ahead_of_the_request_is_no_early_data() {
+        let mut wire = Decoder::new([0, 0, 0, 7].as_slice()).unwrap();
+        let id = ChannelId::decode(&mut wire).unwrap();
+        let channels = Channels::default();
+        channels.open(id, channels.place().unwrap());
+        assert_eq!(channels.append(id, b""), Appended::Ok);
+        assert!(channels.is_open(id) && !channels.had_early_data(id));
+        assert_eq!(channels.append(id, b"x"), Appended::Ok);
+        assert!(channels.had_early_data(id));
+    }
+}

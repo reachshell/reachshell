@@ -561,25 +561,30 @@ mod tests {
     /// Also from a client that does not check for itself.
     #[tokio::test(start_paused = true)]
     async fn a_command_over_the_limit_is_answered_with_the_limit() {
-        let (mut client, server) = tokio::io::duplex(1024);
-        let task = tokio::spawn(handle(server, shared(), None));
-        let request = Request::Exec {
-            shell: None,
-            text: "a".repeat(MAX_COMMAND_LEN + 1),
-            timeout_secs: 1,
-        };
-        client
-            .write_all(&frame::encode(&request).unwrap())
-            .await
-            .unwrap();
-        let reply: Reply = frame::read(&mut client).await.unwrap();
-        let Reply::Error { kind, message } = reply else {
-            panic!("expected an error, got {reply:?}");
-        };
-        assert_eq!(kind, ErrorKind::Refused);
-        assert!(message.contains(&MAX_COMMAND_LEN.to_string()), "{message}");
-        drop(client);
-        task.await.unwrap();
+        for length in [MAX_COMMAND_LEN, MAX_COMMAND_LEN + 1] {
+            let (mut client, server) = tokio::io::duplex(1024);
+            let task = tokio::spawn(handle(server, shared(), None));
+            let request = Request::Exec {
+                shell: None,
+                text: "a".repeat(length),
+                timeout_secs: 1,
+            };
+            client
+                .write_all(&frame::encode(&request).unwrap())
+                .await
+                .unwrap();
+            let reply: Reply = frame::read(&mut client).await.unwrap();
+            let Reply::Error { kind, message } = reply else {
+                panic!("expected an error, got {reply:?}");
+            };
+            // The longest one gets as far as the session, which is none yet.
+            let over = length > MAX_COMMAND_LEN;
+            assert_eq!(kind == ErrorKind::Refused, over, "{message}");
+            let named = message.contains(&MAX_COMMAND_LEN.to_string());
+            assert_eq!(named, over, "{message}");
+            drop(client);
+            task.await.unwrap();
+        }
     }
 
     /// [`ExecError`] words its errors for a command, and `info` runs none.

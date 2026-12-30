@@ -199,5 +199,25 @@ mod tests {
     fn a_decision_does_not_print_the_code() {
         let text = format!("{:?}", Decision::Code(code("483921")));
         assert!(!text.contains("483921"), "{text}");
+        assert_eq!(text, "Code(<redacted>)");
+        assert_eq!(format!("{:?}", Decision::Deny), "Deny");
+    }
+
+    /// The approval counts from the decision until the gate is closed, and not
+    /// for a connection that has not signed in.
+    #[test]
+    fn a_gate_is_active_from_the_approval_until_it_is_closed() {
+        let gate = Gate::default();
+        assert!(gate.activate(Active(())).is_none());
+        assert!(gate.active().is_none(), "nobody has signed in");
+        gate.begin();
+        assert!(gate.active().is_none(), "nobody has decided");
+        // No channel open was waiting for it.
+        assert!(gate.activate(Active(())).is_none());
+        assert!(gate.active().is_some());
+        gate.close();
+        assert!(gate.active().is_none(), "the gate is still open");
+        assert!(gate.activate(Active(())).is_none());
+        assert!(gate.active().is_none(), "a closed gate was opened");
     }
 }

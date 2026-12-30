@@ -179,6 +179,9 @@ fn trusted_path(assumed: &Path, directory: &Path, trusted: u32, create: bool) ->
             fs::symlink_metadata(&at).is_err_and(|error| error.kind() == io::ErrorKind::NotFound);
         if create && missing {
             match DirBuilder::new().mode(0o700).create(&at) {
+                // One that another host made meanwhile is judged below like any
+                // other. No test: it takes another process between the look and
+                // this call, and nothing that stays is seen by only one of them.
                 Err(error) if error.kind() != io::ErrorKind::AlreadyExists => {
                     return Err(unusable(&at, error));
                 }
@@ -394,5 +397,20 @@ mod tests {
         // Those of root's own are for it alone.
         mode(&base, 0o755);
         assert!(below(top, &base, "audit", me()).is_err());
+    }
+
+    /// The reason is the one of the system, and not only that nothing is there.
+    #[test]
+    fn a_directory_that_cannot_be_made_is_refused_with_the_reason() {
+        // Root makes one wherever it likes.
+        if me() == ROOT {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a directory");
+        mode(temp.path(), 0o500);
+        let said = refused(temp.path(), &temp.path().join("logs"), me());
+        mode(temp.path(), 0o700);
+        let denied = io::Error::from(rustix::io::Errno::ACCESS).to_string();
+        assert!(said.ends_with(&denied), "{said}");
     }
 }

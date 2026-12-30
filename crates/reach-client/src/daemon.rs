@@ -307,3 +307,26 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
     .and_then(|made| made)
     .map_err(|error| format!("{}: {error}", directory.display()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Found before the host person is asked, or the approval would be for
+    /// nothing.
+    #[tokio::test]
+    async fn a_folder_that_takes_no_log_is_named_with_the_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs = dir.path().join("logs");
+        usable_audit_dir(&logs).await.unwrap();
+        assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0, "left behind");
+        let file = dir.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let said = usable_audit_dir(&file).await.unwrap_err();
+        let named = format!("{}: ", file.display());
+        assert!(
+            said.starts_with(&named) && said.len() > named.len(),
+            "{said}"
+        );
+    }
+}

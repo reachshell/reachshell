@@ -46,7 +46,7 @@ pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
         .custom_flags(flags.bits().cast_signed())
         .open(path)?;
     // Of the file that is open, so that it cannot be swapped in between.
-    if written_only_by(&file.metadata()?, rustix::process::geteuid().as_raw()) {
+    if written_only_by(&file.metadata()?, this_user()) {
         Ok(file)
     } else {
         Err(io::ErrorKind::PermissionDenied.into())
@@ -66,7 +66,7 @@ pub(crate) struct Place(PathBuf);
 /// not a directory here: where it leads can be changed.
 fn check_private(dir: &Path) -> Result<(), IpcError> {
     let found = fs::symlink_metadata(dir)?;
-    let own = found.uid() == rustix::process::geteuid().as_raw();
+    let own = found.uid() == this_user();
     if found.is_dir() && own && !open_to_others(&found) {
         Ok(())
     } else {
@@ -113,13 +113,16 @@ fn knock(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Whether the other end of the socket runs as this user. macOS no longer says
+/// The user this process runs as.
+fn this_user() -> u32 {
+    rustix::process::geteuid().as_raw()
+}
+
+/// Whether the other end of the socket runs as `user`. macOS no longer says
 /// so of a client that has left, which is then not served: its request, whatever
 /// it was, is not carried out. Linux still says so.
-fn same_user(stream: &UnixStream) -> bool {
-    stream
-        .peer_cred()
-        .is_ok_and(|peer| peer.uid() == rustix::process::geteuid().as_raw())
+fn runs_as(stream: &UnixStream, user: u32) -> bool {
+    stream.peer_cred().is_ok_and(|peer| peer.uid() == user)
 }
 
 impl Place {
@@ -202,7 +205,7 @@ impl Place {
                 io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => IpcError::NoSession,
                 _ => IpcError::Io(error),
             })?;
-        if same_user(&stream) {
+        if runs_as(&stream, this_user()) {
             Ok(stream)
         } else {
             Err(IpcError::Untrusted)
@@ -355,7 +358,7 @@ impl Listener {
     pub(crate) async fn accept(&mut self) -> UnixStream {
         loop {
             match self.socket.accept().await {
-                Ok((stream, _)) if same_user(&stream) => return stream,
+                Ok((stream, _)) if runs_as(&stream, this_user()) => return stream,
                 Ok(_) => {}
                 Err(_) => sleep(ACCEPT_PAUSE).await,
             }
@@ -512,5 +515,65 @@ mod tests {
             lost(watch).await;
             assert_eq!(began.elapsed(), SESSION_SOCKET_CHECK_INTERVAL, "{replaced}");
         }
+    }
+
+    /// Another user cannot be had in a test, so the check is asked for one.
+    #[tokio::test]
+    async fn the_other_end_of_a_socket_is_told_by_its_user() {
+        let (stream, _other) = UnixStream::pair().unwrap();
+        let user = this_user();
+        assert!(runs_as(&stream, user));
+        assert!(!runs_as(&stream, user.wrapping_add(1)));
+    }
+
+    #[tokio::test]
+    async fn a_session_is_only_missing_where_its_directory_is() {
+        let (_dir, parent) = scratch();
+        let missing = Place::at(&parent.join("run")).connect("one").await;
+        assert!(matches!(missing, Err(IpcError::NoSession)), "{missing:?}");
+        // Below a file nothing can be looked at, which is another reason.
+        let file = parent.join("file");
+        fs::write(&file, "").unwrap();
+        let failed = Place::at(&file.join("run")).connect("one").await;
+        assert!(matches!(failed, Err(IpcError::Io(_))), "{failed:?}");
+    }
+
+    /// Only a socket that nothing listens on is taken for a leftover.
+    #[tokio::test]
+    async fn what_is_no_socket_is_not_removed_for_a_session_of_its_name() {
+        let (_dir, parent) = scratch();
+        let place = Place::at(&parent.join("run"));
+        let run = place.prepare().unwrap();
+        fs::write(run.join("one"), "kept").unwrap();
+        assert!(place.bind("one").await.is_err());
+        assert_eq!(fs::read(run.join("one")).unwrap(), b"kept");
+    }
+
+    /// Linux makes no socket through a link that leads nowhere; macOS does. So
+    /// it shows there what a file does that appears after the look for one.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_name_that_is_taken_between_the_look_and_the_claim_is_in_use() {
+        let (_dir, parent) = scratch();
+        let place = Place::at(&parent.join("run"));
+        let link = place.prepare().unwrap().join("one");
+        std::os::unix::fs::symlink("nowhere", &link).unwrap();
+        let taken = place.bind("one").await.map(drop);
+        assert!(matches!(taken, Err(IpcError::NameInUse)), "{taken:?}");
+        assert!(fs::symlink_metadata(link).unwrap().is_symlink());
+    }
+
+    #[tokio::test]
+    async fn a_listener_removes_its_own_socket_and_no_other_file() {
+        let (_dir, parent) = scratch();
+        let place = Place::at(&parent.join("run"));
+        let socket = parent.join("run/one");
+        drop(place.bind("one").await.unwrap());
+        assert!(!socket.exists());
+        let listener = place.bind("one").await.unwrap();
+        fs::remove_file(&socket).unwrap();
+        fs::write(&socket, "of another").unwrap();
+        drop(listener);
+        assert_eq!(fs::read(&socket).unwrap(), b"of another");
     }
 }

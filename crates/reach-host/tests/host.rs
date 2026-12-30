@@ -27,8 +27,9 @@ use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReas
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL, MAX_COMMAND_LEN,
-    MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS, OUTPUT_EVENT_RESERVE,
+    AUTH_TIMEOUT, COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL,
+    MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_EXTRA_CONNECTIONS, MAX_REFUSED_COMMANDS,
+    OUTPUT_EVENT_RESERVE,
 };
 use rig::{Rig, config, flood_with_small_pieces, longest_text, next, sha, tasks_come_to};
 use russh::ChannelMsg;
@@ -723,6 +724,40 @@ async fn disconnect_before_any_session_closes_the_host() {
     rig.closed().await;
 }
 
+/// The disconnect control does not wait for a helper that is connected and has
+/// yet to sign in, for which it has half a minute.
+#[tokio::test]
+async fn disconnect_while_a_helper_signs_in_closes_the_host_at_once() {
+    let mut rig = Rig::new().await;
+    let _client = rig.client().await;
+    let began = Instant::now();
+    rig.handle.disconnect().await;
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::InviteSpent {
+            reason: SpendReason::HostClosed
+        }
+    ));
+    rig.closed().await;
+    assert!(began.elapsed() < AUTH_TIMEOUT / 2, "{:?}", began.elapsed());
+}
+
+/// An embedding program ends once this resolves: not before everything is
+/// killed and the log says how the session ended.
+#[tokio::test]
+async fn closed_resolves_when_the_log_has_its_last_record() {
+    let mut rig = Rig::new().await;
+    let _client = rig.session().await;
+    let early = timeout(Duration::ZERO, rig.handle.closed()).await;
+    assert!(early.is_err(), "the session is still active");
+    rig.handle.disconnect().await;
+    timeout(PATIENCE, rig.handle.closed()).await.unwrap();
+    assert!(matches!(
+        rig.records().last(),
+        Some(Record::SessionClosed { .. })
+    ));
+}
+
 #[tokio::test]
 async fn disconnect_while_pending_is_a_refusal() {
     let mut rig = Rig::new().await;
@@ -1262,6 +1297,8 @@ async fn too_many_refused_commands_end_the_session() {
 
 #[tokio::test(start_paused = true)]
 async fn unused_invite_expires() {
+    // What the host person and the threat model are told.
+    assert_eq!(INVITE_TTL, Duration::from_secs(15 * 60));
     let mut rig = Rig::new().await;
     let began = tokio::time::Instant::now();
     let event = timeout(2 * INVITE_TTL, rig.events.recv())
