@@ -281,3 +281,88 @@ async fn as_elevated_a_lowered_token_cannot_create_or_change_a_command_file() {
         assert_eq!(*said, format!("{what} {expected}"));
     }
 }
+
+const PLANTED_HOME: &str = "REACH_HOST_PLANTED_HOME";
+
+/// Not a test of its own: a host whose user has the home directory that the
+/// variables name.
+#[tokio::test]
+#[ignore = "started by as_elevated_a_planted_program_is_not_run_by_its_bare_name"]
+async fn runs_programs_by_their_names() {
+    let Some(home) = std::env::var_os(PLANTED_HOME).map(PathBuf::from) else {
+        return;
+    };
+    let runner = Runner::in_directory(&home.join("files")).unwrap();
+    let text = "@echo off\r\n\
+                for /f \"delims=\" %%a in ('cd') do echo went: in %%a\r\n\
+                for /f \"delims=\" %%a in ('whoami') do echo went: whoami %%a\r\n\
+                for /f \"delims=\" %%a in ('hostname') do echo went: hostname %%a\r\n\
+                for /f \"delims=\" %%a in ('cmd /c whoami') do echo went: child whoami %%a\r\n\
+                for /f \"delims=\" %%a in ('cmd /c hostname') do echo went: child hostname %%a\r\n\
+                for /f \"delims=\" %%a in ('.\\whoami') do echo went: .\\whoami %%a\r\n\
+                for /f \"delims=\" %%a in ('.\\hostname') do echo went: .\\hostname %%a\r\n";
+    let spec = CommandSpec {
+        seq: 1,
+        shell: Some(Shell::Cmd),
+        text: text.to_owned(),
+        timeout: Duration::from_secs(60),
+    };
+    let (out, mut chunks) = mpsc::channel(64);
+    let read = async {
+        let mut said = Vec::new();
+        while let Some(chunk) = chunks.recv().await {
+            if let Chunk::Stdout(bytes) = chunk {
+                said.extend_from_slice(&bytes);
+            }
+        }
+        said
+    };
+    let (ended, said) = tokio::join!(runner.run(spec, out), read);
+    assert_eq!(ended.unwrap(), Exit::Code(0));
+    println!("\n{}", String::from_utf8_lossy(&said));
+}
+
+/// Commands start in the user's home directory. A program that is not elevated
+/// can put one there under the name of a system program, and `cmd` would look
+/// there first.
+#[test]
+fn as_elevated_a_planted_program_is_not_run_by_its_bare_name() {
+    if !elevated(is_elevated()) {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let home = PathBuf::from(home.to_str().unwrap().strip_prefix(r"\\?\").unwrap());
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    // The one says a word of its own, the other what `whoami` says.
+    fs::write(home.join("whoami.bat"), "@echo PLANTED\r\n").unwrap();
+    fs::copy(system.join("whoami.exe"), home.join("hostname.exe")).unwrap();
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "runs_programs_by_their_names"])
+        .args(["--ignored", "--nocapture"])
+        .env("USERPROFILE", &home)
+        .env(PLANTED_HOME, &home)
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned();
+    let says = |program: &str| {
+        let ran = Command::new(system.join(program)).output().unwrap();
+        String::from_utf8(ran.stdout).unwrap().trim().to_owned()
+    };
+    let (user, computer) = (says("whoami.exe"), says("hostname.exe"));
+    let went: Vec<&str> = said
+        .lines()
+        .filter_map(|line| line.strip_prefix(WENT))
+        .collect();
+    let expected = [
+        format!("in {}", home.display()),
+        format!("whoami {user}"),
+        format!("hostname {computer}"),
+        format!("child whoami {user}"),
+        format!("child hostname {computer}"),
+        // Who names the directory gets what is in it.
+        r".\whoami PLANTED".to_owned(),
+        format!(r".\hostname {user}"),
+    ];
+    assert_eq!(went, expected, "{output:?}");
+}

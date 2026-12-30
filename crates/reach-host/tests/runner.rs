@@ -758,6 +758,19 @@ async fn elevation_is_what_the_system_says() {
     assert_eq!(reach_host::is_elevated(), elevated, "{}", output.text());
 }
 
+/// A host that is not elevated gives commands its environment as it is: who could
+/// put a program in the working directory has its rights already.
+#[cfg(windows)]
+#[tokio::test]
+async fn only_an_elevated_host_keeps_the_working_directory_out_of_the_search() {
+    const VARIABLE: &str = "NoDefaultCurrentDirectoryInExePath";
+    assert_eq!(std::env::var_os(VARIABLE), None, "of the test's own host");
+    let text = format!("@if defined {VARIABLE} (echo set) else echo not set\r\n");
+    let output = run(Shell::Cmd, &text).await;
+    let set = output.text().trim() == "set";
+    assert_eq!(set, reach_host::is_elevated(), "{}", output.text());
+}
+
 /// Windows: the directory of the command files lies under the user's local
 /// application data, whose access list the threat model relies on.
 #[cfg(windows)]

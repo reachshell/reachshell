@@ -450,7 +450,7 @@ Where the prompt asked for another account's password, the elevated host runs in
 
 **What remains,** said plainly:
 
-- The environment of an elevated host is the person's: `PATH` for the programs a command *calls* names folders lower levels can write, as in any elevated terminal. So do PowerShell modules in the user's `Documents`. Without D, so do the variables it lists.
+- The environment of an elevated host is the person's: `PATH` for the programs a command *calls* names folders lower levels can write, as in any elevated terminal. So do PowerShell modules in the user's `Documents`, which can replace even `Get-ChildItem` (seen in Task 24). The working directory, the user's home, is one more such folder; there `cmd` and `CreateProcess` looked first. *Built after the review of Task 24:* an elevated host sets `NoDefaultCurrentDirectoryInExePath` for its commands, which closes that. It adds one variable and removes none, so it does not decide D. Without D, so do the variables it lists.
 - C checks the place, not the access list: a program installed under Program Files that loosened its own folder is taken.
 - An elevated host loses shells installed for one user: `pwsh` from the Store or as a package by `winget` (its entry on the path is an alias in the user's profile), a per-user Git for Windows and its `bash`, Scoop and the like. The default is then Windows PowerShell 5.1, with other syntax and encoding; the helper sees it in `info` and in the refusal's line.
 - Where the prompt is switched off, or for the built-in Administrator, every program runs at the high level: B and C then protect nothing, and C still takes shells away.

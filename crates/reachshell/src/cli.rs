@@ -235,7 +235,9 @@ convenience for simple commands: quoting does not survive it. For anything else 
 which sends what it reads byte for byte (UTF-8, at most 1 MiB).
 
 On a Windows host the command runs from a script file that nobody can change or delete until it \
-has ended, itself included: a batch text that ends in del \"%~f0\" fails at that line.
+has ended, itself included: a batch text that ends in del \"%~f0\" fails at that line. \
+On one that runs with administrator rights, cmd does not look in the working directory for a \
+program that is named alone: write .\\name.
 
 Exit status: that of the command; 124 if it ran longer than --timeout; 125 if reachshell has no \
 result, with one line on standard error saying why. A command that itself exits with 124 or 125 \

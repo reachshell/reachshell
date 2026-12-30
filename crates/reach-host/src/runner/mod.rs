@@ -34,8 +34,11 @@
 //! holds that folder, and names every file by where the held folder really is.
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
-//! host's user, and the environment is that of the host program, unchanged: a
-//! support session is about that person's machine as they have set it up.
+//! host's user, and the environment is that of the host program: a support session
+//! is about that person's machine as they have set it up. Two things differ. The
+//! relay token is not in it, and an elevated host on Windows adds a variable by
+//! which programs in the working directory are not found by their bare names;
+//! programs that are not elevated can put some there.
 
 mod platform;
 mod run_dir;
@@ -445,6 +448,7 @@ impl Runner {
         command
             // The person's credential for the relay is not the command's.
             .env_remove(TOKEN_VARIABLE)
+            .envs(Os::added_environment(Os::is_elevated()).iter().copied())
             .current_dir(working_directory())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

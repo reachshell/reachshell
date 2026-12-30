@@ -69,6 +69,10 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
+    fn added_environment(_elevated: bool) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
     /// Nobody but this user can move it.
     type Parent = ();
 

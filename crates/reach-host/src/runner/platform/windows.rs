@@ -86,9 +86,12 @@ impl OperatingSystem for Os {
         // `cmd` answers such a path with an exit code of its own, and the others
         // take it for one below the current directory.
         if matches!(shell, Shell::Cmd | Shell::Bash | Shell::Sh) && is_verbatim(script) {
-            return Err(io::Error::other(
-                "this shell cannot run a script from a path that long",
-            ));
+            return Err(io::Error::other(if same_in_plain_form(script).is_some() {
+                "this shell cannot run a script from a path that long"
+            } else {
+                "this shell would look for its script in another directory; a name in the path of \
+                 the command files may end in a dot"
+            }));
         }
         let mut command = Command::new(program);
         if shell != Shell::Cmd {
@@ -111,6 +114,15 @@ impl OperatingSystem for Os {
             .args(shell::arguments(shell))
             .raw_arg(quoted);
         Ok(command)
+    }
+
+    fn added_environment(elevated: bool) -> &'static [(&'static str, &'static str)] {
+        if elevated {
+            // That it is there counts, not what it says.
+            &[("NoDefaultCurrentDirectoryInExePath", "1")]
+        } else {
+            &[]
+        }
     }
 
     /// The held folder of an elevated host.
@@ -370,6 +382,13 @@ fn is_verbatim(path: &Path) -> bool {
 /// take. None where the plain form would not mean the same, or gets too long for
 /// them with what is named in the folder.
 fn plain(resolved: &Path) -> Option<PathBuf> {
+    let plain = same_in_plain_form(resolved)?;
+    let length = plain.as_os_str().encode_wide().count();
+    (length.saturating_add(ROOM_FOR_NAMES) <= LONGEST_PLAIN_PATH).then_some(plain)
+}
+
+/// `C:\…` for `\\?\C:\…`, however long, unless it would not mean the same.
+fn same_in_plain_form(resolved: &Path) -> Option<PathBuf> {
     let Some(Component::Prefix(prefix)) = resolved.components().next() else {
         return None;
     };
@@ -377,9 +396,6 @@ fn plain(resolved: &Path) -> Option<PathBuf> {
         return None;
     }
     let units: Vec<u16> = resolved.as_os_str().encode_wide().skip(4).collect();
-    if units.len().saturating_add(ROOM_FOR_NAMES) > LONGEST_PLAIN_PATH {
-        return None;
-    }
     let plain = PathBuf::from(OsString::from_wide(&units));
     // What the system reads it as: it would drop a dot at the end of a name.
     let read = std::path::absolute(&plain).ok()?;
@@ -615,5 +631,32 @@ mod tests {
             let command = Os::shell_command(shell, Path::new("shell"), script);
             assert_eq!(command.is_ok(), starts, "{shell}");
         }
+    }
+
+    #[test]
+    fn why_a_shell_is_not_started_is_said_as_it_is() {
+        let said = |folder: &str| {
+            let script = PathBuf::from(format!(r"\\?\C:\{folder}\command.cmd"));
+            let refused = Os::shell_command(Shell::Cmd, Path::new("cmd"), &script);
+            refused.err().unwrap().to_string()
+        };
+        let long = said(&"d".repeat(LONGEST_PLAIN_PATH));
+        assert!(long.contains("a path that long"), "{long}");
+        let dot = said("dot.");
+        assert!(dot.contains("may end in a dot"), "{dot}");
+        assert!(!dot.contains("long"), "{dot}");
+    }
+
+    /// What the variable does is shown by the tests of `tests/elevated.rs`.
+    #[test]
+    fn only_an_elevated_host_adds_to_the_environment_of_a_command() {
+        let names = |elevated| {
+            Os::added_environment(elevated)
+                .iter()
+                .map(|(name, _)| *name)
+        };
+        let elevated: Vec<_> = names(true).collect();
+        assert_eq!(elevated, ["NoDefaultCurrentDirectoryInExePath"]);
+        assert_eq!(names(false).count(), 0);
     }
 }

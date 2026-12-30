@@ -33,6 +33,13 @@ pub(super) trait OperatingSystem {
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;
 
+    /// What a command gets beside the environment of the host program.
+    ///
+    /// Windows, elevated: `NoDefaultCurrentDirectoryInExePath`. Commands start in
+    /// the user's home directory, which programs that are not elevated can write,
+    /// and `cmd` looks there first for a program that is named without a path.
+    fn added_environment(elevated: bool) -> &'static [(&'static str, &'static str)];
+
     /// What keeps the parent of the run directories in its place while a runner
     /// lives, if anything has to. Windows: the open directory, for an elevated
     /// host.

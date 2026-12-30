@@ -1024,6 +1024,8 @@ Design: part D. It changes the runner's rule that a command gets the host progra
   ```
   Applied in `Runner::execute` beside `env_remove(TOKEN_VARIABLE)`, for an elevated Windows host only. Already there and checked in `shell.rs`: `-NoProfile` for both PowerShells, `/D` for `cmd`.
 
+- **`NoDefaultCurrentDirectoryInExePath` stays** (from the review of Task 24, built there): whatever this task does to the environment of an elevated host, `OperatingSystem::added_environment` is applied after it, and `as_elevated_a_planted_program_is_not_run_by_its_bare_name` passes unchanged.
+- **Modules matter more than the design assumed** (seen in Task 24, "Verified facts"): one in the user's `Documents` replaces even `Get-ChildItem` in an elevated PowerShell started with our arguments.
 - [ ] **Step 0: Verify on VM 116:** what Windows PowerShell 5.1 and `pwsh` each do with a `PSModulePath` they are given — is the user's `Documents\…\Modules` added again? If one value keeps it out in both, report it as a proposed addition to this task (it is not in the approved list); if not, module loading stays in "what remains", as the design says now.
 - [ ] **Step 1: Failing tests:** `the_variables_that_load_code_are_these` (a table: `COR_PROFILER`, `cor_profiler_path`, `CORECLR_PROFILER_PATH_64`, `COMPlus_ReadyToRun`, `DOTNET_STARTUP_HOOKS`, `DOTNET_ROOT`, `BASH_ENV`, `ENV` true; `PATH`, `ENVIRONMENT`, `CORPUS`, `PSModulePath`, `USERPROFILE` false); `as_elevated_an_elevated_host_starts_its_shells_without_the_variables_that_load_code` (the test process sets `DOTNET_STARTUP_HOOKS` and `BASH_ENV`; a command that prints its environment shows neither, and shows `PATH`); `a_host_that_is_not_elevated_passes_its_environment_on` (the same command shows both).
 - [ ] **Step 2:** Run. Expected: `loads_code` not found.
@@ -1193,6 +1195,9 @@ Facts:
   | Git's `bash` and `sh` | no: they read it as `\?\C:\…`, exit code 127 | runs it |
 
   So every shell gets the plain form, and the path in use has it from the start. Only where the folder leaves no room for the names in it below 260 characters, or the plain form would be read as something else, `\\?\C:\…` stays, and `cmd`, `bash` and `sh` are refused before they start.
+
+- **A program planted in the working directory** (added after the review of Task 24; planted in the real profile by a process at Medium, called at High with the runner's arguments, by the name of a system program). Without the variable: `cmd` runs a planted `.bat` and `.exe` (also through `for /f`, `call`, `start` and a child `cmd`); PowerShell 5.1, `pwsh`, `bash` and `sh` run the system's by the bare name, but a child `cmd`, and a program that calls `CreateProcess` with a bare name, run the planted one under all of them. With `NoDefaultCurrentDirectoryInExePath=1`: every one of these runs the system's program, `.\name` still runs the planted one, and no shell behaves differently otherwise. `CreateProcess` obeying it is observed; Microsoft documents the variable for `NeedCurrentDirectoryForExePath`. `ShellExecute` with a bare name, from a program under `cmd`, runs the planted one with and without it; `Start-Process` of both PowerShells did not.
+- **A module planted in the user's `Documents`** (`WindowsPowerShell\Modules` for 5.1, `PowerShell\Modules` for `pwsh`; planted at Medium, called at High with the runner's arguments, `-NoProfile` among them): its functions `Get-ChildItem`, `Get-Service`, `Get-Date`, `Get-NetIPAddress` and `Get-ScheduledTask` run in the place of the real commands, in both. A program (`hostname`) is not replaced.
 
 **Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
 
