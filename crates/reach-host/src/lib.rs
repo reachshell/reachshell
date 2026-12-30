@@ -40,7 +40,8 @@ pub use events::{EndReason, HostEvent, HostEvents, MAX_EVENT_BACKLOG_BYTES};
 pub use host::{Host, HostHandle};
 pub use invite_state::{InviteState, SpendReason};
 pub use platform::{
-    SystemDirectories, prepare_chosen_directory, prepare_system_directory, system_directories,
+    SystemDirectories, config_dir, prepare_chosen_directory, prepare_system_directory, state_dir,
+    system_directories,
 };
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
 pub use reach_tunnel::Trouble;

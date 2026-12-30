@@ -12,7 +12,8 @@ use std::path::PathBuf;
 
 use reach_client::ipc::{IpcError, LocalSockets};
 use reach_host::{
-    SystemDirectories, prepare_chosen_directory, prepare_system_directory, system_directories,
+    SystemDirectories, config_dir, prepare_chosen_directory, prepare_system_directory, state_dir,
+    system_directories,
 };
 
 use crate::platform;
@@ -116,7 +117,7 @@ pub(crate) fn device_key() -> io::Result<PathBuf> {
     match helper_source(system, set(DEVICE_KEY)) {
         Source::Chosen(path) => Ok(path),
         Source::System(state) => Ok(prepare_system_directory(&state, "keys")?.join("device_key")),
-        Source::User => platform::config_dir()
+        Source::User => config_dir()
             .map(|dir| dir.join("reachshell").join("device_key"))
             .ok_or_else(unknown),
     }
@@ -127,7 +128,7 @@ fn audit_at(source: Source) -> io::Result<PathBuf> {
         Source::Chosen(directory) => chosen(directory),
         Source::System(state) => prepare_system_directory(&state, "audit"),
         // `reachshell/audit` in the per-user state directory.
-        Source::User => platform::state_dir()
+        Source::User => state_dir()
             .map(|dir| dir.join("reachshell").join("audit"))
             .ok_or_else(unknown),
     }

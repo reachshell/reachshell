@@ -11,16 +11,6 @@ use rustix::fs::{Dir, Mode, OFlags};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-fn home() -> Option<PathBuf> {
-    std::env::home_dir().filter(|home| home.is_absolute())
-}
-
-fn absolute(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-}
-
 /// A path without what is no name at its end: a `.`, if it is there.
 pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
     path.strip_suffix(b".").unwrap_or(path)
@@ -40,19 +30,6 @@ pub(crate) fn create_private(path: &Path) -> io::Result<File> {
         .create_new(true)
         .mode(0o600)
         .open(path)
-}
-
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    if cfg!(target_os = "macos") {
-        return home().map(|home| home.join("Library/Application Support"));
-    }
-    absolute("XDG_CONFIG_HOME").or_else(|| home().map(|home| home.join(".config")))
-}
-
-/// The same place under which the local sockets are without
-/// `XDG_RUNTIME_DIR`.
-pub(crate) fn state_dir() -> Option<PathBuf> {
-    absolute("XDG_STATE_HOME").or_else(|| home().map(|home| home.join(".local/state")))
 }
 
 /// A process started by [`spawn_detached`].

@@ -46,6 +46,34 @@ pub fn system_directories() -> Option<SystemDirectories> {
     })
 }
 
+fn home() -> Option<PathBuf> {
+    std::env::home_dir().filter(|home| home.is_absolute())
+}
+
+fn absolute(variable: &str) -> Option<PathBuf> {
+    std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+}
+
+/// The directory in which this user's programs keep their settings, for one that
+/// does not run as root (see [`system_directories`]): `$XDG_CONFIG_HOME` or
+/// `~/.config`, on macOS `~/Library/Application Support`. None if the system
+/// does not say where the home directory is.
+pub fn config_dir() -> Option<PathBuf> {
+    if cfg!(target_os = "macos") {
+        return home().map(|home| home.join("Library/Application Support"));
+    }
+    absolute("XDG_CONFIG_HOME").or_else(|| home().map(|home| home.join(".config")))
+}
+
+/// The directory in which this user's programs keep what they have recorded:
+/// `$XDG_STATE_HOME` or `~/.local/state`, the same place under which the local
+/// sockets are without `XDG_RUNTIME_DIR`. None and root as with [`config_dir`].
+pub fn state_dir() -> Option<PathBuf> {
+    absolute("XDG_STATE_HOME").or_else(|| home().map(|home| home.join(".local/state")))
+}
+
 /// Why a directory, as `lstat` describes it, is not one of `euid`'s own that
 /// others have no more access to than `open` allows.
 ///

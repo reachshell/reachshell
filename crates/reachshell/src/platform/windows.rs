@@ -14,12 +14,6 @@ use tokio::signal::windows::{
 
 use super::{command_line, handle_list};
 
-fn absolute(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
-        .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-}
-
 /// A path without what the system leaves out at its end: every dot and space.
 pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
     let end = path.iter().rposition(|byte| !b". ".contains(byte));
@@ -40,15 +34,6 @@ pub(crate) fn keep_notes(sockets: LocalSockets, key: fn() -> io::Result<PathBuf>
 /// Who may open it is what its directory hands down; nothing is set here.
 pub(crate) fn create_private(path: &Path) -> io::Result<File> {
     File::create_new(path)
-}
-
-/// Not the roaming profile: a device key identifies one installation.
-pub(crate) fn config_dir() -> Option<PathBuf> {
-    absolute("LOCALAPPDATA")
-}
-
-pub(crate) fn state_dir() -> Option<PathBuf> {
-    absolute("LOCALAPPDATA")
 }
 
 /// A process started by [`spawn_detached`].

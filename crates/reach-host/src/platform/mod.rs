@@ -14,9 +14,13 @@ mod unix;
 #[cfg(unix)]
 pub(crate) use unix::private_directory;
 #[cfg(unix)]
-pub use unix::{prepare_chosen_directory, prepare_system_directory, system_directories};
+pub use unix::{
+    config_dir, prepare_chosen_directory, prepare_system_directory, state_dir, system_directories,
+};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub use windows::{prepare_chosen_directory, prepare_system_directory, system_directories};
+pub use windows::{
+    config_dir, prepare_chosen_directory, prepare_system_directory, state_dir, system_directories,
+};
