@@ -544,7 +544,9 @@ impl FrontEnd<'_> {
             }
         }
         // The front end hears of it before a channel is accepted.
-        if self.send(HostEvent::SessionActive).await.is_err() {
+        let audit_log = running.log.as_ref().map(|log| log.path().to_owned());
+        let active = HostEvent::SessionActive { audit_log };
+        if self.send(active).await.is_err() {
             return Outcome::host_closed();
         }
         tracing::info!(device = %device, "session approved");

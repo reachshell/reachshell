@@ -153,7 +153,10 @@ impl Rig {
             other => panic!("expected an approval request, got {other:?}"),
         }
         self.handle.decide(Decision::Code(code())).await;
-        assert!(matches!(self.event().await, HostEvent::SessionActive));
+        assert!(matches!(
+            self.event().await,
+            HostEvent::SessionActive { .. }
+        ));
     }
 
     pub async fn event(&mut self) -> HostEvent {

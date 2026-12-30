@@ -200,7 +200,7 @@ impl Rig {
         );
         assert!(matches!(
             next(&mut self.events).await,
-            HostEvent::SessionActive
+            HostEvent::SessionActive { .. }
         ));
     }
 
@@ -592,7 +592,7 @@ async fn status_wait_exec_disconnect_round_trip() {
     assert_eq!(waiting.await.unwrap(), vec![Reply::Approved]);
     assert!(matches!(
         next(&mut rig.events).await,
-        HostEvent::SessionActive
+        HostEvent::SessionActive { .. }
     ));
     assert!(matches!(
         all(&sockets, "one", Request::Status).await[..],

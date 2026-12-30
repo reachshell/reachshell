@@ -158,7 +158,7 @@ impl Rig {
             .expect("approval");
         assert!(matches!(
             next(&mut self.events).await,
-            HostEvent::SessionActive
+            HostEvent::SessionActive { .. }
         ));
         session
     }
@@ -268,7 +268,7 @@ async fn opens_and_reports_a_code_the_host_received() {
     rig.handle.decide(Decision::Code(pending.code())).await;
     assert!(matches!(
         next(&mut rig.events).await,
-        HostEvent::SessionActive
+        HostEvent::SessionActive { .. }
     ));
 }
 

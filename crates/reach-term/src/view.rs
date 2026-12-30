@@ -236,7 +236,7 @@ impl View {
                 device,
                 elevated,
             } => approval(&mut out, label, device, *elevated),
-            HostEvent::SessionActive => line(&mut out, ACTIVE),
+            HostEvent::SessionActive { .. } => line(&mut out, ACTIVE),
             HostEvent::CommandStarted { seq, shell, text } => {
                 self.started(&mut out, *seq, *shell, text);
             }

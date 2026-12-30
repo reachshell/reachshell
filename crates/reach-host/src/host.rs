@@ -83,14 +83,33 @@ impl HostHandle {
     }
 
     /// The disconnect control: kills every command and ends the host. Returns
-    /// without waiting for the end; see [`HostHandle::closed`].
+    /// without waiting for the end; see [`HostHandle::closed`]. It is
+    /// [`HostHandle::disconnect_now`].
     ///
-    /// The embedding program must call this on `SIGINT`, `SIGTERM`, `SIGHUP`
-    /// and console close.
+    /// The embedding program must call one of them on `SIGINT`, `SIGTERM`,
+    /// `SIGHUP` and console close.
     pub async fn disconnect(&self) {
+        self.disconnect_now();
+    }
+
+    /// The disconnect control from any thread, with a runtime or without, any
+    /// number of times: from a window's own thread, a watchdog, a panic hook,
+    /// or while the process exits.
+    ///
+    /// Everything the session started is killed in the call itself, and nothing
+    /// is started after it. The rest follows on the runtime, if that still runs:
+    /// the end is recorded, the helper gets its goodbye, the last events are
+    /// sent.
+    ///
+    /// It waits for nothing the host core, the front end or the helper does. A
+    /// command that is being started at this moment cannot be killed before the
+    /// system has started it; only for that the call waits, once everything else
+    /// is done, and for at most a second.
+    pub fn disconnect_now(&self) {
         // The kill first: it must not wait for anything the host core is doing.
         self.runner.kill_all();
         self.stop.send_replace(true);
+        self.runner.wait_for_starts();
     }
 
     /// Resolves once the host core has fully stopped: everything is killed, the

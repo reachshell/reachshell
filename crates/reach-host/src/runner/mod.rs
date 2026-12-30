@@ -9,7 +9,9 @@
 //! write or type into the terminal of the host program. The [`Runner`] keeps the groups of all running commands; together they are its
 //! kill group. A group is killed when its shell exits, when its run is stopped
 //! in any way (timeout, the consumer of the output gone, the future dropped),
-//! and by [`Runner::kill_all`], which also runs on drop.
+//! and by [`Runner::kill_all`], which also runs on drop. A command that is just
+//! being started then is in no group the runner knows yet: it is killed by
+//! whoever starts it, as soon as it has been started.
 //!
 //! What this cannot reach is listed in the threat model, threat 12.
 //!
@@ -36,7 +38,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -70,6 +72,11 @@ const REMOVE_ATTEMPTS: u32 = 50;
 
 /// Pause between those attempts.
 const REMOVE_RETRY: Duration = Duration::from_millis(10);
+
+/// Longest that [`Runner::wait_for_starts`] waits. Starting a process takes
+/// milliseconds; one that takes longer than this, from a file system that does
+/// not answer say, must not hold up whoever disconnects.
+const START_WAIT: Duration = Duration::from_secs(1);
 
 /// One command to run.
 pub struct CommandSpec {
@@ -151,8 +158,17 @@ pub(crate) fn user_name() -> Option<String> {
 }
 
 /// The groups of the running commands.
+///
+/// The disconnect control takes the lock of these, from any thread and from a
+/// panic hook. So it is only ever held for a look at the map and for kills,
+/// neither of which waits for anything or panics; never while a process is
+/// being started.
 #[derive(Default)]
 struct Groups {
+    /// True once [`Runner::kill_all`] was called: nothing is started any more.
+    closed: bool,
+    /// Commands that are being started and are not in `live` yet.
+    starting: usize,
     next: u64,
     live: HashMap<u64, <Process as platform::Spawned>::Group>,
 }
@@ -160,8 +176,10 @@ struct Groups {
 /// Runs commands and owns everything they start.
 pub struct Runner {
     groups: Mutex<Groups>,
-    /// True once [`Runner::kill_all`] was called. Set and checked for new
-    /// commands only under the lock of `groups`.
+    /// Told when a command is no longer being started.
+    started: Condvar,
+    /// Tells the runs that [`Runner::kill_all`] was called, once it has killed.
+    /// Whether a command may start is asked of `groups`.
     closed: watch::Sender<bool>,
     /// Holds the files of the running commands.
     scripts: RunDir,
@@ -172,7 +190,14 @@ pub struct Runner {
     leftover: Option<Leftover>,
     /// See [`Runner::cannot_lock`].
     cannot_lock: bool,
+    /// Called when a process was started and its group is not known yet.
+    #[cfg(test)]
+    before_known: Mutex<Option<SlowStart>>,
 }
+
+/// What a test has put after the start of every process.
+#[cfg(test)]
+pub(crate) type SlowStart = std::sync::Arc<dyn Fn() + Send + Sync>;
 
 impl Runner {
     /// A runner with its own directory for command files, after removing those
@@ -217,11 +242,14 @@ impl Runner {
         };
         Ok(Self {
             groups: Mutex::default(),
+            started: Condvar::new(),
             closed: watch::Sender::new(false),
             scripts,
             not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
             leftover,
             cannot_lock,
+            #[cfg(test)]
+            before_known: Mutex::default(),
         })
     }
 
@@ -295,16 +323,32 @@ impl Runner {
     /// Kills everything this runner started and refuses further commands.
     /// Every [`Runner::run`] in progress ends promptly, also one whose consumer
     /// takes nothing. Returns without waiting for the processes to be gone.
+    ///
+    /// Can be called from any thread, with a runtime or without. It waits for
+    /// no command that is being started at that moment: that one is killed as
+    /// soon as it has been.
     pub fn kill_all(&self) {
-        let groups = self.groups();
+        let mut groups = self.groups();
+        groups.closed = true;
         // The entries stay: each run removes its own.
         for group in groups.live.values() {
             group.kill();
         }
+        drop(groups);
         // Announced only now: a run that hears of it stops reading its pipes,
         // and a shell still alive then would end on a broken pipe with an exit
         // code of its own instead of being killed.
         self.closed.send_replace(true);
+    }
+
+    /// After [`Runner::kill_all`]: waits until no command is being started any
+    /// more, so that each of those is killed too, for at most [`START_WAIT`].
+    /// For a caller after which the program may end: on Unix nobody would be
+    /// left to kill what was just started.
+    pub(crate) fn wait_for_starts(&self) {
+        let _ = self
+            .started
+            .wait_timeout_while(self.groups(), START_WAIT, |groups| groups.starting > 0);
     }
 
     async fn execute(
@@ -377,14 +421,22 @@ impl Runner {
             .map_err(RunError::Io)
     }
 
-    /// Spawns under the lock, so that `kill_all` misses nothing: it sees the
-    /// group, or the spawn sees that the runner is closed.
+    /// Starts a process, not under the lock: that can take long, and `kill_all`
+    /// must not wait for it. It misses nothing all the same. Either it sees the
+    /// group, or it was there first, and then the process is not started or is
+    /// killed here.
     fn start(&self, command: Command) -> Result<Running<'_>, RunError> {
+        // Until the group is known or killed.
+        let _starting = Starting::new(self)?;
+        let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
+        #[cfg(test)]
+        self.hold_a_start();
         let mut groups = self.groups();
-        if *self.closed.borrow() {
+        if groups.closed {
+            // Before `process` is dropped, which may reap the shell.
+            group.kill();
             return Err(RunError::Closed);
         }
-        let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
         let id = groups.next;
         groups.next = id.wrapping_add(1);
         groups.live.insert(id, group);
@@ -394,6 +446,28 @@ impl Runner {
             id,
             process,
         })
+    }
+
+    /// A slow start for a test: `hold` is called after every start of a process,
+    /// on the thread that started it, before its group is known.
+    #[cfg(test)]
+    pub(crate) fn before_a_group_is_known(&self, hold: SlowStart) {
+        *self
+            .before_known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    #[cfg(test)]
+    fn hold_a_start(&self) {
+        let hold = self
+            .before_known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            hold();
+        }
     }
 
     /// Kills one command's group and forgets it.
@@ -418,6 +492,30 @@ impl Drop for Runner {
         // The run directory is removed when it is dropped, after this: one
         // attempt, so that no thread of the caller is blocked.
         self.kill_all();
+    }
+}
+
+/// A command that is being started, counted until this is dropped.
+struct Starting<'a>(&'a Runner);
+
+impl<'a> Starting<'a> {
+    /// Fails once the runner is closed.
+    fn new(runner: &'a Runner) -> Result<Self, RunError> {
+        let mut groups = runner.groups();
+        if groups.closed {
+            return Err(RunError::Closed);
+        }
+        groups.starting = groups.starting.saturating_add(1);
+        Ok(Self(runner))
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut groups = self.0.groups();
+        groups.starting = groups.starting.saturating_sub(1);
+        drop(groups);
+        self.0.started.notify_all();
     }
 }
 
@@ -541,3 +639,6 @@ async fn pump(
     }
     Ok(())
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

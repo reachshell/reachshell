@@ -224,7 +224,7 @@ impl FrontEnd {
                     let Some(event) = event else { break };
                     match event {
                         HostEvent::ApprovalRequested { .. } => self.asking = true,
-                        HostEvent::SessionActive
+                        HostEvent::SessionActive { .. }
                         | HostEvent::SessionEnded { .. }
                         | HostEvent::InviteSpent { .. } => self.asking = false,
                         _ => {}

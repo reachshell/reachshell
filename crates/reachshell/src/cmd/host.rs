@@ -21,7 +21,8 @@ use crate::cli::HostArgs;
 use crate::platform::Signals;
 use crate::{output, paths};
 
-const NO_WINDOW: &str = "The windowed host arrives in a later version; use --no-gui.";
+const NO_WINDOW: &str =
+    "For a window, start the app, reachshell-app; for this terminal, use --no-gui.";
 const NOT_CLOSED: &str = "the host did not close in time; check that nothing the helper started \
 is still running";
 /// The exit code of a host that will not start.

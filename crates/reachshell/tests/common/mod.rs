@@ -350,7 +350,7 @@ impl Hosted {
         self.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
         let code: VerificationCode = code.parse().unwrap();
         runtime.block_on(self.handle.decide(Decision::Code(code)));
-        self.until(|event| matches!(event, HostEvent::SessionActive).then_some(()));
+        self.until(|event| matches!(event, HostEvent::SessionActive { .. }).then_some(()));
     }
 }
 

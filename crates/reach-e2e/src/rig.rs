@@ -284,7 +284,7 @@ impl Rig {
         self.approval_request().await;
         self.handle.decide(Decision::Code(code)).await;
         match self.event().await {
-            HostEvent::SessionActive => {}
+            HostEvent::SessionActive { .. } => {}
             other => panic!("expected an active session, got {other:?}"),
         }
     }

@@ -78,7 +78,11 @@ pub enum HostEvent {
         elevated: bool,
     },
     /// The host person approved.
-    SessionActive,
+    SessionActive {
+        /// The audit log of this session, in the directory the host was given.
+        /// None only from [`serve`](crate::serve), which keeps none.
+        audit_log: Option<PathBuf>,
+    },
     /// A command was received.
     CommandStarted {
         /// Number of the command.
@@ -323,7 +327,10 @@ impl std::fmt::Debug for HostEvent {
                 .field("device", device)
                 .field("elevated", elevated)
                 .finish(),
-            Self::SessionActive => f.write_str("SessionActive"),
+            Self::SessionActive { audit_log } => f
+                .debug_struct("SessionActive")
+                .field("audit_log", audit_log)
+                .finish(),
             Self::CommandStarted { seq, shell, .. } => f
                 .debug_struct("CommandStarted")
                 .field("seq", seq)

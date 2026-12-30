@@ -252,7 +252,10 @@ async fn key_then_secret_authenticates() {
     let decisions = host.decisions.lock().unwrap()[0].clone();
     decisions.send(Decision::Code(code)).await.unwrap();
     let event = host.received.recv().await.unwrap();
-    assert!(matches!(event, HostEvent::SessionActive), "{event:?}");
+    assert!(
+        matches!(event, HostEvent::SessionActive { .. }),
+        "{event:?}"
+    );
 }
 
 /// The host person is shown one key and one label, so they have to be those of

@@ -523,7 +523,7 @@ async fn cut_at(rig: &mut Rig, cut: Cut) -> Vec<u32> {
         return Vec::new();
     }
     rig.handle.decide(Decision::Code(code())).await;
-    assert!(matches!(rig.event().await, HostEvent::SessionActive));
+    assert!(matches!(rig.event().await, HostEvent::SessionActive { .. }));
     let theirs = loop {
         match within("the channel", raw.message()).await {
             SshMessage::Opened { theirs, .. } => break theirs,

@@ -220,7 +220,10 @@ impl Host {
     async fn active(&self) -> Conn {
         let mut conn = self.pending().await;
         conn.decide(Decision::Code(code())).await;
-        assert!(matches!(conn.event().await, HostEvent::SessionActive));
+        assert!(matches!(
+            conn.event().await,
+            HostEvent::SessionActive { .. }
+        ));
         conn
     }
 
@@ -398,7 +401,10 @@ async fn event_order_is_approval_then_active() {
         "one approval request and nothing else"
     );
     conn.decide(Decision::Code(code())).await;
-    assert!(matches!(conn.event().await, HostEvent::SessionActive));
+    assert!(matches!(
+        conn.event().await,
+        HostEvent::SessionActive { .. }
+    ));
     conn.client
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await
@@ -471,7 +477,10 @@ async fn a_decision_sent_before_the_request_is_ignored() {
             "{early:?} was kept for later"
         );
         conn.decide(Decision::Code(code())).await;
-        assert!(matches!(conn.event().await, HostEvent::SessionActive));
+        assert!(matches!(
+            conn.event().await,
+            HostEvent::SessionActive { .. }
+        ));
     }
 }
 
@@ -530,7 +539,10 @@ async fn only_session_channels_up_to_the_limit_and_nothing_else() {
     let mut conn = host.pending().await;
     other_channels_and_forwarding_are_refused(&conn.client).await;
     conn.decide(Decision::Code(code())).await;
-    assert!(matches!(conn.event().await, HostEvent::SessionActive));
+    assert!(matches!(
+        conn.event().await,
+        HostEvent::SessionActive { .. }
+    ));
     let mut channels = Vec::new();
     for _ in 0..MAX_CONCURRENT_COMMANDS {
         channels.push(conn.client.channel_open_session().await.unwrap());
@@ -581,7 +593,10 @@ async fn strangers_cannot_change_the_invite_during_a_session() {
     for approve in [false, true] {
         if approve {
             conn.decide(Decision::Code(code())).await;
-            assert!(matches!(conn.event().await, HostEvent::SessionActive));
+            assert!(matches!(
+                conn.event().await,
+                HostEvent::SessionActive { .. }
+            ));
         }
         for _ in 0..2 {
             let mut stranger = host.connect().await;
@@ -600,7 +615,9 @@ async fn an_event_channel_that_is_not_drained_ends_the_connection() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, mut received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (_decisions, taken) = mpsc::channel(1);
     let server = host.serve(far, events, taken);
     let (mut client, goodbye) = connect(near).await;
@@ -621,7 +638,7 @@ async fn an_event_channel_that_is_not_drained_ends_the_connection() {
     // The front end comes back: it is told that the session is over.
     assert!(matches!(
         received.recv().await,
-        Some(HostEvent::SessionActive)
+        Some(HostEvent::SessionActive { .. })
     ));
     assert!(matches!(
         received.recv().await,
@@ -638,7 +655,9 @@ async fn an_event_channel_that_never_drains_does_not_keep_the_host_waiting() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, _received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (_decisions, taken) = mpsc::channel(1);
     let server = host.serve(far, events, taken);
     let (mut client, _goodbye) = connect(near).await;
@@ -680,7 +699,9 @@ async fn a_decision_sent_before_the_request_is_delivered_does_not_approve() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, mut received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (decisions, taken) = mpsc::channel(1);
     let _server = host.serve(far, events, taken);
     let (mut client, _goodbye) = connect(near).await;
@@ -693,7 +714,7 @@ async fn a_decision_sent_before_the_request_is_delivered_does_not_approve() {
     // Room appears: the dummy goes, the request arrives.
     assert!(matches!(
         received.recv().await,
-        Some(HostEvent::SessionActive)
+        Some(HostEvent::SessionActive { .. })
     ));
     assert!(matches!(
         received.recv().await,

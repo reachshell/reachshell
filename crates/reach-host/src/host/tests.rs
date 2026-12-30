@@ -10,6 +10,7 @@
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+mod disconnect;
 mod slow_disk;
 
 use crate::HostEvents;
@@ -123,7 +124,10 @@ impl Rig {
             HostEvent::ApprovalRequested { .. }
         ));
         self.handle.decide(Decision::Code(code())).await;
-        assert!(matches!(self.event().await, HostEvent::SessionActive));
+        assert!(matches!(
+            self.event().await,
+            HostEvent::SessionActive { .. }
+        ));
         client
     }
 

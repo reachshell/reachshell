@@ -51,7 +51,7 @@ fn assert_own_failure(output: &Output, says: &str) {
 }
 
 #[test]
-fn host_without_no_gui_explains_and_exits_2() {
+fn host_without_no_gui_names_the_app() {
     let Some(world) = World::new() else {
         return;
     };
@@ -59,7 +59,7 @@ fn host_without_no_gui_explains_and_exits_2() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr).trim_end(),
-        "The windowed host arrives in a later version; use --no-gui."
+        "For a window, start the app, reachshell-app; for this terminal, use --no-gui."
     );
     assert!(output.stdout.is_empty());
 }

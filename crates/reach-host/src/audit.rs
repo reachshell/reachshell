@@ -2,7 +2,7 @@
 //! threads, and after one failure nothing more is written.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +19,7 @@ pub(crate) struct AuditFailed;
 pub(crate) struct AuditLog {
     /// `None` once the log is closed or a write has failed.
     writer: Mutex<Option<AuditWriter>>,
+    path: PathBuf,
     clock: Clock,
     /// Records that can still be written, for the tests of a failing disk.
     #[cfg(test)]
@@ -36,15 +37,22 @@ impl AuditLog {
         let session = session.to_string();
         let prefix: String = session.chars().take(8).collect();
         let path = dir.join(format!("{}-{prefix}-host.jsonl", utc_stamp(clock())));
-        let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
+        let file = path.clone();
+        let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&file))
             .await
             .map_err(io::Error::other)??;
         Ok(Arc::new(Self {
             writer: Mutex::new(Some(writer)),
+            path,
             clock,
             #[cfg(test)]
             left: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }))
+    }
+
+    /// Where the log is.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Lets only `records` more appends succeed.
