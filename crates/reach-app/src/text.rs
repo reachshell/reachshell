@@ -219,6 +219,9 @@ texts! {
     FailedOverrun,
     FailedStalled,
     FailedIo,
+    /// In place of an end, of a transfer that the end of the session cut off from
+    /// it. It can have been a success.
+    FileEndNotSaid,
     InfoAsked,
 
     // The end.

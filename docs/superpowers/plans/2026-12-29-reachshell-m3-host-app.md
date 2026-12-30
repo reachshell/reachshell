@@ -216,7 +216,8 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
                pub fn as_str(&self) -> &str; pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool;
                pub fn push(&mut self, more: &Shown);              // joining shown text gives shown text: marks that begin `more` are counted
                                                                   // with those at the end; one beyond two, or any on an empty text, is U+FFFD.
-                                                                  // Adds at most more.len() + 2 bytes; consecutive parts of one text: exactly theirs
+                                                                  // Adds at most more.len() + 2 bytes; consecutive parts of one text: exactly theirs,
+                                                                  // unless the first begins with a mark and goes onto an empty text
                pub fn part(&self, bytes: Range<usize>) -> Shown } // a copy; the ends moved back to character boundaries; may begin with up to two marks
   pub fn shown_line(text: &str) -> Shown;         // in_line, typed
   pub fn shown_name(name: &str) -> Shown;         // the pure half of name_in_line: one line, a newline is a sign and begins nothing, no isolates
@@ -568,7 +569,7 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
       + OUTPUT_SHOWN * OUTPUT_KEPT_PER_BYTE + 2 * TEXT_FIXED_COST + ENTRY_COST) <= VIEW_KEPT_BYTES);
   #[derive(Clone, Copy, PartialEq, Eq, Debug)]
   pub enum Margin { Text, Output, Error, Rest, Return, Program }     // '>', ' ', '!', '+', '^', none
-  #[derive(Clone, Debug, PartialEq)] pub struct Row { pub margin: Margin, pub text: RowText }
+  #[derive(Clone, Debug, PartialEq)] pub struct Row { pub margin: Margin, pub of: Margin, pub text: RowText }   // of: Text, Output, Error or Program, also in a Rest or Return row
   #[derive(Clone, Debug, PartialEq)] pub enum RowText { Foreign(Shown), Program(Filled) }
   pub struct View;
   impl View { pub fn rows(&self) -> usize; pub fn copy_rows(&self, rows: Range<usize>) -> Vec<Row>;

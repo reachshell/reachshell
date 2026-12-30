@@ -8,6 +8,7 @@ mod model;
 mod screen;
 mod text;
 mod value;
+mod view;
 
 pub use model::{
     Action, App, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report, SetupAtStart, Start,
@@ -21,3 +22,7 @@ pub use screen::{
 };
 pub use text::{Language, Text};
 pub use value::{Filled, Value, fill};
+pub use view::{
+    ENTRY_COST, LONG_COMMAND, MAX_ROW_CHARS, Margin, OUTPUT_KEPT_PER_BYTE, OUTPUT_SHOWN, ROW_COST,
+    Row, RowText, VIEW_KEPT_BYTES, View,
+};

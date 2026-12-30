@@ -45,9 +45,11 @@ impl Shown {
     /// text is empty: they have nothing to sit on, as in terminal mode, where a
     /// mark never starts a line.
     ///
-    /// Consecutive parts of one text join to that text again. Otherwise a sign
-    /// can be a byte longer than its mark, and `more` begins with at most two:
-    /// the length grows by at most `more.len() + 2`.
+    /// Consecutive parts of one text, joined in order, give that stretch of the
+    /// text again, unless the first of them begins with a mark and goes onto an
+    /// empty text. Otherwise a sign can be a byte longer than its mark, and
+    /// `more` begins with at most two: the length grows by at most
+    /// `more.len() + 2`.
     pub fn push(&mut self, more: &Self) {
         let rest = more.0.trim_start_matches(combining);
         let mut marks = Marks::at_end_of(&self.0);

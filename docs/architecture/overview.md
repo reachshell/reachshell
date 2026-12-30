@@ -306,7 +306,8 @@ crates/
                `reach-host`, what a person does and the time, and says what the
                window shows, which controls it has and what is to be done
                outside; its sentences in English and German. No I/O, no clock.
-               So far from Start to the approval (milestone 3).
+               So far without the watch over the window's frames and
+               without a host to drive (milestone 3).
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. So far it opens an empty window (milestone 3).

@@ -165,7 +165,7 @@ impl std::fmt::Debug for ApprovalScreen {
     }
 }
 
-/// The bar of the live view.
+/// The live view without its rows, which are in [`App::view`](crate::App::view).
 #[derive(Clone, Debug)]
 pub struct LiveScreen {
     /// What the helper calls itself, as on the approval.

@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, Control, Effect, InviteState, Language, Offer, Relay, Report, Screen,
-    SetupAtStart, Shown, Source, Start, Text,
+    Action, App, Control, Effect, InviteState, Language, Margin, Offer, Relay, Report, Row,
+    RowText, Screen, SetupAtStart, Shown, Source, Start, Text, VIEW_KEPT_BYTES, View,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
 use reach_proto::transfer::Direction;
+use reach_text::{Begin, Kind, LineStep, Piece};
 
 const EVENTS: usize = 18;
 const RELAY_FAILED: usize = 14;
@@ -141,6 +143,8 @@ enum Act {
     Allow,
     Deny,
     Disconnect,
+    Scrolled(bool),
+    FollowEnd,
     CloseWindow,
     Close,
     ShowLogFolder,
@@ -161,6 +165,8 @@ impl Act {
             Self::Allow => Action::Allow,
             Self::Deny => Action::Deny,
             Self::Disconnect => Action::Disconnect,
+            Self::Scrolled(at_end) => Action::Scrolled { at_end },
+            Self::FollowEnd => Action::FollowEnd,
             Self::CloseWindow => Action::CloseWindow,
             Self::Close => Action::Close,
             Self::ShowLogFolder => Action::ShowLogFolder,
@@ -179,10 +185,11 @@ impl Act {
             Self::Allow => Control::Allow,
             Self::Deny => Control::Deny,
             Self::Disconnect => Control::Disconnect,
+            Self::FollowEnd => Control::NewActivity,
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow => return None,
+            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(_) => return None,
         })
     }
 }
@@ -201,6 +208,8 @@ fn act() -> impl Strategy<Value = Act> {
         6 => Just(Act::Allow),
         2 => Just(Act::Deny),
         1 => Just(Act::Disconnect),
+        2 => any::<bool>().prop_map(Act::Scrolled),
+        1 => Just(Act::FollowEnd),
         1 => Just(Act::CloseWindow),
         1 => Just(Act::Close),
         1 => Just(Act::ShowLogFolder),
@@ -312,8 +321,11 @@ fn look(app: &App) -> String {
         },
         _ => String::new(),
     };
+    let view = app
+        .view()
+        .map(|view| (view.copy_rows(0..view.rows()), view.follows_end()));
     format!(
-        "{:?} {:?} {:?} {left_out}",
+        "{:?} {view:?} {:?} {:?} {left_out}",
         app.screen(),
         app.offers(),
         app.language()
@@ -554,6 +566,148 @@ proptest! {
             }
             prop_assert!(matches!(app.screen(), Screen::AlreadyOpen));
             prop_assert_eq!(app.offers(), offers.clone());
+        }
+    }
+}
+
+/// What happens to one of the places a session has for commands.
+#[derive(Clone, Debug)]
+enum Step {
+    Command(usize, String),
+    /// Chunks of one byte, on standard output and standard error in turn.
+    Bytes(usize, u8, usize),
+    /// One chunk.
+    Chunk(usize, usize),
+    End(usize),
+    Info,
+}
+
+/// Mostly up to 4 KiB, sometimes as long as a command can be. No marks: a row
+/// that begins with one shows a sign for it, and the tests of the view look at
+/// those in the text itself.
+fn command_text() -> impl Strategy<Value = String> {
+    let unit = prop::sample::select(vec![
+        "\r", "\t", "\n", "\n\t", "\r\n", "x", "\u{1b}", "\u{20ac}",
+    ]);
+    let few = (unit.clone(), 0usize..1400).prop_map(|(unit, n)| unit.repeat(n));
+    prop_oneof![
+        30 => prop::collection::vec(few, 0..3).prop_map(|runs| runs.concat()),
+        1 => unit.prop_map(|unit| unit.repeat(MAX_COMMAND_LEN / unit.len())),
+    ]
+}
+
+fn step() -> impl Strategy<Value = Step> {
+    let place = 0..MAX_CONCURRENT_COMMANDS;
+    let byte = prop::sample::select(b"\t\n\rx\xe2".to_vec());
+    prop_oneof![
+        6 => (place.clone(), command_text()).prop_map(|(at, text)| Step::Command(at, text)),
+        4 => (place.clone(), byte, 0usize..1000).prop_map(|(at, byte, n)| Step::Bytes(at, byte, n)),
+        1 => (place.clone(), 0usize..300 * 1024).prop_map(|(at, n)| Step::Chunk(at, n)),
+        3 => place.prop_map(Step::End),
+        1 => Just(Step::Info),
+    ]
+}
+
+/// The lines of a command's text as they are to be shown, each with how it
+/// begins.
+fn lines_of(text: &str) -> Vec<(Margin, String)> {
+    let mut pieces = Vec::new();
+    let mut step = LineStep::new(Kind::CommandText);
+    step.push(text, &mut pieces);
+    step.finish(&mut pieces);
+    let mut lines: Vec<(Margin, String)> = Vec::new();
+    for piece in pieces {
+        match piece {
+            Piece::Begin(Begin::Line) => lines.push((Margin::Text, String::new())),
+            Piece::Begin(Begin::Return) => lines.push((Margin::Return, String::new())),
+            Piece::Run(run) => lines.last_mut().unwrap().1.push_str(run.as_str()),
+        }
+    }
+    lines
+}
+
+/// The texts of all commands in the view, by the number in their heads, read as
+/// a window does: a few hundred rows at a time.
+fn texts(view: &View) -> Vec<(u64, Vec<(Margin, String)>)> {
+    let mut texts: Vec<(u64, Vec<(Margin, String)>)> = Vec::new();
+    for from in (0..view.rows()).step_by(512) {
+        for Row { margin, of, text } in view.copy_rows(from..from + 512) {
+            match (text, of) {
+                (RowText::Program((Text::CommandHead, values)), _) => {
+                    let Some((_, reach_app::Value::Number(seq))) = values.first() else {
+                        panic!("a head without its number: {values:?}");
+                    };
+                    texts.push((*seq, Vec::new()));
+                }
+                (RowText::Foreign(line), Margin::Text) => {
+                    let lines = &mut texts.last_mut().unwrap().1;
+                    if margin == Margin::Rest {
+                        lines.last_mut().unwrap().1.push_str(line.as_str());
+                    } else {
+                        lines.push((margin, line.as_str().to_owned()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    texts
+}
+
+proptest! {
+    // Few, for the length of the texts. That entries go, and which, is in the
+    // tests of the view: 96 MiB would take minutes here.
+    #![proptest_config(ProptestConfig::with_cases(48))]
+
+    #[test]
+    fn the_live_view_is_bounded_and_has_every_running_command_whole(
+        steps in prop::collection::vec(step(), 0..25),
+    ) {
+        let now = Instant::now();
+        let mut app = app(now);
+        app.action(Action::GetHelp, now);
+        app.event(event(6, 0), now);
+        app.event(event(SESSION_ACTIVE, 0), now);
+        let mut places: [Option<(u64, String)>; MAX_CONCURRENT_COMMANDS] = Default::default();
+        for (seq, step) in (1..).zip(steps) {
+            let output = |seq, stderr, bytes: Vec<u8>| HostEvent::CommandOutput {
+                seq,
+                stderr,
+                bytes: bytes.into(),
+            };
+            match step {
+                Step::Command(at, text) if places[at].is_none() => {
+                    let shell = Shell::Bash;
+                    app.event(HostEvent::CommandStarted { seq, shell, text: text.clone() }, now);
+                    places[at] = Some((seq, text));
+                }
+                Step::Bytes(at, byte, n) => {
+                    if let Some((seq, _)) = &places[at] {
+                        for i in 0..n {
+                            app.event(output(*seq, i % 2 == 1, vec![byte]), now);
+                        }
+                    }
+                }
+                Step::Chunk(at, n) => {
+                    if let Some((seq, _)) = &places[at] {
+                        app.event(output(*seq, false, vec![b'\t'; n]), now);
+                    }
+                }
+                Step::End(at) => {
+                    if let Some((seq, _)) = places[at].take() {
+                        let (exit, output_skipped) = (Exit::Code(0), 0);
+                        app.event(HostEvent::CommandFinished { seq, exit, output_skipped }, now);
+                    }
+                }
+                Step::Info => drop(app.event(HostEvent::InfoSent { seq }, now)),
+                Step::Command(..) => {}
+            }
+            prop_assert!(app.view().unwrap().kept_bytes() <= VIEW_KEPT_BYTES);
+        }
+        let shown = texts(app.view().unwrap());
+        for (seq, text) in places.into_iter().flatten() {
+            let found = shown.iter().find(|(shown, _)| *shown == seq);
+            prop_assert!(found.is_some_and(|(_, lines)| *lines == lines_of(&text)), "#{seq}");
         }
     }
 }

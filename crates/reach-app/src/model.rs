@@ -20,6 +20,7 @@ use crate::screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
     SetupScreen, StartScreen,
 };
+use crate::view::View;
 use crate::{Language, Text};
 
 /// How long the code boxes take no keys after a request appeared, unless the
@@ -89,6 +90,8 @@ pub enum Control {
     Deny,
     /// Ends the session.
     Disconnect,
+    /// Goes back to the end of the live view, where something happened.
+    NewActivity,
     /// Closes the window.
     Close,
     /// Shows the folder of the audit logs.
@@ -110,8 +113,9 @@ pub struct Offer {
 ///
 /// Pressing an offered control gives the action of the same name;
 /// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
-/// [`Control::LanguageSwitch`] gives `SetLanguage`. `ClickInWindow` and
-/// `CloseWindow` come from the window itself and are never offered.
+/// [`Control::LanguageSwitch`] gives `SetLanguage` and [`Control::NewActivity`]
+/// gives `FollowEnd`. `ClickInWindow`, `CloseWindow` and `Scrolled` come from the
+/// window itself and are never offered.
 ///
 /// `Debug` leaves out what was typed or pasted.
 #[derive(Clone, PartialEq)]
@@ -138,6 +142,13 @@ pub enum Action {
     Deny,
     /// "Disconnect".
     Disconnect,
+    /// The live view was scrolled.
+    Scrolled {
+        /// Whether its last row is in sight now.
+        at_end: bool,
+    },
+    /// "New activity below".
+    FollowEnd,
     /// The window was asked to close.
     CloseWindow,
     /// "Close".
@@ -160,10 +171,11 @@ impl Action {
             Self::Allow => Control::Allow,
             Self::Deny => Control::Deny,
             Self::Disconnect => Control::Disconnect,
+            Self::FollowEnd => Control::NewActivity,
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow => return None,
+            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled { .. } => return None,
         })
     }
 }
@@ -183,6 +195,8 @@ impl std::fmt::Debug for Action {
             Self::Allow => "Allow",
             Self::Deny => "Deny",
             Self::Disconnect => "Disconnect",
+            Self::Scrolled { at_end } => return write!(f, "Scrolled({at_end})"),
+            Self::FollowEnd => "FollowEnd",
             Self::CloseWindow => "CloseWindow",
             Self::Close => "Close",
             Self::ShowLogFolder => "ShowLogFolder",
@@ -286,6 +300,8 @@ pub struct App {
     answered: bool,
     /// What there is to tell of the host once it is over.
     heard: Heard,
+    /// The rows of the session that is shown, from its begin.
+    view: Option<View>,
 }
 
 impl App {
@@ -327,6 +343,7 @@ impl App {
             copied_at: None,
             answered: false,
             heard: Heard::default(),
+            view: None,
         }
     }
 
@@ -336,6 +353,18 @@ impl App {
         &self.screen
     }
 
+    /// The rows below the bar of the live view; there while that is the screen.
+    #[must_use]
+    pub fn view(&self) -> Option<&View> {
+        let live = matches!(self.screen, Screen::Live(_));
+        self.view.as_ref().filter(|_| live)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn view_mut(&mut self) -> Option<&mut View> {
+        self.view.as_mut()
+    }
+
     /// The language of its sentences.
     #[must_use]
     pub fn language(&self) -> Language {
@@ -343,9 +372,9 @@ impl App {
     }
 
     /// Raised by every event, and by every action, tick and report that changes
-    /// what [`screen`](Self::screen), [`offers`](Self::offers) or
-    /// [`language`](Self::language) gives. A window that has drawn this revision
-    /// shows what is so.
+    /// what [`screen`](Self::screen), [`view`](Self::view),
+    /// [`offers`](Self::offers) or [`language`](Self::language) gives. A window
+    /// that has drawn this revision shows what is so.
     #[must_use]
     pub fn revision(&self) -> u64 {
         self.revision
@@ -383,7 +412,11 @@ impl App {
                 ]);
             }
             Screen::Live(live) => {
-                offers.extend([offer(Control::Disconnect, !live.disconnecting), log_folder]);
+                offers.push(offer(Control::Disconnect, !live.disconnecting));
+                if self.view().is_some_and(View::has_news) {
+                    offers.push(offer(Control::NewActivity, true));
+                }
+                offers.push(log_folder);
             }
             Screen::Ended(_) => offers.extend([
                 log_folder,
@@ -403,6 +436,9 @@ impl App {
     pub fn event(&mut self, event: HostEvent, now: Instant) -> Vec<Effect> {
         self.revision = self.revision.saturating_add(1);
         self.refresh(now);
+        if let Some(view) = &mut self.view {
+            view.event(&event);
+        }
         match event {
             HostEvent::LeftoversRemain {
                 directory,
@@ -524,7 +560,7 @@ impl App {
                     self.screen = Screen::Ended(self.end(now));
                 }
             }
-            // Rows of the live view, which follow later in milestone 3.
+            // Only rows of the live view, which has them already.
             HostEvent::CommandOutput { .. } | HostEvent::InfoSent { .. } => {}
         }
         // For a session that goes on behind the end screen, until the host is
@@ -614,6 +650,8 @@ impl App {
                 self.raise();
                 vec![Effect::Disconnect]
             }
+            Action::Scrolled { at_end } => self.scrolled(at_end),
+            Action::FollowEnd => self.scrolled(true),
             Action::CloseWindow | Action::Close => self.close(),
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
@@ -692,6 +730,13 @@ impl App {
         }
     }
 
+    fn scrolled(&mut self, at_end: bool) -> Vec<Effect> {
+        if self.view.as_mut().is_some_and(|view| view.scrolled(at_end)) {
+            self.raise();
+        }
+        Vec::new()
+    }
+
     fn raise(&mut self) {
         self.revision = self.revision.saturating_add(1);
     }
@@ -703,6 +748,13 @@ impl App {
 
     /// Brings what the screen shows of the time up to date.
     fn refresh(&mut self, now: Instant) {
+        // It can hold much, and nothing brings it back once its screen is gone.
+        if !matches!(self.screen, Screen::Live(_)) {
+            self.view = None;
+        }
+        if let Some(view) = &mut self.view {
+            view.set_time(now);
+        }
         let since = |from: Option<Instant>| {
             from.map_or(Duration::ZERO, |from| now.saturating_duration_since(from))
         };
@@ -766,6 +818,9 @@ impl App {
         if let Screen::Invite(invite) = &mut self.screen {
             invite.notes.push(note.clone());
         }
+        if let Some(view) = &mut self.view {
+            view.note(&note);
+        }
         self.notes.push(note);
     }
 
@@ -788,6 +843,7 @@ impl App {
             _ => return,
         }
         self.counts_from = Some(now);
+        self.view = Some(View::new(&self.notes, now));
         self.screen = Screen::Live(LiveScreen {
             label: self.heard.label.clone(),
             since: Duration::ZERO,

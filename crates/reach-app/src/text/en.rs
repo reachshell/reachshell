@@ -203,6 +203,9 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::FailedOverrun => "failed: more was sent than was acknowledged",
         Text::FailedStalled => "failed: nothing moved for 60 seconds",
         Text::FailedIo => "failed: the file could not be read or written",
+        Text::FileEndNotSaid => {
+            "The session was over before the end of this transfer was reported."
+        }
         Text::InfoAsked => "The helper asked what kind of computer this is.",
 
         // The end.
