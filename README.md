@@ -15,7 +15,7 @@ TeamViewer and AnyDesk let one person help another at their computer. reachshell
 - The *helper* connects from their agent with `reachshell connect -` (the invite on standard input) and tells the host person a six-digit code; the host person types that code to approve.
 - Both sides dial out to a *relay* that only copies encrypted bytes. Between them runs an end-to-end SSH connection with a hybrid post-quantum key exchange. The relay cannot read or alter anything.
 - The host sees every command and its output live. Both sides keep a tamper-evident audit log.
-- No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator.
+- No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator. For monitoring, `GET /health` answers `200` with `ok` while the relay is up; it needs no access token.
 
 ## Try a pre-release build
 
