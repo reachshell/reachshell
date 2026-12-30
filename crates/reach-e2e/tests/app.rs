@@ -1,0 +1,474 @@
+//! The app without its window, over the real host core: its driver and model, a
+//! relay, and the real helper. Real processes and real time.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use proptest::prelude::*;
+use proptest::test_runner::{Config, TestRunner};
+use reach_app::{
+    Action, Frame, InviteState, Language, Margin, Presence, RowText, Screen, Text, VIEW_DEADLINE,
+};
+use reach_audit::Record;
+use reach_client::Exit;
+use reach_e2e::{
+    AppWindow, Family, LABEL, Secret, SshMessage, exec, logs, native, only_log, process, read_all,
+    spellings, start_relay, start_relay_at, start_relay_to_kill, within, words,
+};
+use reach_proto::code::VerificationCode;
+use reach_text::shown_name;
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+/// How much later than [`VIEW_DEADLINE`] a hung window's session may end: two
+/// ticks, and one second for the machine.
+const LATE: Duration = Duration::from_secs(3);
+
+fn hello() -> &'static str {
+    native("echo hello", "[Console]::Out.Write(\"hello`n\")")
+}
+
+/// The foreign rows, with the margin that says what they are of.
+fn foreign(frame: &Frame) -> Vec<(Margin, String)> {
+    let rows = frame.rows.iter();
+    rows.filter_map(|row| match &row.text {
+        RowText::Foreign(text) => Some((row.of, text.as_str().to_owned())),
+        RowText::Program(_) => None,
+    })
+    .collect()
+}
+
+fn says(frame: &Frame, sentence: Text) -> bool {
+    let mut rows = frame.rows.iter();
+    rows.any(|row| matches!(&row.text, RowText::Program((text, _)) if *text == sentence))
+}
+
+/// Everything in a copy that a window could show, except what is typed. The time
+/// that is left is taken out: its fractions of a second are digits.
+fn everything_on(mut frame: Frame) -> String {
+    if let Screen::Approval(approval) = &mut frame.screen {
+        approval.left = Duration::ZERO;
+    }
+    format!("{frame:?}\n{}", words(&frame).join("\n"))
+}
+
+#[tokio::test]
+async fn a_whole_session_is_in_the_model() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = window.session(&invite).await;
+    let both = native(
+        "printf out; printf err >&2; exit 3",
+        "[Console]::Out.Write('out'); [Console]::Error.Write('err'); exit 3",
+    );
+    assert_eq!(exec(&session, both, LIMIT).await.ended, Ok(Exit::Code(3)));
+    let place = |name: &str| window.dir.path().join(name);
+    let (local, there, back) = (place("local"), place("there"), place("back"));
+    std::fs::write(&local, "content").unwrap();
+    let on_host = there.to_str().unwrap();
+    within("the push", session.push(&local, on_host, false))
+        .await
+        .unwrap();
+    within("the pull", session.pull(on_host, &back, false))
+        .await
+        .unwrap();
+    within("the question", session.info()).await.unwrap();
+
+    let frame = window
+        .until("the last row", |frame| says(frame, Text::InfoAsked))
+        .await;
+    let Screen::Live(live) = &frame.screen else {
+        panic!("{:?}", frame.screen);
+    };
+    assert_eq!((live.commands, live.files), (1, 2));
+    assert_eq!(live.label.as_str(), LABEL);
+    assert_eq!(frame.title, Text::TitleSession);
+    assert_eq!(frame.rows.len(), frame.total_rows);
+    let rows = foreign(&frame);
+    for (margin, text) in [
+        (Margin::Text, both),
+        (Margin::Output, "out"),
+        (Margin::Error, "err"),
+        (Margin::Text, on_host),
+    ] {
+        let row = (margin, text.to_owned());
+        assert!(rows.contains(&row), "{row:?} is not in {rows:?}");
+    }
+    for sentence in [Text::CommandHead, Text::CommandEnded, Text::FileSent] {
+        assert!(says(&frame, sentence), "{sentence:?}");
+    }
+
+    within("disconnect", session.disconnect()).await;
+    let summary = window.over().await.summary.expect("there was a session");
+    assert_eq!((summary.commands, summary.stopped), (1, 0));
+    assert_eq!((summary.sent, summary.received), (1, 1));
+    assert_eq!(summary.broken_off, 0);
+    only_log(&window.host_logs());
+    let log = std::fs::read_dir(window.host_logs()).unwrap().next();
+    let log = log.unwrap().unwrap().path();
+    assert_eq!(summary.audit_log, Some(shown_name(log.to_str().unwrap())));
+}
+
+#[tokio::test]
+async fn the_helper_ends_it() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = window.session(&invite).await;
+    within("disconnect", session.disconnect()).await;
+    let end = window.over().await;
+    assert_eq!(end.sentence, Text::EndHelperEnded);
+    assert_eq!(end.access, Some(Text::NobodyHasAccess));
+}
+
+#[tokio::test]
+async fn the_app_ends_it() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = window.session(&invite).await;
+    window.driver.act(Action::Disconnect);
+    let end = window.over().await;
+    assert_eq!(end.sentence, Text::EndYouDisconnected);
+    assert_eq!(end.access, Some(Text::NobodyHasAccess));
+    within("the helper to notice", session.closed()).await;
+}
+
+#[tokio::test]
+async fn a_wrong_code_says_so() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let pending = window.helper(&invite).await;
+    let wrong = if pending.code().to_string() == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    window.types(wrong);
+    window.driver.act(Action::Allow);
+    let end = window.over().await;
+    assert_eq!(end.sentence, Text::SpentWrongCode);
+    assert!(end.summary.is_none());
+    let approved = within("the refusal", pending.approved(&window.helper_logs())).await;
+    assert!(approved.is_err());
+}
+
+#[tokio::test]
+async fn deny_says_so() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let pending = window.helper(&invite).await;
+    window.driver.act(Action::Deny);
+    let end = window.over().await;
+    assert_eq!(end.sentence, Text::SpentYouRefused);
+    assert_eq!(end.access, Some(Text::NobodyHadAccess));
+    let approved = within("the refusal", pending.approved(&window.helper_logs())).await;
+    assert!(approved.is_err());
+}
+
+#[tokio::test]
+async fn a_relay_that_refuses_the_token_says_so() {
+    let relay = start_relay(Some("the-right-token")).await;
+    let window = AppWindow::new(&relay, Some("another-token"));
+    window.driver.act(Action::GetHelp);
+    let end = window.over().await;
+    assert_eq!(end.sentence, Text::RelayRefusedAccess);
+    assert!(end.offers_settings);
+}
+
+/// Before the invite, and after it: the same invite is good once the relay is
+/// back.
+#[tokio::test]
+async fn a_relay_that_is_away_and_comes_back() {
+    let (url, relay) = start_relay_to_kill(None).await;
+    let address = url.strip_prefix("ws://").unwrap();
+    relay.abort();
+    within("the relay to be gone", async {
+        while !relay.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    let window = AppWindow::new(&url, None);
+    window.driver.act(Action::GetHelp);
+    window
+        .until("that there is no relay", |frame| {
+            matches!(&frame.screen, Screen::Invite(screen)
+                if matches!(screen.state, InviteState::Unreachable(_)))
+        })
+        .await;
+
+    let (_, relay) = start_relay_at(address, None).await;
+    let invite = window.invite().await;
+    let trouble = |frame: &Frame| match &frame.screen {
+        Screen::Invite(screen) => match screen.state {
+            InviteState::Ready { relay_trouble, .. } => relay_trouble,
+            _ => None,
+        },
+        _ => None,
+    };
+    relay.abort();
+    window
+        .until("that the relay is gone", |frame| trouble(frame).is_some())
+        .await;
+    let _relay = start_relay_at(address, None).await;
+    window
+        .until("that the relay is back", |frame| trouble(frame).is_none())
+        .await;
+    let session = window.session(&invite).await;
+    let said = exec(&session, hello(), LIMIT).await;
+    assert_eq!(said.ended, Ok(Exit::Code(0)));
+}
+
+const CODE: &str = "483921";
+
+/// What a person can do on the approval screen, and what is not offered there.
+/// "New invite" is left out, since it would be about another host.
+fn action() -> impl Strategy<Value = Action> {
+    let digit = || (0..10_u8).prop_map(Action::Digit);
+    prop_oneof![
+        8 => digit(),
+        1 => Just(Action::EraseDigit),
+        1 => "[0-9]{6}".prop_map(Action::PasteCode),
+        // Nearly right, and right.
+        1 => Just(Action::PasteCode("483922".into())),
+        2 => Just(Action::PasteCode(CODE.into())),
+        1 => Just(Action::PasteCode(format!("{CODE}0"))),
+        1 => Just(Action::ClickInWindow),
+        4 => Just(Action::Allow),
+        1 => Just(Action::Deny),
+        1 => Just(Action::Disconnect),
+        1 => Just(Action::GetHelp),
+        1 => Just(Action::CopyInvite),
+        1 => Just(Action::FollowEnd),
+        1 => Just(Action::Scrolled { at_end: true, top: None }),
+        1 => Just(Action::Window(Presence::Away)),
+        1 => Just(Action::Window(Presence::Asked)),
+        1 => Just(Action::SetLanguage(Language::De)),
+    ]
+}
+
+fn is_open(said: &SshMessage) -> bool {
+    matches!(said, SshMessage::Opened { .. })
+}
+
+/// The helper has asked for a channel, which the host opens only once a session is
+/// active.
+async fn never_approves(relay: &str, actions: Vec<Action>) -> Result<(), TestCaseError> {
+    let (window, invite) = AppWindow::invited(relay, None).await;
+    let code: VerificationCode = CODE.parse().unwrap();
+    let mut raw = window.raw_helper(&invite, code).await;
+    raw.open_session(0).await.unwrap();
+    window.driver.act(Action::ClickInWindow);
+    for action in actions {
+        let typed_it = matches!(&window.driver.frame(0..0).screen, Screen::Approval(approval)
+            if approval.digits.iter().map(u8::to_string).collect::<String>() == CODE);
+        // The one thing that approves.
+        if typed_it && matches!(action, Action::Allow) {
+            continue;
+        }
+        window.driver.act(action);
+        tokio::task::yield_now().await;
+    }
+    // Whatever was asked of the host by now is answered before it is told to end.
+    // It may have ended the connection already.
+    if raw.ping().await.is_ok() {
+        loop {
+            match within("an answer", raw.message()).await {
+                SshMessage::Pong | SshMessage::Gone => break,
+                said => prop_assert!(!is_open(&said), "the channel opened"),
+            }
+        }
+    }
+    // Once refuses, twice disconnects, and the last ends a session that must not be.
+    window.driver.act(Action::Deny);
+    window.driver.act(Action::Deny);
+    window.driver.act(Action::Disconnect);
+    let end = window.over().await;
+    prop_assert!(end.summary.is_none(), "a session became active");
+    loop {
+        match within("the end of the connection", raw.message()).await {
+            SshMessage::Gone => break,
+            said => prop_assert!(!is_open(&said), "the channel opened"),
+        }
+    }
+    let logged = std::fs::read_dir(window.host_logs()).unwrap().count();
+    prop_assert_eq!(logged, 0, "a session was recorded");
+    Ok(())
+}
+
+#[test]
+fn invariant_1_the_app_cannot_approve_without_the_typed_code() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let relay = runtime.block_on(start_relay(None));
+    // Each case is a whole sign-in over the relay.
+    let config = Config {
+        cases: 16,
+        max_shrink_iters: 64,
+        failure_persistence: None,
+        ..Config::default()
+    };
+    TestRunner::new(config)
+        .run(&proptest::collection::vec(action(), 0..40), |actions| {
+            runtime.block_on(never_approves(&relay, actions))
+        })
+        .unwrap();
+    // What none of them did opens the channel, so the search was for the right thing.
+    runtime.block_on(async {
+        let (window, invite) = AppWindow::invited(&relay, None).await;
+        let mut raw = window.raw_helper(&invite, CODE.parse().unwrap()).await;
+        window.types(CODE);
+        window.driver.act(Action::Allow);
+        window
+            .until("the live view", |frame| {
+                matches!(frame.screen, Screen::Live(_))
+            })
+            .await;
+        raw.open_session(0).await.unwrap();
+        loop {
+            match within("the channel", raw.message()).await {
+                said if is_open(&said) => break,
+                SshMessage::Gone => panic!("the connection ended"),
+                _ => {}
+            }
+        }
+        window.driver.act(Action::Disconnect);
+        window.over().await;
+    });
+}
+
+/// The model is not told the code, so the person has to be.
+#[tokio::test]
+async fn invariant_1_the_code_is_not_on_the_screen_before_it_is_typed() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let pending = window.helper(&invite).await;
+    let code = pending.code().to_string();
+    let digits = |frame: &Frame| match &frame.screen {
+        Screen::Approval(approval) => {
+            let typed = approval.digits.iter().map(u8::to_string);
+            typed.collect::<String>()
+        }
+        _ => panic!("no approval"),
+    };
+    let before = window.driver.frame(0..usize::MAX);
+    assert!(digits(&before).is_empty(), "digits nobody typed");
+    assert!(!everything_on(before).contains(&code), "the code is shown");
+    window.types(&code);
+    let after = window.driver.frame(0..usize::MAX);
+    assert!(digits(&after) == code, "other digits than were typed");
+    assert!(!everything_on(after).contains(&code), "also elsewhere");
+}
+
+#[tokio::test]
+async fn invariant_5_a_window_that_draws_nothing_ends_the_session() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = Arc::new(window.session(&invite).await);
+    let family = Family::start(&session, Duration::from_secs(300)).await;
+    window.stops_drawing();
+    let began = Instant::now();
+    window.ending().await;
+    let took = began.elapsed();
+    assert!(took <= VIEW_DEADLINE + LATE, "{took:?}");
+    process::assert_gone(&family.pids).await;
+    assert_eq!(window.over().await.sentence, Text::EndWindowCouldNotShow);
+}
+
+#[tokio::test]
+async fn invariant_5_a_window_the_system_does_not_ask_to_draw_keeps_its_session() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = window.session(&invite).await;
+    window.stops_drawing();
+    window.driver.act(Action::Window(Presence::Away));
+    // There is no event for a time in which nothing happens.
+    tokio::time::sleep(VIEW_DEADLINE + LATE).await;
+    let said = exec(&session, hello(), LIMIT).await;
+    assert_eq!(said.ended, Ok(Exit::Code(0)));
+    assert_eq!(said.stdout, b"hello\n");
+}
+
+#[tokio::test]
+async fn invariant_6_closing_the_window_ends_every_process() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let session = Arc::new(window.session(&invite).await);
+    let family = Family::start(&session, Duration::from_secs(300)).await;
+    window.driver.act(Action::CloseWindow);
+    process::assert_gone(&family.pids).await;
+    window.exited().await;
+    assert!(!window.driver.has_host());
+    let log = only_log(&window.host_logs());
+    let Some((_, Record::SessionClosed { reason })) = log.records.last() else {
+        panic!("the log is not closed: {:?}", log.records.last());
+    };
+    assert_eq!(reason, "host disconnected");
+}
+
+#[tokio::test]
+async fn invariant_7_the_access_token_is_on_no_screen_and_in_no_log() {
+    const TOKEN: &str = "app-invariant-seven-access-token";
+    logs::capture();
+    let relay = start_relay(Some(TOKEN)).await;
+    let (window, invite) = AppWindow::invited(&relay, Some(TOKEN)).await;
+    let session = window.session(&invite).await;
+    let said = exec(&session, hello(), LIMIT).await;
+    assert_eq!(said.ended, Ok(Exit::Code(0)));
+    within("disconnect", session.disconnect()).await;
+    window.over().await;
+
+    let token = Secret {
+        name: "the access token",
+        spellings: spellings(TOKEN.as_bytes()),
+    };
+    // No message shows the text that was searched, which is a log then too.
+    let seen = window.seen();
+    for (name, wanted) in [
+        ("the start", "Start("),
+        ("the invite", "Ready {"),
+        ("the request", "ApprovalScreen {"),
+        ("the live view", "LiveScreen {"),
+        ("the end", "EndedScreen {"),
+    ] {
+        let passed = seen.iter().any(|text| text.contains(wanted));
+        assert!(passed, "{name} was not drawn");
+    }
+    for text in &seen {
+        assert!(!token.found_in(text), "{} is on a screen", token.name);
+    }
+    let lines = logs::lines();
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.is_ours() && line.text.contains("session ended")),
+        "nothing was captured"
+    );
+    for line in &lines {
+        // As in `invariant_7_no_secret_in_any_log`: the request itself, at trace
+        // level, which no role writes anywhere (threat 25).
+        let the_request = line.target == "tungstenite::handshake::client"
+            && line.level == "TRACE"
+            && line.text.starts_with("TRACE Request: ");
+        assert!(
+            the_request || !token.found_in(&line.text),
+            "{} is in a line of {}",
+            token.name,
+            line.target
+        );
+    }
+    let mut audit = read_all(&window.host_logs());
+    audit.append(&mut read_all(&window.helper_logs()));
+    assert_eq!(audit.len(), 2);
+    for log in &audit {
+        assert!(log.contains("hello"), "no command");
+        assert!(!token.found_in(log), "{} is in an audit log", token.name);
+    }
+}

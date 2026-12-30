@@ -11,6 +11,8 @@
 //! - [`content`], [`whole`] and the headers: a transfer made by hand.
 //! - [`find_private_key`]: the host's key, which no test is told, in a text.
 //! - [`Terminal`]: the host person at the real terminal front end.
+//! - [`AppWindow`]: the host person at the app, whose window draws nothing real.
+//! - [`Secret`]: something a test knows, in every way it could be written.
 //! - [`logs`], [`process`]: what was logged, and what still runs.
 #![forbid(unsafe_code)]
 #![allow(
@@ -27,8 +29,10 @@ mod mitm;
 pub mod process;
 mod raw_ssh;
 mod rig;
+mod secrets;
 mod terminal;
 mod transfer;
+mod window;
 
 pub use hostile::{Asked, with_hostile_host};
 pub use keys::find_private_key;
@@ -36,7 +40,9 @@ pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
 pub use rig::{
     Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
-    native, only_log, skipped_in_part, start_relay, start_relay_to_kill, within,
+    native, only_log, skipped_in_part, start_relay, start_relay_at, start_relay_to_kill, within,
 };
+pub use secrets::{Secret, read_all, spellings};
 pub use terminal::Terminal;
 pub use transfer::{content, pull_header, push_header, whole};
+pub use window::{AppWindow, words};

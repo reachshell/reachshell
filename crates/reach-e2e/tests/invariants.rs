@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+use data_encoding::BASE64URL_NOPAD;
 #[cfg(windows)]
 use futures_util::StreamExt;
 #[cfg(windows)]
@@ -22,9 +22,9 @@ use reach_client::ipc::LocalSockets;
 use reach_client::ipc::frame::Request;
 use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
-    AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal,
-    beside_files, content, everything_in, exec, find_private_key, logs, native, process,
-    push_header, start_relay, whole, with_hostile_host, within,
+    AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, Secret, SshMessage,
+    Terminal, beside_files, content, everything_in, exec, find_private_key, logs, native, process,
+    push_header, read_all, spellings, start_relay, whole, with_hostile_host, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -501,59 +501,6 @@ async fn invariant_6_session_end_kills_all_processes() {
             .await
             .unwrap_or_else(|_| panic!("{ending:?} did not end"));
     }
-}
-
-/// The ways bytes could show in a text.
-fn spellings(bytes: &[u8]) -> Vec<String> {
-    let list = |hex: bool| {
-        bytes
-            .iter()
-            .map(|byte| {
-                if hex {
-                    format!("{byte:x}")
-                } else {
-                    byte.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut all = vec![
-        BASE64.encode(bytes),
-        BASE64_NOPAD.encode(bytes),
-        BASE64URL.encode(bytes),
-        BASE64URL_NOPAD.encode(bytes),
-        HEXLOWER.encode(bytes),
-        HEXUPPER.encode(bytes),
-        list(false),
-        list(true),
-        // As `Debug` of a byte string shows it.
-        bytes.escape_ascii().to_string(),
-    ];
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        all.push(text.to_owned());
-    }
-    all
-}
-
-struct Secret {
-    name: &'static str,
-    spellings: Vec<String>,
-}
-
-impl Secret {
-    fn found_in(&self, text: &str) -> bool {
-        self.spellings
-            .iter()
-            .any(|spelling| text.contains(spelling))
-    }
-}
-
-fn read_all(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect()
 }
 
 fn described(errors: &mut Vec<String>, error: impl std::fmt::Display + std::fmt::Debug) {
