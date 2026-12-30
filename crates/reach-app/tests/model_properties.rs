@@ -143,7 +143,7 @@ enum Act {
     Allow,
     Deny,
     Disconnect,
-    Scrolled(bool),
+    Scrolled(bool, usize),
     FollowEnd,
     CloseWindow,
     Close,
@@ -165,7 +165,7 @@ impl Act {
             Self::Allow => Action::Allow,
             Self::Deny => Action::Deny,
             Self::Disconnect => Action::Disconnect,
-            Self::Scrolled(at_end) => Action::Scrolled { at_end },
+            Self::Scrolled(at_end, top) => Action::Scrolled { at_end, top },
             Self::FollowEnd => Action::FollowEnd,
             Self::CloseWindow => Action::CloseWindow,
             Self::Close => Action::Close,
@@ -189,7 +189,7 @@ impl Act {
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(_) => return None,
+            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) => return None,
         })
     }
 }
@@ -208,7 +208,7 @@ fn act() -> impl Strategy<Value = Act> {
         6 => Just(Act::Allow),
         2 => Just(Act::Deny),
         1 => Just(Act::Disconnect),
-        2 => any::<bool>().prop_map(Act::Scrolled),
+        2 => (any::<bool>(), 0usize..20).prop_map(|(at_end, top)| Act::Scrolled(at_end, top)),
         1 => Just(Act::FollowEnd),
         1 => Just(Act::CloseWindow),
         1 => Just(Act::Close),
@@ -321,9 +321,13 @@ fn look(app: &App) -> String {
         },
         _ => String::new(),
     };
-    let view = app
-        .view()
-        .map(|view| (view.copy_rows(0..view.rows()), view.follows_end()));
+    let view = app.view().map(|view| {
+        (
+            view.copy_rows(0..view.rows()),
+            view.follows_end(),
+            view.top(),
+        )
+    });
     format!(
         "{:?} {view:?} {:?} {:?} {left_out}",
         app.screen(),

@@ -146,6 +146,9 @@ pub enum Action {
     Scrolled {
         /// Whether its last row is in sight now.
         at_end: bool,
+        /// The first row in sight, by its place in the [`View`]. It stays in
+        /// sight from then on, see [`View::top`]; it means nothing at the end.
+        top: usize,
     },
     /// "New activity below".
     FollowEnd,
@@ -195,7 +198,7 @@ impl std::fmt::Debug for Action {
             Self::Allow => "Allow",
             Self::Deny => "Deny",
             Self::Disconnect => "Disconnect",
-            Self::Scrolled { at_end } => return write!(f, "Scrolled({at_end})"),
+            Self::Scrolled { at_end, top } => return write!(f, "Scrolled({at_end}, {top})"),
             Self::FollowEnd => "FollowEnd",
             Self::CloseWindow => "CloseWindow",
             Self::Close => "Close",
@@ -650,8 +653,8 @@ impl App {
                 self.raise();
                 vec![Effect::Disconnect]
             }
-            Action::Scrolled { at_end } => self.scrolled(at_end),
-            Action::FollowEnd => self.scrolled(true),
+            Action::Scrolled { at_end: false, top } => self.scrolled(Some(top)),
+            Action::Scrolled { at_end: true, .. } | Action::FollowEnd => self.scrolled(None),
             Action::CloseWindow | Action::Close => self.close(),
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
@@ -730,8 +733,8 @@ impl App {
         }
     }
 
-    fn scrolled(&mut self, at_end: bool) -> Vec<Effect> {
-        if self.view.as_mut().is_some_and(|view| view.scrolled(at_end)) {
+    fn scrolled(&mut self, top: Option<usize>) -> Vec<Effect> {
+        if self.view.as_mut().is_some_and(|view| view.scrolled(top)) {
             self.raise();
         }
         Vec::new()

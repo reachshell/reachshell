@@ -219,6 +219,9 @@ texts! {
     FailedOverrun,
     FailedStalled,
     FailedIo,
+    /// Below a [`FileFromThisComputer`](Self::FileFromThisComputer) that failed or
+    /// has no end, if it can be so.
+    FileMayHaveLeft,
     /// In place of an end, of a transfer that the end of the session cut off from
     /// it. It can have been a success.
     FileEndNotSaid,

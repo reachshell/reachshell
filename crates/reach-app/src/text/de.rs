@@ -225,6 +225,9 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::FailedOverrun => "fehlgeschlagen: es wurde mehr gesendet als bestätigt",
         Text::FailedStalled => "fehlgeschlagen: 60 Sekunden lang hat sich nichts bewegt",
         Text::FailedIo => "fehlgeschlagen: die Datei konnte nicht gelesen oder geschrieben werden",
+        Text::FileMayHaveLeft => {
+            "Der Inhalt dieser Datei kann diesen Computer ganz oder teilweise verlassen haben."
+        }
         Text::FileEndNotSaid => {
             "Die Sitzung war vorbei, bevor das Ende dieser Übertragung gemeldet wurde."
         }

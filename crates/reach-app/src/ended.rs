@@ -150,6 +150,16 @@ impl Heard {
     }
 }
 
+/// Whether content of a file from this computer may have left it, although its
+/// transfer failed.
+///
+/// The size has every block that left, so at 0 nothing had. Two failures come
+/// while content is on its way, and count all the same: the screen rather says
+/// too much than rely on that.
+pub(crate) fn may_have_left(failure: Failure, size: u64) -> bool {
+    size > 0 || matches!(failure, Failure::Mismatch | Failure::Stalled)
+}
+
 /// What the summary counts beside what the live view does.
 #[derive(Default)]
 pub(crate) struct Counts {
@@ -192,11 +202,7 @@ impl Counts {
         self.running.remove(at);
         match result {
             TransferResult::Failed(failure) => {
-                // The size has every block that left, so at 0 nothing had. These
-                // two come while content is on its way, and count all the same:
-                // the screen rather says too much than rely on that.
-                let amid = matches!(failure, Failure::Mismatch | Failure::Stalled);
-                if from_here.is_some() && (size > 0 || amid) {
+                if from_here.is_some() && may_have_left(*failure, size) {
                     self.broken_off = self.broken_off.saturating_add(1);
                 }
             }

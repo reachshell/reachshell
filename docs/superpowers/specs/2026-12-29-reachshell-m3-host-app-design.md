@@ -247,9 +247,9 @@ Every screen has the language switch (EN, DE) in a row at the top of the window,
 | Information | "The helper asked what kind of computer this is." |
 | Notes of the program | output left out, a long command announced, earlier entries no longer shown, files of earlier commands that stay |
 
-A failed transfer has no size and no hash: they are of the part there was, or of more than left. All rows of an entry stand together, in the order in which the entries began, whatever runs at once.
+A failed transfer has no size and no hash: they are of the part there was, or of more than left. One from this computer that failed, or was still open at the end of the session, has one more row if content may have left: "Some or all of its content may have left this computer." (*Der Inhalt dieser Datei kann diesen Computer ganz oder teilweise verlassen haben.*). It has it exactly when the end screen counts it as broken off. All rows of an entry stand together, in the order in which the entries began, whatever runs at once.
 
-The view follows the end. Scrolled up, it stands still, the bar goes on counting, and "New activity below", which is there once anything happened since, brings it back. Durations are those the window measured between two events. Sizes have the form of `readable_size`, with the decimal sign of the language.
+The view follows the end. Scrolled up, it stands still: the row at the top stays there, whatever is added or goes above it, and the model says where that row is now. If its entry is dropped, the row about earlier entries is at the top instead; the view never goes to the end by itself. The bar goes on counting, and "New activity below", which is there once anything shown has changed since, brings the view back to the end. Durations are those the window measured between two events. Sizes have the form of `readable_size`, with the decimal sign of the language.
 
 **Closing.** After "Disconnect" the button reads "Disconnecting …" and is disabled, and the rows go on arriving (the commands that were stopped). After a close request with a host the window shows "Ending the session … Everything the helper started is being stopped." (*Die Sitzung wird beendet … Alles, was der Helfer gestartet hat, wird gestoppt.*) and nothing to click, until the host core is closed or 30 seconds have passed. Then it closes.
 
@@ -320,7 +320,7 @@ Nothing terminal mode shows is missing. The column on the right names what the t
 | `InfoSent` | The information row | the same |
 | `RelayFailed` | Ended screen, the two relay rows above | one line |
 | `AuditLogUnavailable` | Its reason is kept for the first `AuditFailed` sentence | one line |
-| `SessionEnded` | Commands still open get their rows closed, as "stopped"; a transfer still open says "The session was over before the end of this transfer was reported." (*Die Sitzung war vorbei, bevor das Ende dieser Übertragung gemeldet wurde.*), since it can have been whole. The reason is kept; the screen waits for `InviteSpent` | the same |
+| `SessionEnded` | Commands still open get their rows closed, as "stopped"; a transfer still open says "The session was over before the end of this transfer was reported." (*Die Sitzung war vorbei, bevor das Ende dieser Übertragung gemeldet wurde.*), since it can have been whole. What begins after that (its begin was on its way) is shown as ended at once. The reason is kept; the screen waits for `InviteSpent` | the same |
 | `InviteSpent` | Ended screen, with the sentence chosen as said under screen 6. After "Cancel": Start. Nothing if no invite was ever shown | one line, or none |
 
 | What the front end sends | When |
