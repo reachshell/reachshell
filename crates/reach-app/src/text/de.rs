@@ -246,8 +246,8 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::SummaryFiles => "Dateien",
         Text::FilesSentAndReceived => "{sent} von diesem Computer gesendet, {received} empfangen",
         Text::FilesBrokenOff => {
-            "Beim Senden abgebrochen: {n}. Ihr Inhalt kann diesen Computer ganz oder teilweise \
-             verlassen haben."
+            "Beim Senden abgebrochen: {n}. Der Inhalt dieser Dateien kann diesen Computer \
+             ganz oder teilweise verlassen haben."
         }
         Text::SummaryLog => "Protokoll",
         Text::Close => "Schließen",

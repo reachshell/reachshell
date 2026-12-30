@@ -920,6 +920,30 @@ mod tests {
         );
     }
 
+    /// The first begin counts, for the time and for the log.
+    #[test]
+    fn a_session_that_begins_twice_began_the_first_time() {
+        let now = Instant::now();
+        let again = || HostEvent::SessionActive {
+            audit_log: Some("/logs/two.jsonl".into()),
+        };
+        let mut app = at_live(now);
+        app.event(again(), now + secs(10));
+        let (end, why) = (EndReason::HelperDisconnected, SpendReason::SessionEnded);
+        finish(&mut app, end, why, now + secs(30));
+        let screen = ended(&app).clone();
+        let summary = screen.summary.as_ref().unwrap();
+        assert_eq!(summary.duration, secs(30));
+        assert_eq!(summary.audit_log, Some(shown_line("/logs/one.jsonl")));
+
+        // What the end screen says of the session is not taken back.
+        app.event(again(), now + secs(40));
+        let after = ended(&app);
+        assert_eq!(after.sentence, Text::EndHelperEnded);
+        assert_eq!(after.access, Some(Text::NobodyHasAccess));
+        assert_eq!(after.summary, screen.summary);
+    }
+
     /// Nothing that was said of an end without one is left standing.
     #[test]
     fn a_session_after_any_end_screen_takes_its_claims_back() {
