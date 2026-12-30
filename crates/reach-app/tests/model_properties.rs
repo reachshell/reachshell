@@ -131,6 +131,9 @@ enum Input {
     WindowIsFull,
     StartFailed,
     HostClosed(bool),
+    /// What tells the model everything else has failed, and has told the host to
+    /// disconnect.
+    DriverFailed,
     LanguageStored(bool),
     FolderShown(bool),
 }
@@ -239,6 +242,7 @@ fn input() -> impl Strategy<Value = Input> {
         1 => Just(Input::WindowIsFull),
         1 => Just(Input::StartFailed),
         2 => any::<bool>().prop_map(Input::HostClosed),
+        1 => Just(Input::DriverFailed),
         1 => any::<bool>().prop_map(Input::LanguageStored),
         1 => any::<bool>().prop_map(Input::FolderShown),
     ]
@@ -268,6 +272,13 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
     ];
     (begin, prop::collection::vec(steps, 0..60)).prop_map(|(mut begin, rest)| {
         begin.extend(rest.into_iter().flatten());
+        // Once the driver has failed nobody brings an event, a tick or the end of a
+        // start any more; only that the host is closed.
+        let mut failed = false;
+        begin.retain(|(input, _)| {
+            failed |= matches!(input, Input::DriverFailed);
+            !(failed && matches!(input, Input::Event(..) | Input::Tick | Input::StartFailed))
+        });
         begin
     })
 }
@@ -315,6 +326,10 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
         Input::WindowIsFull => app.window_is_full(now),
         Input::StartFailed => app.report(Report::StartFailed(HostError::Randomness), now),
         Input::HostClosed(in_time) => app.report(Report::HostClosed { in_time: *in_time }, now),
+        Input::DriverFailed => {
+            app.driver_has_failed(now);
+            Vec::new()
+        }
         Input::LanguageStored(fine) => app.report(Report::LanguageStored(said(*fine)), now),
         Input::FolderShown(fine) => app.report(Report::FolderShown(said(*fine)), now),
     }
@@ -386,13 +401,16 @@ proptest! {
     fn invariant_5_a_host_starts_only_from_a_drawn_screen(inputs in inputs()) {
         let mut now = Instant::now();
         let mut app = app(now);
+        let mut failed = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
+            failed |= matches!(input, Input::DriverFailed);
             let offers = app.offers();
             let starts = feed(&mut app, input, now)
                 .iter()
                 .filter(|effect| matches!(effect, Effect::StartHost))
                 .count();
+            prop_assert!(starts == 0 || !failed, "a host nobody watches");
             if starts > 0 {
                 prop_assert_eq!(starts, 1);
                 let control = match input {
@@ -418,7 +436,7 @@ proptest! {
             now += Duration::from_millis(*wait);
             let ends = matches!(
 (input, app.screen()),
-                (Input::Event(INVITE_SPENT, _) | Input::HostClosed(true), _)
+                (Input::Event(INVITE_SPENT, _) | Input::HostClosed(true) | Input::DriverFailed, _)
                 | (Input::StartFailed, Screen::Starting)
                 | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_))
 );
@@ -462,6 +480,14 @@ proptest! {
         // Who ended the host: the person, or a window that did not show it, by the
         // watch here or by what the host core says.
         let (mut person, mut window) = (false, false);
+        // After a failure of the driver: whether something can be missing of what
+        // the host said, and whether the code was sent, of which a session can have
+        // come that nobody heard of.
+        let (mut failed, mut lost, mut sent) = (false, false, false);
+        // The end of the connection, before which everything else was said.
+        let mut end_said = false;
+        // A start that was cancelled and then failed: there is no host either.
+        let mut never_was = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             if let Input::Event(kind @ (SESSION_ENDED | INVITE_SPENT), pick) = input {
@@ -471,10 +497,22 @@ proptest! {
                     _ => false,
                 };
             }
+            end_said |= matches!(input, Input::Event(SESSION_ENDED, _));
+            never_was |= matches!(
+                (input, app.screen()),
+                (Input::StartFailed, Screen::Start(_) | Screen::Closing)
+            );
             match (input, app.screen()) {
                 (Input::Event(INVITE_SPENT, _), _)
                 | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
                 (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
+                (Input::DriverFailed, screen) if !failed => {
+                    // An end that is known and shown stays. It has told the host to
+                    // disconnect, if there is one.
+                    let known = over || closed || late || end_said;
+                    lost = !(known && matches!(screen, Screen::Ended(_)));
+                    (failed, over, told) = (true, over || closed, true);
+                }
                 (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
                 (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
                 (Input::Event(SESSION_ACTIVE, _), screen) if !session => {
@@ -483,9 +521,12 @@ proptest! {
                 }
                 _ => {}
             }
+            let before = app.screen().clone();
             for effect in feed(&mut app, input, now) {
                 match effect {
+                    Effect::Decide(Decision::Code(_)) => sent = true,
                     Effect::StartHost => {
+                        (sent, end_said, never_was) = (false, false, false);
                         (told, over, closed, late) = (false, false, false, false);
                         (session, taken_back) = (false, false);
                         (person, window) = (false, false);
@@ -504,7 +545,46 @@ proptest! {
                     _ => {}
                 }
             }
-            if let Screen::Ended(ended) = app.screen() {
+            if failed {
+                prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));
+                prop_assert!(!enabled(&app.offers(), Control::NewInvite));
+            }
+            // What was known stays, but for a session that can go on unheard.
+            if let (Input::DriverFailed, Screen::Ended(before), Screen::Ended(after)) =
+                (input, &before, app.screen())
+                && !lost
+            {
+                prop_assert_eq!(format!("{before:?}"), format!("{after:?}"));
+            }
+            if lost && let Screen::Ended(ended) = app.screen() {
+                // Said by nobody, so it has to be right whichever it was.
+                let can_have_been = session || sent;
+                if late && !never_was {
+                    prop_assert_eq!(ended.heading, Text::NotClosedHeading);
+                    prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
+                    prop_assert_eq!(ended.access, None);
+                } else {
+                    let (heading, nobody) = if can_have_been {
+                        (Text::EndedHeading, Text::NobodyHasAccess)
+                    } else {
+                        (Text::NoSessionHeading, Text::NobodyHadAccess)
+                    };
+                    prop_assert!(ended.summary.is_none(), "counts that can be too low");
+                    prop_assert_eq!(ended.heading, heading);
+                    if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
+                        prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);
+                    }
+                    let access = (closed || never_was).then_some(nobody);
+                    prop_assert_eq!(ended.access, access);
+                }
+                match ended.sentence {
+                    Text::EndYouDisconnected | Text::SpentYouDisconnected => prop_assert!(person),
+                    Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
+                        prop_assert!(window);
+                    }
+                    _ => {}
+                }
+            } else if let Screen::Ended(ended) = app.screen() {
                     prop_assert_eq!(ended.summary.is_some(), session);
                     if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
                         prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);

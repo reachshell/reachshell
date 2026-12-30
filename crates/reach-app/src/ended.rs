@@ -36,6 +36,8 @@ pub(crate) struct Heard {
     /// The reason the host core gave for the end of the connection, and when.
     pub(crate) end: Option<(EndReason, Instant)>,
     pub(crate) spent: Option<SpendReason>,
+    /// Whether the relay did not take the host, before there was a helper.
+    pub(crate) relay_failed: bool,
     /// Why there is no audit log.
     pub(crate) no_log: Option<Shown>,
     pub(crate) did: Did,
@@ -77,7 +79,7 @@ impl Heard {
 
     /// Whether the host said how it ended, after which nothing is missing.
     pub(crate) fn has_ended(&self) -> bool {
-        self.end.is_some() || self.spent.is_some()
+        self.end.is_some() || self.spent.is_some() || self.relay_failed
     }
 
     /// The end of a host of which some events are lost. What was counted would be

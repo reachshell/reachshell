@@ -588,6 +588,7 @@ impl App {
                 // The host core sends it only without a helper. If one were
                 // there, this must not take the way out from the screen.
                 if matches!(self.screen, Screen::Starting | Screen::Invite(_)) {
+                    self.heard.relay_failed = true;
                     self.screen = Screen::Ended(EndedScreen::relay_failed(why(&error)));
                 }
             }
@@ -853,7 +854,7 @@ impl App {
     /// lost, and no time passes, so nobody would see that the window hangs. From
     /// now on nothing can be started, and closing is what is left. The host has
     /// been told to disconnect; [`Report::HostClosed`] is still to come.
-    pub(crate) fn driver_has_failed(&mut self, now: Instant) {
+    pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
         }
@@ -867,8 +868,11 @@ impl App {
         let ended = match &self.screen {
             // They say nothing of a host that could be wrong now.
             Screen::Closing | Screen::AlreadyOpen => return,
-            Screen::Ended(_) if none || self.heard.has_ended() => return,
-            Screen::Start(_) | Screen::Setup(_) => EndedScreen::program_error(),
+            Screen::Ended(_) if none || self.host == HostIs::Overdue || self.heard.has_ended() => {
+                return;
+            }
+            // Behind them a session can have begun in a host that was cancelled.
+            Screen::Start(_) | Screen::Setup(_) => self.heard.cut_off(EndedScreen::program_error()),
             _ => self.heard.cut_off(self.end(now)),
         };
         self.screen = Screen::Ended(if none {
@@ -1447,6 +1451,56 @@ pub(crate) mod tests {
         assert!(matches!(app.screen(), Screen::Ended(_)));
         app.driver_has_failed(now);
         assert_eq!(format!("{:?}", app.screen()), said);
+    }
+
+    /// The sentence asks the person to look for themselves, whatever comes later.
+    #[test]
+    fn a_failed_driver_takes_back_no_warning_that_the_host_is_not_closed() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.action(Action::Disconnect, now);
+        app.report(Report::HostClosed { in_time: false }, now);
+        let warning = format!("{:?}", app.screen());
+        app.driver_has_failed(now);
+        assert_eq!(format!("{:?}", app.screen()), warning);
+        app.report(Report::HostClosed { in_time: true }, now);
+        assert_eq!(format!("{:?}", app.screen()), warning);
+        assert!(warning.contains("NotClosedInTime"));
+    }
+
+    /// A helper that got in while the person cancelled is on no screen.
+    #[test]
+    fn a_failed_driver_does_not_deny_a_session_behind_the_start_screen() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        app.action(Action::Cancel, now);
+        app.event(request("anna"), now);
+        app.event(active(), now);
+        assert!(matches!(app.screen(), Screen::Start(_)));
+        app.driver_has_failed(now);
+        app.report(Report::HostClosed { in_time: true }, now);
+        let Screen::Ended(ended) = app.screen() else {
+            panic!("no end: {:?}", app.screen());
+        };
+        assert_eq!(ended.sentence, Text::EndProgramError);
+        assert_eq!(ended.heading, Text::EndedHeading);
+        assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+    }
+
+    #[test]
+    fn a_failed_driver_takes_back_no_failure_of_the_relay() {
+        let now = Instant::now();
+        let mut app = connecting(now);
+        let error = ConnectorError::Unauthorized;
+        app.event(HostEvent::RelayFailed { error }, now);
+        app.driver_has_failed(now);
+        app.report(Report::HostClosed { in_time: true }, now);
+        let Screen::Ended(ended) = app.screen() else {
+            panic!("no end: {:?}", app.screen());
+        };
+        assert_eq!(ended.sentence, Text::RelayRefusedAccess);
+        assert!(ended.offers_settings, "the way out of it is gone");
+        assert_eq!(ended.access, Some(Text::NobodyHadAccess));
     }
 
     /// The app in every screen there is.
