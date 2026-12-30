@@ -230,9 +230,8 @@ mod tests {
         assert_eq!(Invite::decode(&text).unwrap(), i);
     }
 
-    /// A buffer that had to grow leaves a copy of the secret behind in freed
-    /// memory, and one larger than needed shows that it was not sized for what
-    /// goes in.
+    /// The text ends at exactly the size of its buffer. That no buffer grows with
+    /// a secret in it is seen by `no_buffer_with_a_secret_grows` in `pasted`.
     #[test]
     fn encoding_sizes_its_buffer_for_exactly_the_invite() {
         let mut invite = sample();
@@ -349,7 +348,7 @@ mod tests {
 
     #[test]
     fn broken_text_after_the_prefix_is_damaged() {
-        // Empty, impossible length, trailing bits, padding, stray characters.
+        // Empty, impossible length, too short, padding, stray characters.
         for text in [
             "rs1.",
             "rs1.A",
@@ -360,6 +359,30 @@ mod tests {
             "rs1.AA€A",
         ] {
             assert_eq!(Invite::decode(text), Err(InviteError::Damaged), "{text}");
+        }
+    }
+
+    /// The last character carries bits that belong to no byte. Only zeros are
+    /// taken there, so that one invite has one spelling.
+    #[test]
+    fn a_second_spelling_of_the_same_invite_is_damage() {
+        let text = sample().encode();
+        let (rest, last) = text.split_at(text.len() - 1);
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let at = alphabet.find(last).unwrap();
+        assert_eq!(at % 4, 0, "two bits are left over");
+        for other in alphabet[at + 1..at + 4].chars() {
+            assert_eq!(
+                Invite::decode(&format!("{rest}{other}")),
+                Err(InviteError::Damaged),
+                "{last} as {other}"
+            );
+        }
+        for padding in ["=", "=="] {
+            assert_eq!(
+                Invite::decode(&format!("{}{padding}", &text[..])),
+                Err(InviteError::Damaged)
+            );
         }
     }
 

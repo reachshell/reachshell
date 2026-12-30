@@ -389,6 +389,32 @@ mod tests {
         }
     }
 
+    /// The last character carries bits that belong to no byte. Only zeros are
+    /// taken there, so that one setup text has one spelling.
+    #[test]
+    fn a_second_spelling_of_the_same_setup_text_is_damage() {
+        let mut setup = sample();
+        setup.access_token = None;
+        let text = setup.encode();
+        let (rest, last) = text.split_at(text.len() - 1);
+        let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        let at = alphabet.find(last).unwrap();
+        assert_eq!(at % 16, 0, "four bits are left over");
+        for other in alphabet[at + 1..at + 16].chars() {
+            assert_eq!(
+                RelaySetup::decode(&format!("{rest}{other}")),
+                Err(SetupError::Damaged),
+                "{last} as {other}"
+            );
+        }
+        for padding in ["=", "=="] {
+            assert_eq!(
+                RelaySetup::decode(&format!("{}{padding}", &text[..])),
+                Err(SetupError::Damaged)
+            );
+        }
+    }
+
     #[test]
     fn a_foreign_character_behind_a_whole_text_is_damage() {
         let text = format!("{}é", &sample().encode()[..]);
@@ -427,9 +453,8 @@ mod tests {
         assert!(!shown.contains("relay-token"));
     }
 
-    /// A buffer that had to grow leaves a copy of the token behind in freed
-    /// memory, and one larger than needed shows that it was not sized for what
-    /// goes in.
+    /// The text ends at exactly the size of its buffer. That no buffer grows with
+    /// a secret in it is seen by `no_buffer_with_a_secret_grows` in `pasted`.
     #[test]
     fn the_buffers_are_sized_once() {
         let mut without = sample();

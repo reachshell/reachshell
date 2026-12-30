@@ -70,7 +70,8 @@ pub(crate) fn clean(text: &str, limit: usize) -> (Zeroizing<String>, Option<Stop
 /// Writes the fields, one after the other, as a text with the prefix.
 pub(crate) fn seal(prefix: &str, fields: &[&[u8]]) -> Zeroizing<String> {
     let bytes = with_checksum(fields);
-    // Sized once: a growing buffer would leave copies of the secret behind.
+    // Sized for the whole. No test can tell: from a smaller size it would grow
+    // when only the prefix is in it, which is no secret, and to this same size.
     let mut text = Zeroizing::new(String::with_capacity(
         prefix.len() + BASE64URL_NOPAD.encode_len(bytes.len()),
     ));
@@ -81,7 +82,7 @@ pub(crate) fn seal(prefix: &str, fields: &[&[u8]]) -> Zeroizing<String> {
 
 fn with_checksum(fields: &[&[u8]]) -> Zeroizing<Vec<u8>> {
     let len = fields.iter().map(|field| field.len()).sum::<usize>() + CHECKSUM_LEN;
-    // Sized once, for the same reason.
+    // Sized once: a growing buffer would leave copies of the secret behind.
     let mut bytes = Zeroizing::new(Vec::with_capacity(len));
     for field in fields {
         bytes.extend_from_slice(field);
