@@ -214,8 +214,10 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   #[derive(Clone, Debug, Default, PartialEq, Eq)] pub struct Shown(String);   // no public constructor from text
   impl Shown { pub fn new() -> Self;                              // empty
                pub fn as_str(&self) -> &str; pub fn len(&self) -> usize; pub fn is_empty(&self) -> bool;
-               pub fn push(&mut self, more: &Shown);              // joining shown text gives shown text
-               pub fn part(&self, bytes: Range<usize>) -> Shown } // a copy; the ends moved back to character boundaries
+               pub fn push(&mut self, more: &Shown);              // joining shown text gives shown text: marks that begin `more` are counted
+                                                                  // with those at the end; one beyond two, or any on an empty text, is U+FFFD.
+                                                                  // Adds at most more.len() + 2 bytes; consecutive parts of one text: exactly theirs
+               pub fn part(&self, bytes: Range<usize>) -> Shown } // a copy; the ends moved back to character boundaries; may begin with up to two marks
   pub fn shown_line(text: &str) -> Shown;         // in_line, typed
   pub fn shown_name(name: &str) -> Shown;         // the pure half of name_in_line: one line, a newline is a sign and begins nothing, no isolates
   pub fn shown_label(label: &str) -> Shown;       // the label rule without the wrapping: at most MAX_LABEL_CHARS, no quotation mark, '#' for every digit if there are more than three
@@ -225,17 +227,21 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   pub struct LineStep;
   impl LineStep {
       pub fn new(kind: Kind) -> Self;
-      pub fn push(&mut self, text: &str, out: &mut Vec<Piece>);   // any split of the text; a Run is joined to a Run that ends `out`
-      pub fn finish(&mut self, out: &mut Vec<Piece>);
+      pub fn push(&mut self, text: &str, out: &mut Vec<Piece>);   // any split of the text; a Run is joined to a Run that ends `out`,
+                                                                  // so one `out` for each text; a long text in parts, `out` drained after each
+      pub fn line_is_over(&self) -> bool;                         // the line that began last takes no more; the next has not begun
+      pub fn finish(&mut self, out: &mut Vec<Piece>);             // what is pushed after it is another text
   }
   pub fn cost(pieces: &[Piece]) -> usize;        // bytes of every Run + 4 for every Begin
   pub const COMMAND_BYTE_COST: usize = 7;        // CommandText and Name: cost <= TEXT_FIXED_COST + len * 7
   pub const OUTPUT_BYTE_COST: usize = 4;         // Output: cost <= TEXT_FIXED_COST + len * 4
-  pub const TEXT_FIXED_COST: usize = 8;          // the first Begin, and for a name the empty line after a final newline
+  pub const TEXT_FIXED_COST: usize = 8;          // the first Begin, and four bytes to spare
+  pub const MAX_LABEL_CHARS: usize = 64;         // equal to reach_proto::limits', checked by reach-term when it is compiled
   ```
   Rules, exactly terminal mode's (`Block::push` and `push_name`, read before writing):
-  - every text begins with `Begin(Line)`; a newline begins a line;
-  - a lone carriage return begins `Begin(Return)`; in `CommandText` every carriage return is also shown as a sign, the one before a newline included (`"a\r\nb"` → `Run("a<sign>")`, `Begin(Line)`, `Run("b")`);
+  - a line begins (`Begin`) once there is something to show of it: a character, or the newline that ends it. So `"a\n"` and `"a\r"` in `Output` begin one line, `"\n\na"` three, `"a\r\rb"` in `Output` one `Return`, and an empty text has no pieces;
+  - the first line of a text begins with `Begin(Line)`, except of an `Output` that starts with a carriage return, which begins with `Begin(Return)`; what follows a newline begins with `Begin(Line)`;
+  - what follows a lone carriage return begins with `Begin(Return)`; in `CommandText` every carriage return is also shown as a sign, the one before a newline included (`"a\r\nb"` → `Run("a<sign>")`, `Begin(Line)`, `Run("b")`);
   - an odd space is a sign in `CommandText` and `Name`; a tab is four spaces in `Output` and `CommandText`, a sign in `Name`;
   - in a `Name` a newline is a sign **and then** begins a line, and a name that ends in a newline ends with an empty line (`Begin(Line)` and nothing after it), as `push_name` does; spaces at the end of a name become signs at `finish`;
   - what is not `printable`, and a third combining mark, is U+FFFD.
@@ -569,9 +575,15 @@ The design says of `egui`, `eframe`, `winit` and the systems only what its autho
   // Control gains: NewActivity.   Action gains: Scrolled { at_end: bool }, FollowEnd (the action of NewActivity)
   ```
   A hash is a `Foreign` row of its own (`shown_line` of the host core's hex), never part of a sentence.
+  What the line step asks of this task (Task 5):
+  - A change of the output stream starts a new `LineStep`, as terminal mode starts a new `Block`; the step of the stream before is finished. A step kept over the change would go on in a line that is no longer the last, and a row could begin with a combining mark. The `Utf8` reader is kept for each stream, as in terminal mode.
+  - One `out` for each text: two steps never write to the same one.
+  - A line of output ends without an empty row: there is a row for every `Begin`, and the first row of an output has the margin `Return` if the output starts with a carriage return.
+  - A command's text is pushed in parts of a few KiB, and the pieces are taken over after each.
+  - A run taken over goes to the end of the entry's `Shown` with `push`, which adds exactly its bytes there, so the bound holds. A row cut at `MAX_ROW_CHARS` may begin with a mark; `copy_rows` pushes the `part` onto an empty `Shown`, which shows a sign for it, as terminal mode does after wrapping. Reading a text back whole therefore reads the buffer or its `part`s, not the copied rows.
 
 - [ ] **Step 1: Failing tests:** `a_command_is_its_head_its_text_and_its_end` (rows and margins for `#4 · powershell` as `Program((Text::CommandHead, [("n", Number(4)), ("shell", Shell(Powershell))]))`, two lines, stdout, stderr with `Margin::Error`, the end row with `Code(0)` and `Seconds` measured between the two events); `a_line_over_1024_characters_is_cut_into_rows_with_the_rest_margin`; `a_command_over_4_kib_is_announced_before_and_after`; `output_over_256_kib_is_counted_not_shown` (the note once, at the first byte over; the end row says how many more); `output_skipped_by_the_host_core_is_said`; `output_cut_inside_a_character_is_one_sign`; `a_change_of_stream_starts_a_row`; `both_transfers_and_information_have_their_rows` (with `force`, each `TransferResult`, `Failure::Mismatch`'s own sentence, the hash on its own row); `a_session_end_closes_open_entries`; `the_oldest_ended_entries_go_first_and_a_row_says_how_many`; `an_entry_that_runs_never_goes` (8 commands of 1 MiB of `\r` each, with 256 KiB of output that is a tab on standard output and a tab on standard error in turn, stay whole; `kept_bytes() <= VIEW_KEPT_BYTES`); `the_counts_in_the_bar_do_not_fall_when_entries_go`; `scrolled_up_the_view_stands_still_and_follow_end_returns`.
-  Property: for any sequence of events within the protocol's limits (at most `MAX_CONCURRENT_COMMANDS` open, texts ≤ `MAX_COMMAND_LEN`, inputs weighted to `\r`, `\t`, `\n`, output chunks of one byte on alternating streams among them), `kept_bytes() <= VIEW_KEPT_BYTES`, no running entry is dropped, and every command's text can be read back whole from its rows.
+  Property: for any sequence of events within the protocol's limits (at most `MAX_CONCURRENT_COMMANDS` open, texts ≤ `MAX_COMMAND_LEN`, inputs weighted to `\r`, `\t`, `\n`, output chunks of one byte on alternating streams among them), `kept_bytes() <= VIEW_KEPT_BYTES`, no running entry is dropped, and every command's text can be read back whole from the parts of its buffer that are its rows.
 - [ ] **Step 2:** Run. Expected: no `View`.
 - [ ] **Step 3:** Implement: an entry is one `Shown` buffer with row offsets; cost = buffer + `ROW_COST` × rows + `ENTRY_COST`.
 - [ ] **Step 4:** Run: pass. Guards seen red: the output bound; the dropping of ended entries; the exemption of running ones.
