@@ -26,8 +26,8 @@ use reach_text::shown_name;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
-/// How much later than [`VIEW_DEADLINE`] a hung window's session may end: two
-/// ticks, and one second for the machine.
+/// How much later than [`VIEW_DEADLINE`] a hung window's session may be over and
+/// its processes gone: two ticks, and one second for the machine.
 const LATE: Duration = Duration::from_secs(3);
 
 fn hello() -> &'static str {
@@ -162,6 +162,8 @@ async fn deny_says_so() {
     let relay = start_relay(None).await;
     let (window, invite) = AppWindow::invited(&relay, None).await;
     let pending = window.helper(&invite).await;
+    // Without it nobody would learn of the request.
+    assert_eq!(window.raised().await, 1);
     window.driver.act(Action::Deny);
     let end = window.over().await;
     assert_eq!(end.sentence, Text::SpentYouRefused);
@@ -224,10 +226,52 @@ async fn a_relay_that_is_away_and_comes_back() {
     assert_eq!(said.ended, Ok(Exit::Code(0)));
 }
 
+/// The hosts the app starts for real, and not those of this rig. They keep the
+/// files of commands in a place of the user, which only the environment moves, so
+/// the test runs itself again as a program of its own.
+#[tokio::test]
+async fn the_hosts_of_the_app_itself_hold_a_session() {
+    const PLACE: &str = "REACH_E2E_PLACE_OF_ITS_OWN";
+    if std::env::var_os(PLACE).is_none() {
+        // On Windows it has to be inside the profile.
+        let place = match std::env::var_os("USERPROFILE") {
+            Some(profile) if cfg!(windows) => tempfile::tempdir_in(profile),
+            _ => tempfile::tempdir(),
+        }
+        .unwrap();
+        let mut again = tokio::process::Command::new(std::env::current_exe().unwrap());
+        again
+            .args(["--exact", "the_hosts_of_the_app_itself_hold_a_session"])
+            .env(PLACE, "")
+            .env("XDG_RUNTIME_DIR", place.path())
+            .env("LOCALAPPDATA", place.path())
+            .kill_on_drop(true);
+        let output = within("the program", again.output()).await.unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{said}");
+        assert!(said.contains("1 passed"), "{said}");
+        let made = place.path().join("reachshell");
+        assert!(made.is_dir(), "not in its place");
+        return;
+    }
+    let relay = start_relay(None).await;
+    let window = AppWindow::with_its_own_hosts(&relay);
+    window.driver.act(Action::GetHelp);
+    let invite = window.invite().await;
+    let session = window.session(&invite).await;
+    let said = exec(&session, hello(), LIMIT).await;
+    assert_eq!(said.stdout, b"hello\n");
+    window.driver.act(Action::Disconnect);
+    window.over().await;
+    only_log(&window.host_logs());
+}
+
 const CODE: &str = "483921";
 
 /// What a person can do on the approval screen, and what is not offered there.
-/// "New invite" is left out, since it would be about another host.
+/// "New invite" is left out, since it would be about another host. Closing the
+/// window can come at any place: whatever the person does after it, or instead of
+/// the end it brings, must not approve either.
 fn action() -> impl Strategy<Value = Action> {
     let digit = || (0..10_u8).prop_map(Action::Digit);
     prop_oneof![
@@ -242,6 +286,9 @@ fn action() -> impl Strategy<Value = Action> {
         4 => Just(Action::Allow),
         1 => Just(Action::Deny),
         1 => Just(Action::Disconnect),
+        1 => Just(Action::CloseWindow),
+        1 => Just(Action::Close),
+        1 => Just(Action::ShowLogFolder),
         1 => Just(Action::GetHelp),
         1 => Just(Action::CopyInvite),
         1 => Just(Action::FollowEnd),
@@ -288,8 +335,9 @@ async fn never_approves(relay: &str, actions: Vec<Action>) -> Result<(), TestCas
     window.driver.act(Action::Deny);
     window.driver.act(Action::Deny);
     window.driver.act(Action::Disconnect);
-    let end = window.over().await;
-    prop_assert!(end.summary.is_none(), "a session became active");
+    if let Some(end) = window.over_or_exited().await {
+        prop_assert!(end.summary.is_none(), "a session became active");
+    }
     loop {
         match within("the end of the connection", raw.message()).await {
             SshMessage::Gone => break,
@@ -375,11 +423,12 @@ async fn invariant_5_a_window_that_draws_nothing_ends_the_session() {
     let family = Family::start(&session, Duration::from_secs(300)).await;
     window.stops_drawing();
     let began = Instant::now();
-    window.ending().await;
-    let took = began.elapsed();
-    assert!(took <= VIEW_DEADLINE + LATE, "{took:?}");
+    let end = window.over().await;
+    let over = began.elapsed();
     process::assert_gone(&family.pids).await;
-    assert_eq!(window.over().await.sentence, Text::EndWindowCouldNotShow);
+    let gone = began.elapsed();
+    assert!(gone <= VIEW_DEADLINE + LATE, "over {over:?}, gone {gone:?}");
+    assert_eq!(end.sentence, Text::EndWindowCouldNotShow);
 }
 
 #[tokio::test]

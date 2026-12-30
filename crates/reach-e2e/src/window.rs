@@ -1,13 +1,21 @@
 //! A host whose person sits at the app: its real driver, model and host core,
 //! and in the place of the window a task that takes what a window is handed.
+//!
+//! What that task does not show: it is on the runtime of the driver and no thread
+//! of its own, so it never holds a lock while the driver wants it, and no call of
+//! it can hang; it takes every effect at once and carries out none, so that nothing
+//! is copied, raised or stored; and it reports each frame as one the system asked
+//! for. A window that hangs or is away is played by the tests of `reach-app`, and
+//! here only by one that stops drawing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reach_app::{
     Action, App, Control, Driver, Effect, EndedScreen, FRAME_ROWS, Frame, Hosts, InviteState,
-    Language, LiveScreen, Presence, RowText, Screen, SetupAtStart, Source, Start, Text, fill,
+    Language, LiveScreen, Presence, RealHosts, RowText, Screen, SetupAtStart, Source, Start, Text,
+    fill,
 };
 use reach_client::{ActiveSession, DeviceKey, PendingSession, open};
 use reach_host::{Host, HostConfig, HostError, HostEvents, HostHandle};
@@ -54,20 +62,40 @@ pub struct AppWindow {
     woken: watch::Receiver<()>,
     draws: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<String>>>,
-    exits: watch::Receiver<bool>,
+    told: watch::Receiver<Told>,
+}
+
+/// The effects the window was handed.
+#[derive(Default)]
+struct Told {
+    raises: usize,
+    exits: usize,
 }
 
 impl AppWindow {
     /// The app on its start screen, with a setup text for this relay.
     pub fn new(relay: &str, token: Option<&str>) -> Self {
+        Self::with_hosts(relay, token, |_, dir| RigHosts {
+            audit_dir: dir.join("host"),
+            command_files: dir.join("command_files"),
+        })
+    }
+
+    /// [`new`](Self::new) with the hosts of the app itself. They keep the files of
+    /// commands where the environment says, which is for the test to set.
+    pub fn with_its_own_hosts(relay: &str) -> Self {
+        Self::with_hosts(relay, None, |app, _| RealHosts::of(app))
+    }
+
+    fn with_hosts<H: Hosts>(
+        relay: &str,
+        token: Option<&str>,
+        hosts: impl FnOnce(&App, &Path) -> H,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let setup = RelaySetup {
             relay: RelayUrl::parse(relay).unwrap(),
             access_token: token.map(|token| AccessToken::parse(token).unwrap()),
-        };
-        let hosts = RigHosts {
-            audit_dir: dir.path().join("host"),
-            command_files: dir.path().join("command_files"),
         };
         let start = Start {
             language: Language::En,
@@ -80,23 +108,24 @@ impl AppWindow {
             elevated: false,
             can_elevate: false,
             can_show_folder: true,
-            log_folder: hosts.audit_dir.clone(),
+            log_folder: dir.path().join("host"),
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
         };
         let app = App::new(start, Instant::now().into_std());
+        let hosts = hosts(&app, dir.path());
         let (to_window, effects) = mpsc::channel(16);
         let (wake, woken) = watch::channel(());
         let wake = move || wake.send_replace(());
         let driver = Driver::spawn(app, hosts, Some(setup), to_window, wake);
-        let (exit, exits) = watch::channel(false);
+        let (tell, told) = watch::channel(Told::default());
         let window = Self {
             driver,
             dir,
             woken,
             draws: Arc::new(AtomicBool::new(true)),
             seen: Arc::default(),
-            exits,
+            told,
         };
         draw(&window.driver, &window.seen);
         tokio::spawn(play_window(
@@ -105,7 +134,7 @@ impl AppWindow {
             effects,
             window.draws.clone(),
             window.seen.clone(),
-            exit,
+            tell,
         ));
         window
     }
@@ -221,14 +250,6 @@ impl AppWindow {
         self.draws.store(false, Ordering::SeqCst);
     }
 
-    /// Waits until the session is over or is being ended.
-    pub async fn ending(&self) {
-        self.until("the end to begin", |frame| {
-            live(frame).is_none_or(|live| live.disconnecting)
-        })
-        .await;
-    }
-
     /// Waits until the host is closed, and gives the end screen.
     pub async fn over(&self) -> EndedScreen {
         let frame = self.until("the host to close", |frame| {
@@ -246,9 +267,29 @@ impl AppWindow {
 
     /// Waits until the window was told to close for good.
     pub async fn exited(&self) {
-        let mut exits = self.exits.clone();
-        let exited = within("the program to end", exits.wait_for(|exits| *exits)).await;
+        let mut told = self.told.clone();
+        let exited = within("the program to end", told.wait_for(|told| told.exits > 0)).await;
         assert!(exited.is_ok());
+    }
+
+    /// Waits until the window was told to come to the front, and gives how often.
+    pub async fn raised(&self) -> usize {
+        let mut told = self.told.clone();
+        let raised = within("a raise", told.wait_for(|told| told.raises > 0)).await;
+        raised.unwrap().raises
+    }
+
+    /// [`over`](Self::over), or for a window that was closed [`exited`](Self::exited),
+    /// which leaves no end screen.
+    pub async fn over_or_exited(&self) -> Option<EndedScreen> {
+        let frame = self.until("the end", |frame| {
+            !self.driver.has_host() && matches!(frame.screen, Screen::Ended(_) | Screen::Closing)
+        });
+        if matches!(frame.await.screen, Screen::Ended(_)) {
+            return Some(self.over().await);
+        }
+        self.exited().await;
+        None
     }
 
     /// Everything the window was handed so far to draw.
@@ -279,13 +320,15 @@ async fn play_window(
     mut effects: mpsc::Receiver<Effect>,
     draws: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<String>>>,
-    exit: watch::Sender<bool>,
+    tell: watch::Sender<Told>,
 ) {
     while woken.changed().await.is_ok() {
         while let Ok(effect) = effects.try_recv() {
-            if matches!(effect, Effect::Exit) {
-                exit.send_replace(true);
-            }
+            tell.send_modify(|told| match effect {
+                Effect::RaiseWindow => told.raises += 1,
+                Effect::Exit => told.exits += 1,
+                _ => {}
+            });
         }
         if !draws.load(Ordering::SeqCst) {
             continue;
