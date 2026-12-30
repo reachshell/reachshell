@@ -17,7 +17,9 @@ pub const VIEW_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Between two ticks further apart than this the program may not have run
 /// (sleep, a stop signal), so that nobody could draw. That time does not count
-/// for the watch, and gives back nothing of what was counted before.
+/// for the watch, except for its begin if the window says in the first
+/// [`TICK_GAP`] that it goes away: the program ran until then. A gap gives back
+/// nothing of what was counted before.
 pub const TICK_GAP: Duration = Duration::from_secs(5);
 
 /// How many revisions are kept with a time of their own. How much happens is the
@@ -37,7 +39,8 @@ pub enum Presence {
 struct Debt {
     since: Duration,
     /// Whether it had its whole time again when the window came back. It has that
-    /// once: a presence that flickers must not keep a window that hangs.
+    /// once, and not if it was late already: a presence that flickers must not
+    /// keep a window that hangs.
     renewed: bool,
 }
 
@@ -50,7 +53,7 @@ impl Debt {
     }
 
     fn renew(&mut self, now: Duration) {
-        if !self.renewed {
+        if !self.renewed && !self.is_late(now) {
             *self = Self {
                 since: now,
                 renewed: true,
@@ -133,8 +136,7 @@ impl Watch {
         if self.presence == presence {
             return;
         }
-        self.counted = self.counted_at(now);
-        self.counted_to = Some(now);
+        self.count(now);
         self.presence = presence;
         if presence == Presence::Asked {
             let counted = self.counted;
@@ -142,17 +144,17 @@ impl Watch {
         }
     }
 
-    /// Lets time pass. Whether a frame is missing for too long.
+    /// Lets time pass. Whether a frame is missing for too long, also if the
+    /// window went away since: only time in which it was asked is counted, so it
+    /// was late then.
     pub(crate) fn tick(&mut self, now: Instant) -> bool {
-        self.counted = self.counted_at(now);
-        self.counted_to = Some(now);
-        self.ticked = Some(now);
+        self.count(now);
+        self.ticked = self.ticked.max(Some(now));
         let counted = self.counted;
         // What came in a gap was counted from a time that is not counted now.
         self.debts()
             .for_each(|debt| debt.since = debt.since.min(counted));
-        let late = self.debts().any(|debt| debt.is_late(counted));
-        late && self.expects_frames()
+        self.on && self.debts().any(|debt| debt.is_late(counted))
     }
 
     /// Nothing is owed of a host that is over.
@@ -164,6 +166,13 @@ impl Watch {
     fn debts(&mut self) -> impl Iterator<Item = &mut Debt> {
         let owed = self.owed.iter_mut().map(|(_, debt)| debt);
         owed.chain(&mut self.any_frame)
+    }
+
+    /// Never goes back: a report can be older than the last tick, and what was
+    /// counted would count again.
+    fn count(&mut self, now: Instant) {
+        self.counted = self.counted_at(now);
+        self.counted_to = self.counted_to.max(Some(now));
     }
 
     fn counted_at(&self, now: Instant) -> Duration {
@@ -318,36 +327,103 @@ mod tests {
         ends_after(&mut app, back + secs(5), secs(5));
     }
 
-    /// Coming back gives the whole time once for each thing that is owed. After
-    /// that only the time away is left out.
+    /// The bound of the watch: whenever in the second the window is asked, and
+    /// whatever a tick finds, a frame is missing for less than twice the deadline
+    /// of the time the window was asked, and the time to the next tick.
     #[test]
     fn a_presence_that_flickers_does_not_keep_a_hung_window() {
         let now = Instant::now();
-        // Nothing is drawn; and old frames are, which pay for no command.
-        for old_frames in [false, true] {
-            let mut app = drawn_live(now);
-            let before = app.revision();
-            app.event(started(1), now);
-            let mut effects = Vec::new();
-            let mut asked = Duration::ZERO;
-            // Between the ticks, so that none sees the window come back.
-            let half = Duration::from_millis(500);
-            for second in 0..60 {
-                let now = now + secs(second);
-                effects.extend(app.tick(now));
-                if !effects.is_empty() {
-                    break;
+        // From which millisecond of each second the window is asked, for how
+        // many. A tick comes at the begin of each second, before any change.
+        for (from, length) in [(0, 900), (100, 100), (400, 200), (500, 700), (900, 900)] {
+            // Nothing is drawn; and old frames are, which pay for no command.
+            for old_frames in [false, true] {
+                let mut app = drawn_live(now);
+                let before = app.revision();
+                app.event(started(1), now);
+                let (mut effects, mut asked) = (Vec::new(), Duration::ZERO);
+                for tenth in 0..3000 {
+                    let ms = tenth * 100;
+                    let now = now + Duration::from_millis(ms);
+                    if ms % 1000 == 0 {
+                        effects.extend(app.tick(now));
+                        if !effects.is_empty() {
+                            break;
+                        }
+                    }
+                    let is_asked = (ms + 1000 - from) % 1000 < length;
+                    if is_asked {
+                        window(&mut app, Presence::Asked, now);
+                        asked += Duration::from_millis(100);
+                        if old_frames {
+                            app.drawn(before, Presence::Asked, now);
+                        }
+                    } else {
+                        window(&mut app, Presence::Away, now);
+                    }
                 }
-                window(&mut app, Presence::Away, now + half);
-                window(&mut app, Presence::Asked, now + half + half / 2);
-                asked += half + half / 2;
-                if old_frames {
-                    app.drawn(before, Presence::Asked, now + half + half / 2);
-                }
+                only_disconnects(&effects);
+                assert!(asked >= VIEW_DEADLINE, "{from} {length}: {asked:?}");
+                assert!(
+                    asked < VIEW_DEADLINE * 2 + SECOND,
+                    "{from} {length}: {asked:?}"
+                );
             }
-            only_disconnects(&effects);
-            assert!(asked < VIEW_DEADLINE * 2, "{asked:?}");
         }
+    }
+
+    /// The next tick says so, whether the window is asked then or not.
+    #[test]
+    fn a_window_that_was_late_when_it_went_away_ends_its_session() {
+        let now = Instant::now();
+        let mut app = drawn_live(now);
+        app.event(started(1), now);
+        let last = now + secs(9);
+        nothing(&ticks(&mut app, now, last));
+        // Late, and coming back gives nothing back then.
+        window(&mut app, Presence::Away, now + VIEW_DEADLINE);
+        window(&mut app, Presence::Asked, now + VIEW_DEADLINE);
+        window(&mut app, Presence::Away, now + VIEW_DEADLINE);
+        only_disconnects(&app.tick(now + VIEW_DEADLINE));
+    }
+
+    /// The window thread and the driver each stamp the time themselves, so that a
+    /// report can be older than the last tick.
+    #[test]
+    fn a_report_of_an_earlier_time_counts_nothing_twice() {
+        let now = Instant::now();
+        let used_up = || {
+            let mut app = drawn_live(now);
+            app.event(started(1), now);
+            window(&mut app, Presence::Away, now);
+            window(&mut app, Presence::Asked, now);
+            nothing(&ticks(&mut app, now, now + secs(5)));
+            app
+        };
+        let mut reported = used_up();
+        window(&mut reported, Presence::Away, now + SECOND);
+        window(&mut reported, Presence::Asked, now + SECOND);
+        // Nor does an older tick make a gap before the next one.
+        let mut ticked = used_up();
+        nothing(&ticked.tick(now));
+        for mut app in [reported, ticked] {
+            ends_after(&mut app, now + secs(5), secs(5));
+        }
+    }
+
+    /// The window said that it went away, so the program ran until then.
+    #[test]
+    fn the_time_before_the_window_went_away_counts_although_a_gap_follows() {
+        let now = Instant::now();
+        let mut app = drawn_live(now);
+        app.event(started(1), now);
+        window(&mut app, Presence::Away, now);
+        window(&mut app, Presence::Asked, now);
+        window(&mut app, Presence::Away, now + secs(4));
+        let woken = now + secs(60);
+        nothing(&app.tick(woken));
+        window(&mut app, Presence::Asked, woken);
+        ends_after(&mut app, woken, secs(6));
     }
 
     /// Also when it has had its whole time again already.

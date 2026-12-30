@@ -526,8 +526,12 @@ impl App {
                     self.screen,
                     Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
                 ) {
-                    self.answered = false;
-                    self.heard.did = Did::Nothing;
+                    // A host that was told to disconnect takes no answer, and
+                    // what ended it stays the cause.
+                    self.answered = self.host == HostIs::Ending;
+                    if !self.answered {
+                        self.heard.did = Did::Nothing;
+                    }
                     self.heard.label = shown_label(&label);
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
@@ -699,12 +703,16 @@ impl App {
     ///
     /// A host whose window should draw and does not is told to disconnect after
     /// [`VIEW_DEADLINE`](crate::VIEW_DEADLINE) of counted time. Counted is the
-    /// time between two ticks that are at most [`TICK_GAP`](crate::TICK_GAP)
-    /// apart, less the time the window was away. When the window comes back, a
-    /// missing frame gets the whole time once more, and only once: so it is
-    /// missing for less than twice the deadline of counted time. Ticks that are
-    /// all further apart count nothing and end nothing, so they have to come from
-    /// something that never waits for the window.
+    /// time in which the window was asked to draw, up to a tick, or to the moment
+    /// it goes away, that comes at most [`TICK_GAP`](crate::TICK_GAP) after the
+    /// tick before.
+    ///
+    /// When the window comes back, a missing frame that is not late yet gets the
+    /// whole time once more, and only once: so it is late before twice the
+    /// deadline of counted time. The first tick after that says so, also if the
+    /// window is away by then. Ticks that are all further apart count nothing and
+    /// end nothing, so they have to come from something that never waits for the
+    /// window.
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         self.refresh(now);
         if self.watch.tick(now) {
@@ -1877,6 +1885,27 @@ pub(crate) mod tests {
         app.action(Action::ClickInWindow, now);
         type_digits(&mut app, "654321", now);
         assert_eq!(offer(&app, Control::Allow), Some(true));
+    }
+
+    #[test]
+    fn a_request_to_a_host_that_was_told_to_disconnect_takes_no_answer() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        only_disconnects(&app.action(Action::Deny, now));
+        app.event(request("ben"), now);
+        app.action(Action::ClickInWindow, now);
+        assert_eq!(offer(&app, Control::CodeBoxes), Some(false));
+        app.action(Action::PasteCode("123456".into()), now);
+        assert_eq!(offer(&app, Control::Allow), Some(false));
+        nothing(&app.action(Action::Allow, now));
+        // Nor is what ended it forgotten.
+        app.event(spent(SpendReason::Denied), now);
+        let Screen::Ended(ended) = app.screen() else {
+            panic!("{:?}", app.screen());
+        };
+        assert_eq!(ended.sentence, Text::SpentYouDisconnected);
     }
 
     #[test]
