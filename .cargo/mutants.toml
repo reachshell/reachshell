@@ -23,8 +23,8 @@ exclude_re = [
     # reach-tunnel: the two Debug bodies name the type and nothing else. They
     # are there so that a containing value can be printed; an empty one reveals
     # as little.
-    'std::fmt::Debug for Registered>::fmt',
-    'fmt::Debug for TunnelStream>::fmt',
+    'reach-tunnel/src/connect\.rs:\d+:\d+: replace <impl std::fmt::Debug for Registered>::fmt',
+    'reach-tunnel/src/stream\.rs:\d+:\d+: replace <impl fmt::Debug for TunnelStream>::fmt',
     # reach-proto: how much output one local message carries, and how much a
     # slow local client has to take within the stall limit. Both only tune
     # throughput and patience. The bounds that protect something are pinned in
@@ -34,29 +34,28 @@ exclude_re = [
     # reach-proto: a longer password is refused all the same by the check of
     # the two parts' lengths, and so is a shorter one. The first check only
     # spares the search for the dot.
-    'replace > with < in AuthPassword::parse',
+    'reach-proto/src/exec\.rs:\d+:\d+: replace > with < in AuthPassword::parse$',
     # reach-term: what kind of overfull queue it was is read from the type of
     # this error; its text is never shown, as the executable says nothing for a
     # timed-out front end.
-    'std::fmt::Display for Overfull>::fmt',
+    'reach-term/src/screen\.rs:\d+:\d+: replace <impl std::fmt::Display for Overfull>::fmt',
     # reach-term: splitting the helper's name one column earlier is as good.
     # The mutant that halves the width stays in the run.
-    'replace > with >= in label_pieces',
+    'reach-term/src/view\.rs:\d+:\d+: replace > with >= in label_pieces$',
 
     # Flags of a system call that have no bit in common: `^` puts them together
     # as `|` does. The changes of the same places to `&` stay in the run.
-    'replace \| with \^ in (open_directory|create_log_with|Target::find|Target::entry|look_at|create_new|open_regular|open_own_file|listed)$',
-    'replace \| with \^ in <impl Spawned for Process>::exited',
+    'reach-audit/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (open_directory|create_log_with)$',
+    'reach-client/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in open_own_file$',
+    'reach-transfer/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (Target::find|Target::entry|look_at|create_new|open_regular)$',
+    'reachshell/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in listed$',
+    'reach-host/src/runner/platform/unix\.rs:\d+:\d+: replace \| with \^ in <impl Spawned for Process>::exited$',
 
-    # reach-transfer: without the last two flags a terminal would not become the
-    # controlling one, and a new program could inherit the file. This program
-    # has a terminal already where that matters, and nothing here starts one.
-    'reach-transfer/src/platform/unix\.rs:325:68: replace \| with & in open_regular',
     # reach-transfer: the versions for other systems, which are not compiled on
-    # Linux. Named by line, as the ones for Linux have the same names and stay in
-    # the run. macOS and Windows run the tests of `tests/files.rs` in each
+    # Linux. Named by line where the one for Linux has the same name in the same
+    # file and stays in the run. macOS and Windows run the tests of `tests/files.rs` in each
     # change.
-    'reach-transfer/src/platform/mod\.rs:30:\d+: replace is_unsupported',
+    'reach-transfer/src/platform/mod\.rs:\d+:\d+: replace is_unsupported -> bool with true$',
     'reach-transfer/src/platform/unix\.rs:142:\d+: replace look_at',
     'reach-transfer/src/platform/unix\.rs:318:\d+: replace without_access_list',
 
@@ -64,92 +63,99 @@ exclude_re = [
     # whether a queue that is exactly full is asked to grow by nothing. That it
     # stays within its limit is tested.
     'reach-tunnel/src/read_ahead\.rs:13:\d+: replace \* with \+$',
-    'replace > with >= in ReadAhead<S>::hold',
+    'reach-tunnel/src/read_ahead\.rs:\d+:\d+: replace > with >= in ReadAhead<S>::hold$',
     # reach-tunnel: as the two Debug bodies above.
-    'fmt::Debug for ReadAhead<S>>::fmt',
+    'reach-tunnel/src/read_ahead\.rs:\d+:\d+: replace <impl fmt::Debug for ReadAhead<S>>::fmt',
 
     # reach-relay: only decides whether the log warns of a system that cannot
     # probe silent peers. Each system the project is tested on can.
-    'replace probing_can_be_set -> io::Result<\(\)> with Ok',
+    'reach-relay/src/server\.rs:\d+:\d+: replace probing_can_be_set -> io::Result<\(\)> with Ok',
 
     # reach-host: a channel open that is dropped without an answer is refused by
     # russh in the same words. The call says it where it is meant.
-    'replace HeldOpen::refuse with \(\)',
+    'reach-host/src/approval\.rs:\d+:\d+: replace HeldOpen::refuse with \(\)',
     # reach-host: whether the diagnostic log has a warning about output that was
     # left out. The front end is told in any case, which is tested.
-    'reach-host/src/exec\.rs:523:\d+: replace > with (==|<|>=) in Commands::command',
+    'reach-host/src/exec\.rs:\d+:\d+: replace > with (==|<|>=) in Commands::command$',
     # reach-host: the most that is still read from the pipe of a killed command.
     # Still more than a pipe holds, which is all it has to be.
-    'reach-host/src/runner/mod\.rs:66:34: replace \* with \+',
+    'reach-host/src/runner/mod\.rs:66:34: replace \* with \+$',
     # reach-host: when this is reached nobody can use the invite any more: the
-    # connector and every connection are gone. What ends an invite before that is
-    # tested (invariant 4).
-    'replace Core::spend with \(\)',
-    # Whether the user is root, and what only root gets. The run is not root's;
-    # CI runs `as_root_the_host_and_helper_take_no_place_from_the_caller` as root,
-    # and `elevation_is_what_the_system_says` compares with the system's answer.
-    'replace (is_elevated|<impl OperatingSystem for Os>::is_elevated) -> bool with false',
+    # connector is gone and no connection is served. What ends an invite before
+    # that is tested (invariant 4).
+    'reach-host/src/host\.rs:\d+:\d+: replace Core::spend with \(\)',
+    # reach-host: whether the wait for a secret ended by time or by the end of
+    # the handler. The handler goes only with the session, whose end is looked at
+    # first. That the time counts is tested: the change to `false` stays.
+    'reach-host/src/connection\.rs:\d+:\d+: replace match guard timed_out with true in run_connection$',
+    # Whether the user is root, and what only root gets. This run is not root's,
+    # so that no test in it can tell. In each change CI runs
+    # `as_root_the_host_and_helper_take_no_place_from_the_caller` as root, which
+    # looks for each of these: that the host person is told of administrator
+    # rights, the places of the system, and what is not read.
+    'reach-host/src/runner/mod\.rs:\d+:\d+: replace is_elevated -> bool with false$',
+    'reach-host/src/runner/platform/unix\.rs:\d+:\d+: replace <impl OperatingSystem for Os>::is_elevated -> bool with false$',
     'reach-host/src/platform/unix\.rs:\d+:\d+: replace (system_directories|== with != in system_directories)',
     'reachshell/src/paths\.rs:\d+:\d+: replace not_read -> Option<String> with None',
     'reachshell/src/cmd/mod\.rs:\d+:\d+: delete ! in run$',
     # reach-host: races with another host that clears away or makes the same
     # entry between two calls, a listing that fails after it began, and a bound
-    # that only spares memory. Named by line where a function has more than one
-    # such condition and the others are tested.
-    'reach-host/src/platform/unix\.rs:\d+:\d+: replace match guard error\.kind\(\) != io::ErrorKind::AlreadyExists with true in trusted_path',
-    'replace (match guard again\.len\(\) < MAX_LEFT_COMMAND_FILES with true|< with <=) in clear_left_behind',
-    'replace (match guard error\.kind\(\) == io::ErrorKind::NotFound with (true|false)|== with !=) in clear_left_behind',
-    'reach-host/src/runner/run_dir\.rs:397:\d+: replace == with != in clear_entry',
-    'replace match guard gone\(&dir\) && gone\(&lock\) with false in clear_entry',
+    # that only spares memory. Named by column where a function has another such
+    # condition, which is tested.
+    'reach-host/src/platform/unix\.rs:\d+:\d+: replace match guard error\.kind\(\) != io::ErrorKind::AlreadyExists with true in trusted_path$',
+    'reach-host/src/runner/run_dir\.rs:\d+:\d+: replace (match guard again\.len\(\) < MAX_LEFT_COMMAND_FILES with true|< with <=) in clear_left_behind$',
+    'reach-host/src/runner/run_dir\.rs:\d+:\d+: replace (match guard error\.kind\(\) == io::ErrorKind::NotFound with (true|false)|== with !=) in clear_left_behind$',
+    'reach-host/src/runner/run_dir\.rs:\d+:68: replace == with != in clear_entry$',
+    'reach-host/src/runner/run_dir\.rs:\d+:\d+: replace match guard gone\(&dir\) && gone\(&lock\) with false in clear_entry$',
     # reach-host: only the executable uses the parent of the run directories the
     # system names; the tests of this crate bring their own. The tests of
     # reachshell run commands in it.
-    'replace <impl OperatingSystem for Os>::default_parent',
+    'reach-host/src/runner/platform/unix\.rs:\d+:\d+: replace <impl OperatingSystem for Os>::default_parent',
     # reach-host: tested through the full stack, by
-    # `window_adjustments_that_add_nothing_are_no_progress` and its neighbour in
-    # reach-e2e. What counts as progress is decided in progress.rs and tested
+    # `a_helper_that_takes_little_at_a_time_is_kept_until_it_stops` in reach-e2e,
+    # which this run leaves out. What counts as progress is decided in progress.rs and tested
     # there.
-    'replace <impl Handler for HostHandler>::window_adjusted',
+    'reach-host/src/ssh\.rs:\d+:\d+: replace <impl Handler for HostHandler>::window_adjusted',
 
     # reach-client: the size of a read buffer, as above.
-    'replace \* with [+/] in Cut<S>::poll_read_out$',
+    'reach-client/src/stream\.rs:\d+:\d+: replace \* with [+/] in Cut<S>::poll_read_out$',
     # reach-client: the default of the session process, which only the executable
     # runs; the tests of reachshell start it with each `connect`.
-    'replace (LocalSockets::)?run_daemon -> ',
+    'reach-client/src/daemon\.rs:\d+:\d+: replace (LocalSockets::)?run_daemon -> ExitCode',
     # reach-client: only a fall of this number is looked at, and the default
     # never falls, whatever it is.
-    'replace Output::due -> u64 with 1',
+    'reach-client/src/transfer\.rs:\d+:\d+: replace Output::due -> u64 with 1$',
     # reach-client: a file system error taken for the expected one leads to a
     # next call that fails too, and an empty parent directory means the working
     # directory as `.` does.
-    'reach-client/src/device_key\.rs:\d+:\d+: replace match guard .* with true in ',
+    'reach-client/src/device_key\.rs:\d+:\d+: replace match guard error\.kind\(\) == io::ErrorKind::NotFound with true in DeviceKey::load_or_create$',
+    'reach-client/src/device_key\.rs:\d+:\d+: replace match guard !parent\.as_os_str\(\)\.is_empty\(\) with true in DeviceKey::create$',
+    'reach-client/src/device_key\.rs:\d+:\d+: replace match guard failed\.error\.kind\(\) == io::ErrorKind::AlreadyExists with true in DeviceKey::create$',
 
     # reach-client: the file goes when the function ends in any case; the call
     # moves that off the thread that serves the connection.
-    'replace discard with \(\)',
+    'reach-client/src/transfer\.rs:\d+:\d+: replace discard with \(\)',
     # reach-client: a note that is as old as the limit to the nanosecond, and a
     # name that is taken, which the other way of writing finds out itself.
-    'replace > with >= in LocalSockets::clear_old$',
-    'replace match guard error\.kind\(\) == io::ErrorKind::AlreadyExists with false in Claimed::put_back_with',
+    'reach-client/src/ipc/note\.rs:\d+:\d+: replace > with >= in LocalSockets::clear_old$',
+    'reach-client/src/ipc/note\.rs:\d+:\d+: replace match guard error\.kind\(\) == io::ErrorKind::AlreadyExists with false in Claimed::put_back_with$',
 
     # reach-client: only tests on Windows ask for the name of a pipe.
-    'replace (LocalSockets::endpoint_name|Place::endpoint) -> ',
+    'reach-client/src/ipc/path\.rs:\d+:\d+: replace LocalSockets::endpoint_name -> ',
+    'reach-client/src/platform/unix\.rs:\d+:\d+: replace Place::endpoint -> ',
     # reach-client: the version for macOS, where the test of it runs. Named by
     # line, as the one for Linux has the same name.
     'reach-client/src/platform/unix\.rs:91:\d+: replace socket_that_does_not_wait',
 
     # reachshell: only an error about arguments that are missing has a list of
-    # names, which are all the program's own. Named by line: for a single name the
-    # same condition matters, and is tested.
-    'reachshell/src/cli\.rs:367:\d+: replace match guard ours with true in own_names',
+    # names, which are all the program's own. Named by column: for a single name
+    # the same condition matters, and is tested.
+    'reachshell/src/cli\.rs:\d+:47: replace match guard ours with true in own_names$',
     # reachshell: without these two flags of the listing something that is no
     # directory fails at the next call, and the descriptor is closed again before
     # any program starts.
-    'replace \| with & in listed$',
+    'reachshell/src/platform/unix\.rs:\d+:\d+: replace \| with & in listed$',
     # reachshell: the call fails for one reason only, that nothing is open under
     # the number, which is no error here.
-    'delete - in mark$',
-    # reachshell: ends a session process that is stuck, for which there is no
-    # test: it bounds each of its own steps and answers before.
-    'replace Detached::kill',
+    'reachshell/src/platform/unix\.rs:\d+:\d+: delete - in mark$',
 ]
