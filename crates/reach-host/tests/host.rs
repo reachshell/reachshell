@@ -23,7 +23,7 @@ use common::{
 };
 use data_encoding::BASE64;
 use reach_audit::{Exit, Record, Side};
-use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReason};
+use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReason, Trouble};
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
@@ -1213,7 +1213,7 @@ async fn an_unavailable_relay_is_tried_again() {
     let rig = Rig::new().await;
     let began = tokio::time::Instant::now();
     for _ in 0..10 {
-        let error = ConnectorError::Unavailable("no network".to_owned());
+        let error = ConnectorError::Unavailable(Trouble::Other, "no network".to_owned());
         rig.connector.send(Err(error)).await.unwrap();
     }
     let stream = rig.dial().await;
@@ -1235,7 +1235,7 @@ async fn an_unavailable_relay_is_tried_again() {
 #[tokio::test(start_paused = true)]
 async fn a_conflict_after_a_lost_connection_is_tried_again() {
     let mut rig = Rig::new().await;
-    let lost = ConnectorError::Unavailable("the connection was lost".to_owned());
+    let lost = ConnectorError::Unavailable(Trouble::Other, "the connection was lost".to_owned());
     for error in [lost, ConnectorError::Conflict] {
         rig.connector.send(Err(error)).await.unwrap();
     }

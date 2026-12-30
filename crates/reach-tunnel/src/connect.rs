@@ -15,6 +15,7 @@ use tokio::net::{TcpStream, lookup_host};
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderValue};
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Bytes, Error, Message};
@@ -27,6 +28,30 @@ use crate::stream::{Socket, TunnelStream};
 const BEARER: &str = "Bearer ";
 const READ_BUFFER: usize = 16 * 1024;
 
+/// What is wrong with the way to the relay, for a program that says it in words
+/// of its own.
+///
+/// It comes from what the system and the libraries report as a type or a
+/// number, never from a text. The network and the relay decide what they
+/// report, so it is for telling the person and nothing may rely on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    /// The relay's name was not resolved. So it is, too, without a network.
+    NameNotFound,
+    /// The certificate of what answered was not accepted.
+    CertificateNotTrusted,
+    /// Something answered, and not as a relay does.
+    NotARelay,
+    /// The connection was not made, or was lost.
+    NoConnection,
+    /// Nothing came in the time there was for it.
+    NoAnswer,
+    /// The relay, or what stands before it, has too many.
+    TooManyConnections,
+    /// Anything else.
+    Other,
+}
+
 /// Why there is no tunnel.
 ///
 /// The texts in [`Unreachable`](Self::Unreachable) and
@@ -35,8 +60,8 @@ const READ_BUFFER: usize = 16 * 1024;
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum TunnelError {
     /// The relay could not be reached, or the connection to it was lost.
-    #[error("the relay could not be reached: {0}")]
-    Unreachable(String),
+    #[error("the relay could not be reached: {1}")]
+    Unreachable(Trouble, String),
     /// Connecting to the relay took too long.
     #[error("the relay did not answer in time")]
     Timeout,
@@ -56,8 +81,24 @@ pub enum TunnelError {
     #[error("no helper arrived in time")]
     WaitTimeout,
     /// The relay did something the protocol does not allow.
-    #[error("the relay broke the protocol: {0}")]
-    Protocol(String),
+    #[error("the relay broke the protocol: {1}")]
+    Protocol(Trouble, String),
+}
+
+impl TunnelError {
+    /// The kind of this error. Refused access, a session without its host or
+    /// with one already, and a wait nobody ended are told apart by their
+    /// variants and are [`Trouble::Other`] here.
+    pub fn trouble(&self) -> Trouble {
+        match self {
+            Self::Unreachable(trouble, _) | Self::Protocol(trouble, _) => *trouble,
+            Self::Timeout => Trouble::NoAnswer,
+            Self::Limit => Trouble::TooManyConnections,
+            Self::Unauthorized | Self::NoHost | Self::Conflict | Self::WaitTimeout => {
+                Trouble::Other
+            }
+        }
+    }
 }
 
 /// Joins `session` at the relay as `role` and resolves once the relay has
@@ -177,17 +218,24 @@ async fn confirmed(socket: &mut Socket) -> Result<bool, TunnelError> {
 fn unpaired(message: Option<Result<Message, Error>>) -> Result<(), TunnelError> {
     Err(match message {
         Some(Ok(Message::Text(text))) if text.as_str() == PAIRED => return Ok(()),
-        Some(Ok(Message::Text(_))) => protocol("unexpected text before pairing"),
+        Some(Ok(Message::Text(_))) => {
+            protocol(Trouble::NotARelay, "unexpected text before pairing")
+        }
         Some(Ok(Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_))) => {
-            protocol("data before pairing")
+            protocol(Trouble::NotARelay, "data before pairing")
         }
         Some(Ok(Message::Close(frame))) => closed(frame.as_ref()),
-        Some(Err(Error::Capacity(_))) => protocol("oversized message before pairing"),
+        Some(Err(Error::Capacity(_))) => {
+            protocol(Trouble::NotARelay, "oversized message before pairing")
+        }
         Some(Err(Error::Io(error))) => io_failure("the connection was lost", &error),
         Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) | None => {
-            unreachable("the connection was lost before pairing")
+            unreachable(
+                Trouble::NoConnection,
+                "the connection was lost before pairing",
+            )
         }
-        Some(Err(_)) => protocol("invalid WebSocket data before pairing"),
+        Some(Err(_)) => protocol(Trouble::NotARelay, "invalid WebSocket data before pairing"),
     })
 }
 
@@ -198,9 +246,12 @@ async fn look_up<A>(
 where
     A: Iterator<Item = SocketAddr>,
 {
-    let found = answer
-        .await
-        .map_err(|_| unreachable("its name cannot be found (or this computer is offline)"))?;
+    let found = answer.await.map_err(|_| {
+        unreachable(
+            Trouble::NameNotFound,
+            "its name cannot be found (or this computer is offline)",
+        )
+    })?;
     Ok(found.collect())
 }
 
@@ -218,7 +269,7 @@ async fn dial(
     );
     let mut request = url
         .into_client_request()
-        .map_err(|_| unreachable("the relay address is not usable"))?;
+        .map_err(|_| unreachable(Trouble::Other, "the relay address is not usable"))?;
     if let Some(token) = token {
         request.headers_mut().insert(AUTHORIZATION, bearer(token)?);
     }
@@ -229,7 +280,7 @@ async fn dial(
     // An IPv6 address is bracketed in a URL and bare for the resolver.
     let host = uri
         .host()
-        .ok_or_else(|| unreachable("the relay address has no host name"))?
+        .ok_or_else(|| unreachable(Trouble::Other, "the relay address has no host name"))?
         .trim_start_matches('[')
         .trim_end_matches(']');
 
@@ -239,7 +290,9 @@ async fn dial(
             .await
             .ok()
             .and_then(Result::ok)
-            .ok_or_else(|| unreachable("TLS could not be set up on this computer"))?;
+            .ok_or_else(|| {
+                unreachable(Trouble::Other, "TLS could not be set up on this computer")
+            })?;
         Connector::Rustls(config)
     } else {
         Connector::Plain
@@ -290,7 +343,7 @@ fn closed(frame: Option<&CloseFrame>) -> TunnelError {
         Some(close::CONFLICT) => TunnelError::Conflict,
         Some(close::LIMIT) => TunnelError::Limit,
         Some(close::WAIT_TIMEOUT) => TunnelError::WaitTimeout,
-        _ => protocol("closed before pairing"),
+        _ => protocol(Trouble::Other, "closed before pairing"),
     }
 }
 
@@ -327,22 +380,46 @@ fn tls_config() -> Result<Arc<ClientConfig>, rustls::Error> {
 fn handshake_failure(error: Error) -> TunnelError {
     match error {
         // What rustls refuses arrives as invalid data.
-        Error::Io(error) if refused_certificate(&error) => {
-            unreachable("its certificate is not trusted")
-        }
+        Error::Io(error) if refused_certificate(&error) => unreachable(
+            Trouble::CertificateNotTrusted,
+            "its certificate is not trusted",
+        ),
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-            unreachable("the TLS connection could not be verified")
+            unreachable(Trouble::Other, "the TLS connection could not be verified")
         }
         Error::Io(error) => io_failure("the connection was lost", &error),
-        Error::Tls(_) => unreachable("the TLS connection could not be set up"),
-        Error::Http(response) => TunnelError::Unreachable(format!(
-            "the server there does not answer as a relay (HTTP status {})",
-            response.status().as_u16()
-        )),
-        Error::Protocol(ProtocolError::HandshakeIncomplete) => {
-            unreachable("the connection was closed during the handshake")
+        Error::Tls(_) => unreachable(Trouble::Other, "the TLS connection could not be set up"),
+        Error::Http(response) => {
+            let status = response.status();
+            let trouble = if status == StatusCode::TOO_MANY_REQUESTS {
+                Trouble::TooManyConnections
+            } else {
+                Trouble::NotARelay
+            };
+            TunnelError::Unreachable(
+                trouble,
+                format!(
+                    "the server there does not answer as a relay (HTTP status {})",
+                    status.as_u16()
+                ),
+            )
         }
-        _ => protocol("invalid answer to the WebSocket handshake"),
+        Error::Protocol(ProtocolError::HandshakeIncomplete) => unreachable(
+            Trouble::NoConnection,
+            "the connection was closed during the handshake",
+        ),
+        other => {
+            // These are about what was received; anything else is not.
+            let trouble = match other {
+                Error::Protocol(_)
+                | Error::HttpFormat(_)
+                | Error::Utf8(_)
+                | Error::Capacity(_)
+                | Error::AttackAttempt => Trouble::NotARelay,
+                _ => Trouble::Other,
+            };
+            protocol(trouble, "invalid answer to the WebSocket handshake")
+        }
     }
 }
 
@@ -355,25 +432,32 @@ fn refused_certificate(error: &io::Error) -> bool {
     matches!(cause, Some(rustls::Error::InvalidCertificate(_)))
 }
 
-fn unreachable(why: &str) -> TunnelError {
-    TunnelError::Unreachable(why.to_owned())
+fn unreachable(trouble: Trouble, why: &str) -> TunnelError {
+    TunnelError::Unreachable(trouble, why.to_owned())
 }
 
 fn io_failure(what: &str, error: &io::Error) -> TunnelError {
-    TunnelError::Unreachable(format!("{what} ({})", error.kind()))
+    let trouble = match error.kind() {
+        io::ErrorKind::TimedOut => Trouble::NoAnswer,
+        _ => Trouble::NoConnection,
+    };
+    TunnelError::Unreachable(trouble, format!("{what} ({})", error.kind()))
 }
 
-fn protocol(why: &str) -> TunnelError {
-    TunnelError::Protocol(why.to_owned())
+fn protocol(trouble: Trouble, why: &str) -> TunnelError {
+    TunnelError::Protocol(trouble, why.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use futures_util::SinkExt;
     use rustls::NamedGroup;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use socket2::SockRef;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
-    use tokio_tungstenite::tungstenite::error::TlsError;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_tungstenite::tungstenite::error::{CapacityError, TlsError};
     use tokio_tungstenite::{MaybeTlsStream, accept_async};
 
     use super::*;
@@ -426,32 +510,37 @@ mod tests {
                 tls(rustls::Error::InvalidCertificate(
                     rustls::CertificateError::Expired,
                 )),
+                Trouble::CertificateNotTrusted,
                 "its certificate is not trusted",
             ),
             (
                 tls(rustls::Error::HandshakeNotComplete),
+                Trouble::Other,
                 "the TLS connection could not be verified",
             ),
             (
                 Error::Io(io::ErrorKind::ConnectionReset.into()),
+                Trouble::NoConnection,
                 "the connection was lost (connection reset)",
             ),
             (
                 Error::Tls(TlsError::InvalidDnsName),
+                Trouble::Other,
                 "the TLS connection could not be set up",
             ),
             (
                 Error::Protocol(ProtocolError::HandshakeIncomplete),
+                Trouble::NoConnection,
                 "the connection was closed during the handshake",
             ),
         ];
-        for (error, why) in cases {
-            assert_eq!(handshake_failure(error), unreachable(why));
+        for (error, trouble, why) in cases {
+            assert_eq!(handshake_failure(error), unreachable(trouble, why));
         }
         // What answers, but not as a WebSocket server, did not get lost.
         assert!(matches!(
             handshake_failure(Error::Protocol(ProtocolError::WrongHttpMethod)),
-            TunnelError::Protocol(_)
+            TunnelError::Protocol(Trouble::NotARelay, _)
         ));
     }
 
@@ -464,8 +553,199 @@ mod tests {
         assert_eq!(
             super::look_up(std::future::ready(failed)).await,
             Err(super::unreachable(
+                Trouble::NameNotFound,
                 "its name cannot be found (or this computer is offline)"
             ))
         );
+    }
+
+    /// Terminal mode prints these; a kind beside the text changes none of them.
+    #[test]
+    fn the_words_of_every_tunnel_error_are_unchanged() {
+        let cases = [
+            (
+                TunnelError::Unreachable(Trouble::Other, "why".to_owned()),
+                "the relay could not be reached: why",
+            ),
+            (TunnelError::Timeout, "the relay did not answer in time"),
+            (
+                TunnelError::Unauthorized,
+                "the relay refused access: the access token is missing or wrong",
+            ),
+            (TunnelError::NoHost, "no host is waiting for this session"),
+            (
+                TunnelError::Conflict,
+                "a host is already registered for this session",
+            ),
+            (TunnelError::Limit, "the relay has too many connections"),
+            (TunnelError::WaitTimeout, "no helper arrived in time"),
+            (
+                TunnelError::Protocol(Trouble::Other, "why".to_owned()),
+                "the relay broke the protocol: why",
+            ),
+        ];
+        for (error, words) in cases {
+            assert_eq!(error.to_string(), words);
+        }
+    }
+
+    #[test]
+    fn an_error_without_a_kind_of_its_own_has_the_one_of_its_variant() {
+        let text = String::new;
+        let cases = [
+            (
+                TunnelError::Unreachable(Trouble::NameNotFound, text()),
+                Trouble::NameNotFound,
+            ),
+            (
+                TunnelError::Protocol(Trouble::NotARelay, text()),
+                Trouble::NotARelay,
+            ),
+            (TunnelError::Timeout, Trouble::NoAnswer),
+            (TunnelError::Limit, Trouble::TooManyConnections),
+            (TunnelError::Unauthorized, Trouble::Other),
+            (TunnelError::NoHost, Trouble::Other),
+            (TunnelError::Conflict, Trouble::Other),
+            (TunnelError::WaitTimeout, Trouble::Other),
+        ];
+        for (error, trouble) in cases {
+            assert_eq!(error.trouble(), trouble, "{error:?}");
+        }
+    }
+
+    /// With an answer of the test's own, as for the text above.
+    #[tokio::test]
+    async fn a_name_that_does_not_resolve_is_name_not_found() {
+        let failed: std::io::Result<std::vec::IntoIter<SocketAddr>> =
+            Err(std::io::Error::other("no such name"));
+        let error = super::look_up(std::future::ready(failed))
+            .await
+            .unwrap_err();
+        assert_eq!(error.trouble(), Trouble::NameNotFound);
+    }
+
+    async fn trouble_at(url: &str) -> Trouble {
+        let url = RelayUrl::parse(url).unwrap();
+        let session = SessionId::from_bytes([1; 16]);
+        timeout(CONNECT_TIMEOUT, connect(&url, None, &session, Role::Host))
+            .await
+            .unwrap()
+            .unwrap_err()
+            .trouble()
+    }
+
+    #[tokio::test]
+    async fn a_certificate_nobody_signed_is_not_trusted() {
+        let made = rcgen::generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(made.signing_key.serialize_der()));
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![made.cert.der().clone()], key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            acceptor.accept(tcp).await.map(drop)
+        });
+        assert_eq!(
+            trouble_at(&format!("wss://localhost:{port}")).await,
+            Trouble::CertificateNotTrusted
+        );
+        assert!(server.await.unwrap().is_err());
+    }
+
+    /// What a server answers that reads the upgrade request and replies with
+    /// `answer`.
+    async fn trouble_after(answer: &'static str) -> Trouble {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = tcp.read(&mut request).await.unwrap();
+            tcp.write_all(answer.as_bytes()).await.unwrap();
+            tcp.shutdown().await.unwrap();
+        });
+        let trouble = trouble_at(&url).await;
+        server.await.unwrap();
+        trouble
+    }
+
+    #[tokio::test]
+    async fn an_http_answer_that_is_no_relay_is_not_a_relay() {
+        for answer in [
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+            "SSH-2.0-something\r\n\r\n",
+        ] {
+            assert_eq!(trouble_after(answer).await, Trouble::NotARelay, "{answer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_429_is_too_many_connections() {
+        let answer = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(trouble_after(answer).await, Trouble::TooManyConnections);
+    }
+
+    #[tokio::test]
+    async fn a_refused_connection_is_no_connection() {
+        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = closed.local_addr().unwrap();
+        drop(closed);
+        assert_eq!(
+            trouble_at(&format!("ws://{address}")).await,
+            Trouble::NoConnection
+        );
+    }
+
+    #[test]
+    fn a_connection_that_timed_out_is_no_answer_and_any_other_is_no_connection() {
+        let cases = [
+            (io::ErrorKind::TimedOut, Trouble::NoAnswer),
+            (io::ErrorKind::ConnectionRefused, Trouble::NoConnection),
+            (io::ErrorKind::ConnectionReset, Trouble::NoConnection),
+            (io::ErrorKind::NetworkUnreachable, Trouble::NoConnection),
+        ];
+        for (kind, trouble) in cases {
+            let error = io_failure("could not connect", &kind.into());
+            assert_eq!(error.trouble(), trouble, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn what_a_relay_does_before_pairing_has_a_kind() {
+        let close = |code: u16| {
+            Some(Ok(Message::Close(Some(CloseFrame {
+                code: code.into(),
+                reason: "".into(),
+            }))))
+        };
+        let cases = [
+            (Some(Ok(Message::text("hello"))), Trouble::NotARelay),
+            (Some(Ok(Message::binary(Vec::new()))), Trouble::NotARelay),
+            (Some(Err(Error::AttackAttempt)), Trouble::NotARelay),
+            (
+                Some(Err(Error::Capacity(CapacityError::MessageTooLong {
+                    size: 2,
+                    max_size: 1,
+                }))),
+                Trouble::NotARelay,
+            ),
+            (close(close::LIMIT), Trouble::TooManyConnections),
+            // A relay or a proxy that is going away says this too.
+            (close(1001), Trouble::Other),
+            (close(close::SESSION_LIMIT), Trouble::Other),
+            (None, Trouble::NoConnection),
+        ];
+        for (message, trouble) in cases {
+            let told = format!("{message:?}");
+            assert_eq!(unpaired(message).unwrap_err().trouble(), trouble, "{told}");
+        }
     }
 }

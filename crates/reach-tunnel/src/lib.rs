@@ -23,7 +23,7 @@ mod platform;
 mod read_ahead;
 mod stream;
 
-pub use connect::{Registered, TunnelError, connect, register};
+pub use connect::{Registered, Trouble, TunnelError, connect, register};
 #[doc(hidden)]
 pub use connect::{connect_with, register_with};
 pub use read_ahead::ReadAhead;

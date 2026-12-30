@@ -565,7 +565,7 @@ impl Core {
                             }
                             ConnectorError::Conflict if registering => false,
                             ConnectorError::Conflict => first_answer,
-                            ConnectorError::Unavailable(_) => false,
+                            ConnectorError::Unavailable(..) => false,
                         };
                         // During a session the relay holds the pair, so that a
                         // further registration cannot succeed.

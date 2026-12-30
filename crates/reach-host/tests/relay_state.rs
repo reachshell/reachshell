@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use reach_host::{
     Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
+    Trouble,
 };
 use reach_proto::ids::RelayUrl;
 use reach_proto::limits::{
@@ -120,7 +121,7 @@ impl Rig {
 }
 
 fn unavailable(why: &str) -> ConnectorError {
-    ConnectorError::Unavailable(why.to_owned())
+    ConnectorError::Unavailable(Trouble::Other, why.to_owned())
 }
 
 #[tokio::test(start_paused = true)]

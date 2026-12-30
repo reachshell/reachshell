@@ -3,7 +3,7 @@
 use std::future::Future;
 
 use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
-use reach_tunnel::{Registered, TunnelError, TunnelStream};
+use reach_tunnel::{Registered, Trouble, TunnelError, TunnelStream};
 use tokio::io::{AsyncRead, AsyncWrite};
 
 /// Why there is no next stream.
@@ -17,9 +17,10 @@ pub enum ConnectorError {
     #[error("the relay already has a host for this session")]
     Conflict,
     /// Not now; worth another try. The text is chosen by this program, never
-    /// by the other end.
-    #[error("{0}")]
-    Unavailable(String),
+    /// by the other end; the kind beside it is for a front end that has words
+    /// of its own.
+    #[error("{1}")]
+    Unavailable(Trouble, String),
     /// There will never be another stream.
     #[error("no further connections can be made")]
     Closed,
@@ -30,7 +31,7 @@ impl From<TunnelError> for ConnectorError {
         match error {
             TunnelError::Unauthorized => Self::Unauthorized,
             TunnelError::Conflict => Self::Conflict,
-            other => Self::Unavailable(other.to_string()),
+            other => Self::Unavailable(other.trouble(), other.to_string()),
         }
     }
 }
@@ -104,5 +105,22 @@ impl Connector for RelayConnector {
             None => self.take_place().await?,
         };
         Ok(registered.paired().await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tunnel_error_keeps_its_kind_and_its_words() {
+        let lost = TunnelError::Unreachable(Trouble::NoConnection, "why".to_owned());
+        let broken = TunnelError::Protocol(Trouble::NotARelay, "why".to_owned());
+        for error in [lost, broken, TunnelError::Timeout, TunnelError::Limit] {
+            let (trouble, words) = (error.trouble(), error.to_string());
+            let carried = ConnectorError::from(error);
+            assert_eq!(carried.to_string(), words);
+            assert_eq!(carried, ConnectorError::Unavailable(trouble, words));
+        }
     }
 }

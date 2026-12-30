@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use proptest::prelude::*;
 use reach_audit::{Exit, TransferResult};
-use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
+use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::{Direction, Failure};
@@ -434,7 +434,7 @@ fn every_reason_has_a_sentence_of_its_own() {
         ConnectorError::Unauthorized,
         ConnectorError::Conflict,
         ConnectorError::Closed,
-        ConnectorError::Unavailable("no\x1b[2Jroute".to_owned()),
+        ConnectorError::Unavailable(Trouble::Other, "no\x1b[2Jroute".to_owned()),
     ]
     .map(|error| HostEvent::RelayFailed { error });
     let mut seen = Vec::new();
@@ -755,7 +755,7 @@ fn the_state_of_the_relay_is_said_in_one_line_each() {
         "Connecting to the relay relay.example:444. The invite is shown once it is reached.\n"
     );
     let unreachable = render(&HostEvent::RelayUnreachable {
-        error: ConnectorError::Unavailable("no\x1b[2Jroute".to_owned()),
+        error: ConnectorError::Unavailable(Trouble::Other, "no\x1b[2Jroute".to_owned()),
     });
     assert_eq!(unreachable.lines().count(), 1, "{unreachable:?}");
     assert!(unreachable.contains("Still trying"), "{unreachable}");
