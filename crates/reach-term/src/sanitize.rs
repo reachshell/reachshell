@@ -2,12 +2,12 @@
 //!
 //! What a helper or a command wrote is shown to the person who decides about
 //! it, so it must not be able to steer the terminal or to look like something
-//! the program says. So a character is shown only as [`reach_text`] allows,
-//! every line of a block starts with a marker of the block, which also tells a
-//! new line from the rest of a long one, and the text behind the marker is
-//! isolated so that right-to-left letters stay inside it.
+//! the program says. So [`reach_text`] turns it into lines of characters that
+//! may be shown, every line of a block starts with a marker of the block, which
+//! also tells a new line from the rest of a long one, and the text behind the
+//! marker is isolated so that right-to-left letters stay inside it.
 
-use reach_text::{Marks, REPLACEMENT, in_line, odd_space, printable};
+use reach_text::{Begin, Kind, LineStep, Marks, Piece, shown_name};
 
 /// Widest line of a block in columns, marker included. A terminal of at least
 /// 80 columns then never wraps one by itself.
@@ -17,7 +17,9 @@ pub(crate) const BLOCK_WIDTH: usize = 78;
 pub(crate) const ISOLATE: char = '\u{2068}';
 pub(crate) const END_ISOLATE: char = '\u{2069}';
 
-const TAB: &str = "    ";
+/// Most bytes of a text that are taken through the line step at once, so that
+/// the lines of a long one are not all held beside it.
+const STEP: usize = 4096;
 
 /// The most columns a character takes. Which characters beyond ASCII are wide
 /// depends on the terminal, so all of them count as two.
@@ -25,25 +27,16 @@ pub(crate) fn columns(c: char) -> usize {
     if c.is_ascii() { 1 } else { 2 }
 }
 
-/// A foreign path or name as it can stand in one line of the program's own, as
-/// strictly as the live view shows it: every blank that could make it another
-/// name leaves a sign (a tab, a newline, a carriage return, an [`odd_space`], a
-/// space at the end). One that is not all ASCII is isolated, so that
+/// A foreign path or name as it can stand in one line of the program's own, by
+/// the rule of [`shown_name`]. One that is not all ASCII is isolated, so that
 /// right-to-left letters turn nothing round beside it; an isolate around every
 /// other would only be in the way of whoever copies it.
 #[must_use]
 pub fn name_in_line(name: &str) -> String {
-    let body = name.trim_end_matches(' ');
-    let blanks = name.len().saturating_sub(body.len());
-    let signs = |c| if odd_space(c) { REPLACEMENT } else { c };
-    let shown: String = body
-        .chars()
-        .map(signs)
-        .chain(std::iter::repeat_n(REPLACEMENT, blanks))
-        .collect();
-    let shown = in_line(&shown);
+    let shown = shown_name(name);
+    let shown = shown.as_str();
     if name.is_ascii() {
-        shown
+        shown.to_owned()
     } else {
         format!("{ISOLATE}{shown}{END_ISOLATE}")
     }
@@ -57,27 +50,21 @@ pub(crate) struct Markers {
     pub(crate) wrapped: &'static str,
     /// What follows a carriage return that no newline follows.
     pub(crate) returned: &'static str,
-    /// The block is shell input, and what it shows has to be what runs: every
-    /// carriage return and every [`odd_space`] leaves a sign.
-    pub(crate) exact: bool,
-    /// The block is one name, in which every blank can make it another one's:
-    /// every tab and newline leaves a sign, and so does every space at its end
-    /// (see [`Block::push_name`]).
-    pub(crate) name: bool,
+    /// Which characters leave a sign.
+    pub(crate) kind: Kind,
 }
 
 /// A block of untrusted lines that is being written, piece by piece.
 pub(crate) struct Block {
     markers: &'static Markers,
-    /// The marker of the next line.
-    next: &'static str,
+    step: LineStep,
     /// Columns taken of the open line.
     column: usize,
     open: bool,
     /// The open line has text, and so an isolate to end.
     isolated: bool,
-    /// The last character was a carriage return.
-    returned: bool,
+    /// Counted again here, because a mark that would start a wrapped line has
+    /// nothing to sit on.
     marks: Marks,
 }
 
@@ -85,63 +72,58 @@ impl Block {
     pub(crate) fn new(markers: &'static Markers) -> Self {
         Self {
             markers,
-            next: markers.line,
+            step: LineStep::new(markers.kind),
             column: 0,
             open: false,
             isolated: false,
-            returned: false,
             marks: Marks::default(),
         }
     }
 
-    /// Appends `text` to `out`. A carriage return that no newline follows
-    /// starts a new line, so that nothing is written over what is already
-    /// shown; in an [exact](Markers::exact) block it is also shown itself.
+    /// Appends `text` to `out`.
     pub(crate) fn push(&mut self, out: &mut String, text: &str) {
-        for c in text.chars() {
-            if std::mem::take(&mut self.returned) && c != '\n' {
-                self.close(out);
-                self.next = self.markers.returned;
-            }
-            match c {
-                '\t' if self.markers.name => self.put(out, REPLACEMENT),
-                '\n' => {
-                    if self.markers.name {
-                        self.put(out, REPLACEMENT);
-                    }
-                    self.open(out);
-                    self.close(out);
-                    self.next = self.markers.line;
-                }
-                '\r' => {
-                    if self.markers.exact {
-                        self.put(out, REPLACEMENT);
-                    }
-                    self.returned = true;
-                }
-                '\t' => TAB.chars().for_each(|space| self.put(out, space)),
-                c if self.markers.exact && odd_space(c) => self.put(out, REPLACEMENT),
-                c => self.put(out, c),
-            }
+        let mut pieces = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (now, later) = rest.split_at(rest.floor_char_boundary(STEP));
+            self.step.push(now, &mut pieces);
+            self.write(out, &mut pieces);
+            rest = later;
+        }
+        // The next line begins with what is in it, but this one ends at once.
+        if self.step.line_is_over() {
+            self.close(out);
         }
     }
 
-    /// Writes a whole [name](Markers::name) and ends the block. A newline at
-    /// its end is followed by an empty line, which tells it from a space
-    /// there.
-    pub(crate) fn push_name(&mut self, out: &mut String, name: &str) {
-        let body = name.trim_end_matches(' ');
-        self.push(out, body);
-        // A tab leaves the sign that a space at the end has to leave.
-        self.push(out, &"\t".repeat(name.len() - body.len()));
-        if name.ends_with('\n') {
-            self.open(out);
-        }
+    /// Ends the text, and the open line with it.
+    pub(crate) fn finish(&mut self, out: &mut String) {
+        let mut pieces = Vec::new();
+        self.step.finish(&mut pieces);
+        self.write(out, &mut pieces);
         self.close(out);
     }
 
+    fn write(&mut self, out: &mut String, pieces: &mut Vec<Piece>) {
+        for piece in pieces.drain(..) {
+            match piece {
+                Piece::Begin(Begin::Line) => self.start(out, self.markers.line),
+                Piece::Begin(Begin::Return) => self.start(out, self.markers.returned),
+                Piece::Run(run) => run.as_str().chars().for_each(|c| self.put(out, c)),
+            }
+        }
+    }
+
+    /// Ends the open line, if there is one, and starts another.
+    fn start(&mut self, out: &mut String, marker: &'static str) {
+        self.close(out);
+        out.push_str(marker);
+        self.column = marker.len();
+        self.open = true;
+    }
+
     /// Ends the open line, if there is one.
-    pub(crate) fn close(&mut self, out: &mut String) {
+    fn close(&mut self, out: &mut String) {
         if !self.open {
             return;
         }
@@ -154,28 +136,17 @@ impl Block {
         self.marks = Marks::default();
     }
 
-    fn open(&mut self, out: &mut String) {
-        if !self.open {
-            out.push_str(self.next);
-            self.column = self.next.len();
-            self.open = true;
-        }
-    }
-
     fn put(&mut self, out: &mut String, c: char) {
-        let wide = if printable(c) { columns(c) } else { 2 };
-        if self.open && self.column + wide > BLOCK_WIDTH {
-            self.close(out);
-            self.next = self.markers.wrapped;
+        // What a mark is replaced by is as wide as the mark.
+        if self.column + columns(c) > BLOCK_WIDTH {
+            self.start(out, self.markers.wrapped);
         }
-        self.open(out);
         if !self.isolated {
             out.push(ISOLATE);
             self.isolated = true;
         }
-        let shown = self.marks.show(c);
-        out.push(shown);
-        self.column += columns(shown);
+        out.push(self.marks.show(c));
+        self.column += columns(c);
     }
 }
 
@@ -201,6 +172,36 @@ mod tests {
         }
     }
 
+    static OUTPUT: Markers = Markers {
+        line: "    ",
+        wrapped: "   +",
+        returned: "   ^",
+        kind: Kind::Output,
+    };
+
+    /// The mark has its character in the text, but not in the line it is in.
+    #[test]
+    fn a_mark_does_not_start_a_wrapped_line() {
+        let mut out = String::new();
+        let full = "x".repeat(BLOCK_WIDTH - 4);
+        Block::new(&OUTPUT).push(&mut out, &format!("{full}\u{301}\u{301}y"));
+        assert_eq!(
+            out,
+            format!("    \u{2068}{full}\u{2069}\n   +\u{2068}\u{fffd}\u{fffd}y")
+        );
+    }
+
+    /// Output may stop there for long, and its last line is whole.
+    #[test]
+    fn a_line_is_ended_with_its_newline_and_not_with_the_next_line() {
+        let mut out = String::new();
+        let mut block = Block::new(&OUTPUT);
+        block.push(&mut out, "a\n\r");
+        assert_eq!(out, "    \u{2068}a\u{2069}\n");
+        block.finish(&mut out);
+        assert_eq!(out, "    \u{2068}a\u{2069}\n");
+    }
+
     /// The other side of everything that is left out: text with nothing to
     /// hide is shown as it was written, behind its marker.
     #[test]
@@ -209,8 +210,7 @@ mod tests {
             line: "> ",
             wrapped: ">+",
             returned: ">^",
-            exact: true,
-            name: false,
+            kind: Kind::CommandText,
         };
         let text = Utf8::default().decode("ls -l 'e\u{301}'\n".as_bytes());
         let mut out = String::new();

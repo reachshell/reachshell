@@ -24,6 +24,7 @@ jobs:
           - request_header
           - helper_label
           - ended_note
+          - shown_text
     # libFuzzer is at home on Linux.
     runs-on: ubuntu-latest
     timeout-minutes: 60

@@ -56,6 +56,8 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 - Dependency direction between crates is fixed in the [architecture overview](../architecture/overview.md). A new edge between crates is an architecture change.
 - Operating-system differences sit behind a trait in a `platform` module with one file per OS. `cfg` attributes appear there and nowhere else.
 - `reach-host` knows no UI. It emits events; the GUI and the terminal mode are two consumers of the same events.
+- Untrusted text reaches a screen only as `reach_text::Shown`, which only the rules of `reach-text` can make; terminal mode also puts it into sentences of its own with `in_line`, which is the same rule. A front end that filtered for itself would sooner or later let something through that the other does not.
+- The window draws only what `reach-app` hands it. It cannot make a `Shown`, so it has nothing else of foreign origin to draw.
 - Types make illegal states unrepresentable where the state is security-relevant: a connection before approval and a connection after approval are different types, and only the second can open a channel.
 - Names follow [GLOSSARY.md](../../GLOSSARY.md).
 

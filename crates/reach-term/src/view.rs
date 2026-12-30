@@ -12,7 +12,7 @@ use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::MAX_LABEL_CHARS;
 use reach_proto::transfer::{Direction, Failure};
-use reach_text::{Marks, Utf8, in_line, readable_size};
+use reach_text::{Kind, Marks, Utf8, in_line, readable_size, shown_label};
 
 use crate::sanitize::{Block, END_ISOLATE, ISOLATE, Markers, columns};
 
@@ -26,34 +26,31 @@ const LONG_COMMAND: usize = 4096;
 /// Most columns of one piece of the label.
 const LABEL_WIDTH: usize = 56;
 
-/// A label with more digits than this could spell out a verification code.
-const MAX_LABEL_DIGITS: usize = 3;
+/// A label is shown as long as the host core lets it be.
+const _: () = assert!(reach_text::MAX_LABEL_CHARS == MAX_LABEL_CHARS);
 
 const COMMAND_MARKERS: Markers = Markers {
     line: "> ",
     wrapped: ">+",
     returned: ">^",
-    exact: true,
-    name: false,
+    kind: Kind::CommandText,
 };
 /// A path is shown like a command's text, and as one name.
 const PATH_MARKERS: Markers = Markers {
-    name: true,
+    kind: Kind::Name,
     ..COMMAND_MARKERS
 };
 const STDOUT_MARKERS: Markers = Markers {
     line: "    ",
     wrapped: "   +",
     returned: "   ^",
-    exact: false,
-    name: false,
+    kind: Kind::Output,
 };
 const STDERR_MARKERS: Markers = Markers {
     line: "  ! ",
     wrapped: "  !+",
     returned: "  !^",
-    exact: false,
-    name: false,
+    kind: Kind::Output,
 };
 
 const WARNING: &str = "Only continue if you know the person helping you and asked for this help \
@@ -367,7 +364,7 @@ impl View {
         );
         let mut block = Block::new(&COMMAND_MARKERS);
         block.push(out, text);
-        block.close(out);
+        block.finish(out);
         if text.len() > LONG_COMMAND {
             line(out, &long(LONG_BEHIND));
         }
@@ -394,7 +391,9 @@ impl View {
             Direction::FromHost => filled(FROM_HOST, seq, 0),
         };
         line(out, &intro);
-        Block::new(&PATH_MARKERS).push_name(out, path);
+        let mut block = Block::new(&PATH_MARKERS);
+        block.push(out, path);
+        block.finish(out);
         self.transfers.insert(seq, direction);
         // Output that follows says again whose it is.
         self.last = None;
@@ -474,7 +473,7 @@ impl View {
 
     fn close_line(&mut self, out: &mut String) {
         if let Some(mut open) = self.open.take() {
-            open.block.close(out);
+            open.block.finish(out);
         }
     }
 
@@ -526,18 +525,12 @@ fn approval(out: &mut String, label: &str, device: &DeviceKeyFingerprint, elevat
     line(out, PROMPT);
 }
 
-/// The label as it is shown, in pieces that fit a line.
-///
-/// The helper chose it. It gets no quotation mark that could close the quotes
-/// around it, and if it has digits enough for a verification code it gets none:
-/// the code has to come from the person, not from the screen.
+/// The label as [`shown_label`] gives it, in pieces that fit a line.
 fn label_pieces(label: &str) -> Vec<String> {
-    let label: String = label.chars().take(MAX_LABEL_CHARS).collect();
-    let code_like = label.chars().filter(|c| c.is_numeric()).count() > MAX_LABEL_DIGITS;
     let mut pieces = vec![String::new()];
     let mut column = 0;
     let mut marks = Marks::default();
-    for c in label.chars() {
+    for c in shown_label(label).as_str().chars() {
         // Room for the widest before it is known what is shown: a mark that
         // starts a piece has nothing to sit on.
         if column + 2 > LABEL_WIDTH {
@@ -545,11 +538,7 @@ fn label_pieces(label: &str) -> Vec<String> {
             column = 0;
             marks = Marks::default();
         }
-        let c = marks.show(match c {
-            '"' => '\'',
-            c if code_like && c.is_numeric() => '#',
-            c => c,
-        });
+        let c = marks.show(c);
         column += columns(c);
         if let Some(piece) = pieces.last_mut() {
             piece.push(c);

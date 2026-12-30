@@ -1,0 +1,2 @@
+rm x
+echo	'a b'ls

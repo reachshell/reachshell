@@ -275,8 +275,10 @@ crates/
                channel headers, shared types and limits. Pure: no I/O, no
                async, no clock.
   reach-text      the rules for untrusted text: which characters may be shown and
-               how one that may not is, bytes read as UTF-8, and the form of
-               sizes. Pure: no I/O, no clock, no crate of the workspace.
+               how one that may not is, where a line begins, bytes read as
+               UTF-8, and the form of sizes. Text that went through them has a
+               type of its own, `Shown`. Pure: no I/O, no clock, no crate of
+               the workspace.
   reach-audit     audit-log writer and verifier, the look at the directory the logs
                go to, and the comparison of two logs.
   reach-transfer  the files of a transfer: writes one beside its target and renames
