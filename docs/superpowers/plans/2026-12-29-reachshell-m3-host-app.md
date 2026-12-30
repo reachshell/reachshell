@@ -727,7 +727,7 @@ No host is started by the window in this task or the next: both draw `Frame`s ma
       // a label "x (verified) Allow connection": no single drawn text contains both the label and a sentence of the program
   #[test] fn the_fingerprint_is_shown_whole()
   #[test] fn elevated_is_marked_on_start_and_on_approval()
-  #[test] fn the_closing_screen_offers_nothing_to_click()
+  #[test] fn the_closing_screen_offers_nothing_to_click()                 // but the language switch, which every screen has
   #[test] fn the_ended_screen_shows_the_log_as_a_path_on_its_own_row()
   #[test] fn every_screen_draws_in_both_languages_without_a_panic()
   #[test] fn invariant_5_disconnect_is_offered_wherever_a_helper_is_connected()   // drawn: Cancel, Deny, Disconnect are enabled buttons
@@ -1124,7 +1124,7 @@ Facts:
 - **The trait** (read). `fn logic(&mut self, ctx: &egui::Context, frame: &mut Frame)` (provided), `fn ui(&mut self, ui: &mut egui::Ui, frame: &mut Frame)` (required), `fn on_exit(&mut self, _gl: Option<&glow::Context>)`; on Windows, where `glow` is off, `fn on_exit(&mut self)`. The implementation therefore needs a `cfg`, which belongs in `platform`.
 - **AccessKit** (`cargo tree`). `accesskit` 0.25.2 is in the program on all three systems, a fixed part of `egui` since 0.34.0. No adapter is.
 - **The renderer on Windows** (observed). `glow` opens no window without a graphics driver: `egui_glow requires opengl 2.0+`. `wgpu` with Direct3D 12 does, on that machine through WARP, Windows' own **software rendering** (adapter "Microsoft Basic Render Driver", type Cpu).
-- **The signal for the frame watch** (observed, once for each state, about as long as the table says). The candidate: `logic` without `ui` means that the system does not ask the window to draw; neither means that the window thread hangs. It was seen on Windows, X11 and GNOME; on macOS only for a minimised window.
+- **The signal for the frame watch** (observed, once for each state, about as long as the table says). The candidate: `logic` without `ui` means that the system does not ask the window to draw; neither means that the window thread hangs. It was seen on Windows, X11 and GNOME; on macOS only for a minimised window (the other states there: gate 1, below).
 
   | | Windows | macOS (locked) | X11 | GNOME on Wayland |
   |---|---|---|---|---|
@@ -1199,22 +1199,37 @@ Facts:
 - **A program planted in the working directory** (added after the review of Task 24; planted in the real profile by a process at Medium, called at High with the runner's arguments, by the name of a system program). Without the variable: `cmd` runs a planted `.bat` and `.exe` (also through `for /f`, `call`, `start` and a child `cmd`); PowerShell 5.1, `pwsh`, `bash` and `sh` run the system's by the bare name, but a child `cmd`, and a program that calls `CreateProcess` with a bare name, run the planted one under all of them. With `NoDefaultCurrentDirectoryInExePath=1`: every one of these runs the system's program, `.\name` still runs the planted one, and no shell behaves differently otherwise. `CreateProcess` obeying it is observed; Microsoft documents the variable for `NeedCurrentDirectoryForExePath`. `ShellExecute` with a bare name, from a program under `cmd`, runs the planted one with and without it; `Start-Process` of both PowerShells did not.
 - **A module planted in the user's `Documents`** (`WindowsPowerShell\Modules` for 5.1, `PowerShell\Modules` for `pwsh`; planted at Medium, called at High with the runner's arguments, `-NoProfile` among them): its functions `Get-ChildItem`, `Get-Service`, `Get-Date`, `Get-NetIPAddress` and `Get-ScheduledTask` run in the place of the real commands, in both. A program (`hostname`) is not replaced.
 
-**Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone; Task 15 and "After the tasks" have the two gates.
+**Gate 1, before Task 15** (2026-12-30; macOS 26, Darwin 25.5, Apple M4 Max, `glow`, **screen unlocked**; `probe` of Task 1). The maintainer arranged the windows **over remote control of the Mac**, not sitting at it. All observed, from the lines `probe` wrote; each state once, covered twice.
+
+- **A window that nobody can see is not asked to draw, and `occluded=Some(true)` says so,** in all four states. `ui` stops, and `logic` goes on, woken once a second by the second thread, to the end of the run without a visible slowing. None contradicts the signal of the frame watch.
+
+  | | seen for | `minimized` | ticks of the second thread |
+  |---|---|---|---|
+  | minimised (by itself) | 5 min | `Some(true)` | 286 in 307 s |
+  | fully covered by another window | 5 min, twice | `Some(false)` | 285 in 307 s, 283 in 304 s |
+  | hidden with Cmd-H | 5 min | `Some(false)` | 282 in 302 s |
+  | moved to another desktop with Mission Control | 6 min | `Some(false)` | 340 in 360 s |
+
+  So `minimized` alone does not tell. `ui` had stopped up to a second before `occluded` changed (other desktop: last `ui` at 7.49 s, `occluded` at 8.39 s). The minimised window was already covered, and `occluded`, when it minimised itself (1.39 s and 4.04 s), so that minimising alone sets the field was not seen; that nothing was drawn while it was minimised was.
+- **A raised window comes forward and takes the keyboard focus** (once). With another program active, `probe` asked for `Visible(true)`, `Minimized(false)` and `Focus`, and had `focused=Some(true)` in the same hundredth of a second. **Requirement for Tasks 17 and 18:** what a person types into another program at that moment lands in the app, so no key may confirm anything by default: no button has the focus or answers to Enter or Space after a raise, and the code boxes take keys only as `Control::CodeBoxes` says (`KEYS_AFTER`, or a click). Enter on the approval goes on doing nothing before six digits are typed.
+- **Not observed:** a raise while a person is typing, anything directly at the machine (without remote control), a display that is asleep, a desktop switch by swiping or in full screen.
+
+**Weakly observed.** What each fact lacks, and what firms it up. No later task rests on one of these alone. Gate 1 (Task 15) is passed; gate 2 is in "After the tasks".
 
 | Fact | Weakness | What firms it up |
 |---|---|---|
 | Wayland signal; no fallback needed | one compositor, headless, root, llvmpipe, about 5 s for each state | a real GNOME login with a graphics card, as a user, minutes for each state; KDE once |
-| macOS signal | locked screen, minimised only, 6 s; App Nap may slow a hidden app further | unlocked: minimised, covered, other workspace, Cmd-H, 5 minutes each |
+| macOS signal | unlocked: one Mac, over remote control, 5 to 6 minutes for each state; App Nap may slow an app that is hidden for longer | at the machine, hidden for an hour; display asleep |
 | X11 signal | Xvfb, no graphics card, no compositor; the swap waits for vsync on X11 (`eframe-0.38.1/src/native/glow_integration.rs:1215`) | a real driver and a compositing desktop, display asleep included |
 | Windows signal and renderer | WARP on the console only | remote desktop (connected, then disconnected), a real graphics card, display asleep |
 | Windows raise | nobody was typing in another program | type elsewhere while `probe <file> raise` runs |
-| macOS raise | not visible behind the lock | the same, unlocked |
+| macOS raise | once, over remote control, nobody was typing | type elsewhere while `probe <file> raise` runs, at the machine |
 | macOS panic | one path | a panic during a live resize |
 | "Run minimised" shortcut | three runs, two of them Task 2's program, console session | from the desktop, by a person |
 | Clipboard | read only | `probe <file> copy`, then paste elsewhere, on each system |
 
 **Manual list for `probe`.** Build with `cargo build --locked -p reach-gui --example probe`. Run `target/debug/examples/probe <file> [mode]`; on Windows `target\debug\examples\probe.exe`, from a terminal, whose own window is then on the screen as well: minimise it before you judge what is covered or in front. Do the thing, close the window, read the file: which of `logic` and `ui` goes on, once a second, and what do the fields say? Modes that need no scripting: `away` minimises itself and stays so, `cover` is a maximised window to put over another, `raise` comes forward by itself after 6 s.
-- *Before Task 15 (gate 1): macOS with the screen unlocked.* 5 minutes each: `probe <file> away`; `probe <file>` covered by `probe <file2> cover`; on another workspace; hidden with Cmd-H. Then `probe <file> raise` while you type in another program: does it come forward?
+- *macOS, at the machine itself:* `probe <file> raise` while you type in another program: which keys arrive in the window? (The rest of gate 1 is done, see above.)
 - *Before the whole-branch review (gate 2): Windows over remote desktop.* Does a window open, what does the `renderer` line say, and what goes on in the file while the connection is up, and after it is disconnected (not logged off) for a few minutes?
 - *Before the whole-branch review (gate 2): a real Linux desktop,* GNOME on Wayland as an ordinary user, with a graphics card, and an X11 desktop: `away`, covered, other workspace, minutes each; screen locked; display asleep; the title bar and its close button.
 - *macOS:* a panic during a live resize: start `probe <file> panic-late` and keep dragging a corner of the window until it is gone, about 10 s; `echo $?`. Is there a `panic hook` line, is there an `atexit` line, and is the exit code 101 or 134 (aborted)? Cmd-Q, Quit from the Dock and log-out: which of `on_exit`, `run_native returned`, `atexit` is in the file?
