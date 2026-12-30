@@ -84,7 +84,8 @@ impl HostHandle {
 
     /// The disconnect control: kills every command and ends the host. Returns
     /// without waiting for the end; see [`HostHandle::closed`]. It is
-    /// [`HostHandle::disconnect_now`].
+    /// [`HostHandle::disconnect_now`], and like it can hold its thread, here a
+    /// worker of the runtime, for up to a second.
     ///
     /// The embedding program must call one of them on `SIGINT`, `SIGTERM`,
     /// `SIGHUP` and console close.
@@ -104,7 +105,11 @@ impl HostHandle {
     /// It waits for nothing the host core, the front end or the helper does. A
     /// command that is being started at this moment cannot be killed before the
     /// system has started it; only for that the call waits, once everything else
-    /// is done, and for at most a second.
+    /// is done, and for at most a second. If that passes, whoever starts the
+    /// command still kills it as soon as it has been started, as long as this
+    /// program runs. On Unix a command that is still being started can outlive a
+    /// program that exits right after the call (threat 12 in the threat model);
+    /// on Windows its job closes with the program.
     pub fn disconnect_now(&self) {
         // The kill first: it must not wait for anything the host core is doing.
         self.runner.kill_all();

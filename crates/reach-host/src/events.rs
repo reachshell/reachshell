@@ -69,8 +69,9 @@ pub enum HostEvent {
         /// What the helper calls itself. Untrusted, for display only, and only
         /// through `reach_text::shown_label`: the helper chooses the
         /// verification code too and can write it here, for the person to read
-        /// off the screen. `shown_label` hides digits beyond three; a code in
-        /// words or look-alike letters still shows (threat 24).
+        /// off the screen. `shown_label` hides every digit of a label that has
+        /// more than three; a code in words or look-alike letters still shows
+        /// (threat 24).
         label: String,
         /// The device key it proved to hold.
         device: DeviceKeyFingerprint,
@@ -79,7 +80,9 @@ pub enum HostEvent {
     },
     /// The host person approved.
     SessionActive {
-        /// The audit log of this session, in the directory the host was given.
+        /// The audit log of this session, in
+        /// [`HostConfig::audit_dir`](crate::HostConfig::audit_dir) as it was
+        /// given: a relative path if that is one.
         /// None only from [`serve`](crate::serve), which keeps none.
         audit_log: Option<PathBuf>,
     },

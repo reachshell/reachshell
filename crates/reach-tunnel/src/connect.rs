@@ -44,8 +44,10 @@ pub enum Trouble {
     CertificateNotTrusted,
     /// Something answered, and not as a relay does.
     NotARelay,
-    /// The connection was not made, or was lost. One lost because nothing came
-    /// over it any more is [`NoAnswer`](Self::NoAnswer).
+    /// The connection was not made, or was lost. One that the system reports as
+    /// timed out is [`NoAnswer`](Self::NoAnswer), which is how one lost because
+    /// nothing came over it any more is meant to be told. Windows probably
+    /// reports that as a reset, and it is this kind then; not observed.
     NoConnection,
     /// Nothing came in the time there was for it, on a connection being made or
     /// one that stood; or what stands before the relay says that it got no
