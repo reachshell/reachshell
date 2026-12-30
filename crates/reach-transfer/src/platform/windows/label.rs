@@ -26,14 +26,27 @@ use super::places::units;
 /// the attributes and a SID, which has at most 68 bytes.
 const TOKEN_LABEL_WORDS: usize = 16;
 
-/// Memory the system allocated for the caller.
-struct Allocated(*mut c_void);
+/// Memory the system allocated for the caller, freed when this is dropped.
+pub struct Allocated(*mut c_void);
+
+impl Allocated {
+    /// Takes over what a call of the system gave out.
+    ///
+    /// # Safety
+    ///
+    /// `memory` is null or came from a call that says to free it with `LocalFree`,
+    /// nothing else frees it, and nothing uses it once this value is dropped.
+    #[allow(unsafe_code)]
+    pub unsafe fn new(memory: *mut c_void) -> Self {
+        Self(memory)
+    }
+}
 
 impl Drop for Allocated {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
-        // SAFETY: the pointer came from a call that hands out memory for
-        // `LocalFree`, and nothing that borrows it outlives this value.
+        // SAFETY: that the pointer is one for `LocalFree`, which takes null too, and
+        // that nobody uses it any more, is what `new` asks of its caller.
         unsafe { LocalFree(self.0) };
     }
 }
@@ -121,7 +134,10 @@ pub fn labels_of(object: BorrowedHandle<'_>) -> io::Result<Vec<Label>> {
         return Err(io::Error::from_raw_os_error(status.cast_signed()));
     }
     // `list` points into the descriptor, which lives to the end of this function.
-    let _descriptor = Allocated(descriptor);
+    // SAFETY: the call succeeded, and its descriptor is one to free with
+    // `LocalFree`. All that points into it ends before this value, which is dropped
+    // last.
+    let _descriptor = unsafe { Allocated::new(descriptor) };
     // Without a list there is no label.
     let Some(list) = NonNull::new(list) else {
         return Ok(Vec::new());
@@ -169,7 +185,10 @@ pub fn create_labelled_dir(path: &Path, label: Label) -> io::Result<()> {
     if read == 0 {
         return Err(io::Error::last_os_error());
     }
-    let _descriptor = Allocated(descriptor);
+    // SAFETY: the call succeeded, and its descriptor is one to free with
+    // `LocalFree`. All that points into it ends before this value, which is dropped
+    // last.
+    let _descriptor = unsafe { Allocated::new(descriptor) };
     let attributes = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>()).map_err(io::Error::other)?,
         lpSecurityDescriptor: descriptor,
@@ -210,7 +229,10 @@ mod tests {
 
     /// Says that a test did its checks, or that it did not because this process
     /// is not elevated, past the capture of the test runner. Where
-    /// `REQUIRE_ELEVATED_TESTS` is set not to be elevated is a failure.
+    /// `REQUIRE_ELEVATED_TESTS` is set not to be elevated is a failure. The tests
+    /// of `reach-host` have the same in `tests/common/elevated.rs`: this crate
+    /// cannot use what is there, as it is below that one, and gives nobody a
+    /// function that is for tests.
     fn elevated() -> bool {
         let elevated = own_level().unwrap() >= HIGH;
         let asked = std::env::var_os("REQUIRE_ELEVATED_TESTS").is_some();
@@ -290,6 +312,58 @@ mod tests {
         assert_eq!(refused_at(own_level().unwrap()), [None; 6]);
     }
 
+    /// With "no read up" on a folder too nothing shows this: most of what writes
+    /// also asks to read something.
+    ///
+    /// It is the level that keeps writers out. Windows 11 refused them also where
+    /// the label did not say "no write up"; the token of a program has a policy of
+    /// that name too (`TOKEN_MANDATORY_POLICY_NO_WRITE_UP`). That the label says it
+    /// is what the tests that read it back show.
+    #[test]
+    fn as_elevated_lower_levels_can_read_and_not_write_where_only_writing_up_is_barred() {
+        if !elevated() {
+            return;
+        }
+        // From one level down, in a folder labelled with `level`.
+        let tried_in = |level| {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path().join("folder");
+            let mask = NO_WRITE_UP;
+            create_labelled_dir(&folder, Label { level, mask }).unwrap();
+            let file = folder.join("file");
+            fs::write(&file, "text").unwrap();
+            let below = std::thread::spawn(move || {
+                lower_this_thread(one_level_down());
+                let read = fs::read_to_string(&file).ok();
+                let listed = fs::read_dir(&folder).map(Iterator::count).ok();
+                let writes = [
+                    OpenOptions::new().append(true).open(&file).map(drop),
+                    fs::write(folder.join("new"), ""),
+                    fs::create_dir(folder.join("newer")),
+                    fs::rename(&file, folder.join("away")),
+                    fs::remove_file(folder.join("away")),
+                    fs::remove_file(&file),
+                ]
+                .map(|done| done.err().and_then(|error| error.raw_os_error()));
+                (read, listed, writes)
+            });
+            below.join().unwrap()
+        };
+        const NOT_FOUND: Option<i32> = Some(2);
+        let refused = Some(ERROR_ACCESS_DENIED);
+        let read = (Some("text".to_owned()), Some(1));
+        let (text, listed, writes) = tried_in(own_level().unwrap());
+        assert_eq!((text, listed), read);
+        assert_eq!(
+            writes,
+            [refused, refused, refused, refused, NOT_FOUND, refused]
+        );
+        // It is the label above their own that refuses, and nothing else.
+        let (text, listed, writes) = tried_in(one_level_down());
+        assert_eq!((text, listed), read);
+        assert_eq!(writes, [None, None, None, None, None, NOT_FOUND]);
+    }
+
     #[test]
     fn a_label_above_the_own_level_or_a_cut_name_makes_no_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -349,7 +423,9 @@ mod tests {
         // local.
         let read = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
         assert_ne!(read, 0, "{}", io::Error::last_os_error());
-        let _sid = Allocated(sid);
+        // SAFETY: the call above gave the SID out to be freed with `LocalFree`; it is
+        // used in this function only.
+        let _sid = unsafe { Allocated::new(sid) };
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid,

@@ -34,7 +34,8 @@ pub mod for_windows {
     pub use super::label::{Label, NO_READ_UP, NO_WRITE_UP};
     #[cfg(windows)]
     pub use super::windows::{
-        create_dir_in, create_labelled_dir, hold_dir, label_of, labels_of, own_level, resolved_path,
+        Allocated, create_dir_in, create_labelled_dir, hold_dir, label_of, labels_of, own_level,
+        resolved_path,
     };
 }
 

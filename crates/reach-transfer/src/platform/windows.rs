@@ -79,7 +79,7 @@ use crate::failure;
 mod label;
 mod places;
 
-pub use label::{create_labelled_dir, label_of, labels_of, own_level};
+pub use label::{Allocated, create_labelled_dir, label_of, labels_of, own_level};
 pub use places::{create_dir_in, hold_dir, resolved_path};
 
 /// Nothing: a file has the rights its directory hands down.

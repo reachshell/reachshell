@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::ffi::c_void;
 use std::fs::{File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
@@ -18,12 +17,12 @@ use interprocess::os::windows::named_pipe::local_socket::tokio::Listener as Loca
 use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
 use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream, PipeListener as Instances};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-use reach_transfer::windows::{label_of, own_level};
+use reach_transfer::windows::{Allocated, label_of, own_level};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::sleep;
 use widestring::{U16CStr, U16CString};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
@@ -117,17 +116,6 @@ fn own_sid() -> Result<String, IpcError> {
         .ok_or_else(|| io::Error::other("the current user has no SID").into())
 }
 
-/// Memory the system allocated for the caller.
-struct Allocated(*mut c_void);
-
-impl Drop for Allocated {
-    fn drop(&mut self) {
-        // SAFETY: the pointer came from a call that hands out memory for
-        // `LocalFree`, and nothing that borrows it outlives this value.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
 /// The SID that owns the object behind an open handle, as `S-1-...`.
 ///
 /// The object itself is asked, not whoever serves it now: its owner was set
@@ -154,7 +142,9 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     }
     // `owner` points into the descriptor, which lives to the end of this
     // function.
-    let _descriptor = Allocated(descriptor);
+    // SAFETY: the call succeeded, and its descriptor is one to free with
+    // `LocalFree`.
+    let _descriptor = unsafe { Allocated::new(descriptor) };
     if owner.is_null() {
         return Err(io::Error::other("the object has no owner"));
     }
@@ -164,7 +154,9 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     if unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let _text = Allocated(text.cast());
+    // SAFETY: the call succeeded, and its text is one to free with `LocalFree`. Only
+    // a copy of it is given back.
+    let _text = unsafe { Allocated::new(text.cast()) };
     if text.is_null() {
         return Err(io::Error::other("the owner has no text"));
     }
@@ -582,7 +574,9 @@ mod tests {
         // local.
         let read = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
         assert_ne!(read, 0, "{}", io::Error::last_os_error());
-        let _sid = Allocated(sid);
+        // SAFETY: the call above gave the SID out to be freed with `LocalFree`; it is
+        // used in this function only.
+        let _sid = unsafe { Allocated::new(sid) };
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid,
