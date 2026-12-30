@@ -272,10 +272,34 @@ mod tests {
             ('\u{effff}', '\u{f0000}', '\u{ffffd}', '\u{ffffe}'),
             ('\u{fffff}', '\u{100000}', '\u{10fffd}', '\u{10fffe}'),
         ];
+        // Those beside a range that are not shown for another reason. Named here
+        // and not looked up, so that an error in the table is seen.
+        let unassigned = [
+            '\u{5ff}',
+            '\u{70e}',
+            '\u{892}',
+            '\u{fefe}',
+            '\u{ff00}',
+            '\u{ffef}',
+            '\u{110cc}',
+            '\u{110ce}',
+            '\u{16fe5}',
+            '\u{1bca4}',
+            '\u{dffff}',
+            '\u{e1000}',
+            '\u{effff}',
+            '\u{ffffe}',
+            '\u{fffff}',
+            '\u{10fffe}',
+        ];
         for edges in ranges {
             assert_range(hidden, edges);
             // Whatever the table of assigned characters says of them.
             assert!(!printable(edges.1) && !printable(edges.2), "{edges:?}");
+            for beside in [edges.0, edges.3] {
+                let shown = !unassigned.contains(&beside);
+                assert_eq!(printable(beside), shown, "{beside:?}");
+            }
         }
         // Private use, which has the surrogates before it, no characters.
         assert!(hidden('\u{e000}') && hidden('\u{f8ff}'));

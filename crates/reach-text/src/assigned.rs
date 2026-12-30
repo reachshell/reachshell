@@ -26,7 +26,11 @@ pub(crate) fn assigned(c: char) -> bool {
 /// (SHA-256 `d6b151d2d40ee9b1876d26f417980f45ffae47b6055ccf7203cb31f07a030f94`).
 /// A new version of the standard library's Unicode makes a test here fail; the
 /// table is then made again from that version's file: every line of it that is
-/// not `Cn` or `Cs`, sorted, runs that touch joined.
+/// not `Cn` or `Cs`, sorted, runs that touch joined. The tests here do not find
+/// every error in it. So compare the new table with `DerivedGeneralCategory.txt`
+/// in full, by a script that shares nothing with the one that made it: for each
+/// code point from 0 to 10FFFF except the surrogates, it is in a run here
+/// exactly if the file does not give it as `Cn`. No difference may be left.
 #[rustfmt::skip]
 const ASSIGNED: [(u32, u32); 735] = [
     (0x0, 0x377), (0x37a, 0x37f), (0x384, 0x38a), (0x38c, 0x38c), (0x38e, 0x3a1), (0x3a3, 0x52f),
@@ -230,8 +234,13 @@ mod tests {
         }
     }
 
-    /// The data file states 801723 code points of category Cn. With the test
-    /// above, a run that is too long is noticed too.
+    /// The data file states 801723 code points of category Cn.
+    ///
+    /// This and the test above do not prove the table. The standard library
+    /// escapes a combining mark and an unassigned code point alike, so a mark
+    /// that is missing and a code point that is too many cancel out in the
+    /// count and pass both. Whoever makes the table again compares it with the
+    /// data file in full, as the comment at the table says.
     #[test]
     fn as_many_are_unassigned_as_unicode_says() {
         let unassigned = ('\0'..=char::MAX).filter(|c| !assigned(*c)).count();
