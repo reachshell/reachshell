@@ -966,7 +966,12 @@ async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
         let early = timeout(MAX_COMMAND_TIMEOUT, replies.next()).await;
         assert!(early.is_err(), "{early:?}");
     }
-    // The connection closing is the end of it.
+    // The connection closing is the end of it. From here on in real time: a
+    // process that another test forks at this moment holds a copy of the other
+    // end until it executes its program, and the client hears of the closing
+    // only then. A paused clock would not wait for that: with nothing else to
+    // do it jumps to the end of the patience.
+    tokio::time::resume();
     let mut replies = sockets
         .request("one", push(&file, "there", false))
         .await
