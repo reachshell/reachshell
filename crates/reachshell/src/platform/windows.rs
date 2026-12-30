@@ -36,6 +36,12 @@ pub(crate) fn keep_notes(sockets: LocalSockets, key: fn() -> io::Result<PathBuf>
     }
 }
 
+/// A new file for writing. Fails if anything is at `path`, a link included.
+/// Who may open it is what its directory hands down; nothing is set here.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    File::create_new(path)
+}
+
 /// Not the roaming profile: a device key identifies one installation.
 pub(crate) fn config_dir() -> Option<PathBuf> {
     absolute("LOCALAPPDATA")

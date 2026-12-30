@@ -362,6 +362,27 @@ fn what_ends_has_all_it_wrote() {
     );
 }
 
+/// A terminal is where a text is read off and copied, so the person is told
+/// there who may have it.
+#[test]
+fn setup_text_on_a_terminal_says_who_may_have_it() {
+    const SAYS: &str = "whoever gets this text can use the relay";
+    let Some(world) = World::new() else {
+        return;
+    };
+    let args = ["setup-text", "--relay", "wss://relay.example"];
+    let env = [("REACHSHELL_RELAY_TOKEN", "not-a-real-token")];
+    let mut terminal = Terminal::start_with(&world, &args, 80, &env);
+    assert_eq!(terminal.end().code(), Some(0));
+    assert!(text(&terminal.shown).contains(SAYS), "no warning");
+    let mut terminal = Terminal::start(&world, &args, 80);
+    assert_eq!(terminal.end().code(), Some(0));
+    assert!(
+        !text(&terminal.shown).contains(SAYS),
+        "a warning without a token"
+    );
+}
+
 /// A process that is running, as long as it is not yet reaped.
 fn alive(pid: Pid) -> bool {
     test_kill_process(pid).is_ok()

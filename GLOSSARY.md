@@ -32,6 +32,10 @@ _Avoid_: host app, GUI, client, desktop
 The single-use text code the host creates and hands to the helper; it carries everything the helper needs to reach and authenticate this one host.
 _Avoid_: token, session code, ID, password, link
 
+**Setup text**:
+The text a helper hands to a host person once, which tells the app which relay to use and carries the relay's access token; it gives nobody access to the host.
+_Avoid_: configuration, key, token, activation code
+
 **Device key**:
 The long-lived key pair that identifies one helper installation.
 _Avoid_: user key, account, identity

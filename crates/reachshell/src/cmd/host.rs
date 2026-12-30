@@ -12,13 +12,12 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use reach_host::{Host, HostConfig, HostEvent, HostEvents};
-use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_term::{CLOSE_TIMEOUT, Events, check_terminal, require_width, run as front_end};
 use tokio::io::BufReader;
 use tokio::task::unconstrained;
 use tokio::time::timeout;
 
-use crate::cli::{HostArgs, RELAY_TOKEN};
+use crate::cli::HostArgs;
 use crate::platform::Signals;
 use crate::{output, paths};
 
@@ -102,15 +101,7 @@ fn configure(args: HostArgs) -> Result<HostConfig, String> {
     check_terminal().map_err(|error| error.to_string())?;
     let columns = terminal_size::terminal_size().map(|(width, _)| width.0);
     require_width(columns).map_err(|error| error.to_string())?;
-    let relay = args
-        .relay
-        .ok_or("name the relay with --relay or in REACHSHELL_RELAY")?;
-    let relay = RelayUrl::parse(&relay).map_err(|error| error.to_string())?;
-    let access_token = args
-        .relay_token
-        .map(|token| AccessToken::parse(token.expose()))
-        .transpose()
-        .map_err(|error| format!("{error} (--relay-token, {RELAY_TOKEN})"))?;
+    let (relay, access_token) = args.relay.resolve()?;
     let audit_dir = paths::host_audit_dir(args.audit_dir)
         .map_err(|error| format!("the folder for the audit log cannot be used: {error}"))?;
     Ok(HostConfig {

@@ -10,6 +10,7 @@ use clap::builder::NonEmptyStringValueParser;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{Args, Parser, Subcommand};
 use reach_proto::exec::Shell;
+use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::limits::{DEFAULT_COMMAND_TIMEOUT, MAX_COMMAND_TIMEOUT};
 use zeroize::Zeroizing;
 
@@ -64,6 +65,8 @@ pub(crate) enum Command {
     /// Run a relay, which pairs hosts and helpers and can read nothing of what
     /// they say.
     Relay(RelayArgs),
+    /// Make the setup text that tells a host person's app which relay to use.
+    SetupText(SetupTextArgs),
     /// Connect to a host with its invite and print the verification code.
     Connect(ConnectArgs),
     /// Wait until the person at the host has decided. Exit 0: approved; 1:
@@ -94,20 +97,8 @@ pub(crate) struct HostArgs {
     /// Terminal mode, the only mode of this version.
     #[arg(long)]
     pub(crate) no_gui: bool,
-    /// The relay both sides dial: wss://host[:port][/path].
-    #[arg(long, value_name = "URL", env = "REACHSHELL_RELAY")]
-    pub(crate) relay: Option<String>,
-    /// Access token of the relay, if it asks for one. It goes into the invite.
-    /// An argument is visible in the process list and the shell history; prefer
-    /// the environment variable.
-    #[arg(
-        long,
-        value_name = "TOKEN",
-        env = RELAY_TOKEN,
-        hide_env_values = true,
-        value_parser = Secret::parse
-    )]
-    pub(crate) relay_token: Option<Secret>,
+    #[command(flatten)]
+    pub(crate) relay: RelayChoice,
     /// Where the audit logs are written [default: REACHSHELL_AUDIT_DIR, or
     /// reachshell/audit in the per-user state directory]. On Unix it has to be a
     /// directory of yours that nobody else can write in, and no link; it is made
@@ -117,6 +108,62 @@ pub(crate) struct HostArgs {
     /// with everything above it.
     #[arg(long, value_name = "DIR")]
     pub(crate) audit_dir: Option<PathBuf>,
+}
+
+/// The relay that `host` and `setup-text` are told to use.
+#[derive(Debug, Args)]
+pub(crate) struct RelayChoice {
+    /// The relay both sides dial: wss://host[:port][/path].
+    #[arg(long, value_name = "URL", env = "REACHSHELL_RELAY")]
+    pub(crate) relay: Option<String>,
+    /// Access token of the relay, if it asks for one. It goes into the invite or
+    /// the setup text. An argument is visible in the process list and the shell
+    /// history; prefer the environment variable.
+    #[arg(
+        long,
+        value_name = "TOKEN",
+        env = RELAY_TOKEN,
+        hide_env_values = true,
+        value_parser = Secret::parse
+    )]
+    pub(crate) relay_token: Option<Secret>,
+}
+
+impl RelayChoice {
+    /// The address and the token, both checked. The error quotes neither.
+    pub(crate) fn resolve(self) -> Result<(RelayUrl, Option<AccessToken>), String> {
+        let relay = self
+            .relay
+            .ok_or("name the relay with --relay or in REACHSHELL_RELAY")?;
+        let relay = RelayUrl::parse(&relay).map_err(|error| error.to_string())?;
+        let access_token = self
+            .relay_token
+            .map(|token| AccessToken::parse(token.expose()))
+            .transpose()
+            .map_err(|error| format!("{error} (--relay-token, {RELAY_TOKEN})"))?;
+        Ok((relay, access_token))
+    }
+}
+
+#[derive(Debug, Args)]
+#[command(
+    after_help = "The text is one line on standard output. With an access token it is a secret: \
+whoever has it can use the relay. It gives no access to any computer.
+
+--output writes it to a new file instead; on Unix only you can open that file. That is how to make \
+the settings file reachshell-setup.txt that lies beside the app: a redirect in Windows PowerShell \
+5.1 writes UTF-16, which the app does not read.
+
+Exit status: 0 done; 125 for a wrong address or token, a text or file that cannot be written, a \
+file that is there already, and a wrong command line."
+)]
+pub(crate) struct SetupTextArgs {
+    #[command(flatten)]
+    pub(crate) relay: RelayChoice,
+    /// Write the text to this new file instead of standard output. A file that
+    /// is there stays as it is.
+    #[arg(long, value_name = "FILE")]
+    pub(crate) output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -370,9 +417,10 @@ fn own_names(error: &clap::Error) -> String {
 }
 
 /// The subcommands an error message may name.
-const KNOWN: [&str; 11] = [
+const KNOWN: [&str; 12] = [
     "host",
     "relay",
+    "setup-text",
     "connect",
     "wait",
     "exec",

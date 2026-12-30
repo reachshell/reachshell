@@ -1,6 +1,8 @@
 use std::ffi::OsString;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::fd::{AsRawFd, RawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
@@ -28,6 +30,16 @@ pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
 /// device key, is not asked for.
 pub(crate) fn keep_notes(sockets: LocalSockets, _key: fn() -> io::Result<PathBuf>) -> LocalSockets {
     sockets
+}
+
+/// A new file for writing that only its owner can open, from the moment it is
+/// there. Fails if anything is at `path`, a link included.
+pub(crate) fn create_private(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
 }
 
 pub(crate) fn config_dir() -> Option<PathBuf> {
