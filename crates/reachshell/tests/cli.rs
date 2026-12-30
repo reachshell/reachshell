@@ -240,6 +240,7 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
         "--output",
         "reachshell-setup.txt",
         "UTF-16",
+        "let them read it",
         "125",
     ] {
         assert!(setup.contains(says), "{says}: {setup}");
@@ -2270,6 +2271,19 @@ fn setup_line(token: Option<&str>) -> Vec<u8> {
     format!("{}\n", *setup.encode()).into_bytes()
 }
 
+/// Neither the token nor the finished text is in what was said.
+fn assert_tells_no_secret(output: &Output) {
+    let said = text(&output.stderr);
+    assert!(
+        !said.contains(SETUP_TOKEN),
+        "the token is on standard error"
+    );
+    assert!(
+        !said.contains("rss1."),
+        "the setup text is on standard error"
+    );
+}
+
 /// Exit 0, and on standard output exactly the text for [`SETUP_RELAY`].
 fn assert_printed(output: &Output, token: Option<&str>) {
     assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
@@ -2326,6 +2340,7 @@ fn setup_text_that_cannot_be_printed_is_125() {
     drop(command);
     let output = child.wait_with_output().unwrap();
     assert_own_failure(&output, "the setup text cannot be written");
+    assert_tells_no_secret(&output);
 }
 
 #[test]
@@ -2419,6 +2434,7 @@ fn output_that_cannot_be_written_leaves_no_file() {
         .env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN);
     let output = finish(shell, b"", PATIENCE);
     assert_own_failure(&output, "cannot be written");
+    assert_tells_no_secret(&output);
     assert!(!file.exists(), "a file was left behind");
 }
 
@@ -2440,6 +2456,14 @@ fn a_wrong_address_is_125_and_repeats_nothing_typed() {
         assert!(!said.contains(SETUP_TOKEN), "the token is repeated");
     }
     assert_own_failure(&world.run(&["setup-text"]), "REACHSHELL_RELAY");
+    // What the parser of the command line refuses, before any check of ours.
+    let twice = ["setup-text", "--relay", "typed", "--relay", "typed"];
+    let output = world.run(&twice);
+    assert_own_failure(&output, "--help");
+    assert!(
+        !text(&output.stderr).contains("typed"),
+        "the address is repeated"
+    );
 }
 
 #[test]
@@ -2461,6 +2485,7 @@ fn the_token_is_in_no_error() {
         let output = finish(command, b"", PATIENCE);
         assert_own_failure(&output, says);
         let said = text(&output.stderr);
+        assert!(!said.contains("rss1."), "a setup text is in an error");
         for secret in ["half-one", "half-two", SETUP_TOKEN] {
             assert!(!said.contains(secret), "a token is in an error: {more:?}");
         }

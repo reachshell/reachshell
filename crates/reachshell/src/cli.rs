@@ -152,7 +152,8 @@ whoever has it can use the relay. It gives no access to any computer.
 
 --output writes it to a new file instead; on Unix only you can open that file. That is how to make \
 the settings file reachshell-setup.txt that lies beside the app: a redirect in Windows PowerShell \
-5.1 writes UTF-16, which the app does not read.
+5.1 writes UTF-16, which the app does not read. If others on this computer start the app, let them \
+read it.
 
 Exit status: 0 done; 125 for a wrong address or token, a text or file that cannot be written, a \
 file that is there already, and a wrong command line."
