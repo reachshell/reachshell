@@ -87,6 +87,10 @@ jobs:
           On macOS and Linux, make it executable first (the download loses that):
             chmod +x reachshell
 
+          The program is under Apache-2.0 (LICENSE). LICENSE-UNICODE covers the data
+          of the Unicode Character Database that its table of characters is derived
+          from.
+
           SHA256SUMS lists the checksums of these files. They show a damaged file,
           not who made it.
 
