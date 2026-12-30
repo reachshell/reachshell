@@ -41,7 +41,7 @@ The long-lived key pair that identifies one helper installation.
 _Avoid_: user key, account, identity
 
 **Verification code**:
-A six-digit number the helper's program draws at random for one connection, which the helper tells the host person over a channel they already trust and the host person enters (in a window: picks out) to give approval.
+A six-digit number the helper's program draws at random for one connection, which the helper tells the host person over a channel they already trust and the host person enters to give approval.
 _Avoid_: SAS, PIN, fingerprint, checksum
 
 **Approval**:
