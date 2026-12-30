@@ -365,8 +365,9 @@ mod tests {
 
     use super::*;
     use crate::model::tests::{
-        active, at_approval, at_invite, at_live, at_start, connecting, invite_ready, live, offer,
-        on_every_screen, request, secs, spent, starting, type_digits,
+        active, at_approval, at_invite, at_live, at_start, connecting, drawn_live, invite_ready,
+        live, offer, on_every_screen, only_disconnects, request, secs, sending, spent, starting,
+        ticks, type_digits,
     };
     use crate::screen::Screen;
     use crate::{Action, App, Control, Effect, Report};
@@ -886,6 +887,127 @@ mod tests {
         app.action(Action::Disconnect, now);
         app.event(spent(why), now);
         assert_eq!(ended(&app).sentence, Text::EndDisconnectedHere);
+    }
+
+    // A window that could not show what happens.
+
+    #[test]
+    fn a_session_the_watch_ended_says_so() {
+        let now = Instant::now();
+        let mut app = drawn_live(now);
+        // Files move, and what may have left is told.
+        app.event(sending(1), now);
+        let late = now + secs(10);
+        only_disconnects(&ticks(&mut app, now, late));
+        refused(&mut app, SpendReason::SessionEnded, late);
+        let shown = ended(&app);
+        assert_eq!(shown.sentence, Text::EndWindowCouldNotShow);
+        assert_eq!(shown.access, Some(Text::NobodyHasAccess));
+        assert_eq!(shown.summary.as_ref().unwrap().broken_off, 1);
+        // The last words can be missing.
+        let mut app = drawn_live(now);
+        app.window_is_full(now);
+        app.report(closed(true), now);
+        assert_eq!(ended(&app).sentence, Text::EndWindowCouldNotShow);
+    }
+
+    #[test]
+    fn a_request_the_watch_ended_says_that_no_session_began() {
+        let now = Instant::now();
+        for (answer, end, why) in [
+            (None, None, SpendReason::HostClosed),
+            (None, None, SpendReason::Denied),
+            // The code was right, and the session had not begun yet.
+            (
+                Some(Action::Allow),
+                Some(EndReason::HostDisconnected),
+                SpendReason::SessionEnded,
+            ),
+        ] {
+            let mut app = at_approval(now);
+            type_digits(&mut app, "123456", now);
+            if let Some(answer) = answer {
+                app.action(answer, now);
+            }
+            only_disconnects(&app.window_is_full(now));
+            if let Some(end) = end {
+                app.event(session_ended(end), now);
+            }
+            app.event(spent(why), now);
+            assert_no_session(&app, Text::SpentWindowCouldNotShow);
+        }
+        // Also when the time to answer had run out here, and no word came yet.
+        let mut app = at_approval(now);
+        only_disconnects(&app.window_is_full(now + APPROVAL_TIMEOUT));
+        assert_eq!(ended(&app).sentence, Text::SpentWindowCouldNotShow);
+    }
+
+    /// What came first is the cause, also if it is heard of only later.
+    #[test]
+    fn the_watch_is_not_blamed_for_what_ended_it_before() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        app.action(Action::Deny, now);
+        only_disconnects(&app.window_is_full(now));
+        assert_eq!(ended(&app).sentence, Text::SpentYouRefused);
+        app.event(spent(SpendReason::Denied), now);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::SpentYouRefused);
+
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.window_is_full(now);
+        app.report(Report::FolderShown(Err("why".to_owned())), now);
+        app.event(session_ended(EndReason::HostDisconnected), now);
+        app.event(spent(SpendReason::WrongCode), now);
+        assert_no_session(&app, Text::SpentWrongCode);
+        // The sentence is another, and what the person asked for stays.
+        assert!(ended(&app).folder.is_some());
+
+        let mut app = drawn_live(now);
+        app.event(session_ended(EndReason::HelperDisconnected), now);
+        app.window_is_full(now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert_eq!(ended(&app).sentence, Text::EndHelperEnded);
+
+        let mut app = drawn_live(now);
+        app.action(Action::Disconnect, now);
+        ticks(&mut app, now, now + secs(29));
+        refused(&mut app, SpendReason::SessionEnded, now);
+        assert_eq!(ended(&app).sentence, Text::EndYouDisconnected);
+    }
+
+    #[test]
+    fn a_full_channel_after_the_relay_failed_changes_no_sentence() {
+        let now = Instant::now();
+        let mut app = at_invite(now);
+        let error = ConnectorError::Unauthorized;
+        app.event(HostEvent::RelayFailed { error }, now);
+        only_disconnects(&app.window_is_full(now));
+        app.event(spent(SpendReason::HostClosed), now);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::RelayRefusedAccess);
+    }
+
+    /// The code was right, and the begin of the session was on its way.
+    #[test]
+    fn a_session_that_begins_after_the_watch_ended_it_is_told() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app.window_is_full(now);
+        app.event(active(), now);
+        assert_eq!(ended(&app).sentence, Text::EndWindowCouldNotShow);
+        assert_eq!(ended(&app).heading, Text::EndedHeading);
+        assert_eq!(ended(&app).access, None);
+        // Not closed in time: a last event takes nothing back.
+        app.report(closed(false), now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert_eq!(ended(&app).sentence, Text::NotClosedInTime);
+        assert_eq!(ended(&app).access, None);
+        assert!(ended(&app).summary.is_some());
     }
 
     /// The host core puts this in place of the reason there was.

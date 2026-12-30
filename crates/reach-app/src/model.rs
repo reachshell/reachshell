@@ -526,12 +526,8 @@ impl App {
                     self.screen,
                     Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
                 ) {
-                    // A host that was told to disconnect takes no answer, and
-                    // what ended it stays the cause.
-                    self.answered = self.host == HostIs::Ending;
-                    if self.heard.did != Did::WindowCouldNotShow {
-                        self.heard.did = Did::Nothing;
-                    }
+                    self.answered = false;
+                    self.heard.did = Did::Nothing;
                     self.heard.label = shown_label(&label);
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
@@ -585,12 +581,16 @@ impl App {
                 if self.host == HostIs::Running {
                     self.host = HostIs::Over;
                 }
-                let had_an_invite = match &self.screen {
+                let ends_here = match &self.screen {
                     Screen::Invite(invite) => matches!(invite.state, InviteState::Ready { .. }),
                     Screen::Approval(_) | Screen::Live(_) => true,
+                    // That screen came before the host core said why.
+                    Screen::Ended(_) => {
+                        self.host == HostIs::Ending && self.heard.did == Did::WindowCouldNotShow
+                    }
                     _ => false,
                 };
-                if had_an_invite {
+                if ends_here {
                     self.screen = Screen::Ended(self.end(now));
                 }
             }
@@ -695,13 +695,20 @@ impl App {
         }
     }
 
-    /// Lets time pass, about once a second. The ticks have to come from
-    /// something that does not wait for the window: a gap between them is taken
-    /// for a time in which nothing ran ([`TICK_GAP`](crate::TICK_GAP)).
+    /// Lets time pass, about once a second.
+    ///
+    /// A host whose window should draw and does not is told to disconnect after
+    /// [`VIEW_DEADLINE`](crate::VIEW_DEADLINE) of counted time. Counted is the
+    /// time between two ticks that are at most [`TICK_GAP`](crate::TICK_GAP)
+    /// apart, less the time the window was away. When the window comes back, a
+    /// missing frame gets the whole time once more, and only once: so it is
+    /// missing for less than twice the deadline of counted time. Ticks that are
+    /// all further apart count nothing and end nothing, so they have to come from
+    /// something that never waits for the window.
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         self.refresh(now);
         if self.watch.tick(now) {
-            return self.window_could_not_show();
+            return self.window_could_not_show(now);
         }
         Vec::new()
     }
@@ -715,16 +722,19 @@ impl App {
         self.watch.window(presence, now);
         // A frame of what was not there yet is none.
         if revision <= self.revision {
-            self.watch.drew(revision);
+            self.watch.drew(revision, now);
         }
     }
 
     /// The window takes nothing any more: what is sent to it finds no place. That
-    /// ends the session like a frame that does not come, and also where frames
-    /// are not watched or none is asked for.
+    /// ends the session like a frame that does not come, and as little as that
+    /// one while the window is away or frames are not watched.
     pub fn window_is_full(&mut self, now: Instant) -> Vec<Effect> {
         self.refresh(now);
-        self.window_could_not_show()
+        if !self.watch.expects_frames() {
+            return Vec::new();
+        }
+        self.window_could_not_show(now)
     }
 
     /// Whether a session ends if the window should draw and does not. False only
@@ -736,12 +746,20 @@ impl App {
 
     /// Ends a host whose window is no live view. One that was told to disconnect,
     /// or is over, is not told again.
-    fn window_could_not_show(&mut self) -> Vec<Effect> {
+    fn window_could_not_show(&mut self, now: Instant) -> Vec<Effect> {
         if self.host != HostIs::Running {
             return Vec::new();
         }
-        self.answered = true;
-        self.disconnect(Did::WindowCouldNotShow)
+        let effects = self.disconnect(Did::WindowCouldNotShow);
+        // The live view shows what still comes. Any other screen would go on
+        // offering what only a host that runs can do.
+        if matches!(
+            self.screen,
+            Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
+        ) {
+            self.screen = Screen::Ended(self.end(now).not_known_closed());
+        }
+        effects
     }
 
     fn disconnect(&mut self, did: Did) -> Vec<Effect> {
@@ -755,12 +773,15 @@ impl App {
     }
 
     /// Keeps what was done as the cause of the end, if it can be. Of a request
-    /// that is only what was done while it was open, and of that the first.
+    /// that is only what was done first, and by the person only while it was open.
     fn has_done(&mut self, did: Did) {
         let can_be = match &self.screen {
             Screen::Approval(approval) => {
-                !approval.left.is_zero() && self.heard.did == Did::Nothing
+                let open = !approval.left.is_zero() || did == Did::WindowCouldNotShow;
+                open && self.heard.did == Did::Nothing
             }
+            // It has its sentence already.
+            Screen::Ended(_) => false,
             _ => true,
         };
         if can_be && self.heard.end.is_none() {
@@ -938,6 +959,7 @@ impl App {
     }
 
     fn session(&mut self, audit_log: Option<PathBuf>, now: Instant) {
+        self.watch.session_began(now);
         let audit_log = audit_log.as_deref().map(path);
         self.heard.session.get_or_insert_with(|| Session {
             began: now,
@@ -947,6 +969,12 @@ impl App {
             // The host core asks first. A session it says is active gets its
             // live view and Disconnect whatever it left out.
             Screen::Approval(_) | Screen::Starting | Screen::Invite(_) => {}
+            Screen::Ended(_)
+                if self.host == HostIs::Ending && self.heard.did == Did::WindowCouldNotShow =>
+            {
+                self.screen = Screen::Ended(self.end(now).not_known_closed());
+                return;
+            }
             // Of a host that was told to end after an unexpected report.
             Screen::Ended(ended) if ended.summary.is_none() => {
                 let summary = self.heard.summary(now);
@@ -1081,6 +1109,7 @@ impl App {
         EndedScreen {
             folder: match &self.screen {
                 Screen::Live(live) => live.folder.clone(),
+                Screen::Ended(ended) => ended.folder.clone(),
                 _ => None,
             },
             ..self.heard.ended(time_over, now)
@@ -1237,6 +1266,56 @@ pub(crate) mod tests {
         let mut app = at_approval(now);
         app.event(active(), now);
         app
+    }
+
+    pub(crate) fn draw(app: &mut App, now: Instant) {
+        app.drawn(app.revision(), Presence::Asked, now);
+    }
+
+    /// A live view whose begin was drawn.
+    pub(crate) fn drawn_live(now: Instant) -> App {
+        let mut app = at_live(now);
+        draw(&mut app, now);
+        app
+    }
+
+    /// Whatever came of the ticks once a second after `from`, up to `to`.
+    pub(crate) fn ticks(app: &mut App, from: Instant, to: Instant) -> Vec<Effect> {
+        let mut effects = Vec::new();
+        let mut now = from + secs(1);
+        while now <= to {
+            effects.extend(app.tick(now));
+            now += secs(1);
+        }
+        effects
+    }
+
+    #[track_caller]
+    pub(crate) fn nothing(effects: &[Effect]) {
+        assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    #[track_caller]
+    pub(crate) fn only_disconnects(effects: &[Effect]) {
+        assert!(matches!(effects, [Effect::Disconnect]), "{effects:?}");
+    }
+
+    pub(crate) fn started(seq: u64) -> HostEvent {
+        HostEvent::CommandStarted {
+            seq,
+            shell: reach_proto::exec::Shell::Bash,
+            text: "ls".into(),
+        }
+    }
+
+    pub(crate) fn sending(seq: u64) -> HostEvent {
+        HostEvent::TransferStarted {
+            seq,
+            direction: reach_proto::transfer::Direction::FromHost,
+            path: "/a".into(),
+            size: Some(1),
+            force: false,
+        }
     }
 
     pub(crate) fn active() -> HostEvent {
@@ -2065,6 +2144,71 @@ pub(crate) mod tests {
                 app.action(Action::CloseWindow, late)[..],
                 [Effect::Exit]
             ));
+        }
+    }
+
+    #[test]
+    fn a_full_channel_to_the_window_ends_the_session() {
+        let now = Instant::now();
+        let mut app = drawn_live(now);
+        only_disconnects(&app.window_is_full(now));
+        assert!(live(&app).disconnecting);
+        nothing(&app.window_is_full(now));
+        // Without a host there is nothing to end.
+        nothing(&at_start(now).window_is_full(now));
+    }
+
+    #[test]
+    fn a_full_channel_to_a_window_that_is_away_ends_nothing() {
+        let now = Instant::now();
+        let mut app = drawn_live(now);
+        app.action(Action::Window(Presence::Away), now);
+        nothing(&app.window_is_full(now));
+        assert_eq!(offer(&app, Control::Disconnect), Some(true));
+        app.action(Action::Window(Presence::Asked), now);
+        only_disconnects(&app.window_is_full(now));
+    }
+
+    /// Whichever screen it was: nothing on it acts on a host that was told to
+    /// disconnect, and no line says yet that nobody had access.
+    #[test]
+    fn a_host_the_watch_ended_before_a_session_has_no_controls_left() {
+        let now = Instant::now();
+        for mut app in [
+            starting(now),
+            connecting(now),
+            at_invite(now),
+            at_approval(now),
+        ] {
+            only_disconnects(&app.window_is_full(now));
+            // A request that was on its way.
+            nothing(&app.event(request("late"), now));
+            let Screen::Ended(ended) = app.screen() else {
+                panic!("{:?}", app.screen());
+            };
+            assert_eq!(ended.sentence, Text::SpentWindowCouldNotShow);
+            assert_eq!(ended.access, None);
+            let offers: Vec<_> = app
+                .offers()
+                .iter()
+                .map(|offer| (offer.control, offer.enabled))
+                .collect();
+            assert_eq!(
+                offers,
+                [
+                    (Control::LanguageSwitch, true),
+                    (Control::ShowLogFolder, true),
+                    (Control::Close, true),
+                    (Control::NewInvite, false),
+                ]
+            );
+            app.report(Report::HostClosed { in_time: true }, now);
+            let Screen::Ended(ended) = app.screen() else {
+                panic!("{:?}", app.screen());
+            };
+            assert_eq!(ended.sentence, Text::SpentWindowCouldNotShow);
+            assert_eq!(ended.access, Some(Text::NobodyHadAccess));
+            assert_eq!(offer(&app, Control::NewInvite), Some(true));
         }
     }
 

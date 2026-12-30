@@ -53,7 +53,7 @@
 | `LONG_COMMAND` | 4096 bytes (terminal mode's) | `reach_app::view` |
 | `VIEW_DEADLINE` | 10 s | `reach_app` (same value as `reach_term::VIEW_DEADLINE`) |
 | `CLOSE_TIMEOUT` | 30 s | `reach_app` (same value as `reach_term::CLOSE_TIMEOUT`) |
-| `TICK` | 1 s; a gap over `TICK_GAP` = 5 s restarts the frame watch | `reach_app::driver` |
+| `TICK` | 1 s; a gap over `TICK_GAP` = 5 s is not counted by the frame watch | `reach_app::driver` |
 | `KEYS_AFTER` | 1 s before the code boxes take keys without a click | `reach_app` |
 | `COPIED_FOR` | 2 s | `reach_app` |
 | `MIN_WINDOW` | 640 by 480 | `reach_gui` |
@@ -632,12 +632,15 @@ Does not start before Task 1's Step 4 is answered and, if it ended in the propos
       finish(&mut app);  assert_eq!(ended(&app).sentence, Text::EndWindowCouldNotShow);
   }
   #[test] fn a_window_the_system_does_not_ask_to_draw_keeps_its_session()   // Window(Away) first: an hour of ticks, no effect
-  #[test] fn coming_back_starts_the_time_again()                            // Away -> Asked: the 10 s count from then
+  #[test] fn coming_back_starts_the_time_again()                            // Away -> Asked: the 10 s count from then, once for what is owed
+  #[test] fn a_presence_that_flickers_does_not_keep_a_hung_window()         // under 20 s of counted time in all
   #[test] fn an_approval_request_nobody_draws_ends_too()
-  #[test] fn output_alone_never_trips_the_watch()
-  #[test] fn a_gap_between_ticks_starts_the_time_again()                    // ticks at T and T+60 s: no Disconnect; then 10 s more: Disconnect
-  #[test] fn a_full_channel_to_the_window_ends_the_session()
-  #[test] fn where_the_watch_is_off_the_settings_will_say_so()              // watch_frames false: no Disconnect ever; watches_frames() false
+  #[test] fn output_alone_never_trips_the_watch()                           // frames come, each behind the newest output
+  #[test] fn a_live_session_without_any_frame_ends_whatever_happens_in_it()
+  #[test] fn a_gap_between_ticks_counts_nothing_and_gives_nothing_back()    // ticks at T and T+60 s: no Disconnect; Disconnect after 10 s counted in all
+  #[test] fn gaps_that_come_again_and_again_do_not_keep_a_hung_window()
+  #[test] fn a_full_channel_to_the_window_ends_the_session()                // not while Away
+  #[test] fn where_the_watch_is_off_the_settings_will_say_so()              // watch_frames false: no Disconnect ever, also with a full channel; watches_frames() false
   #[test] fn close_with_a_host_shows_closing_and_disconnects_without_asking()
       // CloseWindow on Starting, Invite, Approval, Live -> [Disconnect], Screen::Closing, no control but the language switch
   #[test] fn close_without_a_host_exits()                                   // Start, Ended, AlreadyOpen -> [Exit]
@@ -645,7 +648,7 @@ Does not start before Task 1's Step 4 is answered and, if it ended in the propos
   #[test] fn disconnect_is_shown_as_disconnecting_and_rows_go_on_arriving()
   ```
 - [ ] **Step 2:** Run. Expected: `drawn` not found.
-- [ ] **Step 3:** Implement. The watch asks "the system asked for a frame and none came", never "is minimised". Accepted, and written into the threat model in Task 18: once `Away` was reported, a window thread that then hangs is not noticed until the window is asked to draw again.
+- [ ] **Step 3:** Implement. The watch asks "the system asked for a frame and none came", never "is minimised". It counts only time in which the program is known to have run, and while a session is active it wants some frame every 10 s, whatever its revision (both changed after the review of this task; the design has the rules). Accepted, and written into the threat model in Task 18: once `Away` was reported, a window thread that then hangs is not noticed until the window is asked to draw again.
 - [ ] **Step 4:** Run: pass. Guards seen red: the deadline; the `Away` exemption (removing it fails the second test — decision 13 of the design); the gap reset.
 - [ ] **Step 5:** Commit `feat(reach-app): a window that should draw and does not ends the session`.
 
