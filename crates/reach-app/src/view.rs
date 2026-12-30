@@ -667,7 +667,11 @@ impl Entry {
             None => false,
             Some(Still::Ran(seen)) => {
                 let all = self.all(seen.now);
-                !self.runs() || all.bytes != seen.bytes || all.hidden != seen.hidden
+                // A line that ends adds a row and no text.
+                !self.runs()
+                    || all.rows != seen.rows
+                    || all.bytes != seen.bytes
+                    || all.hidden != seen.hidden
             }
             Some(Still::Unseen) => true,
         }
@@ -896,13 +900,16 @@ impl View {
     }
 
     /// Where a row is now. For a row of an entry that was dropped it is the first
-    /// row behind that entry, or if there is none the one that says so. One that was drawn in an earlier session names no row here, but
-    /// never gives a place behind the last one.
+    /// row behind that entry, or if there is none the one that says so. One that
+    /// was drawn in an earlier session names no row here, but never gives a place
+    /// behind the last one.
     fn find(&self, place: Place) -> (Place, usize) {
         let end = self.rows().saturating_sub(1);
         let said_at = self.note_rows().min(end);
         let (id, row) = match place {
-            Place::Note(row) => return (place, row.min(end)),
+            Place::Note(row) if row < self.note_rows() => return (place, row),
+            // There is no such note: the first row behind them.
+            Place::Note(_) => (0, Some(0)),
             Place::Dropped => return (place, said_at),
             Place::Entry(id, row) => (id, Some(row)),
             Place::Last(id) => (id, None),
@@ -2092,6 +2099,29 @@ mod tests {
         assert_eq!(offer(&app, Control::NewActivity), Some(true));
     }
 
+    #[test]
+    fn a_note_that_is_not_there_is_the_first_row_behind_the_notes() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        let directory = "/run".into();
+        app.event(HostEvent::CleanUpUnavailable { directory }, now);
+        app.event(active(), now);
+        for seq in 1..=2 {
+            app.event(started(seq, "a"), now);
+            app.event(finished(seq, Exit::Code(0)), now);
+        }
+        up_to(&mut app, RowId(Place::Note(2)));
+        assert_eq!(
+            (top(&app), view(&app).top()),
+            ("# #1 · powershell".into(), Some(2))
+        );
+        make_room(&mut app, 1);
+        assert_eq!(
+            (top(&app), view(&app).top()),
+            ("# #2 · powershell".into(), Some(3))
+        );
+    }
+
     /// The window can still have a frame of the session before.
     #[test]
     fn a_row_of_another_session_gives_no_place_behind_the_last_one() {
@@ -2200,6 +2230,25 @@ mod tests {
         assert_eq!(view(&app).top(), Some(0));
         let gone = "# Earlier entries that are no longer shown here: 2. The log has them.";
         assert_eq!(drawn(&app), [gone]);
+    }
+
+    /// A line that ends adds a row and no text. The window would take its last
+    /// row for the end, and go past the new ones without a word.
+    #[test]
+    fn rows_without_text_are_new_activity_too() {
+        let now = Instant::now();
+        for more in ["\n", "\r\n", "\n\n\n\n"] {
+            let mut app = at_live(now);
+            app.event(started(1, "a"), now);
+            app.event(output(1, false, "a\n"), now);
+            up(&mut app, 0);
+            let shown = view(&app).rows();
+            app.event(output(1, false, more), now);
+            app.event(output(1, false, more), now);
+            assert_eq!(offer(&app, Control::NewActivity), Some(true), "{more:?}");
+            app.action(Action::FollowEnd, now);
+            assert!(view(&app).rows() > shown, "{more:?}");
+        }
     }
 
     /// What the window goes by: its last row is the end if nothing is hidden.
@@ -2394,6 +2443,51 @@ mod tests {
         view.copy_rows(row..usize::MAX)
     }
 
+    /// Every row, by which it is and what it says, but for how long a command
+    /// has been running: time that passes is not new.
+    fn told(view: &View) -> Vec<(RowId, String)> {
+        let say = |row: &Row| match row.text {
+            RowText::Program((Text::CommandRunning, _)) => "running".to_owned(),
+            _ => draw(row),
+        };
+        from(view, 0).iter().map(|row| (row.id, say(row))).collect()
+    }
+
+    /// What can come between two looks at the view.
+    #[derive(Clone, Debug)]
+    enum Move {
+        Step(Step),
+        Note,
+        Up(prop::sample::Index),
+        End,
+    }
+
+    /// In few places, with much that adds a row but no text, or nothing at all.
+    fn a_move() -> impl Strategy<Value = Move> {
+        let place = 0..3usize;
+        let chunk = prop_oneof![
+            12 => prop::sample::select(vec![
+                "\n", "\n", "\n\n", "\r", "\r", "\r\n", "", "x", "\t", "\u{301}",
+            ]).prop_map(|text| text.as_bytes().to_vec()),
+            2 => prop::sample::select(b"\xe2\x82\xac".to_vec()).prop_map(|byte| vec![byte]),
+            1 => prop::sample::select(vec![OUTPUT_SHOWN, OUTPUT_SHOWN - 1])
+                .prop_map(|bytes| vec![b'x'; bytes]),
+        ];
+        let chunks = prop::collection::vec((any::<bool>(), chunk), 0..3);
+        let text = || prop::sample::select(vec!["", "a", "\n", "a\n"]).prop_map(str::to_owned);
+        prop_oneof![
+            40 => (place.clone(), chunks).prop_map(|(at, chunks)| Move::Step(Step::Output(at, chunks))),
+            12 => (place.clone(), text()).prop_map(|(at, text)| Move::Step(Step::Command(at, text))),
+            5 => (place.clone(), text()).prop_map(|(at, path)| Move::Step(Step::Transfer(at, path))),
+            10 => place.prop_map(|at| Move::Step(Step::End(at))),
+            4 => Just(Move::Step(Step::Info)),
+            1 => Just(Move::Step(Step::SessionEnd)),
+            2 => Just(Move::Note),
+            20 => any::<prop::sample::Index>().prop_map(Move::Up),
+            3 => Just(Move::End),
+        ]
+    }
+
     fn is_said(row: &Row) -> bool {
         row.id == RowId(Place::Dropped)
     }
@@ -2474,18 +2568,51 @@ mod tests {
                     prop_assert_eq!(after, before);
                 }
             }
-            // News is just what is hidden. Time that passes is none.
-            let told = |view: &View| {
-                let mut rows = from(view, 0);
-                rows.retain(|row| {
-                    let runs = matches!(row.text, RowText::Program((Text::CommandRunning, _)));
-                    !runs && !is_said(row)
-                });
-                rows
-            };
-            let (news, shown) = (view.has_news(), told(&view));
-            view.follow_end();
-            prop_assert_eq!(news, shown != told(&view));
+        }
+
+        /// New activity is offered if and only if going to the end would show a
+        /// row that is not shown now, by which it is or by what it says. What
+        /// the end shows is told by a view that never left it.
+        #[test]
+        fn new_activity_is_just_what_the_end_would_show_and_the_view_does_not(
+            moves in prop::collection::vec(a_move(), 1..40),
+            most_kept in prop_oneof![1 => Just(usize::MAX), 3 => 0usize..4_000],
+        ) {
+            let mut now = Instant::now();
+            let (mut view, mut twin) = (View::new(&[], now), View::new(&[], now));
+            view.most_kept = most_kept;
+            twin.most_kept = most_kept;
+            let (mut places, mut twins) = (Places::default(), Places::default());
+            for (seq, one) in (1..).zip(moves) {
+                now += secs(1);
+                view.set_time(now);
+                twin.set_time(now);
+                match one {
+                    Move::Step(step) => {
+                        play(&mut view, &mut places, seq, step.clone());
+                        play(&mut twin, &mut twins, seq, step);
+                    }
+                    Move::Note => {
+                        let row = reach_text::shown_line("/late");
+                        let note = Note { sentence: Text::CleanUpUnavailable, rows: vec![row] };
+                        view.note(&note);
+                        twin.note(&note);
+                    }
+                    Move::Up(at) => {
+                        let rows = from(&view, 0);
+                        let row = rows.get(at.index(rows.len().max(1)));
+                        view.stand_still(row.map(|row| row.id));
+                        prop_assert!(!view.has_news());
+                    }
+                    Move::End => {
+                        view.follow_end();
+                        prop_assert_eq!(told(&view), told(&twin));
+                    }
+                }
+                let shown = told(&view);
+                let more = told(&twin).iter().any(|row| !shown.contains(row));
+                prop_assert_eq!(view.has_news(), more);
+            }
         }
 
         /// Against a small bound, so that entries go in nearly every case; what
