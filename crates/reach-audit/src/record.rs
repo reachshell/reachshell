@@ -80,8 +80,9 @@ pub enum Record {
         seq: u64,
         /// How it ended.
         result: TransferResult,
-        /// Bytes of content; of a failed transfer, those received or sent
-        /// until then.
+        /// Bytes of content; of a failed transfer, those written or sent
+        /// until then. In the host's log what was sent is never less than what
+        /// left; it can be more, by what the connection still held.
         size: u64,
         /// Hash of those bytes.
         sha256: String,

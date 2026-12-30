@@ -138,8 +138,10 @@ pub enum HostEvent {
         seq: u64,
         /// How it ended.
         result: TransferResult,
-        /// Bytes of content; of a failed transfer, those written or sent until
-        /// then.
+        /// Bytes of content. Of a failed transfer to this computer, those that
+        /// were written until then, which are removed again; of a failed one
+        /// from it, those that were handed to the connection, which is never
+        /// less than what left.
         size: u64,
         /// Hash of those bytes, in lower-case hex.
         sha256: String,

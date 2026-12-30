@@ -192,8 +192,9 @@ impl Counts {
         self.running.remove(at);
         match result {
             TransferResult::Failed(failure) => {
-                // The size has a block only once it was handed over whole. These
-                // two can come in the middle of that.
+                // The size has every block that left, so at 0 nothing had. These
+                // two come while content is on its way, and count all the same:
+                // the screen rather says too much than rely on that.
                 let amid = matches!(failure, Failure::Mismatch | Failure::Stalled);
                 if from_here.is_some() && (size > 0 || amid) {
                     self.broken_off = self.broken_off.saturating_add(1);
@@ -820,8 +821,8 @@ mod tests {
         }
     }
 
-    /// A helper that breaks off can have the whole file. The size counts a block
-    /// only once it is handed over, so a file of one block can have gone at 0.
+    /// A helper that breaks off can have the whole file. One that was cut short
+    /// or stood still counts also at a size of 0, to be on the safe side.
     #[test]
     fn what_may_have_left_is_never_left_out() {
         let now = Instant::now();

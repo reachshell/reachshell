@@ -463,7 +463,10 @@ impl Commands {
             .await;
     }
 
-    /// Hands something of a running transfer to the connection.
+    /// Hands something of a running transfer to the connection: all of it, or on
+    /// a failure nothing. It is one message in a queue, and giving up the wait
+    /// for a place in the queue takes the message back. The record of a pull
+    /// relies on that, see [`send_file`](Self::send_file).
     async fn hand_on(&self, wire: &mut Wire, bytes: Bytes) -> Result<(), Failure> {
         let (handle, channel) = (wire.handle.clone(), wire.channel);
         let progress = wire.progress.clone();
@@ -558,6 +561,10 @@ impl Commands {
     }
 
     /// A pull: size, content and hash.
+    ///
+    /// `moved` has every block the connection took, and no other: never less
+    /// than what left this computer. It can be more if the connection ends,
+    /// since what it took may then not have gone out, or not have arrived.
     async fn send_file(
         &self,
         header: PullHeader,
