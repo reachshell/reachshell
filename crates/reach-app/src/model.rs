@@ -308,6 +308,9 @@ pub struct App {
     screen: Screen,
     revision: u64,
     host: HostIs,
+    /// Whether whatever drives the app has failed. No host can be watched then,
+    /// so none is started.
+    driver_failed: bool,
     /// What the host found when it started, for the screens that show it.
     notes: Vec<Note>,
     /// When what the screen counts from happened: the invite, the request or the
@@ -364,6 +367,7 @@ impl App {
             screen,
             revision: 0,
             host: HostIs::Absent,
+            driver_failed: false,
             notes: Vec::new(),
             counts_from: None,
             expires_in: Duration::ZERO,
@@ -420,7 +424,7 @@ impl App {
         let mut offers = vec![offer(Control::LanguageSwitch, true)];
         // One host at a time: what the last one still says must not be taken
         // for the next one's.
-        let can_start = self.host == HostIs::Absent;
+        let can_start = self.host == HostIs::Absent && !self.driver_failed;
         let log_folder = offer(Control::ShowLogFolder, self.start.can_show_folder);
         match &self.screen {
             Screen::Setup(_) | Screen::Closing => {}
@@ -845,6 +849,35 @@ impl App {
         }
     }
 
+    /// Whatever drives the app has failed: no event comes any more, some may be
+    /// lost, and no time passes, so nobody would see that the window hangs. From
+    /// now on nothing can be started, and closing is what is left. The host has
+    /// been told to disconnect; [`Report::HostClosed`] is still to come.
+    pub(crate) fn driver_has_failed(&mut self, now: Instant) {
+        if self.driver_failed {
+            return;
+        }
+        self.refresh(now);
+        self.driver_failed = true;
+        self.raise();
+        let none = self.host == HostIs::Absent;
+        if matches!(self.host, HostIs::Running | HostIs::Over) {
+            self.host = HostIs::Ending;
+        }
+        let ended = match &self.screen {
+            // They say nothing of a host that could be wrong now.
+            Screen::Closing | Screen::AlreadyOpen => return,
+            Screen::Ended(_) if none || self.heard.has_ended() => return,
+            Screen::Start(_) | Screen::Setup(_) => EndedScreen::program_error(),
+            _ => self.heard.cut_off(self.end(now)),
+        };
+        self.screen = Screen::Ended(if none {
+            ended.closed()
+        } else {
+            ended.not_known_closed()
+        });
+    }
+
     /// Says where the folder is if it could not be shown, on the two screens that
     /// have the button.
     fn folder_shown(&mut self, shown: Result<(), String>) {
@@ -1052,6 +1085,7 @@ impl App {
             return Vec::new();
         };
         self.answered = true;
+        self.heard.code_sent = true;
         self.raise();
         vec![Effect::Decide(Decision::Code(code))]
     }
@@ -1364,6 +1398,55 @@ pub(crate) mod tests {
     fn without_setup(now: Instant) -> App {
         let setup = SetupAtStart::Missing;
         App::new(Start { setup, ..start() }, now)
+    }
+
+    /// Nobody would take the events of a host, or see that the window hangs.
+    #[test]
+    fn once_the_driver_has_failed_only_closing_is_left() {
+        let now = Instant::now();
+        for mut app in on_every_screen(now) {
+            let was = title(app.screen());
+            let had_ended = matches!(app.screen(), Screen::Ended(_));
+            app.driver_has_failed(now);
+            if let Screen::Ended(ended) = app.screen()
+                && app.host == HostIs::Ending
+                && !had_ended
+            {
+                assert_eq!(ended.access, None, "{was:?}: not closed yet");
+            }
+            let exits = app.report(Report::HostClosed { in_time: true }, now);
+            if matches!(app.screen(), Screen::Closing) {
+                assert!(matches!(exits[..], [Effect::Exit]), "{was:?}: {exits:?}");
+                continue;
+            }
+            nothing(&exits);
+            assert!(
+                matches!(app.screen(), Screen::Ended(_) | Screen::AlreadyOpen),
+                "{was:?}"
+            );
+            for control in [Control::GetHelp, Control::NewInvite] {
+                let mut offers = app.offers().into_iter();
+                assert!(
+                    !offers.any(|offer| offer.control == control && offer.enabled),
+                    "{was:?} offers {control:?}"
+                );
+            }
+            nothing(&app.action(Action::NewInvite, now));
+            let exits = app.action(Action::CloseWindow, now);
+            assert!(matches!(exits[..], [Effect::Exit]), "{was:?}: {exits:?}");
+        }
+    }
+
+    /// What it said of a host that had told how it ended is still true.
+    #[test]
+    fn an_end_that_was_heard_stays_when_the_driver_fails() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        let said = format!("{:?}", app.screen());
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+        app.driver_has_failed(now);
+        assert_eq!(format!("{:?}", app.screen()), said);
     }
 
     /// The app in every screen there is.

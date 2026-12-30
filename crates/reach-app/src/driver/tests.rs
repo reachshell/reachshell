@@ -19,10 +19,11 @@ use tokio::time::{advance, sleep};
 
 use super::*;
 use crate::model::tests::{
-    active, at_live, drawn_live, invite_ready, request, secs, start, started,
+    active, at_approval, at_live, drawn_live, invite_ready, request, secs, start, started,
 };
 use crate::{
-    Control, EndedScreen, FRAME_ROWS, InviteState, Language, LiveScreen, Text, VIEW_DEADLINE,
+    Control, EndedScreen, FRAME_ROWS, InviteState, Language, LiveScreen, Screen, Text,
+    VIEW_DEADLINE,
 };
 
 /// Longest a test waits in real time for another thread.
@@ -95,12 +96,21 @@ impl Started {
     }
 }
 
+/// What comes of a start.
+#[derive(Clone, Copy, PartialEq)]
+enum Starts {
+    Well,
+    Fails,
+    /// The driver's task with it.
+    Panics,
+}
+
 struct TestHosts {
     dir: Arc<TempDir>,
     started: mpsc::UnboundedSender<Started>,
     /// A start waits until this is true.
     may_start: watch::Receiver<bool>,
-    fails: bool,
+    starts: Starts,
 }
 
 impl Hosts for TestHosts {
@@ -108,8 +118,10 @@ impl Hosts for TestHosts {
 
     async fn start(&mut self, setup: &RelaySetup) -> Result<(HostHandle, TestEvents), HostError> {
         self.may_start.wait_for(|may| *may).await.unwrap();
-        if self.fails {
-            return Err(HostError::Randomness);
+        match self.starts {
+            Starts::Well => {}
+            Starts::Fails => return Err(HostError::Randomness),
+            Starts::Panics => panics(),
         }
         let config = HostConfig {
             relay: setup.relay.clone(),
@@ -135,6 +147,11 @@ impl Hosts for TestHosts {
     }
 }
 
+/// Without a word on the output of the test.
+fn panics() -> ! {
+    std::panic::resume_unwind(Box::new("in a test"))
+}
+
 fn setup() -> RelaySetup {
     RelaySetup {
         relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
@@ -152,11 +169,11 @@ struct Rig {
 
 impl Rig {
     fn new() -> Self {
-        Self::with(8, false, || {})
+        Self::with(8, Starts::Well, || {})
     }
 
     /// `room` is how many effects the window's channel holds.
-    fn with(room: usize, fails: bool, wake: impl Fn() + Send + Sync + 'static) -> Self {
+    fn with(room: usize, how: Starts, wake: impl Fn() + Send + Sync + 'static) -> Self {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let (to_window, window) = mpsc::channel(room);
         let (started, starts) = mpsc::unbounded_channel();
@@ -165,7 +182,7 @@ impl Rig {
             dir: dir.clone(),
             started,
             may_start: may,
-            fails,
+            starts: how,
         };
         let app = App::new(start(), tokio::time::Instant::now().into_std());
         Self {
@@ -305,7 +322,7 @@ impl Drop for Held {
 
 #[tokio::test(start_paused = true)]
 async fn events_are_taken_while_nobody_draws() {
-    let mut rig = Rig::with(1, false, || {});
+    let mut rig = Rig::with(1, Starts::Well, || {});
     let host = rig.invited().await;
     let began = tokio::time::Instant::now();
     let before = rig.frame().revision;
@@ -362,9 +379,13 @@ async fn ticks_go_on_while_the_window_thread_hangs() {
     let released = Mutex::new(released);
     let went_on = Arc::new(AtomicBool::new(false));
     let gave_up = went_on.clone();
-    let mut rig = Rig::with(1, false, move || {
-        // Not for ever, or a driver that waits for it would hang the test.
-        let hung = lock(&released).recv_timeout(PATIENCE / 6);
+    let mut rig = Rig::with(1, Starts::Well, move || {
+        // Not for ever, and only once, or a driver that waits for it would hang the
+        // test. Everything else here takes no real time.
+        if gave_up.load(Ordering::SeqCst) {
+            return;
+        }
+        let hung = lock(&released).recv_timeout(PATIENCE);
         gave_up.store(
             hung == Err(std_mpsc::RecvTimeoutError::Timeout),
             Ordering::SeqCst,
@@ -400,7 +421,7 @@ async fn a_window_that_was_away_gets_the_newest_frame_only() {
     let wakes = Arc::new(AtomicUsize::new(0));
     let (woken, wakes_seen) = std_mpsc::channel();
     let counted = wakes.clone();
-    let mut rig = Rig::with(8, false, move || {
+    let mut rig = Rig::with(8, Starts::Well, move || {
         counted.fetch_add(1, Ordering::SeqCst);
         let _ = woken.send(());
         let _ = lock(&released).recv();
@@ -599,7 +620,7 @@ async fn a_frame_has_a_bounded_part_of_the_rows() {
 
 #[tokio::test(start_paused = true)]
 async fn a_raise_that_finds_no_place_is_offered_until_it_is_taken() {
-    let mut rig = Rig::with(1, false, || {});
+    let mut rig = Rig::with(1, Starts::Well, || {});
     let host = rig.invited().await;
     rig.driver.act(Action::SetLanguage(Language::De));
     host.says(request("anna"));
@@ -633,7 +654,7 @@ async fn a_raise_that_finds_no_place_is_offered_until_it_is_taken() {
 
 #[tokio::test(start_paused = true)]
 async fn an_invite_that_is_spent_is_not_copied_any_more() {
-    let mut rig = Rig::with(1, false, || {});
+    let mut rig = Rig::with(1, Starts::Well, || {});
     let _host = rig.invited().await;
     rig.driver.act(Action::SetLanguage(Language::De));
     rig.driver.act(Action::CopyInvite);
@@ -651,7 +672,7 @@ async fn an_invite_that_is_spent_is_not_copied_any_more() {
 
 #[tokio::test(start_paused = true)]
 async fn a_channel_that_filled_while_away_ends_nothing_when_the_window_comes_back() {
-    let mut rig = Rig::with(1, false, || {});
+    let mut rig = Rig::with(1, Starts::Well, || {});
     let host = rig.invited().await;
     rig.draws();
     rig.driver.act(Action::Window(Presence::Away));
@@ -702,8 +723,8 @@ async fn the_window_cannot_say_that_a_host_is_closed() {
 
 #[tokio::test(start_paused = true)]
 async fn cancel_while_starting_drops_the_start() {
-    for fails in [false, true] {
-        let mut rig = Rig::with(8, fails, || {});
+    for starts in [Starts::Well, Starts::Fails] {
+        let mut rig = Rig::with(8, starts, || {});
         rig.may_start.send_replace(false);
         rig.driver.act(Action::GetHelp);
         sleep(TICK).await;
@@ -712,7 +733,7 @@ async fn cancel_while_starting_drops_the_start() {
         sleep(TICK).await;
         assert_eq!(offers(&rig.frame(), Control::GetHelp), Some(false));
         rig.may_start.send_replace(true);
-        if !fails {
+        if starts == Starts::Well {
             rig.host().await.is_closed().await;
         }
         rig.until("that another can be started", |frame| {
@@ -741,7 +762,7 @@ async fn disconnect_now_while_starting_ends_the_host_that_arrives_later() {
 
 #[tokio::test(start_paused = true)]
 async fn a_start_that_fails_says_why() {
-    let rig = Rig::with(8, true, || {});
+    let rig = Rig::with(8, Starts::Fails, || {});
     rig.driver.act(Action::GetHelp);
     assert_eq!(rig.over().await.sentence, Text::StartRandomness);
 }
@@ -749,7 +770,7 @@ async fn a_start_that_fails_says_why() {
 /// It has its end screen already, which must not wait for a host for ever.
 #[tokio::test(start_paused = true)]
 async fn a_start_that_was_given_up_and_fails_makes_room_for_the_next() {
-    let mut rig = Rig::with(1, true, || {});
+    let mut rig = Rig::with(1, Starts::Fails, || {});
     rig.may_start.send_replace(false);
     rig.driver.act(Action::GetHelp);
     rig.draws();
@@ -781,10 +802,7 @@ async fn a_panic_inside_the_model_still_disconnects() {
     let host = rig.live().await;
     let driver = rig.driver.clone();
     let panics = thread::spawn(move || {
-        // Without a word on the output of the test.
-        driver
-            .0
-            .change(|_, _| std::panic::resume_unwind(Box::new("in the model")));
+        driver.0.change(|_, _| panics());
     });
     assert!(panics.join().is_err());
     assert!(rig.driver.0.model.is_poisoned());
@@ -806,7 +824,7 @@ async fn disconnect_now_waits_for_no_lock_of_the_model() {
         driver.disconnect_now();
         told.send(()).unwrap();
     });
-    let returned = returned.recv_timeout(PATIENCE / 3);
+    let returned = returned.recv_timeout(PATIENCE);
     drop(held);
     exits.join().unwrap();
     assert!(returned.is_ok(), "it waited for the model");
@@ -982,6 +1000,217 @@ async fn wait_closed_says_whether_the_host_is() {
     });
     assert!(main.await.unwrap());
     assert!(!rig.driver.has_host());
+}
+
+// The task of the driver is over. Nothing ticks then, and nobody takes events.
+
+/// Has the task panic in the model, as it would over an event.
+fn panics_at_the_next_event(driver: &Driver, host: &Started) {
+    let driver = driver.clone();
+    let event = move || -> Option<HostEvent> {
+        driver.0.change(|_, _| panics());
+        None
+    };
+    host.said.send(Said::Flood(Box::new(event))).ok().unwrap();
+}
+
+/// Neither a host nor a way to one is left, and the window closes.
+async fn only_closing_is_left(rig: &mut Rig) {
+    assert!(!rig.driver.has_host());
+    assert!(rig.driver.wait_closed(Duration::ZERO));
+    let frame = rig.frame();
+    assert_eq!(offers(&frame, Control::NewInvite), Some(false));
+    rig.driver.act(Action::NewInvite);
+    sleep(TICK).await;
+    assert_eq!(rig.frame().revision, frame.revision);
+    assert!(
+        rig.started.try_recv().is_err(),
+        "a host that nobody watches"
+    );
+    while rig.window.try_recv().is_ok() {}
+    rig.driver.act(Action::CloseWindow);
+    assert!(matches!(rig.window.try_recv(), Ok(Effect::Exit)));
+}
+
+async fn closed_for_good(rig: &Rig) -> EndedScreen {
+    let frame = rig.until("the end", |frame| {
+        ended(frame).is_some_and(|end| end.access.is_some())
+    });
+    ended(&frame.await).unwrap()
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_of_the_task_ends_a_live_session_on_the_screen_too() {
+    for (person_disconnects, sentence) in [
+        (false, Text::EndProgramError),
+        (true, Text::EndYouDisconnected),
+    ] {
+        let mut rig = Rig::new();
+        let host = rig.live().await;
+        panics_at_the_next_event(&rig.driver, &host);
+        if person_disconnects {
+            rig.driver.act(Action::Disconnect);
+        }
+        let end = closed_for_good(&rig).await;
+        assert!(rig.driver.0.model.is_poisoned());
+        assert_eq!(end.sentence, sentence);
+        assert_eq!(end.heading, Text::EndedHeading);
+        assert_eq!(end.access, Some(Text::NobodyHasAccess));
+        // Events were lost, so the counts would be too low.
+        assert!(end.summary.is_none());
+        host.is_closed().await;
+        only_closing_is_left(&mut rig).await;
+    }
+}
+
+/// The session that comes of the code would be among the events that are lost.
+#[tokio::test(start_paused = true)]
+async fn after_a_panic_with_the_code_sent_nothing_says_that_nobody_had_access() {
+    let mut rig = Rig::new();
+    let host = rig.invited().await;
+    host.says(request("anna"));
+    rig.until("the request", |frame| {
+        matches!(frame.screen, Screen::Approval(_))
+    })
+    .await;
+    rig.driver.act(Action::ClickInWindow);
+    for digit in 1..=6 {
+        rig.driver.act(Action::Digit(digit));
+    }
+    rig.driver.act(Action::Allow);
+    panics_at_the_next_event(&rig.driver, &host);
+    let end = closed_for_good(&rig).await;
+    assert_eq!(end.sentence, Text::EndProgramError);
+    assert_eq!(end.heading, Text::EndedHeading);
+    assert_eq!(end.access, Some(Text::NobodyHasAccess));
+    only_closing_is_left(&mut rig).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_of_the_task_ends_a_start_on_the_screen_too() {
+    for cancelled in [false, true] {
+        let mut rig = Rig::with(8, Starts::Panics, || {});
+        rig.may_start.send_replace(false);
+        rig.driver.act(Action::GetHelp);
+        sleep(TICK).await;
+        if cancelled {
+            rig.driver.act(Action::Cancel);
+        }
+        rig.may_start.send_replace(true);
+        let end = closed_for_good(&rig).await;
+        assert_eq!(end.sentence, Text::EndProgramError);
+        assert_eq!(end.access, Some(Text::NobodyHadAccess));
+        only_closing_is_left(&mut rig).await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_panic_of_the_task_while_closing_exits_all_the_same() {
+    let mut rig = Rig::new();
+    let host = rig.live().await;
+    panics_at_the_next_event(&rig.driver, &host);
+    rig.driver.act(Action::CloseWindow);
+    host.is_closed().await;
+    sleep(TICK).await;
+    assert!(matches!(rig.window.try_recv(), Ok(Effect::Exit)));
+    assert!(rig.window.try_recv().is_err(), "closed more than once");
+    assert!(!rig.driver.has_host());
+}
+
+#[test]
+fn a_runtime_that_is_gone_leaves_no_session_on_the_screen() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let mut rig = runtime.block_on(async { Rig::new() });
+    let _host = runtime.block_on(rig.live());
+    drop(runtime);
+    assert!(!rig.driver.has_host());
+    let end = ended(&rig.frame()).expect("the end");
+    assert_eq!(end.access, Some(Text::NobodyHasAccess));
+}
+
+/// The window can be closed all the same, and the next close ends the program.
+#[tokio::test(start_paused = true)]
+async fn without_the_task_a_host_that_does_not_close_is_said_too() {
+    let (driver, _orders, mut window) = alone(at_live(tokio::time::Instant::now().into_std()));
+    lock(&driver.0.place).slot = Slot::Starting;
+    driver.0.task_ended();
+    let shared = driver.0.clone();
+    let after = tokio::spawn(async move {
+        shared.wait_without_task(sleep(CLOSE_TIMEOUT * 2)).await;
+        shared.nobody_is_left();
+    });
+    sleep(CLOSE_TIMEOUT - TICK).await;
+    assert_eq!(ended(&driver.frame(0..0)).unwrap().access, None);
+    sleep(TICK * 2).await;
+    let end = ended(&driver.frame(0..0)).unwrap();
+    assert_eq!(end.sentence, Text::NotClosedInTime);
+    assert!(driver.has_host());
+    driver.act(Action::CloseWindow);
+    assert!(matches!(window.try_recv(), Ok(Effect::Exit)));
+    after.await.unwrap();
+    assert!(!driver.has_host());
+}
+
+/// The panic can come between the two, and then nobody but the driver knows.
+#[test]
+fn a_task_that_failed_once_the_place_was_empty_is_answered_too() {
+    let (driver, _orders, mut window) = alone(at_live(Instant::now()));
+    driver.0.task_ended();
+    driver.0.nobody_is_left();
+    let end = ended(&driver.frame(0..0)).expect("the end");
+    assert_eq!(end.access, Some(Text::NobodyHasAccess));
+    driver.act(Action::CloseWindow);
+    assert!(matches!(window.try_recv(), Ok(Effect::Exit)));
+}
+
+/// Or nobody could wait for it, or disconnect it again, once the task is over.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_arrives_too_late_has_its_place_until_it_is_closed() {
+    let mut rig = Rig::new();
+    let host = rig.invited().await;
+    let (driver, _orders, _window) = alone(at_live(Instant::now()));
+    lock(&driver.0.place).slot = Slot::Ended;
+    assert!(!driver.0.arrived(HostNumber(0), &host.host));
+    assert!(matches!(lock(&driver.0.place).slot, Slot::Running(_)));
+}
+
+/// Pressed again and again before the task comes to it.
+#[test]
+fn a_host_is_told_to_close_once_however_often_the_person_presses() {
+    let began = Instant::now();
+    let (driver, mut orders, _window) = alone(at_approval(began));
+    lock(&driver.0.place).slot = Slot::Starting;
+    driver.act(Action::Deny);
+    for _ in 0..20 {
+        driver.act(Action::Deny);
+    }
+    assert!(matches!(orders.try_recv(), Ok(Order::Decide(_))));
+    assert!(matches!(orders.try_recv(), Ok(Order::Closing(_))));
+    assert!(orders.try_recv().is_err(), "places other orders need");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_raise_is_worth_nothing_once_its_request_is_gone() {
+    let mut rig = Rig::with(1, Starts::Well, || {});
+    let host = rig.invited().await;
+    rig.driver.act(Action::SetLanguage(Language::De));
+    host.says(request("anna"));
+    rig.until("the request", |frame| {
+        matches!(frame.screen, Screen::Approval(_))
+    })
+    .await;
+    host.host.disconnect_now();
+    rig.over().await;
+    assert!(matches!(
+        rig.window.try_recv(),
+        Ok(Effect::StoreLanguage(_))
+    ));
+    sleep(TICK * 2).await;
+    assert!(rig.window.try_recv().is_err(), "raised for nothing");
 }
 
 // What the host core says by its own clocks.

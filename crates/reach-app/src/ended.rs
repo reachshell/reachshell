@@ -39,6 +39,8 @@ pub(crate) struct Heard {
     /// Why there is no audit log.
     pub(crate) no_log: Option<Shown>,
     pub(crate) did: Did,
+    /// Whether the typed code was sent. A session can come of it from then on.
+    pub(crate) code_sent: bool,
     /// What the helper that asked calls itself.
     pub(crate) label: Shown,
     /// Set once a session became active, whatever screen was shown then.
@@ -71,6 +73,33 @@ impl Heard {
             received: self.counts.received,
             audit_log: session.audit_log.clone(),
         })
+    }
+
+    /// Whether the host said how it ended, after which nothing is missing.
+    pub(crate) fn has_ended(&self) -> bool {
+        self.end.is_some() || self.spent.is_some()
+    }
+
+    /// The end of a host of which some events are lost. What was counted would be
+    /// too little, so nothing of it is shown; and if there can have been a session,
+    /// the screen does not say that there was none.
+    pub(crate) fn cut_off(&self, ended: EndedScreen) -> EndedScreen {
+        let sentence = if self.session.is_some() || !self.code_sent {
+            ended.sentence
+        } else {
+            Text::EndProgramError
+        };
+        let heading = if self.session.is_some() || self.code_sent {
+            Text::EndedHeading
+        } else {
+            Text::NoSessionHeading
+        };
+        EndedScreen {
+            heading,
+            sentence,
+            summary: None,
+            ..ended
+        }
     }
 
     /// The end of a host that did start. `time_over` is whether the time to
@@ -299,6 +328,11 @@ impl EndedScreen {
         }
     }
 
+    /// Nothing can be started any more, and there was no host.
+    pub(crate) fn program_error() -> Self {
+        Self::new(Text::EndProgramError, None)
+    }
+
     /// The host was waited for and is not closed. Whatever was said before, it
     /// is not known now that nobody has access.
     pub(crate) fn not_closed(self) -> Self {
@@ -339,7 +373,11 @@ impl EndedScreen {
             return self;
         }
         Self {
-            access: Some(nobody(self.summary.as_ref())),
+            access: Some(if self.heading == Text::EndedHeading {
+                Text::NobodyHasAccess
+            } else {
+                Text::NobodyHadAccess
+            }),
             ..self
         }
     }

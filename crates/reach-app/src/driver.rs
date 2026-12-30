@@ -19,6 +19,14 @@
 //! - **[`Driver::disconnect_now`] takes only the lock of the host's place**, which
 //!   nobody holds while doing anything.
 //!
+//! If the task fails, by a panic of the model over an event, nothing ticks any more
+//! and no window could be watched. The host is then disconnected, the screen says
+//! that it ended, and no other can be started: closing is what is left. A lock that
+//! was held by whoever panicked is taken all the same, so every method of
+//! [`Driver`] does what it says also after that, with the model as the panic left
+//! it. Whether the program goes on at all after a panic is for the embedding
+//! program to say.
+//!
 //! The order of the locks is gate, model, place. No lock is held while a host is
 //! disconnected or the window is woken.
 
@@ -36,18 +44,19 @@ use std::time::{Duration, Instant};
 use reach_host::{Decision, HostError, HostEvent, HostHandle};
 use reach_proto::setup::RelaySetup;
 use tokio::sync::mpsc;
-use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep_until};
+use tokio::task::JoinHandle;
+use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep_until, timeout};
 
-use crate::{Action, App, CLOSE_TIMEOUT, Effect, Frame, Presence, Report, Screen};
+use crate::{Action, App, CLOSE_TIMEOUT, Effect, Frame, Presence, Report};
 use for_window::ForWindow;
 pub use hosts::{Events, Hosts, RealHosts};
 
 /// How often the driver lets time pass for the model.
 pub const TICK: Duration = Duration::from_secs(1);
 
-/// Orders that wait for the task. The model asks for one start at a time, one
-/// answer to a request and at most two disconnects of a host, and the task takes
-/// them before anything else.
+/// Orders that wait for the task, which takes them before anything else. Of one
+/// host there are at most three: its start, one answer to its request, and that it
+/// is to close, which is said once however often the person presses.
 const ORDERS: usize = 8;
 
 /// The app with its host. Cheap to clone; every clone is the same app.
@@ -72,7 +81,8 @@ impl Driver {
     ) -> Self {
         let (shared, orders) = Shared::new(app, setup, to_window, wake);
         let shared = Arc::new(shared);
-        tokio::spawn(Task::new(shared.clone(), orders).run(hosts));
+        let task = tokio::spawn(Task::new(shared.clone(), orders).run(hosts));
+        tokio::spawn(AfterTask(shared.clone()).run(task));
         Self(shared)
     }
 
@@ -127,20 +137,7 @@ impl Driver {
     /// exits, whatever the model or the window does at that moment. See
     /// [`HostHandle::disconnect_now`] for what it waits for.
     pub fn disconnect_now(&self) {
-        let host = {
-            let mut place = lock(&self.0.place);
-            match &place.slot {
-                Slot::Running(handle) => Some(handle.clone()),
-                Slot::Starting => {
-                    place.slot = Slot::Ended;
-                    None
-                }
-                Slot::Empty | Slot::Ended => None,
-            }
-        };
-        if let Some(host) = host {
-            host.disconnect_now();
-        }
+        self.0.disconnect_now();
     }
 
     /// Blocks until there is no host any more, for at most `limit`. Whether that is
@@ -180,6 +177,8 @@ struct Place {
     /// Of the host in it, or of the last one.
     number: HostNumber,
     slot: Slot,
+    /// Whether the task was told that this host is to close.
+    closing: bool,
 }
 
 enum Slot {
@@ -187,7 +186,8 @@ enum Slot {
     /// Its start is under way.
     Starting,
     Running(HostHandle),
-    /// Its start is under way, and it is to end as soon as it is there.
+    /// Its start is under way, and it is to end as soon as it is there; or it is
+    /// closed, and only its last event is not in the model yet.
     Ended,
 }
 
@@ -270,6 +270,7 @@ impl Shared {
             place: Mutex::new(Place {
                 number: HostNumber(0),
                 slot: Slot::Empty,
+                closing: false,
             }),
             is_empty: Condvar::new(),
             to_window,
@@ -342,9 +343,7 @@ impl Shared {
                     | Effect::Exit => model.for_window.keep(effect),
                 }
             }
-            if !matches!(model.app.screen(), Screen::Invite(_)) {
-                model.for_window.forget_invite();
-            }
+            model.for_window.shows(model.app.screen());
             let offered = model.for_window.offer(&self.to_window);
             sent |= offered.sent;
             if offered.full && model.drew_since_back {
@@ -377,11 +376,32 @@ impl Shared {
         *place = Place {
             number,
             slot: Slot::Starting,
+            closing: false,
         };
         true
     }
 
-    /// Tells the host to end, as the model wants it.
+    /// See [`Driver::disconnect_now`]. Gives the host, if there is one.
+    fn disconnect_now(&self) -> Option<HostHandle> {
+        let host = {
+            let mut place = lock(&self.place);
+            match &place.slot {
+                Slot::Running(handle) => Some(handle.clone()),
+                Slot::Starting => {
+                    place.slot = Slot::Ended;
+                    None
+                }
+                Slot::Empty | Slot::Ended => None,
+            }
+        };
+        if let Some(host) = &host {
+            host.disconnect_now();
+        }
+        host
+    }
+
+    /// Tells the host to end, as the model wants it. If the task is over, whoever
+    /// comes after it answers.
     fn end(&self) -> Told {
         let mut place = lock(&self.place);
         let told = match &place.slot {
@@ -392,17 +412,21 @@ impl Shared {
                 Told::Starting
             }
         };
-        self.order(Order::Closing(place.number));
+        if !place.closing {
+            place.closing = self.order(Order::Closing(place.number));
+        }
         told
     }
 
-    /// The start came to a host. False if nobody waits for it any more.
+    /// The start came to a host. False if nobody waits for it any more; it has its
+    /// place all the same until it is closed.
     fn arrived(&self, number: HostNumber, host: &HostHandle) -> bool {
         let mut place = lock(&self.place);
-        let wanted = place.number == number && matches!(place.slot, Slot::Starting);
-        if wanted {
-            place.slot = Slot::Running(host.clone());
+        let wanted = matches!(place.slot, Slot::Starting);
+        if place.number != number || !(wanted || matches!(place.slot, Slot::Ended)) {
+            return false;
         }
+        place.slot = Slot::Running(host.clone());
         wanted
     }
 
@@ -426,6 +450,7 @@ impl Shared {
     /// model. `failed` is why it did not start, if it did not. Said once of a host:
     /// it has no place afterwards.
     fn closed(&self, number: HostNumber, failed: Option<HostError>) {
+        drop(self.take_handle(number));
         self.change(|model, now| {
             if !self.is_there(number) {
                 return Vec::new();
@@ -440,6 +465,54 @@ impl Shared {
             };
             model.app.report(report, now)
         });
+    }
+
+    /// The handle of a host that is closed, to be dropped while no lock is held and
+    /// before the place is empty: the last one removes the files of the host's
+    /// commands, which can take a while and must be done when the program ends.
+    fn take_handle(&self, number: HostNumber) -> Option<HostHandle> {
+        let mut place = lock(&self.place);
+        if place.number != number || !matches!(place.slot, Slot::Running(_)) {
+            return None;
+        }
+        match std::mem::replace(&mut place.slot, Slot::Ended) {
+            Slot::Running(host) => Some(host),
+            Slot::Empty | Slot::Starting | Slot::Ended => None,
+        }
+    }
+
+    /// The task is over: disconnects its host, which is given, and has the screen
+    /// say so.
+    fn task_ended(&self) -> Option<HostHandle> {
+        let host = self.disconnect_now();
+        self.change(|model, now| {
+            model.app.driver_has_failed(now);
+            Vec::new()
+        });
+        host
+    }
+
+    /// Nothing runs any more, and nobody but the caller could say so. Unlike
+    /// [`closed`](Self::closed) it does not look at the place: the task can have
+    /// failed after it had emptied it and before the model knew.
+    fn nobody_is_left(&self) {
+        let number = lock(&self.place).number;
+        drop(self.take_handle(number));
+        self.change(|model, now| {
+            lock(&self.place).slot = Slot::Empty;
+            self.is_empty.notify_all();
+            model.app.report(Report::HostClosed { in_time: true }, now)
+        });
+    }
+
+    /// Waits until a host is closed after the task, and says if it takes too long.
+    async fn wait_without_task(&self, closed: impl Future<Output = ()>) {
+        let mut closed = pin!(closed);
+        if timeout(CLOSE_TIMEOUT, &mut closed).await.is_err() {
+            let number = lock(&self.place).number;
+            self.not_closed(number);
+            closed.await;
+        }
     }
 
     /// This host has had its [`CLOSE_TIMEOUT`].
@@ -471,6 +544,27 @@ enum Step {
     Order(Order),
     Tick,
     NotClosed,
+}
+
+/// What comes after the [`Task`], which ends only by a panic or with the runtime.
+struct AfterTask(Arc<Shared>);
+
+impl AfterTask {
+    async fn run(self, task: JoinHandle<()>) {
+        // Of a panic there is nothing to add to what the panic hook said.
+        let _ = task.await;
+        if let Some(host) = self.0.task_ended() {
+            self.0.wait_without_task(host.closed()).await;
+        }
+    }
+}
+
+/// Also if the runtime is dropped, and this with it.
+impl Drop for AfterTask {
+    fn drop(&mut self) {
+        self.0.task_ended();
+        self.0.nobody_is_left();
+    }
 }
 
 /// The task of the driver. If it ends, the events of its host are dropped, for

@@ -5,7 +5,7 @@ use std::mem::discriminant;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
 
-use crate::Effect;
+use crate::{Effect, Screen};
 
 /// Effects that found no place yet, the newest of each kind: a window that is
 /// away takes none, and what it is to do must be neither lost nor piled up.
@@ -28,10 +28,14 @@ impl ForWindow {
         self.0.push(effect);
     }
 
-    /// An invite that is on no screen any more is not worth copying, and it is a
-    /// secret.
-    pub(super) fn forget_invite(&mut self) {
-        self.0.retain(|one| !matches!(one, Effect::CopyInvite(_)));
+    /// Forgets what is about a screen that is gone. An invite is not worth copying
+    /// then, and it is a secret; and nobody has to come for a request that is over.
+    pub(super) fn shows(&mut self, screen: &Screen) {
+        self.0.retain(|one| match one {
+            Effect::CopyInvite(_) => matches!(screen, Screen::Invite(_)),
+            Effect::RaiseWindow => matches!(screen, Screen::Approval(_)),
+            _ => true,
+        });
     }
 
     /// Sends what finds a place now, and never waits for one.
