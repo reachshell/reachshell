@@ -20,15 +20,16 @@ use reach_proto::limits::{
 };
 use reach_proto::relay::{PAIRED, Role, close, parse_relay_path};
 use socket2::{Domain, Protocol, SockRef, TcpKeepalive, Type};
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep, timeout, timeout_at};
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::http::header::{AUTHORIZATION, HeaderMap};
-use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role as Side, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error, Message, Utf8Bytes};
 use tokio_tungstenite::{WebSocketStream, accept_hdr_async_with_config};
 use tracing::{debug, info, warn};
@@ -36,6 +37,7 @@ use tracing::{debug, info, warn};
 use crate::address::{address_key, forwarded_address};
 use crate::admission::Admission;
 use crate::limits::{ClientAddress, RelayLimits};
+use crate::plain::{Kept, plain_request};
 use crate::platform::is_no_such_option;
 use crate::table::{Join, Table, Ticket};
 
@@ -276,6 +278,9 @@ impl RelayCore {
         finish(conn, code).await;
     }
 
+    /// Answers the request. Only a WebSocket upgrade for a session goes on from
+    /// there; `None` is a connection that is over.
+    ///
     /// `place` is the one already taken for `peer`, if the client is counted by
     /// its TCP peer.
     async fn handshake(
@@ -312,9 +317,29 @@ impl RelayCore {
             // frames around it can ever queue.
             .write_buffer_size(0)
             .max_write_buffer_size(2 * MAX_WS_MESSAGE);
-        let ws = accept_hdr_async_with_config(stream, callback, Some(config))
+        let mut kept = Kept {
+            stream,
+            taken: Vec::new(),
+        };
+        let accepted = accept_hdr_async_with_config(&mut kept, callback, Some(config))
             .await
-            .ok()?;
+            .map(drop);
+        let Kept { stream, taken } = kept;
+        match accepted {
+            Ok(()) => {}
+            // What is no HTTP gets no answer, and neither does a failure of the
+            // connection or of a limit, below.
+            Err(Error::Protocol(ProtocolError::HttparseError(_))) => return None,
+            // The request was read and is not an upgrade that can be accepted.
+            Err(Error::Protocol(_)) => {
+                self.answer_plain(stream, &taken, peer, place).await;
+                return None;
+            }
+            Err(_) => return None,
+        }
+        // The handshake fails if anything follows the request, so nothing that
+        // was read is lost here.
+        let ws = WebSocketStream::from_raw_socket(stream, Side::Server, Some(config)).await;
         let (session, role, admitted) = request_said?;
         Some(Hello {
             ws,
@@ -323,6 +348,33 @@ impl RelayCore {
             admitted,
             place: place?,
         })
+    }
+
+    /// Answers a request that is no upgrade, and closes. It counts as any other
+    /// connection does, until the answer is out; one that is refused for its
+    /// client's limit gets the same answer, which so says nothing of the limit.
+    async fn answer_plain(
+        &self,
+        mut stream: Box<dyn Io>,
+        taken: &[u8],
+        peer: IpAddr,
+        place: Option<AddressPermit>,
+    ) {
+        let Some(request) = plain_request(taken) else {
+            return;
+        };
+        // Behind a proxy the client is known only now.
+        let place = place.or_else(|| {
+            let client = forwarded_address(&request.headers).unwrap_or(peer);
+            AddressPermit::acquire(&self.shared, client)
+        });
+        if place.is_none() {
+            return;
+        }
+        // A peer that has left needs no answer.
+        if stream.write_all(request.answer.as_bytes()).await.is_ok() {
+            let _ = stream.flush().await;
+        }
     }
 
     /// Brings `conn` together with its partner, or gives up.
@@ -719,7 +771,6 @@ mod tests {
     use tokio::io::duplex;
     use tokio::time::advance;
     use tokio_tungstenite::client_async;
-    use tokio_tungstenite::tungstenite::protocol::Role as Side;
     use tracing::field::{Field, Visit};
     use tracing::span::{Attributes, Id};
     use tracing::{Metadata, Subscriber};
