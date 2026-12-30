@@ -15,9 +15,10 @@ use reach_audit::TransferResult;
 use reach_client::{Chunk, DeviceKey, PendingSession, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
 use reach_proto::exec::Shell;
-use reach_proto::ids::RelayUrl;
+use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN};
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, VIEW_DEADLINE, run};
 use tempfile::TempDir;
@@ -181,7 +182,7 @@ fn plain(shown: &[u8]) -> String {
 
 /// What was on a screen, for the message of a failed test, which is a log too:
 /// an invite, a setup text, a token of these tests and a code are each only
-/// named.
+/// named. After an invite or a setup text that is not whole nothing is shown.
 fn quiet(screen: &str) -> String {
     let mut quiet = String::new();
     for word in screen.split_inclusive(char::is_whitespace) {
@@ -192,6 +193,13 @@ fn quiet(screen: &str) -> String {
         if let Some(at) = secret {
             quiet.push_str(&said[..at]);
             quiet.push_str("<an invite or setup text>");
+            // Broken by the end of a line, most likely: what follows is of it too,
+            // and how far nobody can tell.
+            let text = &said[at..];
+            if Invite::decode(text).is_err() && RelaySetup::decode(text).is_err() {
+                quiet.push_str(" <and the rest, as it was not whole>");
+                break;
+            }
         } else if said
             .split(|c: char| !c.is_ascii_digit())
             .any(|digits| digits.len() == 6)
@@ -205,22 +213,52 @@ fn quiet(screen: &str) -> String {
     quiet
 }
 
+/// An invite and a setup text, whole.
+fn pasted() -> [String; 2] {
+    let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+    let invite = Invite {
+        relay: relay.clone(),
+        access_token: None,
+        session_id: SessionId::from_bytes([1; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([3; 32]),
+    };
+    let setup = RelaySetup {
+        relay,
+        access_token: None,
+    };
+    [invite.encode().to_string(), setup.encode().to_string()]
+}
+
 #[test]
 fn a_failed_test_shows_no_secret_of_the_screen() {
-    let screen = "It works once:\n rs1.AbC-_9\n48392 483921 1234567 end";
+    let [invite, setup] = pasted();
     assert_eq!(
-        quiet(screen),
-        "It works once:\n <an invite or setup text>\n48392 <a code> 1234567 end"
+        quiet(&format!(
+            "It works once:\n {invite}\n\"{setup}\" 48392 483921 1234567 end"
+        )),
+        "It works once:\n <an invite or setup text>\n\"<an invite or setup text> 48392 \
+         <a code> 1234567 end"
     );
     // Ordinary text stays as it is, sizes and short numbers too.
     let ordinary = "Connected to rs1 at 10.0.0.1:443,\n  12345 of 1234567 bytes\n";
     assert_eq!(quiet(ordinary), ordinary);
-    // It goes by words: of an invite that a narrow screen broke, only the part
-    // with its beginning is known for one. The rest is shown.
-    assert_eq!(
-        quiet("rs1.AbC\ndEf 48"),
-        "<an invite or setup text>\ndEf 48"
-    );
+}
+
+/// A narrow screen, or one that was not read to the end, shows a part of one.
+#[test]
+fn a_failed_test_shows_nothing_after_a_secret_that_is_not_whole() {
+    for whole in pasted() {
+        for at in ["rss1.".len(), whole.len() / 2, whole.len() - 1] {
+            let (first, rest) = whole.split_at(at);
+            for between in ["\n", "\n  ", " "] {
+                assert_eq!(
+                    quiet(&format!("Give this:\n{first}{between}{rest}\nend")),
+                    "Give this:\n<an invite or setup text> <and the rest, as it was not whole>"
+                );
+            }
+        }
+    }
 }
 
 async fn refused(pending: PendingSession, rig: &Rig) {

@@ -23,8 +23,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use common::{Connected, PATIENCE, World, quiet, spawn, text};
-use reach_proto::ids::AccessToken;
+use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
+use reach_proto::setup::RelaySetup;
 use reach_relay::{Relay, RelayLimits, TokenAdmission};
 use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
@@ -183,24 +184,52 @@ fn host_with(world: &World, columns: u16, env: &[(&str, &str)]) -> Terminal {
     Terminal::start_with(world, &args, columns, env)
 }
 
+/// An invite and a setup text, whole.
+fn pasted() -> [String; 2] {
+    let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+    let invite = Invite {
+        relay: relay.clone(),
+        access_token: None,
+        session_id: SessionId::from_bytes([1; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([3; 32]),
+    };
+    let setup = RelaySetup {
+        relay,
+        access_token: None,
+    };
+    [invite.encode().to_string(), setup.encode().to_string()]
+}
+
 #[test]
 fn a_failed_test_shows_no_secret_of_the_screen() {
-    let screen = "It works once:\r\n rs1.AbC-_9\r\n\"rss1.xyz\" 48392 483921\r\n\
-                  TOKEN=a-wrong-token 1234567 end";
+    let [invite, setup] = pasted();
     assert_eq!(
-        quiet(screen),
+        quiet(&format!(
+            "It works once:\r\n {invite}\r\n\"{setup}\" 48392 483921\r\nTOKEN=a-wrong-token 1234567 end"
+        )),
         "It works once:\r\n <an invite or setup text>\r\n\"<an invite or setup text> 48392 \
          <a code>\r\n<a token> 1234567 end"
     );
     // Ordinary text stays as it is, sizes and short numbers too.
     let ordinary = "Connected to rs1 at 10.0.0.1:443,\r\n  12345 of 1234567 bytes\r\n";
     assert_eq!(quiet(ordinary), ordinary);
-    // It goes by words: of an invite that a narrow screen broke, only the part
-    // with its beginning is known for one. The rest is shown.
-    assert_eq!(
-        quiet("rs1.AbC\r\ndEf 48"),
-        "<an invite or setup text>\r\ndEf 48"
-    );
+}
+
+/// A narrow screen, or one that was not read to the end, shows a part of one.
+#[test]
+fn a_failed_test_shows_nothing_after_a_secret_that_is_not_whole() {
+    for whole in pasted() {
+        for at in ["rss1.".len(), whole.len() / 2, whole.len() - 1] {
+            let (first, rest) = whole.split_at(at);
+            for between in ["\r\n", "\r\n  ", " "] {
+                assert_eq!(
+                    quiet(&format!("Give this:\r\n{first}{between}{rest}\r\nend")),
+                    "Give this:\r\n<an invite or setup text> <and the rest, as it was not whole>"
+                );
+            }
+        }
+    }
 }
 
 #[test]

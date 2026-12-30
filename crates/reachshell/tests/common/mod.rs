@@ -12,6 +12,8 @@ use reach_client::ipc::LocalSockets;
 use reach_host::{Decision, Host, HostConfig, HostEvent, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::invite::Invite;
+use reach_proto::setup::RelaySetup;
 use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -56,7 +58,7 @@ pub fn text(bytes: &[u8]) -> String {
 
 /// What was on a screen, for the message of a failed test, which is a log too:
 /// an invite, a setup text, a token of these tests and a code are each only
-/// named.
+/// named. After an invite or a setup text that is not whole nothing is shown.
 pub fn quiet(screen: &str) -> String {
     let mut quiet = String::new();
     for word in screen.split_inclusive(char::is_whitespace) {
@@ -67,6 +69,13 @@ pub fn quiet(screen: &str) -> String {
         if let Some(at) = secret {
             quiet.push_str(&said[..at]);
             quiet.push_str("<an invite or setup text>");
+            // Broken by the end of a line, most likely: what follows is of it too,
+            // and how far nobody can tell.
+            let text = &said[at..];
+            if Invite::decode(text).is_err() && RelaySetup::decode(text).is_err() {
+                quiet.push_str(" <and the rest, as it was not whole>");
+                break;
+            }
         } else if said.contains("-token") {
             quiet.push_str("<a token>");
         } else if said
