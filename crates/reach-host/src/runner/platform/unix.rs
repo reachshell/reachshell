@@ -42,6 +42,12 @@ fn base_for(runtime: Option<PathBuf>, home: Option<PathBuf>) -> io::Result<PathB
     Ok(base.join("reachshell"))
 }
 
+/// Whether `file` is, or leads to, a file that somebody may run.
+fn is_program(file: &Path) -> bool {
+    file.metadata()
+        .is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
+}
+
 impl OperatingSystem for Os {
     fn default_shell() -> Shell {
         Shell::Sh
@@ -54,10 +60,7 @@ impl OperatingSystem for Os {
             Shell::Pwsh => "pwsh",
             Shell::Powershell | Shell::Cmd => return None,
         };
-        shell::find_on_path(name, std::env::var_os("PATH").as_deref(), |file| {
-            file.metadata()
-                .is_ok_and(|data| data.is_file() && data.permissions().mode() & 0o111 != 0)
-        })
+        shell::find_on_path(name, std::env::var_os("PATH").as_deref(), is_program)
     }
 
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command> {
@@ -233,5 +236,37 @@ mod tests {
             Path::new("/home/anna/.local/state/reachshell")
         );
         assert!(base_for(None, None).is_err());
+    }
+
+    #[test]
+    fn a_shell_is_a_file_that_may_be_run() {
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("sh");
+        assert!(!is_program(&file), "not there");
+        std::fs::write(&file, "").expect("a file");
+        for (mode, runs) in [
+            (0o600, false),
+            (0o666, false),
+            (0o700, true),
+            (0o610, true),
+            (0o601, true),
+        ] {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&file, permissions).expect("its mode");
+            assert_eq!(is_program(&file), runs, "{mode:o}");
+        }
+        // Its mode says that it may be searched.
+        assert!(!is_program(dir.path()), "a directory");
+    }
+
+    /// Nothing of another user is taken for a leftover of this one's.
+    #[test]
+    fn what_belongs_to_another_user_is_told_apart() {
+        let file = tempfile::NamedTempFile::new().expect("a file");
+        let own = file.path().metadata().expect("its owner");
+        assert!(Os::owned_by_user(&own));
+        // Root's, on every system.
+        let root = Path::new("/").metadata().expect("its owner");
+        assert_eq!(Os::owned_by_user(&root), Os::is_elevated());
     }
 }

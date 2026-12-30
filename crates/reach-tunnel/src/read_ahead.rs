@@ -649,4 +649,27 @@ mod tests {
         peer.await.unwrap();
         assert_eq!(stream.read(&mut buffer).await.unwrap(), 0);
     }
+
+    /// What arrives comes in pieces of any length, and a queue that doubles by
+    /// itself would go past the limit from most of them.
+    #[test]
+    fn what_is_held_takes_no_more_memory_than_the_limit() {
+        const PIECE: &[u8] = &[7; 5000];
+        let mut stream = played([]);
+        // So that no later length is one the queue has grown to.
+        stream.hold(b"7");
+        let mut grown = 0;
+        while stream.held() < READ_AHEAD_LIMIT {
+            let next = PIECE.len().min(READ_AHEAD_LIMIT - stream.held());
+            let before = stream.held.capacity();
+            stream.hold(&PIECE[..next]);
+            let capacity = stream.held.capacity();
+            assert!(capacity <= READ_AHEAD_LIMIT, "{capacity}");
+            // Little is held in little memory.
+            assert!(capacity <= 2 * stream.held(), "{capacity}");
+            grown += usize::from(capacity != before);
+        }
+        // Not for every piece either, which would copy all of it each time.
+        assert!(grown < 20, "{grown}");
+    }
 }

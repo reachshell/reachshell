@@ -64,3 +64,17 @@ pub mod fuzzing {
         crate::ssh::sanitise_label(user)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzing;
+
+    /// A fuzz target that does not reach its parser finds nothing.
+    #[test]
+    fn the_entry_points_of_the_fuzz_targets_reach_the_parsers() {
+        let header = br#"{"seq":7,"shell":null,"timeout_secs":60}"#;
+        assert_eq!(fuzzing::exec_header(header), Some((7, 60)));
+        assert_eq!(fuzzing::exec_header(b"{}"), None);
+        assert_eq!(fuzzing::helper_label("anna\n@laptop"), "anna @laptop");
+    }
+}

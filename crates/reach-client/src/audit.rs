@@ -63,3 +63,30 @@ impl AuditLog {
         .unwrap_or(Err(AuditFailed))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(reason: &str) -> Record {
+        Record::SessionClosed {
+            reason: reason.to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_follows_the_last_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionId::from_bytes([7; 16]);
+        let log = AuditLog::create(dir.path(), &session).await.unwrap();
+        log.append(record("one")).await.unwrap();
+        log.close(record("two")).await;
+        assert!(log.append(record("three")).await.is_err());
+        log.close(record("four")).await;
+        let mut files = std::fs::read_dir(dir.path()).unwrap();
+        let path = files.next().unwrap().unwrap().path();
+        reach_audit::verify(&path).expect("the log verifies");
+        let text = std::fs::read_to_string(path).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+    }
+}

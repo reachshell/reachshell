@@ -268,4 +268,13 @@ mod tests {
             assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
         }
     }
+
+    /// A path that is only a name is in the working directory. The file taken for
+    /// it is there, so that none is made in the source of this crate.
+    #[test]
+    fn a_name_alone_is_looked_for_in_the_working_directory() {
+        let error = create_log(Path::new("Cargo.toml")).expect_err("it is there");
+        // Whatever is wrong with that directory, it is there.
+        assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
 }

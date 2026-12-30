@@ -277,6 +277,17 @@ async fn second_host_for_same_session_is_conflict() {
     expect_binary(&mut helper, b"still here").await;
 }
 
+/// The relay goes on reading for a while: closed on what is still under way, a
+/// TCP connection is reset, and the reason may be lost with it.
+#[tokio::test(start_paused = true)]
+async fn a_refused_peer_that_still_sends_learns_the_reason() {
+    let core = open(RelayLimits::default());
+    let _first = join(&core, sid(1), Role::Host).await;
+    let mut second = join(&core, sid(1), Role::Host).await;
+    send(&mut second, b"already under way").await;
+    assert_eq!(expect_close(&mut second).await, close::CONFLICT);
+}
+
 #[tokio::test(start_paused = true)]
 async fn second_helper_while_paired_is_no_host() {
     let core = open(RelayLimits::default());

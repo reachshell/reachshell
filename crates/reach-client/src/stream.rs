@@ -147,13 +147,15 @@ mod tests {
 
     use super::*;
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn dropping_the_cord_cuts_a_waiting_read() {
         let (near, _far) = tokio::io::duplex(8);
         let (mut stream, cord) = Cut::new(near);
         let mut buffer = [0; 8];
-        let (read, ()) = tokio::join!(stream.read(&mut buffer), async { drop(cord) });
-        assert_eq!(read.unwrap_err().kind(), io::ErrorKind::ConnectionAborted);
+        let reading = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.read(&mut buffer));
+        let (read, ()) = tokio::join!(reading, async { drop(cord) });
+        let read = read.expect("the read ends").unwrap_err();
+        assert_eq!(read.kind(), io::ErrorKind::ConnectionAborted);
         assert!(stream.write_all(b"x").await.is_err());
     }
 
@@ -295,5 +297,15 @@ mod tests {
             }
             assert!(closing.is_finished(), "sends: {sends:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_flush_reaches_the_stream_below() {
+        let inner = tokio::io::join(tokio::io::empty(), tokio::io::BufWriter::new(Vec::new()));
+        let (mut stream, _cord) = Cut::new(inner);
+        stream.write_all(b"held").await.unwrap();
+        assert!(stream.inner.writer().get_ref().is_empty());
+        stream.flush().await.unwrap();
+        assert_eq!(stream.inner.writer().get_ref(), b"held");
     }
 }

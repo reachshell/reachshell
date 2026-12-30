@@ -772,3 +772,16 @@ fn a_log_changed_in_place_takes_no_further_record() {
         writer.append(1, &record).unwrap();
     }
 }
+
+#[test]
+fn the_directory_of_the_logs_is_made_and_what_is_none_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let logs = dir.path().join("reachshell").join("audit");
+    for _ in 0..2 {
+        reach_audit::prepare_directory(&logs).unwrap();
+        assert!(logs.is_dir());
+    }
+    let file = dir.path().join("file");
+    fs::write(&file, "").unwrap();
+    assert!(reach_audit::prepare_directory(&file).is_err());
+}

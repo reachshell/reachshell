@@ -302,6 +302,8 @@ where
                 ended?;
                 Ok(Ended::Unadmitted(EndReason::HelperDisconnected))
             }
+            // The session is not to be polled again: it could take the secret,
+            // and spend the invite, with nobody left to ask the host person.
             None if timed_out => Err(HostError::AuthTimedOut),
             // The handler is gone, so the connection is ending.
             None => {
@@ -926,7 +928,7 @@ mod tests {
             let writes = async {
                 sleep(LATER).await;
                 for _ in 0..STREAM_PROGRESS_BYTES / 64 {
-                    stream.progress.adjusted();
+                    stream.progress.adjusted(0);
                     if read_first {
                         let nothing = timeout(Duration::ZERO, stream.read(&mut [0])).await;
                         assert!(nothing.is_err());
@@ -1028,5 +1030,35 @@ mod tests {
         );
         assert!(!server.is_finished());
         drop(client);
+    }
+
+    /// A stream that stops in the middle of a message fails the read. Whether
+    /// the helper said goodbye before is what the stream showed; any other
+    /// failure of the network is a lost connection.
+    #[test]
+    fn an_end_without_a_goodbye_is_a_lost_connection() {
+        let end = |kind: io::ErrorKind, cut: bool| {
+            let closing = Closing::default();
+            closing.cut.store(cut, Ordering::Relaxed);
+            end_of(&Err(russh::Error::IO(kind.into())), &closing)
+        };
+        let eof = io::ErrorKind::UnexpectedEof;
+        assert_eq!(end(eof, false), EndReason::HelperDisconnected);
+        assert_eq!(end(eof, true), EndReason::ConnectionLost);
+        for cut in [false, true] {
+            let reset = end(io::ErrorKind::ConnectionReset, cut);
+            assert_eq!(reset, EndReason::ConnectionLost);
+        }
+    }
+
+    /// The tunnel sends what it holds when it is flushed, so a flush has to
+    /// reach it.
+    #[tokio::test]
+    async fn a_flush_reaches_the_stream_below() {
+        let (mut stream, _) = watched(tokio::io::BufWriter::new(Vec::new()));
+        stream.write_all(b"held").await.unwrap();
+        assert!(stream.inner.get_ref().is_empty());
+        stream.flush().await.unwrap();
+        assert_eq!(stream.inner.get_ref(), b"held");
     }
 }

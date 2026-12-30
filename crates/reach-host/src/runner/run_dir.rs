@@ -354,6 +354,8 @@ pub(super) fn clear_left_behind(
                     }
                 }
             }
+            // The parent went while it was listed. No test: a listing cannot be
+            // made to fail once it has begun.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => {
                 first.get_or_insert_with(|| leftover(parent.to_owned(), error.to_string()));
@@ -666,6 +668,45 @@ mod tests {
         let temp = tempfile::tempdir().expect("a directory");
         let (dir, _) = left_behind(temp.path());
         cleared_with(temp.path(), Metadata::is_file);
+        assert!(dir.join("command").is_file());
+    }
+
+    /// An entry that cannot even be looked at is not one that has gone.
+    #[cfg(unix)]
+    #[test]
+    fn an_entry_that_cannot_be_looked_at_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root looks at everything.
+        if Os::is_elevated() {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("a directory");
+        left_behind(temp.path());
+        let mode = |mode| {
+            fs::set_permissions(temp.path(), fs::Permissions::from_mode(mode)).expect("its mode");
+        };
+        // Its names can be read, and nothing else.
+        mode(0o400);
+        let soon = Instant::now() + Duration::from_secs(1);
+        let cleared = clear_left_behind(temp.path(), soon, any_owner);
+        mode(0o700);
+        let left = cleared.expect_err("reported");
+        // One of the entries and why, not that the time ran out.
+        assert_eq!(left.path.parent(), Some(temp.path()));
+        assert!(left.reason.contains("denied"), "{}", left.reason);
+    }
+
+    /// Only a lock that is not there says that nobody holds the directory.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_whose_lock_cannot_be_looked_at_stays() {
+        let temp = tempfile::tempdir().expect("a directory");
+        let (dir, lock) = left_behind(temp.path());
+        let later = Instant::now() + Duration::from_secs(60);
+        let mut allowed = MAX_LEFT_COMMAND_FILES;
+        // Nothing can be below a file.
+        let cleared = clear(&dir, &lock.join("below"), later, &mut allowed, any_owner);
+        assert!(matches!(cleared, Err(Stays::Failed(_))));
         assert!(dir.join("command").is_file());
     }
 

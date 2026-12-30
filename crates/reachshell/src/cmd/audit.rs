@@ -181,3 +181,28 @@ fn note_line(note: &Note) -> String {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use reach_audit::AuditWriter;
+
+    use super::*;
+
+    #[test]
+    fn commands_and_transfers_are_counted_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        let mut writer = AuditWriter::create(&path).unwrap();
+        for seq in 1..=2 {
+            let command = Record::CommandStarted {
+                seq,
+                shell: "sh".into(),
+                text: "id".into(),
+                text_sha256: "t".into(),
+            };
+            writer.append(1, &command).unwrap();
+        }
+        writer.append(1, &Record::InfoSent { seq: 3 }).unwrap();
+        assert_eq!(counts(&reach_audit::verify(&path).unwrap()), (2, 0));
+    }
+}

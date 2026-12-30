@@ -475,8 +475,11 @@ impl Script {
 /// Where commands start, and what a relative path of a transfer is under: the
 /// home directory of the user, or the temporary one without it.
 pub(crate) fn working_directory() -> PathBuf {
-    std::env::home_dir()
-        .filter(|home| home.is_absolute() && home.is_dir())
+    usable_home(std::env::home_dir())
+}
+
+fn usable_home(home: Option<PathBuf>) -> PathBuf {
+    home.filter(|home| home.is_absolute() && home.is_dir())
         .unwrap_or_else(std::env::temp_dir)
 }
 
@@ -540,4 +543,77 @@ async fn pump(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The home directory comes from the environment, which can say anything.
+    #[test]
+    fn only_a_home_directory_that_is_there_is_where_commands_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_owned();
+        assert_eq!(usable_home(Some(home.clone())), home);
+        let file = home.join("file");
+        std::fs::write(&file, "").unwrap();
+        // The relative one is a directory: the tests run in that of the crate.
+        for unusable in [
+            None,
+            Some("src".into()),
+            Some(home.join("none")),
+            Some(file),
+        ] {
+            assert_eq!(
+                usable_home(unusable.clone()),
+                std::env::temp_dir(),
+                "{unusable:?}"
+            );
+        }
+    }
+
+    fn script(dir: &Path) -> Script {
+        Script::create(dir, Shell::Sh, b"exit 0").unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_file_of_a_command_is_removed_without_a_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let began = Instant::now();
+        let there = script(dir.path());
+        let path = there.path.to_path_buf();
+        there.remove().await;
+        assert!(!path.exists());
+        // A command may have removed its own.
+        let gone = script(dir.path());
+        std::fs::remove_file(&gone.path).unwrap();
+        gone.remove().await;
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    /// Unix: a directory that nothing can be removed from stands for the file
+    /// that a dying process holds open, which only Windows knows.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_file_that_cannot_be_removed_yet_is_waited_for() {
+        use std::os::unix::fs::PermissionsExt;
+        // Root removes from a directory whatever its mode.
+        if is_elevated() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mode = |mode| {
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let held = script(dir.path());
+        let path = held.path.to_path_buf();
+        mode(0o500);
+        let mut removing = Box::pin(held.remove());
+        let early = tokio::time::timeout(REMOVE_RETRY * 5 / 2, &mut removing).await;
+        mode(0o700);
+        assert!(early.is_err(), "given up");
+        assert!(path.exists());
+        removing.await;
+        assert!(!path.exists());
+    }
 }

@@ -60,10 +60,16 @@ impl Progress {
         self.moved.send_replace(());
     }
 
-    /// The helper has adjusted a window. What is written before the stream is
-    /// read again was normally let go by that.
-    pub(crate) fn adjusted(&self) {
+    /// The helper has adjusted a window, of which `left` bytes are open after
+    /// russh has sent what waited for it. What is written before the stream is
+    /// read again was normally let go by that. An adjustment that leaves none
+    /// open moved nothing by itself, such as one of zero bytes; what it let go
+    /// counts when it is written to the stream, which is next.
+    pub(crate) fn adjusted(&self, left: u32) {
         self.adjusted.store(true, Ordering::Relaxed);
+        if left > 0 {
+            self.made();
+        }
     }
 
     /// The stream is read again.
@@ -129,5 +135,30 @@ mod tests {
         let sent = progress.awaiting(std::future::pending::<()>()).await;
         assert!(sent.is_none());
         assert_eq!(began.elapsed().as_secs(), HELPER_SEND_TIMEOUT.as_secs());
+    }
+
+    /// Whoever grants bytes that nothing uses up takes something; whoever grants
+    /// none, or less than was waiting, has yet to show it.
+    #[tokio::test(start_paused = true)]
+    async fn an_adjustment_is_progress_if_it_leaves_some_of_the_window_open() {
+        const LATER: Duration = Duration::from_secs(20);
+        for (left, limit) in [(0, HELPER_SEND_TIMEOUT), (1, LATER + HELPER_SEND_TIMEOUT)] {
+            let progress = Progress::default();
+            let began = Instant::now();
+            let adjusted = async {
+                sleep(LATER).await;
+                progress.adjusted(left);
+                std::future::pending::<()>().await;
+            };
+            tokio::select! {
+                waited = progress.awaiting(std::future::pending::<()>()) => {
+                    assert!(waited.is_none());
+                }
+                () = adjusted => {}
+            }
+            assert_eq!(began.elapsed().as_secs(), limit.as_secs(), "{left}");
+            // Either way it lets the next small write count.
+            assert!(progress.counts(1));
+        }
     }
 }

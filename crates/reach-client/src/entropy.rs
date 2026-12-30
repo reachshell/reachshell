@@ -13,3 +13,17 @@ pub(crate) fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, EntropyErro
     getrandom::fill(bytes.as_mut_slice()).map_err(|_| EntropyError)?;
     Ok(bytes)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The device key and the verification code are made of it.
+    #[test]
+    fn bytes_are_drawn_anew_each_time() {
+        let (one, other) = (random::<32>().unwrap(), random::<32>().unwrap());
+        assert_ne!(*one, *other);
+        // Not the bytes the buffer was made with.
+        assert!(one.iter().any(|&byte| byte != one[0]));
+    }
+}

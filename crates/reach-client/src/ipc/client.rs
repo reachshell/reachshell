@@ -88,16 +88,6 @@ async fn send<C: AsyncWrite + Unpin>(
     }
 }
 
-/// Sends `request` to the current user's session process `name`; see
-/// [`LocalSockets::request`].
-///
-/// # Errors
-///
-/// See [`LocalSockets::request`].
-pub async fn request(name: &str, request: Request) -> Result<Replies, IpcError> {
-    LocalSockets::user()?.request(name, request).await
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

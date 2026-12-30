@@ -891,6 +891,9 @@ mod tests {
             for piece in sent.chunks(cut) {
                 stream.take(piece).unwrap();
                 while let Some(block) = stream.block() {
+                    // Else one that is always there fills the memory of the
+                    // machine instead of failing here.
+                    assert!(!block.is_empty(), "an empty block, {cut}");
                     blocks.push(block);
                 }
             }
@@ -921,6 +924,31 @@ mod tests {
         assert_eq!(stream.take(&[0]), overrun);
     }
 
+    /// Without a block to send the push waits for the host, and does not send
+    /// empty ones.
+    #[test]
+    fn a_block_may_be_sent_for_each_acknowledgement_once_the_window_is_full() {
+        const BLOCKS: u64 = 1000;
+        let mut said = Acknowledged::new(BLOCKS * TRANSFER_BLOCK as u64);
+        let mut sent = 0;
+        while let Some(block) = said.next() {
+            assert_eq!(block, TRANSFER_BLOCK);
+            said.leaves(block);
+            sent += 1;
+            assert!(sent < BLOCKS, "no window");
+        }
+        for acknowledged in 1..=3 {
+            said.take(&[ACK]).unwrap();
+            assert_eq!(said.due(), BLOCKS - acknowledged);
+            assert_eq!(said.next(), Some(TRANSFER_BLOCK));
+            said.leaves(TRANSFER_BLOCK);
+            assert_eq!(said.next(), None);
+        }
+        // The line comes after the last one.
+        assert!(said.take(b"x").is_err());
+        assert_eq!(said.replaced(), Err(BROKEN));
+    }
+
     #[test]
     fn no_more_than_one_line_is_kept_after_the_acknowledgements() {
         let mut said = Acknowledged::new(0);
@@ -935,5 +963,84 @@ mod tests {
         let mismatch = Err(TransferError::Local(Failure::Mismatch));
         assert_eq!(stream.take(&[7; 2]), mismatch);
         assert_eq!(stream.hash.len(), TRANSFER_HASH_LEN - 1);
+    }
+
+    #[test]
+    fn an_answer_about_the_host_has_a_longest() {
+        let mut answer = Answer(Vec::new());
+        answer.take(&[b'x'; 1024]).unwrap();
+        answer.take(&vec![b'x'; 15 * 1024]).unwrap();
+        assert_eq!(answer.take(b"x"), Err(BROKEN));
+        assert_eq!(answer.0.len(), 16 * 1024);
+    }
+
+    /// What the host says on a channel, told without a host. Each line is a
+    /// channel of its own: what was said, and how it is settled by that.
+    #[tokio::test]
+    async fn what_the_host_says_settles_a_channel_once_and_for_all() {
+        use ChannelMsg::{Close, Eof, Success};
+
+        let data = |bytes: &[u8]| ChannelMsg::Data {
+            data: Bytes::copy_from_slice(bytes),
+        };
+        let line = |length: usize| ChannelMsg::ExtendedData {
+            data: vec![b'x'; length].into(),
+            ext: STDERR,
+        };
+        let status = |exit_status| ChannelMsg::ExitStatus { exit_status };
+        let failed = u32::from(EXIT_TRANSFER_FAILED);
+        let io = TransferError::Remote(Failure::Io);
+        let mismatch = TransferError::Local(Failure::Mismatch);
+        let cases = [
+            // The end of the output confirms a status, and so does the close.
+            (vec![Success, status(0), Eof], Some(Ok(()))),
+            (vec![Success, status(0), Close], Some(Ok(()))),
+            (vec![Success, status(0)], None),
+            // Neither does without a status, nor for one that comes after it.
+            (vec![Success, Eof, status(0)], None),
+            (vec![Success, Close], Some(Err(TransferError::Lost))),
+            (vec![ChannelMsg::Failure], Some(Err(TransferError::Refused))),
+            // A line of an error up to its longest, in pieces too.
+            (vec![line(256), status(failed), Eof], Some(Err(io))),
+            (vec![line(257)], Some(Err(BROKEN))),
+            (vec![line(200), line(57)], Some(Err(BROKEN))),
+            // The first breach stays, whatever is said after it.
+            (vec![data(b"x"), data(&[ACK])], Some(Err(mismatch))),
+            (vec![data(b"x"), line(257)], Some(Err(mismatch))),
+            (
+                vec![data(b"x"), Success, status(0), status(0), Eof],
+                Some(Err(mismatch)),
+            ),
+        ];
+        // A session for each: this server floods every further channel.
+        let session = async || {
+            let dir = tempfile::tempdir().unwrap();
+            let (session, server, _) = crate::ssh::tests::counted(dir.path()).await;
+            (dir, session, server)
+        };
+        let begin = |seq| (Record::InfoSent { seq }, Request::Info(InfoHeader { seq }));
+        for (said, settled) in cases {
+            let shown = format!("{said:?}");
+            let (_dir, session, _server) = session().await;
+            let begun = session.begin(Acknowledged::new(1), begin).await;
+            let (_, mut talk) = begun.unwrap();
+            for message in said {
+                talk.apply(Some(message));
+            }
+            let found = talk.settled().then(|| talk.outcome());
+            assert_eq!(found, settled, "{shown}");
+        }
+        // So does that nothing was sent, whatever comes then, nothing included.
+        for message in [data(b""), data(b"x"), line(257)] {
+            let (_dir, session, _server) = session().await;
+            let begun = session.begin(Acknowledged::new(1), begin).await;
+            let (_, mut talk) = begun.unwrap();
+            talk.broken = Some(TransferError::Lost);
+            talk.apply(Some(message));
+            assert_eq!(talk.broken, Some(TransferError::Lost));
+            // Gone with the connection.
+            talk.apply(None);
+            assert!(talk.over);
+        }
     }
 }

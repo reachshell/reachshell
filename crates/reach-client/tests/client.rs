@@ -30,9 +30,10 @@ use reach_host::{
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
-    COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT, HELPER_SEND_TIMEOUT,
-    INACTIVITY_TIMEOUT, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN,
-    MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT, READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
+    APPROVAL_TIMEOUT, AUDIT_OUTPUT_CAP, COMMAND_END_GRACE, COMMAND_SILENCE_LIMIT, CONNECT_TIMEOUT,
+    HELPER_SEND_TIMEOUT, INACTIVITY_TIMEOUT, MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT,
+    MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN, MAX_TRANSFER_SIZE, OPEN_ANSWER_LIMIT,
+    READ_AHEAD_LIMIT, TRANSFER_BLOCK, TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, HostInfo, REPLACED_LINE};
 use russh::keys::key::safe_rng;
@@ -401,6 +402,14 @@ enum Script {
     Complete,
     /// An exit status, and the connection goes before the channel is ended.
     StatusOnly,
+    /// An exit status and the end of the output, and the channel is never
+    /// closed.
+    StatusAndEnd,
+    /// An exit status, and the channel is closed without the end of the output.
+    StatusAndClose,
+    /// Not even the first channel open, which asks for the approval, is
+    /// answered.
+    HoldApproval,
 }
 
 /// A server that lets the helper in and treats its commands by the script.
@@ -436,7 +445,8 @@ impl Handler for Scripted {
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
         self.opens += 1;
-        if self.script == Script::HoldOpen && self.opens > 1 {
+        if self.script == Script::HoldApproval || self.script == Script::HoldOpen && self.opens > 1
+        {
             self.held.push(reply);
         } else {
             reply.accept().await;
@@ -451,7 +461,7 @@ impl Handler for Scripted {
         session: &mut Session,
     ) -> Result<(), Self::Error> {
         match self.script {
-            Script::ByNumber | Script::HoldOpen => {}
+            Script::ByNumber | Script::HoldOpen | Script::HoldApproval => {}
             Script::Silent => return session.channel_success(channel),
             Script::Talking | Script::Late(..) => {
                 session.channel_success(channel)?;
@@ -494,6 +504,16 @@ impl Handler for Scripted {
                 session.channel_success(channel)?;
                 session.exit_status_request(channel, 0)?;
                 return session.disconnect(Disconnect::ByApplication, "", "");
+            }
+            Script::StatusAndEnd => {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                return session.eof(channel);
+            }
+            Script::StatusAndClose => {
+                session.channel_success(channel)?;
+                session.exit_status_request(channel, 0)?;
+                return session.close(channel);
             }
         }
         let header: Value = serde_json::from_slice(data).unwrap();
@@ -560,6 +580,22 @@ where
     H: Handler<Error = russh::Error> + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
+    let (pending, dir) = pending_over(server, near, far, change).await;
+    let session = pending.approved(&dir.path().join("helper")).await.unwrap();
+    (session, dir)
+}
+
+/// [`served_over`] up to the wait for the approval.
+async fn pending_over<H, S>(
+    server: H,
+    near: S,
+    far: DuplexStream,
+    change: impl FnOnce(&mut russh::server::Config),
+) -> (PendingSession, TempDir)
+where
+    H: Handler<Error = russh::Error> + Send + 'static,
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let dir = tempfile::tempdir().unwrap();
     let key = DeviceKey::load_or_create(&dir.path().join("device_key")).unwrap();
     let (host, fingerprint) = host_key();
@@ -578,8 +614,7 @@ where
         }
     });
     let pending = open(near, &invite, &key, LABEL).await.unwrap();
-    let session = pending.approved(&dir.path().join("helper")).await.unwrap();
-    (session, dir)
+    (pending, dir)
 }
 
 /// [`served`] over a connection that ends, without a word of SSH, when `cut`
@@ -616,6 +651,32 @@ async fn timed(session: &ActiveSession, limit: Duration) -> (Result<Exit, ExecEr
     .await
     .expect("the command is given an end");
     (ended, began.elapsed())
+}
+
+/// The host person has all of their time to decide, and a host that never says
+/// anything is given up after that.
+#[tokio::test(start_paused = true)]
+async fn an_approval_is_waited_for_a_little_longer_than_the_host_has_for_it() {
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let server = Scripted {
+        script: Script::HoldApproval,
+        opens: 0,
+        held: Vec::new(),
+    };
+    let (pending, dir) = pending_over(server, near, far, |_| {}).await;
+    let began = Instant::now();
+    let logs = dir.path().join("helper");
+    let failed = timeout(FOREVER, pending.approved(&logs))
+        .await
+        .expect("it is given up")
+        .err()
+        .expect("no session");
+    assert!(matches!(failed, ConnectError::Lost), "{failed:?}");
+    let took = began.elapsed();
+    assert!(
+        took >= APPROVAL_TIMEOUT && took < APPROVAL_TIMEOUT + 2 * CONNECT_TIMEOUT,
+        "{took:?}"
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -709,6 +770,16 @@ async fn an_exit_status_without_an_end_of_the_channel_is_lost() {
     let (session, _dir) = scripted(Script::StatusOnly).await;
     let (ended, _, _) = exec(&session, "anything", LIMIT).await;
     assert_eq!(ended, Err(ExecError::Lost));
+}
+
+/// Either says that nothing follows the status.
+#[tokio::test(start_paused = true)]
+async fn an_exit_status_counts_with_the_end_of_the_output_or_of_the_channel() {
+    for script in [Script::StatusAndEnd, Script::StatusAndClose] {
+        let (session, _dir) = scripted(script).await;
+        let (ended, _) = timed(&session, Duration::from_secs(1)).await;
+        assert_eq!(ended, Ok(Exit::Code(0)));
+    }
 }
 
 #[tokio::test]
@@ -949,6 +1020,43 @@ async fn a_command_the_host_could_not_take_is_refused() {
     let written = records(&rig.helper_dir(), "-helper.jsonl");
     assert_eq!(commands(&written).len(), 2);
     assert_eq!(commands(&written)[0].0, 1);
+}
+
+/// The longest is a day, on both sides, and a part of a second counts as one.
+#[tokio::test]
+async fn a_timeout_is_taken_up_to_the_longest_and_no_longer() {
+    let day = Duration::from_secs(24 * 60 * 60);
+    assert_eq!(MAX_COMMAND_TIMEOUT, day);
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let quiet = native("exit 4", "exit 4");
+    let (ended, _, _) = exec(&session, quiet, day).await;
+    assert_eq!(ended, Ok(Exit::Code(4)));
+    let (ended, _, _) = exec(&session, quiet, day + Duration::from_nanos(1)).await;
+    assert_eq!(ended, Err(ExecError::Refused));
+    // Not none at all, which would be refused. The command takes longer.
+    let (ended, _, _) = exec(&session, sleeper(), Duration::from_nanos(1)).await;
+    assert_eq!(ended, Ok(Exit::TimedOut));
+}
+
+/// The log says that it does not have all of an output, whichever it was.
+#[tokio::test]
+async fn output_that_was_cut_in_the_log_is_marked_there() {
+    let mut rig = Rig::new().await;
+    let session = rig.active().await;
+    let much = native(
+        "head -c 1048577 /dev/zero",
+        "$o = [Console]::OpenStandardOutput(); $b = New-Object byte[] 1048577; $o.Write($b,0,$b.Length); $o.Flush()",
+    );
+    for (text, cut) in [(much, true), (hello(), false)] {
+        let (_, stdout, _) = exec(&session, text, LIMIT).await;
+        assert_eq!(stdout.len() > AUDIT_OUTPUT_CAP, cut);
+        let written = records(&rig.helper_dir(), "-helper.jsonl");
+        match written.last() {
+            Some(Record::CommandFinished { truncated, .. }) => assert_eq!(*truncated, cut),
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 #[tokio::test]
@@ -1535,9 +1643,25 @@ fn device_key_readable_by_others_is_refused() {
 
 #[test]
 fn the_default_label_names_user_and_machine() {
+    // It names a person and their machine, so no message here prints it.
     let label = default_label();
     let (user, machine) = label.split_once('@').expect("user@machine");
-    assert!(!user.is_empty() && !machine.is_empty(), "{label}");
+    assert!(!user.is_empty(), "no user");
+    assert!(!machine.is_empty(), "no machine");
+    // Tests cannot set these, so the label is held to what is there.
+    #[cfg(unix)]
+    if let Ok(name) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))
+        && !name.is_empty()
+    {
+        let named = label.starts_with(&format!("{name}@"));
+        assert!(named, "not the user of the environment");
+    }
+    #[cfg(unix)]
+    {
+        let said = std::process::Command::new("uname").arg("-n").output();
+        let said = String::from_utf8(said.unwrap().stdout).unwrap();
+        assert!(machine == said.trim_end(), "not the name `uname` says");
+    }
 }
 
 fn content(size: usize) -> Vec<u8> {
@@ -2814,6 +2938,8 @@ async fn a_slow_transfer_is_not_given_up() {
     let (session, dir) = hostile(move |mut host| {
         let sent = sent.clone();
         async move {
+            host.accept().await;
+            tokio::time::sleep(pause).await;
             host.say((sent.len() as u64).to_be_bytes()).await;
             for block in sent.chunks(TRANSFER_BLOCK) {
                 tokio::time::sleep(pause).await;
@@ -2926,6 +3052,24 @@ async fn an_answer_that_does_not_come_is_not_waited_for_without_end() {
     let (session, _dir) = hostile(|_host| std::future::pending()).await;
     let began = Instant::now();
     assert_eq!(session.info().await, Err(ExecError::Lost));
+    assert!(began.elapsed() < TRANSFER_IDLE_LIMIT * 2);
+}
+
+/// Only an acknowledgement is a step forward, and nothing else buys time.
+#[tokio::test(start_paused = true)]
+async fn a_host_that_says_what_means_nothing_is_not_waited_for_without_end() {
+    let (session, _dir) = hostile(|mut host| async move {
+        host.accept().await;
+        loop {
+            // Of a kind that has no meaning here.
+            let _ = host.handle.extended_data(host.channel, 7, "x").await;
+            tokio::time::sleep(TRANSFER_IDLE_LIMIT / 3).await;
+        }
+    })
+    .await;
+    let began = Instant::now();
+    let ended = timeout(FOREVER, session.info()).await;
+    assert_eq!(ended.expect("it is given up"), Err(ExecError::Lost));
     assert!(began.elapsed() < TRANSFER_IDLE_LIMIT * 2);
 }
 
