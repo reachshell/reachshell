@@ -647,7 +647,7 @@ impl Script {
 }
 
 /// [Holds](platform::OperatingSystem::hold) a command file, trying again for a
-/// while if the system refuses. Each attempt compares the content anew, so what
+/// while if somebody else has it open. Nothing else passes. Each attempt compares the content anew, so what
 /// somebody does to the file in between is noticed. Blocks the thread.
 fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
     let mut attempt = 1;
@@ -657,8 +657,7 @@ fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
             before(path);
         }
         match Os::hold(path, content) {
-            // Other content does not pass.
-            Err(error) if attempt < HOLD_ATTEMPTS && error.kind() != io::ErrorKind::InvalidData => {
+            Err(error) if attempt < HOLD_ATTEMPTS && Os::is_in_use(&error) => {
                 attempt += 1;
                 std::thread::sleep(HOLD_PAUSE);
             }

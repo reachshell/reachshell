@@ -116,6 +116,11 @@ impl OperatingSystem for Os {
         Ok(None)
     }
 
+    fn is_in_use(_error: &io::Error) -> bool {
+        // Nothing is held here.
+        false
+    }
+
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
     }

@@ -69,6 +69,10 @@ pub(super) trait OperatingSystem {
     /// this user's alone; root's is one only root can write.
     fn hold(path: &Path, content: &[u8]) -> io::Result<Option<std::fs::File>>;
 
+    /// Whether the error of holding a file says that somebody else has it, or a
+    /// part of it, for now.
+    fn is_in_use(error: &io::Error) -> bool;
+
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
 

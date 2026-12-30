@@ -144,6 +144,11 @@ impl OperatingSystem for Os {
         Ok(Some(file))
     }
 
+    fn is_in_use(error: &io::Error) -> bool {
+        // `ERROR_SHARING_VIOLATION` and `ERROR_LOCK_VIOLATION`.
+        matches!(error.raw_os_error(), Some(32 | 33))
+    }
+
     fn is_elevated() -> bool {
         privilege::is_elevated().unwrap_or(true)
     }

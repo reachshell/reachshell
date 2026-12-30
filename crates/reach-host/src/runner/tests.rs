@@ -429,15 +429,15 @@ mod held {
         }
     }
 
-    /// Runs a command that makes a marker, which must not come to be.
-    /// Gives back how often the file was tried.
+    /// Runs a command that makes a marker, which must not come to be, and whose
+    /// file must be gone afterwards. Gives back how often it was tried.
     async fn is_not_run(before: impl Fn(&Path) + Send + Sync + 'static) -> usize {
         let dir = tempfile::tempdir().unwrap();
         let runner = runner(dir.path());
         let marker = dir.path().join("marker");
         let (tried, tries) = threads::channel();
         before_hold(move |path| {
-            tried.send(()).unwrap();
+            tried.send(path.to_owned()).unwrap();
             before(path);
         });
         let (out, _chunks) = mpsc::channel(64);
@@ -445,7 +445,10 @@ mod held {
         BEFORE_HOLD.set(None);
         assert!(!marker.exists(), "the command ran: {ended:?}");
         assert!(matches!(ended, Err(RunError::Io(_))), "{ended:?}");
-        tries.try_iter().count()
+        let tried: Vec<_> = tries.try_iter().collect();
+        // Not `exists`, which follows a link.
+        assert!(tried[0].symlink_metadata().is_err(), "the file stays");
+        tried.len()
     }
 
     #[tokio::test]
@@ -455,11 +458,7 @@ mod held {
         let other = marking(&planted);
         // Rewritten, lengthened, emptied.
         let text = other.clone();
-        let tries = is_not_run(move |path| std::fs::write(path, &text).unwrap()).await;
-        assert!(
-            tries < HOLD_ATTEMPTS as usize,
-            "other content is not waited out"
-        );
+        is_not_run(move |path| std::fs::write(path, &text).unwrap()).await;
         is_not_run(move |path| {
             let mut text = std::fs::read(path).unwrap();
             text.extend_from_slice(other.as_bytes());
@@ -470,6 +469,51 @@ mod held {
         assert!(!planted.exists(), "the other text ran");
     }
 
+    /// Only what somebody else has open is waited for.
+    #[tokio::test]
+    async fn a_command_file_that_is_gone_is_not_waited_for() {
+        let tries = is_not_run(|path| std::fs::remove_file(path).unwrap()).await;
+        assert_eq!(tries, 1);
+    }
+
+    /// Whoever opens the file without letting others remove it keeps it there,
+    /// at most until the runner goes or, if it is still open then, until the
+    /// next one starts.
+    #[tokio::test]
+    async fn a_command_file_that_cannot_be_removed_goes_with_the_runner_or_the_next() {
+        for until_the_next in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let runner = runner(dir.path());
+            let latest = Arc::new(Mutex::new(None));
+            let found = Arc::clone(&latest);
+            before_hold(move |path| {
+                found.lock().unwrap().get_or_insert_with(|| {
+                    // Shares reading and writing.
+                    let open = OpenOptions::new().write(true).share_mode(3).open(path);
+                    (path.to_owned(), open.unwrap())
+                });
+            });
+            let (out, _chunks) = mpsc::channel(64);
+            let ended = runner.run(cmd("@exit 0\r\n".to_owned()), out).await;
+            assert!(matches!(ended, Err(RunError::Io(_))), "{ended:?}");
+            BEFORE_HOLD.set(None);
+            let (file, open) = latest.lock().unwrap().take().unwrap();
+            assert!(file.exists(), "removed although it could not be");
+            if until_the_next {
+                drop(runner);
+                assert!(file.exists(), "removed although it could not be");
+                drop(open);
+                let next = self::runner(dir.path());
+                assert_eq!(next.not_cleared(), None);
+                assert!(!file.parent().unwrap().exists(), "left by the next");
+            } else {
+                drop(open);
+                drop(runner);
+                assert!(!file.parent().unwrap().exists(), "left by the runner");
+            }
+        }
+    }
+
     /// A link to a file with the right content: that file would be held, and the
     /// link could be made to lead elsewhere.
     #[tokio::test]
@@ -477,7 +521,13 @@ mod held {
         let dir = tempfile::tempdir().unwrap();
         let probe = std::os::windows::fs::symlink_file("nowhere", dir.path().join("probe"));
         if probe.is_err() {
-            eprintln!("skipped: this account may not make links");
+            // GitHub's Windows runner may make links, so there this test runs.
+            assert!(std::env::var_os("CI").is_none(), "{probe:?}");
+            // Written past the capture of the test runner, so that it shows.
+            let _ = io::Write::write_all(
+                &mut io::stderr(),
+                b"SKIPPED: this account cannot make a symbolic link\n",
+            );
             return;
         }
         let same = dir.path().join("same");
@@ -513,9 +563,28 @@ mod held {
         assert_eq!(tries, HOLD_ATTEMPTS as usize);
     }
 
-    /// The file is let go right before the last attempt, whatever the time.
     #[tokio::test]
     async fn a_sharing_violation_that_passes_is_waited_out() {
+        is_waited_out(|path| {
+            // Shares nothing.
+            let alone = OpenOptions::new().read(true).share_mode(0).open(path);
+            alone.unwrap()
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_lock_on_a_part_of_the_file_that_passes_is_waited_out() {
+        is_waited_out(|path| {
+            let file = File::open(path).unwrap();
+            file.lock().unwrap();
+            file
+        })
+        .await;
+    }
+
+    /// The file is let go right before the last attempt, whatever the time.
+    async fn is_waited_out(scan: impl Fn(&Path) -> File + Send + Sync + 'static) {
         let dir = tempfile::tempdir().unwrap();
         let runner = runner(dir.path());
         let marker = dir.path().join("marker");
@@ -524,9 +593,7 @@ mod held {
             let mut scanner = scanner.lock().unwrap();
             scanner.0 += 1;
             if scanner.0 == 1 {
-                // Shares nothing.
-                let alone = OpenOptions::new().read(true).share_mode(0).open(path);
-                scanner.1 = Some(alone.unwrap());
+                scanner.1 = Some(scan(path));
             } else if scanner.0 == HOLD_ATTEMPTS {
                 scanner.1 = None;
             }
