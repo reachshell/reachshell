@@ -1132,6 +1132,25 @@ fn a_runtime_that_is_gone_leaves_no_session_on_the_screen() {
     assert_eq!(end.access, Some(Text::NobodyHasAccess));
 }
 
+/// Nothing ticks any more, so a second close would be the only way to it.
+#[tokio::test(start_paused = true)]
+async fn an_exit_that_finds_no_place_after_a_panic_is_offered_again() {
+    let mut rig = Rig::with(1, Starts::Well, || {});
+    let host = rig.live().await;
+    rig.driver.act(Action::SetLanguage(Language::De));
+    panics_at_the_next_event(&rig.driver, &host);
+    closed_for_good(&rig).await;
+    rig.driver.act(Action::CloseWindow);
+    assert!(matches!(
+        rig.window.try_recv(),
+        Ok(Effect::StoreLanguage(_))
+    ));
+    sleep(TICK * 2).await;
+    assert!(matches!(rig.window.try_recv(), Ok(Effect::Exit)));
+    sleep(TICK * 2).await;
+    assert!(rig.window.try_recv().is_err(), "more than once");
+}
+
 /// The window can be closed all the same, and the next close ends the program.
 #[tokio::test(start_paused = true)]
 async fn without_the_task_a_host_that_does_not_close_is_said_too() {

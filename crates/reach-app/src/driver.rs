@@ -45,7 +45,7 @@ use reach_host::{Decision, HostError, HostEvent, HostHandle};
 use reach_proto::setup::RelaySetup;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep_until, timeout};
+use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 
 use crate::{Action, App, CLOSE_TIMEOUT, Effect, Frame, Presence, Report};
 use for_window::ForWindow;
@@ -553,13 +553,27 @@ impl AfterTask {
     async fn run(self, task: JoinHandle<()>) {
         // Of a panic there is nothing to add to what the panic hook said.
         let _ = task.await;
-        if let Some(host) = self.0.task_ended() {
-            self.0.wait_without_task(host.closed()).await;
-        }
+        let host = self.0.task_ended();
+        let ends = async {
+            if let Some(host) = host {
+                self.0.wait_without_task(host.closed()).await;
+            }
+            self.0.nobody_is_left();
+        };
+        // What the window has to do and found no place, `Exit` above all: there is
+        // no tick any more that would offer it again.
+        let offers = async {
+            loop {
+                sleep(TICK).await;
+                self.0.change(|_, _| Vec::new());
+            }
+        };
+        tokio::join!(ends, offers);
     }
 }
 
-/// Also if the runtime is dropped, and this with it.
+/// If the runtime is dropped, and this with it. Whatever was done already is not
+/// done again.
 impl Drop for AfterTask {
     fn drop(&mut self) {
         self.0.task_ended();
