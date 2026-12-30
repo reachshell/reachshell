@@ -721,11 +721,11 @@ async fn invariant_7_no_secret_in_any_log() {
     // Our diagnostic log, every level: no secret, no token, no code, nothing
     // of a command or its output.
     for line in lines.iter().filter(|line| line.is_ours()) {
-        for secret in never.iter().chain([&token]) {
+        for entry in never.iter().chain([&token]) {
             assert!(
-                !secret.found_in(&line.text),
+                !entry.found_in(&line.text),
                 "{} is in the log, in a line of {}",
-                secret.name,
+                entry.name,
                 line.target
             );
         }
@@ -745,8 +745,8 @@ async fn invariant_7_no_secret_in_any_log() {
     }
     // Error messages, as a person or an agent would see them.
     for (n, error) in errors.iter().enumerate() {
-        for secret in never.iter().chain([&token]) {
-            assert!(!secret.found_in(error), "{} is in error {n}", secret.name);
+        for entry in never.iter().chain([&token]) {
+            assert!(!entry.found_in(error), "{} is in error {n}", entry.name);
         }
     }
     // Both audit logs: the code and the commands belong there, secrets not.
@@ -758,8 +758,8 @@ async fn invariant_7_no_secret_in_any_log() {
         assert!(log.contains("marker-in-output"), "no output");
         assert!(log.contains("marker-in-path"), "no path");
         assert!(!log.contains("marker-in-content"), "content of a file");
-        for secret in never.iter().chain([&token]) {
-            assert!(!secret.found_in(log), "{} is in an audit log", secret.name);
+        for entry in never.iter().chain([&token]) {
+            assert!(!entry.found_in(log), "{} is in an audit log", entry.name);
         }
     }
     // The libraries' lines, which no executable role writes anywhere: the host
@@ -768,11 +768,11 @@ async fn invariant_7_no_secret_in_any_log() {
     // none of them. The access token is in exactly one kind: tungstenite writes
     // the request it sends, headers and all, at trace level (threat 25).
     for line in lines.iter().filter(|line| !line.is_ours()) {
-        for secret in &never {
+        for entry in &never {
             assert!(
-                !secret.found_in(&line.text),
+                !entry.found_in(&line.text),
                 "{} is in a library's log, in a line of {}",
-                secret.name,
+                entry.name,
                 line.target
             );
         }
