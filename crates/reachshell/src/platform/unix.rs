@@ -236,7 +236,7 @@ mod tests {
             output: None,
         };
         stuck.kill().expect("ended");
-        let patience = std::time::Duration::from_secs(60);
+        let patience = std::time::Duration::from_secs(10);
         let ended = tokio::time::timeout(patience, stuck.child.wait()).await;
         assert!(!ended.expect("it goes on").expect("a status").success());
     }
