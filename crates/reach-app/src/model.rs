@@ -90,7 +90,8 @@ pub enum Control {
     Deny,
     /// Ends the session.
     Disconnect,
-    /// Goes back to the end of the live view, where something happened.
+    /// Goes back to the end of the live view. Offered just while something is
+    /// kept that the view does not show, since it stands still.
     NewActivity,
     /// Closes the window.
     Close,
