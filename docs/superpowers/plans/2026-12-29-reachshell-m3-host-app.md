@@ -818,7 +818,7 @@ Only now does the window start a host.
   pub fn relay_of(setup: &RelaySetup, source: Source) -> Relay;
   // Screen gains: Setup(SetupScreen), Settings(SettingsScreen)
   pub struct SetupScreen { pub problem: Option<(Text, Vec<Shown>)>, pub replacing: bool }
-  pub struct SettingsScreen { pub relay: Option<Relay>, pub beside: Option<Text>, pub log_folder: PathBuf, pub version: &'static str,
+  pub struct SettingsScreen { pub relay: Option<Relay>, pub beside: Option<Text>, pub log_folder: Shown /* by the rule for names; the real path stays in the model, for ShowFolder */, pub version: &'static str,
                               pub frames_watched: bool, pub problem: Option<(Text, Vec<Shown>)> }
   // Control gains: SetupField, PasteFromClipboard, Continue, Settings, Back, ReplaceSetup, ForgetSetup
   // Action gains: PasteSetup(Zeroizing<String>), OpenSettings, LeaveSettings, ReplaceSetup, ForgetSetup

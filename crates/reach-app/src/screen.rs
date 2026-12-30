@@ -138,7 +138,7 @@ pub struct ApprovalScreen {
     /// The whole fingerprint of the device key. A plain text because the host
     /// core computes it: `SHA256:` and base64, so it holds nothing that could
     /// steer a screen. A helper cannot write it, but it can try keys until it
-    /// likes the first characters, a code of six digits among them (threat 24).
+    /// likes some of its characters, a code of six digits among them (threat 24).
     pub device: String,
     /// Whether commands will have administrator rights.
     pub elevated: bool,

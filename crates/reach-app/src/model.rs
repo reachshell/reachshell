@@ -960,8 +960,9 @@ fn why(error: &ConnectorError) -> Text {
 }
 
 /// The digits of a pasted code: exactly six, spaces and hyphens aside.
-/// Reads no further than the seventh, and into a place that cannot grow and so
-/// leave a copy behind.
+/// Stops at the seventh digit and at any other character; spaces and hyphens are
+/// read to the end. The digits go into a place that cannot grow and so leave a
+/// copy behind.
 fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
     let mut digits = Zeroizing::new([0; CODE_DIGITS]);
     let mut read = 0;
