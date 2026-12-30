@@ -297,6 +297,9 @@ crates/
                the lines, markers and wrapping of the terminal over the rules of
                `reach-text`. Its sanitiser and `reach-text`'s size form also serve
                what `reachshell` prints of a host, which gets both through it.
+  reach-app       the app without its window, and without a window toolkit. So far
+               its sentences in English and German, and the program's own values
+               that go into them (milestone 3).
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. So far it opens an empty window (milestone 3).
@@ -309,6 +312,7 @@ Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → no other crate of the workspace yet; `reach-host` later in milestone 3, never `reach-term`
+- `reach-app` → `reach-host`, `reach-text`, `reach-proto` and `reach-audit` (its sentences use only `reach-proto` and `reach-text`); no window toolkit, and never `reach-term`
 - `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only

@@ -1,0 +1,309 @@
+//! The English sentences.
+
+use super::Text;
+
+/// One arm for each sentence and none for the rest, so that a new one does not
+/// compile before it has its words here.
+// The first is for a wildcard that hides several sentences, the second for one.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+pub(super) fn en(text: Text) -> &'static str {
+    match text {
+        // The titles of the window.
+        Text::Title => "reachshell",
+        Text::TitleRequest => "reachshell · someone wants to connect",
+        Text::TitleSession => "reachshell · session active",
+
+        // On every screen.
+        Text::LanguageEn => "EN",
+        Text::LanguageDe => "DE",
+        Text::AlreadyOpen => "reachshell is already open.",
+
+        // Setup.
+        Text::SetupHeading => "Setup",
+        Text::SetupIntro => {
+            "The person who wants to help you has sent you a setup text. Paste it here. This is \
+             needed only once."
+        }
+        Text::SetupFieldHint => "Paste the setup text here (it starts with rss1.)",
+        Text::PasteFromClipboard => "Paste from clipboard",
+        Text::Continue => "Continue",
+        Text::SetupNote => {
+            "The text tells this program which relay the connection goes through. It does not \
+             yet let anyone onto this computer."
+        }
+
+        // What is wrong with a pasted setup text.
+        Text::SetupAnInvite => {
+            "This is an invite, not a setup text. Ask the person helping you for the setup text. \
+             It starts with rss1."
+        }
+        Text::SetupNotOne => "This is not a setup text. It starts with rss1.",
+        Text::SetupDamaged => "The setup text is damaged. Copy the whole text and paste it again.",
+        Text::SetupNewer => {
+            "This setup text was made by a newer version of reachshell. Get the current version \
+             of this program."
+        }
+        Text::SetupTooLong => "This text is too long to be a setup text.",
+        Text::SetupBadRelay => {
+            "The setup text names a relay address this program does not accept. Ask the person \
+             helping you for a new one."
+        }
+
+        // Start.
+        Text::StartHeading => "What would you like to do?",
+        Text::GetHelp => "Get help",
+        Text::GetHelpAbout => {
+            "Someone you know will be able to run commands on this computer with their AI agent. \
+             You see everything and can disconnect at any time."
+        }
+        Text::RunningAsUser => "Running without administrator rights",
+        Text::RunningAsAdministrator => "Running with administrator rights",
+        Text::Settings => "Settings",
+        Text::RestartAsAdministrator => "Restart as administrator",
+        Text::RestartFailed => "This program could not be restarted as administrator.",
+
+        // Before the invite.
+        Text::Starting => "Starting …",
+        Text::Cancel => "Cancel",
+        Text::ConnectingToRelay => "Connecting to the relay",
+        Text::StillTrying => "Still trying",
+
+        // Why the relay cannot be used.
+        Text::TroubleNameNotFound => {
+            "The address of the relay was not found. This computer may be offline. If it is \
+             online, the address may be wrong."
+        }
+        Text::TroubleCertificateNotTrusted => {
+            "The relay's certificate is not trusted, so no connection is made. The clock of this \
+             computer may be wrong: check the date and the time. If they are right, tell the \
+             person helping you."
+        }
+        Text::TroubleNotARelay => {
+            "Something answered at the address of the relay, but not as a relay does. The \
+             address may be wrong."
+        }
+        Text::TroubleNoConnection => {
+            "There is no connection to the relay. This computer may be offline, or the relay may \
+             be busy or not running."
+        }
+        Text::TroubleNoAnswer => {
+            "The relay is not answering. If this stays so, ask the person helping you whether \
+             its address is right."
+        }
+        Text::TroubleTooManyConnections => "The relay has too many connections at the moment.",
+        Text::TroubleOther => "The relay cannot be used at the moment.",
+        Text::RelayConflict => "The relay still has another connection for this invite.",
+        Text::RelayClosed => "No further connections can be made.",
+
+        // The invite.
+        Text::Warning => {
+            "Only continue if you know the person helping you and asked for this help yourself."
+        }
+        Text::WarningAbout => {
+            "Whoever gets this invite and is approved by you can run commands and transfer files \
+             on this computer."
+        }
+        Text::InviteHeading => "Your invite",
+        Text::CopyInvite => "Copy invite",
+        Text::Copied => "Copied",
+        Text::InviteValid => "Valid for another {time} minutes · works once",
+        Text::InviteWhatToDo => {
+            "Send the invite to the person helping you. Then wait here until they connect."
+        }
+        Text::WaitingForHelper => "Waiting for the helper …",
+
+        // Files of earlier commands: on the invite screen and in the live view.
+        Text::LeftoversRemain => {
+            "Some files of earlier commands could not be removed. Below are their folder, the \
+             first of them and the reason:"
+        }
+        Text::CleanUpUnavailable => {
+            "Files of earlier commands are not cleared away, because the file system cannot lock \
+             files:"
+        }
+
+        // The approval.
+        Text::ApprovalHeading => "Someone wants to connect.",
+        Text::CallsThemselves => "Calls themselves",
+        Text::NotVerified => "not verified",
+        Text::DeviceFingerprint => "Device fingerprint",
+        Text::RightsOfProgram => "Rights of this program",
+        Text::UserRights => "normal user rights",
+        Text::NotAnAdministrator => "not an administrator",
+        Text::AdministratorRights => {
+            "administrator rights: the helper can change anything on this computer"
+        }
+        Text::AiNotice => "What this computer outputs goes to the AI service your helper uses.",
+        Text::AskForCode => "Ask your helper for their six-digit code and type it here.",
+        Text::WrongCodeNote => "A wrong code refuses the connection and uses up the invite.",
+        Text::TimeToAnswer => "{time} minutes left to answer",
+        Text::Deny => "Deny",
+        Text::AllowConnection => "Allow connection",
+
+        // The bar of the live view, and what stands below the view.
+        Text::ConnectedTo => "Connected to",
+        Text::ConnectedFor => "for {time}",
+        Text::OneCommand => "1 command",
+        Text::Commands => "{n} commands",
+        Text::OneFile => "1 file",
+        Text::Files => "{n} files",
+        Text::Disconnect => "Disconnect",
+        Text::Disconnecting => "Disconnecting …",
+        Text::RecordedInLog => "Everything is recorded in a log on this computer.",
+        Text::ShowLogFolder => "Show log folder",
+        Text::NewActivity => "New activity below",
+
+        // Rows of the live view: commands.
+        Text::CommandHead => "#{n} · {shell}",
+        Text::LongCommandAhead => {
+            "The next command is unusually long (bytes: {bytes}, lines: {lines}). Read it to the \
+             end."
+        }
+        Text::LongCommandBehind => {
+            "That was the end of command #{n} (bytes: {bytes}, lines: {lines})."
+        }
+        Text::CommandRunning => "running for {n} s …",
+        Text::CommandEnded => "ended with code {code} · {time}",
+        Text::CommandTimedOut => "stopped because it took too long",
+        Text::CommandStopped => "stopped",
+        Text::OutputNotShown => "the rest of its output is not shown here",
+        Text::OutputHidden => "{n} more bytes of output are not shown",
+        Text::OutputMissing => {
+            "{n} bytes of output are missing above; this window could not keep up"
+        }
+        Text::EarlierNotShown => {
+            "Earlier entries that are no longer shown here: {n}. The log has them."
+        }
+
+        // Rows of the live view: transfers and information.
+        Text::FileToThisComputer => "#{n} · File to this computer ({size})",
+        Text::FileToThisComputerMayReplace => {
+            "#{n} · File to this computer ({size}), may replace a file that is there"
+        }
+        Text::FileFromThisComputer => "#{n} · File from this computer",
+        Text::FileWritten => "written",
+        Text::FileReplaced => "replaced the file that was there",
+        Text::FileSent => "sent {size}",
+        Text::FailedExists => "failed: a file is already there",
+        Text::FailedNotFound => "failed: no such file",
+        Text::FailedNotAFile => "failed: not a regular file",
+        Text::FailedIsADirectory => "failed: a directory is there",
+        Text::FailedTooLarge => "failed: the file is larger than 512 MiB",
+        Text::FailedNoParent => "failed: the directory above does not exist",
+        Text::FailedDenied => "failed: no permission",
+        Text::FailedNoSpace => "failed: no space left",
+        Text::FailedMismatch => {
+            "failed: it was cut short, or the content is not what was announced"
+        }
+        Text::FailedOverrun => "failed: more was sent than was acknowledged",
+        Text::FailedStalled => "failed: nothing moved for 60 seconds",
+        Text::FailedIo => "failed: the file could not be read or written",
+        Text::InfoAsked => "The helper asked what kind of computer this is.",
+
+        // The end.
+        Text::EndingTheSession => {
+            "Ending the session … Everything the helper started is being stopped."
+        }
+        Text::EndedHeading => "The session has ended.",
+        Text::NobodyHasAccess => "Nobody has access to this computer any more.",
+        Text::SummaryHelper => "Helper",
+        Text::SummaryDuration => "Duration",
+        Text::UnderOneMinute => "less than a minute",
+        Text::OneMinute => "1 minute",
+        Text::Minutes => "{n} minutes",
+        Text::SummaryCommands => "Commands",
+        Text::CommandsStopped => "{n}, {stopped} of them stopped",
+        Text::SummaryFiles => "Files",
+        Text::FilesSentAndReceived => "{sent} sent from this computer, {received} received",
+        Text::SummaryLog => "Log",
+        Text::Close => "Close",
+        Text::NewInvite => "New invite",
+
+        // Why a session ended.
+        Text::EndYouDisconnected => "You disconnected.",
+        Text::EndHelperEnded => "The helper ended the session.",
+        Text::EndConnectionLost => "The connection to the helper was lost.",
+        Text::EndHelperStalled => "The helper stopped responding.",
+        Text::EndTooManyRefusals => {
+            "The session ended because too many of the helper's commands were refused."
+        }
+        Text::EndNoLog => "The session did not begin because its log could not be made.",
+        Text::EndLogFailed => "The session ended because the log could no longer be written.",
+        Text::EndWindowCouldNotShow => {
+            "The session ended because this window could no longer show what happens."
+        }
+
+        // Why an invite was spent without a session.
+        Text::SpentYouRefused => "You refused the connection. The invite cannot be used again.",
+        Text::SpentYouDisconnected => "You disconnected. The invite cannot be used again.",
+        Text::SpentNotAnswered => {
+            "The request was not answered in time. The invite cannot be used again."
+        }
+        Text::SpentRefused => "The connection was refused. The invite cannot be used again.",
+        Text::SpentWrongCode => {
+            "The code did not match. The connection was refused and the invite cannot be used \
+             again."
+        }
+        Text::SpentTooManyFailures => {
+            "Too many failed attempts to connect. The invite cannot be used again."
+        }
+        Text::SpentExpired => "The invite has expired. Nobody connected.",
+
+        // Why there was no invite, and an end that took too long.
+        Text::RelayRefusedAccess => {
+            "The relay did not accept this program. Ask the person helping you for a new setup \
+             text."
+        }
+        Text::RelayNotReached => "The connection to the relay could not be made.",
+        Text::StartAuditDir => "The folder for the log cannot be used.",
+        Text::StartRunner => "The folder for the helper's commands cannot be used.",
+        Text::StartRandomness => "This computer gave no random numbers, so no invite can be made.",
+        Text::NotClosedInTime => {
+            "This program did not finish closing in time. Check that nothing the helper started \
+             is still running."
+        }
+
+        // Set up command line.
+        Text::SetUpCommandLine => "Set up command line",
+        Text::CommandLineNotShipped => {
+            "The command-line program is not beside this program. Unpack the whole download and \
+             start this program from there."
+        }
+        Text::CommandLineCopyFrom => "This file is copied:",
+        Text::CommandLineCopyTo => "The copy is written here:",
+        Text::CommandLineReplaces => "There is already a reachshell there. It will be replaced.",
+        Text::CommandLineChangesPath => {
+            "The folder of the copy is added at the end of your search path, so that a terminal \
+             finds reachshell. Administrator rights are not needed."
+        }
+        Text::CommandLineChangesNoFiles => "No other file is changed.",
+        Text::SetUp => "Set up",
+        Text::CommandLineDone => {
+            "The command line is set up. Open a new terminal and type reachshell."
+        }
+        Text::CommandLineAddLineMac => {
+            "If the terminal does not find reachshell, add this line to the file ~/.zprofile:"
+        }
+        Text::CommandLineAddLineLinux => {
+            "On most systems the terminal finds reachshell after you sign in again. If it does \
+             not, add this line to the start file of your shell:"
+        }
+        Text::CopyLine => "Copy",
+        Text::CommandLineFailed => {
+            "The command line could not be set up. If reachshell is running, end it and try again."
+        }
+        Text::RemoveCommandLine => "Remove command line",
+        Text::CommandLineOtherContent => {
+            "This file is not the one that came with this program. Something else may have put \
+             it there. Remove it all the same?"
+        }
+        Text::Remove => "Remove",
+        Text::CommandLineRemoved => "The command line has been removed.",
+        Text::CommandLineNotRemoved => {
+            "The command line could not be removed. If reachshell is running, end it and try again."
+        }
+    }
+}

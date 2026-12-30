@@ -1,0 +1,348 @@
+//! The German sentences. They say *du*, call the relay *Relay*, the invite
+//! *Einladung*, the setup text *Einrichtungs-Text*, the helper *Helfer*, the
+//! session *Sitzung*, the audit log *Protokoll* and the device fingerprint
+//! *Geräte-Kennung*.
+
+use super::Text;
+
+/// One arm for each sentence and none for the rest, so that a new one does not
+/// compile before it has its words here.
+// The first is for a wildcard that hides several sentences, the second for one.
+#[deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants
+)]
+pub(super) fn de(text: Text) -> &'static str {
+    match text {
+        // The titles of the window.
+        Text::Title => "reachshell",
+        Text::TitleRequest => "reachshell · jemand möchte sich verbinden",
+        Text::TitleSession => "reachshell · Sitzung aktiv",
+
+        // On every screen.
+        Text::LanguageEn => "EN",
+        Text::LanguageDe => "DE",
+        Text::AlreadyOpen => "reachshell ist bereits geöffnet.",
+
+        // Setup.
+        Text::SetupHeading => "Einrichtung",
+        Text::SetupIntro => {
+            "Die Person, die dir helfen will, hat dir einen Einrichtungs-Text geschickt. Füge \
+             ihn hier ein. Das ist nur einmal nötig."
+        }
+        Text::SetupFieldHint => "Einrichtungs-Text hier einfügen (beginnt mit rss1.)",
+        Text::PasteFromClipboard => "Aus Zwischenablage einfügen",
+        Text::Continue => "Weiter",
+        Text::SetupNote => {
+            "Der Text sagt dem Programm, über welches Relay die Verbindung läuft. Er erlaubt \
+             noch niemandem den Zugriff auf diesen Computer."
+        }
+
+        // What is wrong with a pasted setup text.
+        Text::SetupAnInvite => {
+            "Das ist eine Einladung, kein Einrichtungs-Text. Frage die Person, die dir hilft, \
+             nach dem Einrichtungs-Text. Er beginnt mit rss1."
+        }
+        Text::SetupNotOne => {
+            "Das ist kein Einrichtungs-Text. Ein Einrichtungs-Text beginnt mit rss1."
+        }
+        Text::SetupDamaged => {
+            "Der Einrichtungs-Text ist beschädigt. Kopiere den ganzen Text und füge ihn noch \
+             einmal ein."
+        }
+        Text::SetupNewer => {
+            "Dieser Einrichtungs-Text wurde mit einer neueren Version von reachshell erstellt. \
+             Besorge dir die aktuelle Version dieses Programms."
+        }
+        Text::SetupTooLong => "Dieser Text ist zu lang für einen Einrichtungs-Text.",
+        Text::SetupBadRelay => {
+            "Der Einrichtungs-Text nennt eine Relay-Adresse, die dieses Programm nicht annimmt. \
+             Frage die Person, die dir hilft, nach einem neuen."
+        }
+
+        // Start.
+        Text::StartHeading => "Was möchtest du tun?",
+        Text::GetHelp => "Hilfe bekommen",
+        Text::GetHelpAbout => {
+            "Jemand, den du kennst, soll mit seinem KI-Assistenten auf diesem Computer Befehle \
+             ausführen dürfen. Du siehst alles mit und kannst jederzeit trennen."
+        }
+        Text::RunningAsUser => "Läuft ohne Administratorrechte",
+        Text::RunningAsAdministrator => "Läuft mit Administratorrechten",
+        Text::Settings => "Einstellungen",
+        Text::RestartAsAdministrator => "Als Administrator neu starten",
+        Text::RestartFailed => {
+            "Dieses Programm konnte nicht als Administrator neu gestartet werden."
+        }
+
+        // Before the invite.
+        Text::Starting => "Wird gestartet …",
+        Text::Cancel => "Abbrechen",
+        Text::ConnectingToRelay => "Verbindung zum Relay wird hergestellt:",
+        Text::StillTrying => "Es wird weiter versucht",
+
+        // Why the relay cannot be used.
+        Text::TroubleNameNotFound => {
+            "Die Adresse des Relays wurde nicht gefunden. Vielleicht ist dieser Computer \
+             offline. Wenn er online ist, stimmt vielleicht die Adresse nicht."
+        }
+        Text::TroubleCertificateNotTrusted => {
+            "Dem Zertifikat des Relays wird nicht vertraut, deshalb wird keine Verbindung \
+             hergestellt. Vielleicht geht die Uhr dieses Computers falsch: Prüfe Datum und \
+             Uhrzeit. Wenn sie stimmen, sage der Person Bescheid, die dir hilft."
+        }
+        Text::TroubleNotARelay => {
+            "Unter der Adresse des Relays hat etwas geantwortet, aber nicht wie ein Relay. \
+             Vielleicht stimmt die Adresse nicht."
+        }
+        Text::TroubleNoConnection => {
+            "Es gibt keine Verbindung zum Relay. Vielleicht ist dieser Computer offline, oder \
+             das Relay ist überlastet oder läuft nicht."
+        }
+        Text::TroubleNoAnswer => {
+            "Das Relay antwortet nicht. Wenn das so bleibt, frage die Person, die dir hilft, ob \
+             die Adresse stimmt."
+        }
+        Text::TroubleTooManyConnections => "Das Relay hat im Moment zu viele Verbindungen.",
+        Text::TroubleOther => "Das Relay kann im Moment nicht benutzt werden.",
+        Text::RelayConflict => "Das Relay hat noch eine andere Verbindung für diese Einladung.",
+        Text::RelayClosed => "Es können keine weiteren Verbindungen hergestellt werden.",
+
+        // The invite.
+        Text::Warning => {
+            "Nur fortfahren, wenn du die Person kennst, die dir hilft, und selbst um diese Hilfe \
+             gebeten hast."
+        }
+        Text::WarningAbout => {
+            "Wer diese Einladung bekommt und von dir bestätigt wird, kann auf diesem Computer \
+             Befehle ausführen und Dateien übertragen."
+        }
+        Text::InviteHeading => "Deine Einladung",
+        Text::CopyInvite => "Einladung kopieren",
+        Text::Copied => "Kopiert",
+        Text::InviteValid => "Gültig noch {time} Minuten · nur einmal verwendbar",
+        Text::InviteWhatToDo => {
+            "Schicke die Einladung an die Person, die dir hilft. Danach wartest du hier, bis sie \
+             sich meldet."
+        }
+        Text::WaitingForHelper => "Warte auf den Helfer …",
+
+        // Files of earlier commands: on the invite screen and in the live view.
+        Text::LeftoversRemain => {
+            "Einige Dateien früherer Befehle konnten nicht entfernt werden. Darunter stehen ihr \
+             Ordner, die erste von ihnen und der Grund:"
+        }
+        Text::CleanUpUnavailable => {
+            "Dateien früherer Befehle werden nicht aufgeräumt, weil das Dateisystem keine \
+             Dateien sperren kann:"
+        }
+
+        // The approval.
+        Text::ApprovalHeading => "Jemand möchte sich verbinden",
+        Text::CallsThemselves => "Nennt sich",
+        Text::NotVerified => "nicht überprüft",
+        Text::DeviceFingerprint => "Geräte-Kennung",
+        Text::RightsOfProgram => "Rechte dieses Programms",
+        Text::UserRights => "normale Benutzerrechte",
+        Text::NotAnAdministrator => "kein Administrator",
+        Text::AdministratorRights => {
+            "Administratorrechte: Der Helfer kann alles auf diesem Computer ändern"
+        }
+        Text::AiNotice => {
+            "Was auf diesem Computer ausgegeben wird, geht an den KI-Dienst, den dein Helfer \
+             benutzt."
+        }
+        Text::AskForCode => {
+            "Frage deinen Helfer nach seinem sechsstelligen Code und tippe ihn hier ein."
+        }
+        Text::WrongCodeNote => {
+            "Ein falscher Code lehnt die Verbindung ab und verbraucht die Einladung."
+        }
+        Text::TimeToAnswer => "Noch {time} Minuten Zeit für die Antwort",
+        Text::Deny => "Ablehnen",
+        Text::AllowConnection => "Verbindung erlauben",
+
+        // The bar of the live view, and what stands below the view.
+        Text::ConnectedTo => "Verbunden mit",
+        Text::ConnectedFor => "seit {time}",
+        Text::OneCommand => "1 Befehl",
+        Text::Commands => "{n} Befehle",
+        Text::OneFile => "1 Datei",
+        Text::Files => "{n} Dateien",
+        Text::Disconnect => "Trennen",
+        Text::Disconnecting => "Wird getrennt …",
+        Text::RecordedInLog => "Alles wird in einem Protokoll auf diesem Computer festgehalten.",
+        Text::ShowLogFolder => "Protokoll-Ordner anzeigen",
+        Text::NewActivity => "Neues weiter unten",
+
+        // Rows of the live view: commands.
+        Text::CommandHead => "#{n} · {shell}",
+        Text::LongCommandAhead => {
+            "Der nächste Befehl ist ungewöhnlich lang (Bytes: {bytes}, Zeilen: {lines}). Lies \
+             ihn bis zum Ende."
+        }
+        Text::LongCommandBehind => {
+            "Das war das Ende von Befehl #{n} (Bytes: {bytes}, Zeilen: {lines})."
+        }
+        Text::CommandRunning => "läuft seit {n} s …",
+        Text::CommandEnded => "beendet mit Code {code} · {time}",
+        Text::CommandTimedOut => "abgebrochen, weil es zu lange gedauert hat",
+        Text::CommandStopped => "abgebrochen",
+        Text::OutputNotShown => "der Rest der Ausgabe wird hier nicht gezeigt",
+        Text::OutputHidden => "{n} weitere Bytes der Ausgabe werden nicht gezeigt",
+        Text::OutputMissing => {
+            "{n} Bytes der Ausgabe fehlen oben; dieses Fenster kam nicht hinterher"
+        }
+        Text::EarlierNotShown => {
+            "Frühere Einträge, die hier nicht mehr gezeigt werden: {n}. Sie stehen im Protokoll."
+        }
+
+        // Rows of the live view: transfers and information.
+        Text::FileToThisComputer => "#{n} · Datei auf diesen Computer ({size})",
+        Text::FileToThisComputerMayReplace => {
+            "#{n} · Datei auf diesen Computer ({size}), ersetzt vielleicht eine vorhandene Datei"
+        }
+        Text::FileFromThisComputer => "#{n} · Datei von diesem Computer",
+        Text::FileWritten => "geschrieben",
+        Text::FileReplaced => "hat die vorhandene Datei ersetzt",
+        Text::FileSent => "{size} gesendet",
+        Text::FailedExists => "fehlgeschlagen: dort ist schon eine Datei",
+        Text::FailedNotFound => "fehlgeschlagen: diese Datei gibt es nicht",
+        Text::FailedNotAFile => "fehlgeschlagen: keine gewöhnliche Datei",
+        Text::FailedIsADirectory => "fehlgeschlagen: dort ist ein Ordner",
+        Text::FailedTooLarge => "fehlgeschlagen: die Datei ist größer als 512 MiB",
+        Text::FailedNoParent => "fehlgeschlagen: den Ordner darüber gibt es nicht",
+        Text::FailedDenied => "fehlgeschlagen: keine Berechtigung",
+        Text::FailedNoSpace => "fehlgeschlagen: kein Speicherplatz mehr frei",
+        Text::FailedMismatch => {
+            "fehlgeschlagen: sie wurde abgebrochen, oder der Inhalt ist nicht der angekündigte"
+        }
+        Text::FailedOverrun => "fehlgeschlagen: es wurde mehr gesendet als bestätigt",
+        Text::FailedStalled => "fehlgeschlagen: 60 Sekunden lang hat sich nichts bewegt",
+        Text::FailedIo => "fehlgeschlagen: die Datei konnte nicht gelesen oder geschrieben werden",
+        Text::InfoAsked => "Der Helfer hat gefragt, was für ein Computer das ist.",
+
+        // The end.
+        Text::EndingTheSession => {
+            "Die Sitzung wird beendet … Alles, was der Helfer gestartet hat, wird gestoppt."
+        }
+        Text::EndedHeading => "Die Sitzung ist beendet",
+        Text::NobodyHasAccess => "Niemand hat mehr Zugriff auf diesen Computer.",
+        Text::SummaryHelper => "Helfer",
+        Text::SummaryDuration => "Dauer",
+        Text::UnderOneMinute => "weniger als eine Minute",
+        Text::OneMinute => "1 Minute",
+        Text::Minutes => "{n} Minuten",
+        Text::SummaryCommands => "Befehle",
+        Text::CommandsStopped => "{n}, davon {stopped} abgebrochen",
+        Text::SummaryFiles => "Dateien",
+        Text::FilesSentAndReceived => "{sent} von diesem Computer gesendet, {received} empfangen",
+        Text::SummaryLog => "Protokoll",
+        Text::Close => "Schließen",
+        Text::NewInvite => "Neue Einladung",
+
+        // Why a session ended.
+        Text::EndYouDisconnected => "Du hast die Verbindung getrennt.",
+        Text::EndHelperEnded => "Der Helfer hat die Sitzung beendet.",
+        Text::EndConnectionLost => "Die Verbindung zum Helfer ist abgebrochen.",
+        Text::EndHelperStalled => "Der Helfer hat nicht mehr reagiert.",
+        Text::EndTooManyRefusals => {
+            "Die Sitzung wurde beendet, weil zu viele Befehle des Helfers abgelehnt wurden."
+        }
+        Text::EndNoLog => {
+            "Die Sitzung hat nicht begonnen, weil ihr Protokoll nicht angelegt werden konnte."
+        }
+        Text::EndLogFailed => {
+            "Die Sitzung wurde beendet, weil das Protokoll nicht mehr geschrieben werden konnte."
+        }
+        Text::EndWindowCouldNotShow => {
+            "Die Sitzung wurde beendet, weil dieses Fenster nicht mehr zeigen konnte, was passiert."
+        }
+
+        // Why an invite was spent without a session.
+        Text::SpentYouRefused => {
+            "Du hast die Verbindung abgelehnt. Die Einladung kann nicht noch einmal verwendet \
+             werden."
+        }
+        Text::SpentYouDisconnected => {
+            "Du hast die Verbindung getrennt. Die Einladung kann nicht noch einmal verwendet \
+             werden."
+        }
+        Text::SpentNotAnswered => {
+            "Die Anfrage wurde nicht rechtzeitig beantwortet. Die Einladung kann nicht noch \
+             einmal verwendet werden."
+        }
+        Text::SpentRefused => {
+            "Die Verbindung wurde abgelehnt. Die Einladung kann nicht noch einmal verwendet werden."
+        }
+        Text::SpentWrongCode => {
+            "Der Code hat nicht gestimmt. Die Verbindung wurde abgelehnt, und die Einladung kann \
+             nicht noch einmal verwendet werden."
+        }
+        Text::SpentTooManyFailures => {
+            "Zu viele fehlgeschlagene Verbindungsversuche. Die Einladung kann nicht noch einmal \
+             verwendet werden."
+        }
+        Text::SpentExpired => "Die Einladung ist abgelaufen. Niemand hat sich verbunden.",
+
+        // Why there was no invite, and an end that took too long.
+        Text::RelayRefusedAccess => {
+            "Das Relay hat dieses Programm nicht angenommen. Frage die Person, die dir hilft, \
+             nach einem neuen Einrichtungs-Text."
+        }
+        Text::RelayNotReached => "Die Verbindung zum Relay konnte nicht hergestellt werden.",
+        Text::StartAuditDir => "Der Ordner für das Protokoll kann nicht benutzt werden.",
+        Text::StartRunner => "Der Ordner für die Befehle des Helfers kann nicht benutzt werden.",
+        Text::StartRandomness => {
+            "Dieser Computer hat keine Zufallszahlen geliefert; es kann keine Einladung erstellt \
+             werden."
+        }
+        Text::NotClosedInTime => {
+            "Dieses Programm wurde mit dem Beenden nicht rechtzeitig fertig. Prüfe, ob noch \
+             etwas läuft, das der Helfer gestartet hat."
+        }
+
+        // Set up command line.
+        Text::SetUpCommandLine => "Befehlszeile einrichten",
+        Text::CommandLineNotShipped => {
+            "Das Befehlszeilen-Programm liegt nicht neben diesem Programm. Entpacke den ganzen \
+             Download und starte dieses Programm von dort."
+        }
+        Text::CommandLineCopyFrom => "Diese Datei wird kopiert:",
+        Text::CommandLineCopyTo => "Die Kopie wird hier angelegt:",
+        Text::CommandLineReplaces => "Dort gibt es schon ein reachshell. Es wird ersetzt.",
+        Text::CommandLineChangesPath => {
+            "Der Ordner der Kopie wird am Ende deines Suchpfads eingetragen, damit ein Terminal \
+             reachshell findet. Administratorrechte sind nicht nötig."
+        }
+        Text::CommandLineChangesNoFiles => "Es wird keine andere Datei geändert.",
+        Text::SetUp => "Einrichten",
+        Text::CommandLineDone => {
+            "Die Befehlszeile ist eingerichtet. Öffne ein neues Terminal und tippe reachshell."
+        }
+        Text::CommandLineAddLineMac => {
+            "Wenn das Terminal reachshell nicht findet, trage diese Zeile in die Datei \
+             ~/.zprofile ein:"
+        }
+        Text::CommandLineAddLineLinux => {
+            "Auf den meisten Systemen findet das Terminal reachshell, wenn du dich neu \
+             angemeldet hast. Wenn nicht, trage diese Zeile in die Startdatei deiner Shell ein:"
+        }
+        Text::CopyLine => "Kopieren",
+        Text::CommandLineFailed => {
+            "Die Befehlszeile konnte nicht eingerichtet werden. Falls reachshell gerade läuft, \
+             beende es und versuche es noch einmal."
+        }
+        Text::RemoveCommandLine => "Befehlszeile entfernen",
+        Text::CommandLineOtherContent => {
+            "Diese Datei ist nicht die, die mit diesem Programm kam. Vielleicht stammt sie von \
+             woanders. Trotzdem entfernen?"
+        }
+        Text::Remove => "Entfernen",
+        Text::CommandLineRemoved => "Die Befehlszeile wurde entfernt.",
+        Text::CommandLineNotRemoved => {
+            "Die Befehlszeile konnte nicht entfernt werden. Falls reachshell gerade läuft, \
+             beende es und versuche es noch einmal."
+        }
+    }
+}

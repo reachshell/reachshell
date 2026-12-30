@@ -14,6 +14,7 @@ rust-version = "1.101"
 # `fcntl` on a number that may name no descriptor, which rustix has no safe
 # form for.
 libc = { version = "0.2", default-features = false }
+reach-app = { path = "crates/reach-app", version = "0.1.0" }
 reach-audit = { path = "crates/reach-audit", version = "0.1.0" }
 reach-client = { path = "crates/reach-client", version = "0.1.0" }
 reach-host = { path = "crates/reach-host", version = "0.1.0" }

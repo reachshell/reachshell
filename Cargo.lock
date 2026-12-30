@@ -2812,6 +2812,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "reach-app"
+version = "0.1.0"
+dependencies = [
+ "reach-audit",
+ "reach-host",
+ "reach-proto",
+ "reach-text",
+]
+
+[[package]]
 name = "reach-audit"
 version = "0.1.0"
 dependencies = [
