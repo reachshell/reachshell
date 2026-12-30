@@ -145,11 +145,13 @@ pub enum Action {
     Disconnect,
     /// The live view was scrolled.
     Scrolled {
-        /// Whether its last row is in sight now.
+        /// Whether the last row it shows is in sight now. The view follows its
+        /// end again if nothing is hidden behind that row; if something is, this
+        /// is a scroll like any other, and shows it.
         at_end: bool,
         /// The first row in sight, by the [`Row::id`](crate::Row::id) it was
         /// drawn with, so that it is the row the person saw whatever came
-        /// since. None if there is none; it means nothing at the end.
+        /// since. None if there is none.
         top: Option<RowId>,
     },
     /// "New activity below".
@@ -656,7 +658,8 @@ impl App {
                 vec![Effect::Disconnect]
             }
             Action::Scrolled { at_end: false, top } => self.scrolled_up(top),
-            Action::Scrolled { at_end: true, .. } | Action::FollowEnd => self.follow_end(),
+            Action::Scrolled { at_end: true, top } => self.scrolled_to_end(top),
+            Action::FollowEnd => self.follow_end(),
             Action::CloseWindow | Action::Close => self.close(),
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
@@ -738,6 +741,14 @@ impl App {
     fn scrolled_up(&mut self, top: Option<RowId>) -> Vec<Effect> {
         if let Some(view) = &mut self.view {
             view.stand_still(top);
+            self.raise();
+        }
+        Vec::new()
+    }
+
+    fn scrolled_to_end(&mut self, top: Option<RowId>) -> Vec<Effect> {
+        let view = self.view.as_mut();
+        if view.is_some_and(|view| view.scrolled_to_end(top)) {
             self.raise();
         }
         Vec::new()

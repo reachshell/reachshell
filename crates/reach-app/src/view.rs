@@ -874,6 +874,17 @@ impl View {
         });
     }
 
+    /// The person scrolled to the last row that is shown, and this row is at the
+    /// top now. That is the end only if nothing is hidden: the window may have
+    /// drawn before something came. Gives whether anything changed.
+    pub(crate) fn scrolled_to_end(&mut self, top: Option<RowId>) -> bool {
+        if self.has_news() {
+            self.stand_still(top);
+            return true;
+        }
+        self.follow_end()
+    }
+
     /// The person went back to the end. Gives whether they were away from it.
     pub(crate) fn follow_end(&mut self) -> bool {
         self.let_go()
@@ -1933,9 +1944,12 @@ mod tests {
             assert_eq!(news(&app), None);
             up(&mut app, 0);
             app.event(output(2, false, "d"), now + secs(2));
+            // Scrolling there first brings what was hidden.
+            app.action(to_end(), now + secs(2));
+            assert!(!view(&app).follows_end());
+            assert_eq!(news(&app), None);
             app.action(to_end(), now + secs(2));
             assert!(view(&app).follows_end());
-            assert_eq!(news(&app), None);
         }
         let before = app.revision();
         app.action(to_end(), now + secs(2));
@@ -2270,13 +2284,63 @@ mod tests {
         // Down to the last row again, and it is.
         app.action(to_end(), now);
         assert!(view(&app).follows_end());
-        // More came between the frame and the scroll: it is the end that counts.
+    }
+
+    /// The frame was drawn, then came output, and then the scroll to its last
+    /// row. The person was told nothing of it, so the view does not go past it.
+    #[test]
+    fn a_scroll_to_an_end_that_is_none_any_more_is_a_scroll_like_any_other() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(started(1, "a"), now);
+        app.event(output(1, false, "b\nc\n"), now);
         up(&mut app, 0);
+        // The frame has the rows from "b" on.
+        let seen = all(&app);
+        let bottom = Action::Scrolled {
+            at_end: true,
+            top: Some(seen[2].id),
+        };
+        assert_eq!(drawn(&app)[2], "  b");
+        app.event(output(1, false, "d\ne\n"), now);
         app.event(HostEvent::InfoSent { seq: 2 }, now);
-        app.action(to_end(), now);
+        app.action(bottom.clone(), now);
+        assert!(!view(&app).follows_end());
+        assert_eq!((top(&app), view(&app).top()), ("  b".into(), Some(2)));
+        assert_eq!(all(&app)[..4], seen[..4]);
+        assert_eq!(drawn(&app)[4..6], ["  d", "  e"]);
+        assert_eq!(view(&app).rows(), seen.len() + 3);
+        // It is still from then on, and says so if there is more.
+        assert_eq!(offer(&app, Control::NewActivity), None);
+        app.event(output(1, false, "f"), now);
+        assert_eq!(view(&app).rows(), seen.len() + 3);
+        assert_eq!(offer(&app, Control::NewActivity), Some(true));
+        app.action(bottom.clone(), now);
+        assert!(!view(&app).follows_end());
+        // Nothing came in between: the end.
+        app.action(bottom.clone(), now);
         assert!(view(&app).follows_end());
-        assert_eq!(news(&app), None);
-        assert_eq!(view(&app).rows(), 5);
+        // While it follows, there is nothing to stop at.
+        app.event(output(1, false, "g"), now);
+        app.action(bottom, now);
+        assert!(view(&app).follows_end());
+    }
+
+    /// The last row grows in its place, and no row is added.
+    #[test]
+    fn text_that_goes_on_in_the_last_row_is_new_activity() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.event(started(1, "a"), now);
+        app.event(output(1, false, "a"), now);
+        up(&mut app, 0);
+        let rows = view(&app).rows();
+        app.event(output(1, false, "b"), now);
+        assert_eq!(drawn(&app)[2], "  a");
+        assert_eq!(offer(&app, Control::NewActivity), Some(true));
+        app.action(Action::FollowEnd, now);
+        assert_eq!(view(&app).rows(), rows);
+        assert_eq!(drawn(&app)[2], "  ab");
     }
 
     /// An older one can go after it, if it ran longer.
@@ -2459,6 +2523,7 @@ mod tests {
         Step(Step),
         Note,
         Up(prop::sample::Index),
+        ToEnd(prop::sample::Index),
         End,
     }
 
@@ -2469,11 +2534,14 @@ mod tests {
             12 => prop::sample::select(vec![
                 "\n", "\n", "\n\n", "\r", "\r", "\r\n", "", "x", "\t", "\u{301}",
             ]).prop_map(|text| text.as_bytes().to_vec()),
+            // Goes on in the last row.
+            12 => prop::sample::select(vec!["x", "yz", "\u{20ac}"])
+                .prop_map(|text| text.as_bytes().to_vec()),
             2 => prop::sample::select(b"\xe2\x82\xac".to_vec()).prop_map(|byte| vec![byte]),
             1 => prop::sample::select(vec![OUTPUT_SHOWN, OUTPUT_SHOWN - 1])
                 .prop_map(|bytes| vec![b'x'; bytes]),
         ];
-        let chunks = prop::collection::vec((any::<bool>(), chunk), 0..3);
+        let chunks = prop::collection::vec((prop::bool::weighted(0.2), chunk), 0..3);
         let text = || prop::sample::select(vec!["", "a", "\n", "a\n"]).prop_map(str::to_owned);
         prop_oneof![
             40 => (place.clone(), chunks).prop_map(|(at, chunks)| Move::Step(Step::Output(at, chunks))),
@@ -2484,6 +2552,7 @@ mod tests {
             1 => Just(Move::Step(Step::SessionEnd)),
             2 => Just(Move::Note),
             20 => any::<prop::sample::Index>().prop_map(Move::Up),
+            8 => any::<prop::sample::Index>().prop_map(Move::ToEnd),
             3 => Just(Move::End),
         ]
     }
@@ -2603,6 +2672,32 @@ mod tests {
                         let row = rows.get(at.index(rows.len().max(1)));
                         view.stand_still(row.map(|row| row.id));
                         prop_assert!(!view.has_news());
+                    }
+                    Move::ToEnd(at) => {
+                        let (rows, before) = (from(&view, 0), told(&view));
+                        let row = rows.get(at.index(rows.len().max(1)));
+                        let follows = view.follows_end() || !view.has_news();
+                        view.scrolled_to_end(row.map(|row| row.id));
+                        prop_assert_eq!(view.follows_end(), follows);
+                        let after = told(&view);
+                        prop_assert_eq!(&after, &told(&twin));
+                        // All that was shown is there, in its order. A line can
+                        // have gone on, and a command that ran have ended.
+                        let mut rest = after.iter();
+                        for (id, said) in before {
+                            if let Place::Last(_) = id.0 {
+                                continue;
+                            }
+                            prop_assert!(rest.any(|(now, says)| *now == id && says.starts_with(&said)));
+                        }
+                        if let (Some(row), Some(top)) = (row, view.top()) {
+                            let named = from(&view, top).remove(0).id;
+                            let same = match row.id.0 {
+                                Place::Last(id) => matches!(named.0, Place::Entry(at, _) | Place::Last(at) if at == id),
+                                _ => named == row.id,
+                            };
+                            prop_assert!(same);
+                        }
                     }
                     Move::End => {
                         view.follow_end();
