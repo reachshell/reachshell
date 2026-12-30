@@ -1643,21 +1643,24 @@ fn device_key_readable_by_others_is_refused() {
 
 #[test]
 fn the_default_label_names_user_and_machine() {
+    // It names a person and their machine, so no message here prints it.
     let label = default_label();
     let (user, machine) = label.split_once('@').expect("user@machine");
-    assert!(!user.is_empty() && !machine.is_empty(), "{label}");
+    assert!(!user.is_empty(), "no user");
+    assert!(!machine.is_empty(), "no machine");
     // Tests cannot set these, so the label is held to what is there.
     #[cfg(unix)]
     if let Ok(name) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))
         && !name.is_empty()
     {
-        assert!(label.starts_with(&format!("{name}@")), "{label}");
+        let named = label.starts_with(&format!("{name}@"));
+        assert!(named, "not the user of the environment");
     }
     #[cfg(unix)]
     {
         let said = std::process::Command::new("uname").arg("-n").output();
         let said = String::from_utf8(said.unwrap().stdout).unwrap();
-        assert_eq!(machine, said.trim_end());
+        assert!(machine == said.trim_end(), "not the name `uname` says");
     }
 }
 
