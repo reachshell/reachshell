@@ -330,9 +330,10 @@ impl RelayCore {
             // What is no HTTP gets no answer, and neither does a failure of the
             // connection or of a limit, below.
             Err(Error::Protocol(ProtocolError::HttparseError(_))) => return None,
-            // The request was read and is not an upgrade that can be accepted.
-            Err(Error::Protocol(_)) => {
-                self.answer_plain(stream, &taken, peer, place).await;
+            // The request was read and is not an upgrade that can be accepted, or
+            // its target is no URI.
+            Err(Error::Protocol(_) | Error::HttpFormat(_)) => {
+                self.answer_plain(stream, taken, peer, place).await;
                 return None;
             }
             Err(_) => return None,
@@ -356,13 +357,15 @@ impl RelayCore {
     async fn answer_plain(
         &self,
         mut stream: Box<dyn Io>,
-        taken: &[u8],
+        taken: Vec<u8>,
         peer: IpAddr,
         place: Option<AddressPermit>,
     ) {
-        let Some(request) = plain_request(taken) else {
+        let Some(request) = plain_request(&taken) else {
             return;
         };
+        // Not held while a slow peer takes the answer.
+        drop(taken);
         // Behind a proxy the client is known only now.
         let place = place.or_else(|| {
             let client = forwarded_address(&request.headers).unwrap_or(peer);

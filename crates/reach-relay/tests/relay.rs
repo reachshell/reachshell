@@ -1049,6 +1049,13 @@ async fn every_other_plain_request_gets_one_and_the_same_not_found() {
         "//health",
         "/%68ealth",
         "http://relay.test/health",
+        // Targets that are no URI to the HTTP library.
+        "/<x>",
+        "/?q=<a>",
+        "/?q=\"a\"",
+        "/health?<",
+        "/`x`",
+        "http://",
         "/v1/session/",
         &relay_path(&taken, Role::Host),
         &relay_path(&taken, Role::Helper),
@@ -1127,6 +1134,9 @@ async fn an_incomplete_upgrade_is_a_plain_request() {
         let health = ask(&core, "GET /health HTTP/1.1", &headers).await;
         assert_eq!(health, HEALTHY);
     }
+    // Nor is one in HTTP/1.0, which has none.
+    let health = ask(&core, "GET /health HTTP/1.0", UPGRADE).await;
+    assert_eq!(health, HEALTHY);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1142,6 +1152,9 @@ async fn what_is_no_whole_request_within_the_limits_is_closed_without_an_answer(
         "GET /health\r\n\r\n".to_owned(),
         "GET /health HTTP/2.0\r\n\r\n".to_owned(),
         "\u{16}\u{3}\u{1}\r\n\r\n".to_owned(),
+        // An upgrade whose target is no URI.
+        format!("GET /<x> HTTP/1.1\r\n{UPGRADE}\r\n"),
+        format!("GET /health?< HTTP/1.1\r\n{UPGRADE}\r\n"),
         // An upgrade that goes on before it was answered.
         format!("GET {session} HTTP/1.1\r\n{UPGRADE}\r\nearly"),
         format!("GET /health HTTP/1.1\r\n{UPGRADE}\r\nearly"),
@@ -1154,6 +1167,23 @@ async fn what_is_no_whole_request_within_the_limits_is_closed_without_an_answer(
     let slow = exchange(&core, "GET /health HTTP/1.1\r\nHost: relay.test\r\n").await;
     assert_eq!(slow, "");
     assert_eq!(started.elapsed(), CONNECT_TIMEOUT);
+}
+
+/// Reading a head in pieces costs the relay more than sending it does.
+#[tokio::test(start_paused = true)]
+async fn a_head_in_very_many_small_pieces_is_closed_without_an_answer() {
+    let core = open(RelayLimits::default());
+    let request = format!("GET /health HTTP/1.1\r\nX: {}\r\n\r\n", "x".repeat(100));
+    let mut stream = serve_duplex(&core, PEER);
+    for byte in request.as_bytes() {
+        if stream.write_all(&[*byte]).await.is_err() {
+            break;
+        }
+        settle().await;
+    }
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).await.unwrap();
+    assert_eq!(answer, "");
 }
 
 /// A health check whose answer is not taken, so that it holds its places.

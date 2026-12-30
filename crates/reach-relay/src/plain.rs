@@ -10,7 +10,7 @@ use std::task::{Context, Poll, ready};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_tungstenite::tungstenite::handshake::machine::TryParse;
 use tokio_tungstenite::tungstenite::handshake::server::{Request, create_response};
-use tokio_tungstenite::tungstenite::http::HeaderMap;
+use tokio_tungstenite::tungstenite::http::{HeaderMap, Method, Version};
 
 /// An answer. Both parts are fixed, so it is the same bytes every time.
 #[derive(Debug, PartialEq, Eq)]
@@ -42,21 +42,28 @@ pub(crate) struct PlainRequest {
 
 /// Reads a request that the WebSocket handshake turned down, from the bytes the
 /// handshake took. `None` if its head is not whole, or if it is an upgrade after
-/// all, turned down for what came after it.
+/// all, turned down for its target or for what came after it.
 pub(crate) fn plain_request(taken: &[u8]) -> Option<PlainRequest> {
-    if let Ok(Some((_, request))) = Request::try_parse(taken)
-        && create_response(&request).is_ok()
-    {
-        return None;
-    }
     // As the HTTP parser does, which skips empty lines before a request.
     let start = taken.iter().position(|byte| !b"\r\n".contains(byte))?;
     let mut parts = taken.get(start..)?.splitn(2, |byte| *byte == b'\n');
     let (line, rest) = (parts.next()?, parts.next()?);
-    // The library's request type knows no method but GET and no HTTP/1.0.
+    // Not read as the library's request type, which knows no method but GET, no
+    // HTTP/1.0 and no target that is not a URI.
     let (_, headers) = HeaderMap::try_parse(rest).ok()??;
     let mut words = line.trim_ascii_end().split(|byte| *byte == b' ');
-    let (method, target) = (words.next()?, words.next()?);
+    let (method, target, version) = (words.next()?, words.next()?, words.next()?);
+    // What an upgrade is, the library says. The target has no part in it, so one
+    // that is no URI does not make a plain request of an upgrade.
+    let mut request = Request::new(());
+    *request.method_mut() = Method::from_bytes(method).ok()?;
+    if version != b"HTTP/1.1" {
+        *request.version_mut() = Version::HTTP_10;
+    }
+    *request.headers_mut() = headers;
+    if create_response(&request).is_ok() {
+        return None;
+    }
     let answer = match (method, target) {
         // One spelling, as for a session: no query, no other form of the path.
         (b"GET" | b"HEAD", b"/health") => HEALTHY,
@@ -64,7 +71,7 @@ pub(crate) fn plain_request(taken: &[u8]) -> Option<PlainRequest> {
     };
     let body = if method == b"HEAD" { "" } else { answer.body };
     Some(PlainRequest {
-        headers,
+        headers: request.into_parts().0.headers,
         answer: [answer.head, body].concat(),
     })
 }
@@ -86,8 +93,10 @@ impl<S: AsyncRead + Unpin> AsyncRead for Kept<S> {
         let this = self.get_mut();
         let before = buf.filled().len();
         ready!(Pin::new(&mut this.stream).poll_read(cx, buf))?;
-        this.taken
-            .extend_from_slice(buf.filled().get(before..).unwrap_or_default());
+        let new = buf.filled().get(before..).unwrap_or_default();
+        // No more room than needed: there is one of these for each connection.
+        this.taken.reserve_exact(new.len());
+        this.taken.extend_from_slice(new);
         Poll::Ready(Ok(()))
     }
 }
