@@ -69,7 +69,8 @@ pub enum HostEvent {
         /// What the helper calls itself. Untrusted, for display only, and only
         /// through `reach_text::shown_label`: the helper chooses the
         /// verification code too and can write it here, for the person to read
-        /// off the screen.
+        /// off the screen. `shown_label` hides digits beyond three; a code in
+        /// words or look-alike letters still shows (threat 24).
         label: String,
         /// The device key it proved to hold.
         device: DeviceKeyFingerprint,
