@@ -21,6 +21,7 @@ use crate::screen::{
     SetupScreen, StartScreen,
 };
 use crate::view::{RowId, View};
+use crate::watch::{Presence, Watch, says_what_happens};
 use crate::{Language, Text};
 
 /// How long the code boxes take no keys after a request appeared, unless the
@@ -30,6 +31,11 @@ pub const KEYS_AFTER: Duration = Duration::from_secs(1);
 
 /// How long the button says that the invite was copied.
 pub const COPIED_FOR: Duration = Duration::from_secs(2);
+
+/// How long a host that was told to disconnect is waited for, before
+/// [`Report::HostClosed`] says that it did not close in time. Terminal mode has
+/// the same limit.
+pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Digits of a verification code.
 const CODE_DIGITS: usize = 6;
@@ -68,6 +74,9 @@ pub struct Start {
     pub log_folder: PathBuf,
     /// Its version.
     pub version: &'static str,
+    /// Whether the window can tell a system that does not ask it to draw from a
+    /// window that hangs. If not, a session is not ended for want of a frame.
+    pub watch_frames: bool,
 }
 
 /// A control the window draws. The window draws exactly the offered ones, each
@@ -115,8 +124,8 @@ pub struct Offer {
 /// Pressing an offered control gives the action of the same name;
 /// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
 /// [`Control::LanguageSwitch`] gives `SetLanguage` and [`Control::NewActivity`]
-/// gives `FollowEnd`. `ClickInWindow`, `CloseWindow` and `Scrolled` come from the
-/// window itself and are never offered.
+/// gives `FollowEnd`. `ClickInWindow`, `CloseWindow`, `Scrolled` and `Window` come
+/// from the window itself and are never offered.
 ///
 /// `Debug` leaves out what was typed or pasted.
 #[derive(Clone, PartialEq)]
@@ -158,6 +167,9 @@ pub enum Action {
     FollowEnd,
     /// The window was asked to close.
     CloseWindow,
+    /// The system began or stopped asking the window to draw, and there is no
+    /// frame to say so with ([`App::drawn`]). Sent when that changes.
+    Window(Presence),
     /// "Close".
     Close,
     /// "Show log folder".
@@ -182,7 +194,9 @@ impl Action {
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled { .. } => return None,
+            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled { .. } | Self::Window(_) => {
+                return None;
+            }
         })
     }
 }
@@ -205,6 +219,7 @@ impl std::fmt::Debug for Action {
             Self::Scrolled { at_end, top } => return write!(f, "Scrolled({at_end}, {top:?})"),
             Self::FollowEnd => "FollowEnd",
             Self::CloseWindow => "CloseWindow",
+            Self::Window(presence) => return write!(f, "Window({presence:?})"),
             Self::Close => "Close",
             Self::ShowLogFolder => "ShowLogFolder",
             Self::SetLanguage(language) => return write!(f, "SetLanguage({language:?})"),
@@ -286,7 +301,7 @@ enum HostIs {
 ///
 /// Every method that takes the time brings what the screen shows of it up to
 /// date first, so an action is judged by the moment it was made and not by the
-/// last tick.
+/// last tick. Only [`drawn`](Self::drawn) does not.
 pub struct App {
     start: Start,
     language: Language,
@@ -309,6 +324,7 @@ pub struct App {
     heard: Heard,
     /// The rows of the session that is shown, from its begin.
     view: Option<View>,
+    watch: Watch,
 }
 
 impl App {
@@ -317,6 +333,8 @@ impl App {
     pub fn new(start: Start, now: Instant) -> Self {
         let mut app = Self::with_screen(first_screen(&start), start);
         app.counts_from = Some(now);
+        // The first tick can come after a gap as well.
+        app.watch.tick(now);
         app
     }
 
@@ -333,6 +351,7 @@ impl App {
             can_show_folder: false,
             log_folder: PathBuf::new(),
             version: env!("CARGO_PKG_VERSION"),
+            watch_frames: true,
         };
         Self::with_screen(Screen::AlreadyOpen, start)
     }
@@ -340,6 +359,7 @@ impl App {
     fn with_screen(screen: Screen, start: Start) -> Self {
         Self {
             language: start.language,
+            watch: Watch::new(start.watch_frames),
             start,
             screen,
             revision: 0,
@@ -443,6 +463,9 @@ impl App {
     pub fn event(&mut self, event: HostEvent, now: Instant) -> Vec<Effect> {
         self.revision = self.revision.saturating_add(1);
         self.refresh(now);
+        if says_what_happens(&event) {
+            self.watch.happened(self.revision, now);
+        }
         if let Some(view) = &mut self.view {
             view.event(&event);
         }
@@ -503,8 +526,12 @@ impl App {
                     self.screen,
                     Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
                 ) {
-                    self.answered = false;
-                    self.heard.did = Did::Nothing;
+                    // A host that was told to disconnect takes no answer, and
+                    // what ended it stays the cause.
+                    self.answered = self.host == HostIs::Ending;
+                    if self.heard.did != Did::WindowCouldNotShow {
+                        self.heard.did = Did::Nothing;
+                    }
                     self.heard.label = shown_label(&label);
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
@@ -603,6 +630,7 @@ impl App {
                 self.host = HostIs::Running;
                 self.notes.clear();
                 self.heard = Heard::default();
+                self.watch.forget();
                 self.show(Screen::Starting);
                 vec![Effect::StartHost]
             }
@@ -646,21 +674,15 @@ impl App {
             }
             Action::Allow => self.allow(),
             Action::Deny => self.deny(),
-            Action::Disconnect => {
-                self.host = HostIs::Ending;
-                if self.heard.end.is_none() {
-                    self.heard.did = Did::Disconnected;
-                }
-                if let Screen::Live(live) = &mut self.screen {
-                    live.disconnecting = true;
-                }
-                self.raise();
-                vec![Effect::Disconnect]
-            }
+            Action::Disconnect => self.disconnect(Did::Disconnected),
             Action::Scrolled { at_end: false, top } => self.scrolled_up(top),
             Action::Scrolled { at_end: true, top } => self.scrolled_to_end(top),
             Action::FollowEnd => self.follow_end(),
             Action::CloseWindow | Action::Close => self.close(),
+            Action::Window(presence) => {
+                self.watch.window(presence, now);
+                Vec::new()
+            }
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
                 if language == self.language {
@@ -673,10 +695,77 @@ impl App {
         }
     }
 
-    /// Lets time pass, about once a second.
+    /// Lets time pass, about once a second. The ticks have to come from
+    /// something that does not wait for the window: a gap between them is taken
+    /// for a time in which nothing ran ([`TICK_GAP`](crate::TICK_GAP)).
     pub fn tick(&mut self, now: Instant) -> Vec<Effect> {
         self.refresh(now);
+        if self.watch.tick(now) {
+            return self.window_could_not_show();
+        }
         Vec::new()
+    }
+
+    /// The window drew a frame of this revision, and this is what the system says
+    /// of the window. Every frame says so.
+    ///
+    /// It changes nothing that is shown, the time included, or each frame would
+    /// ask for the next.
+    pub fn drawn(&mut self, revision: u64, presence: Presence, now: Instant) {
+        self.watch.window(presence, now);
+        // A frame of what was not there yet is none.
+        if revision <= self.revision {
+            self.watch.drew(revision);
+        }
+    }
+
+    /// The window takes nothing any more: what is sent to it finds no place. That
+    /// ends the session like a frame that does not come, and also where frames
+    /// are not watched or none is asked for.
+    pub fn window_is_full(&mut self, now: Instant) -> Vec<Effect> {
+        self.refresh(now);
+        self.window_could_not_show()
+    }
+
+    /// Whether a session ends if the window should draw and does not. False only
+    /// on a system that gives no signal for it, which the settings then say.
+    #[must_use]
+    pub fn watches_frames(&self) -> bool {
+        self.watch.is_on()
+    }
+
+    /// Ends a host whose window is no live view. One that was told to disconnect,
+    /// or is over, is not told again.
+    fn window_could_not_show(&mut self) -> Vec<Effect> {
+        if self.host != HostIs::Running {
+            return Vec::new();
+        }
+        self.answered = true;
+        self.disconnect(Did::WindowCouldNotShow)
+    }
+
+    fn disconnect(&mut self, did: Did) -> Vec<Effect> {
+        self.host = HostIs::Ending;
+        self.has_done(did);
+        if let Screen::Live(live) = &mut self.screen {
+            live.disconnecting = true;
+        }
+        self.raise();
+        vec![Effect::Disconnect]
+    }
+
+    /// Keeps what was done as the cause of the end, if it can be. Of a request
+    /// that is only what was done while it was open, and of that the first.
+    fn has_done(&mut self, did: Did) {
+        let can_be = match &self.screen {
+            Screen::Approval(approval) => {
+                !approval.left.is_zero() && self.heard.did == Did::Nothing
+            }
+            _ => true,
+        };
+        if can_be && self.heard.end.is_none() {
+            self.heard.did = did;
+        }
     }
 
     /// Takes what came of an effect.
@@ -927,24 +1016,16 @@ impl App {
     /// Refuses. Once the request has its one answer the button is still the way
     /// out of the screen, and then it disconnects.
     fn deny(&mut self) -> Vec<Effect> {
-        let (did, effect) = if self.answered {
-            self.host = HostIs::Ending;
-            (Did::Disconnected, Effect::Disconnect)
-        } else {
-            self.answered = true;
-            self.raise();
-            (Did::Refused, Effect::Decide(Decision::Deny))
-        };
-        // Only what was done while the request was open can be why it was
-        // refused, and of that the first.
-        let open = matches!(&self.screen, Screen::Approval(approval) if !approval.left.is_zero());
-        if open && self.heard.end.is_none() && self.heard.did == Did::Nothing {
-            self.heard.did = did;
+        if self.answered {
+            return self.disconnect(Did::Disconnected);
         }
-        vec![effect]
+        self.answered = true;
+        self.raise();
+        self.has_done(Did::Refused);
+        vec![Effect::Decide(Decision::Deny)]
     }
 
-    /// Closing the window ends the host first, and the program once it is over.
+    /// Closing the window ends the host first, and the program once it is closed.
     fn close(&mut self) -> Vec<Effect> {
         let effects = match self.host {
             HostIs::Absent | HostIs::Overdue => return vec![Effect::Exit],
@@ -967,6 +1048,9 @@ impl App {
         self.host = host;
         self.raise();
         let ended = match &self.screen {
+            // The person has to learn of one that may still be there, although
+            // they wanted to be done; the next close ends the program.
+            Screen::Closing if host == HostIs::Overdue => self.end(now),
             Screen::Closing => return vec![Effect::Exit],
             // As a rule its last event has brought the end screen already.
             Screen::Ended(ended) => ended.clone(),
@@ -1092,6 +1176,7 @@ pub(crate) mod tests {
             can_show_folder: true,
             log_folder: PathBuf::from("/logs"),
             version: "0.1.0",
+            watch_frames: true,
         }
     }
 
@@ -1917,8 +2002,81 @@ pub(crate) mod tests {
         app.action(Action::Cancel, now);
         assert!(app.action(Action::CloseWindow, now).is_empty());
         assert!(matches!(app.screen(), Screen::Closing));
-        let effects = app.report(Report::HostClosed { in_time: false }, now);
+        let effects = app.report(Report::HostClosed { in_time: true }, now);
         assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+    }
+
+    #[test]
+    fn close_with_a_host_shows_closing_and_disconnects_without_asking() {
+        let now = Instant::now();
+        for mut app in [
+            starting(now),
+            at_invite(now),
+            at_approval(now),
+            at_live(now),
+        ] {
+            let effects = app.action(Action::CloseWindow, now);
+            assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+            assert!(matches!(app.screen(), Screen::Closing));
+            let only_the_language = [Offer {
+                control: Control::LanguageSwitch,
+                enabled: true,
+            }];
+            assert_eq!(app.offers(), only_the_language);
+        }
+    }
+
+    #[test]
+    fn close_without_a_host_exits() {
+        let now = Instant::now();
+        let mut over = at_end(now);
+        over.report(Report::HostClosed { in_time: true }, now);
+        for mut app in [at_start(now), over, App::already_open(Language::En)] {
+            let effects = app.action(Action::CloseWindow, now);
+            assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+        }
+    }
+
+    /// The driver waits [`CLOSE_TIMEOUT`] and then says so.
+    #[test]
+    fn closing_ends_when_the_host_is_closed_or_after_30_seconds() {
+        let now = Instant::now();
+        let mut app = closing(now);
+        let effects = app.report(Report::HostClosed { in_time: true }, now);
+        assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+
+        let mut cancelled = at_invite(now);
+        cancelled.action(Action::Cancel, now);
+        cancelled.action(Action::CloseWindow, now);
+        for (mut app, session) in [(closing(now), true), (cancelled, false)] {
+            let late = now + CLOSE_TIMEOUT;
+            let effects = app.report(Report::HostClosed { in_time: false }, late);
+            assert!(effects.is_empty(), "{effects:?}");
+            let Screen::Ended(ended) = app.screen() else {
+                panic!("{:?}", app.screen());
+            };
+            assert_eq!(ended.heading, Text::NotClosedHeading);
+            assert_eq!(ended.sentence, Text::NotClosedInTime);
+            assert_eq!(ended.access, None);
+            assert_eq!(ended.summary.is_some(), session);
+            assert_eq!(offer(&app, Control::NewInvite), Some(false));
+            // It was waited for: the second time the program ends.
+            assert!(matches!(
+                app.action(Action::CloseWindow, late)[..],
+                [Effect::Exit]
+            ));
+        }
+    }
+
+    #[test]
+    fn disconnect_is_shown_as_disconnecting_and_rows_go_on_arriving() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        app.action(Action::Disconnect, now);
+        let rows = app.view().unwrap().rows();
+        app.event(HostEvent::InfoSent { seq: 1 }, now);
+        assert!(app.view().unwrap().rows() > rows);
+        assert!(live(&app).disconnecting);
     }
 
     #[test]

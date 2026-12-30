@@ -308,9 +308,9 @@ crates/
                screens as a state machine, which takes the events of
                `reach-host`, what a person does and the time, and says what the
                window shows, which controls it has and what is to be done
-               outside; its sentences in English and German. No I/O, no clock.
-               So far without the watch over the window's frames and
-               without a host to drive (milestone 3).
+               outside; the watch that ends a session whose window should draw
+               and does not; its sentences in English and German. No I/O, no
+               clock. So far without a host to drive (milestone 3).
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. So far it opens an empty window (milestone 3).

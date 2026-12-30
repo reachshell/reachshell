@@ -16,15 +16,18 @@ use crate::Text;
 use crate::model::path;
 use crate::screen::{EndedScreen, Summary};
 
-/// What the person did about an open request, or to end the session. A code that
-/// was sent is not in it: it is the cause of [`SpendReason::WrongCode`] and of
-/// no other refusal.
+/// What was done here about an open request, or to end the session: by the
+/// person, or by the watch over the window. A code that was sent is not in it: it
+/// is the cause of [`SpendReason::WrongCode`] and of no other refusal.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Did {
     #[default]
     Nothing,
     Refused,
     Disconnected,
+    /// The window did not draw what happens, or took nothing any more, and the
+    /// host was told to disconnect for it.
+    WindowCouldNotShow,
 }
 
 /// What was heard of one host that says how it ended.
@@ -92,10 +95,11 @@ impl Heard {
     fn why_the_session_ended(&self) -> Text {
         match self.end {
             Some((reason, _)) => match reason {
-                EndReason::HostDisconnected if self.did == Did::Disconnected => {
-                    Text::EndYouDisconnected
-                }
-                EndReason::HostDisconnected => Text::EndDisconnectedHere,
+                EndReason::HostDisconnected => match self.did {
+                    Did::Disconnected => Text::EndYouDisconnected,
+                    Did::WindowCouldNotShow => Text::EndWindowCouldNotShow,
+                    Did::Nothing | Did::Refused => Text::EndDisconnectedHere,
+                },
                 EndReason::HelperDisconnected => Text::EndHelperEnded,
                 EndReason::ConnectionLost => Text::EndConnectionLost,
                 EndReason::HostClosed => Text::EndWindowCouldNotShow,
@@ -103,8 +107,11 @@ impl Heard {
                 EndReason::TooManyRefusals => Text::EndTooManyRefusals,
                 EndReason::HelperStalled => Text::EndHelperStalled,
             },
-            None if self.did == Did::Disconnected => Text::EndYouDisconnected,
-            None => Text::EndProgramError,
+            None => match self.did {
+                Did::Disconnected => Text::EndYouDisconnected,
+                Did::WindowCouldNotShow => Text::EndWindowCouldNotShow,
+                Did::Nothing | Did::Refused => Text::EndProgramError,
+            },
         }
     }
 
@@ -119,6 +126,10 @@ impl Heard {
             Some(SpendReason::SessionEnded | SpendReason::HostClosed) | None => {}
         }
         match self.end.map(|(reason, _)| reason) {
+            // Known here, whatever the host core says it was spent as.
+            Some(EndReason::HostDisconnected) | None if self.did == Did::WindowCouldNotShow => {
+                Text::SpentWindowCouldNotShow
+            }
             // The word that says which refusal it was is missing: it can have
             // been a wrong code, so nothing is said of the time.
             Some(EndReason::HostDisconnected) if self.spent.is_none() => self.why_refused(false),
@@ -138,12 +149,13 @@ impl Heard {
         }
     }
 
-    /// The host core does not say why. What the person did is the reason only if
-    /// they did it, and a cause that is not known is never called theirs.
+    /// The host core does not say why. What was done here is the reason only if it
+    /// was done, and a cause that is not known is never called the person's.
     fn why_refused(&self, time_over: bool) -> Text {
         match self.did {
             Did::Refused => Text::SpentYouRefused,
             Did::Disconnected => Text::SpentYouDisconnected,
+            Did::WindowCouldNotShow => Text::SpentWindowCouldNotShow,
             Did::Nothing if time_over => Text::SpentNotAnswered,
             Did::Nothing => Text::SpentRefused,
         }

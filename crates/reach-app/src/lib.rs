@@ -9,9 +9,11 @@ mod screen;
 mod text;
 mod value;
 mod view;
+mod watch;
 
 pub use model::{
-    Action, App, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report, SetupAtStart, Start,
+    Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report,
+    SetupAtStart, Start,
 };
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.
@@ -26,3 +28,4 @@ pub use view::{
     ENTRY_COST, LONG_COMMAND, MAX_ROW_CHARS, Margin, OUTPUT_KEPT_PER_BYTE, OUTPUT_SHOWN, ROW_COST,
     Row, RowId, RowText, VIEW_KEPT_BYTES, View,
 };
+pub use watch::{Presence, TICK_GAP, VIEW_DEADLINE};

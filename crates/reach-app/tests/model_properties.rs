@@ -12,8 +12,9 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, Control, Effect, InviteState, Language, Margin, Offer, Relay, Report, Row,
-    RowText, Screen, SetupAtStart, Shown, Source, Start, Text, VIEW_KEPT_BYTES, View,
+    Action, App, Control, Effect, InviteState, Language, Margin, Offer, Presence, Relay, Report,
+    Row, RowText, Screen, SetupAtStart, Shown, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES,
+    View,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -27,6 +28,7 @@ const EVENTS: usize = 18;
 const RELAY_FAILED: usize = 14;
 const INVITE_SPENT: usize = 17;
 const SESSION_ACTIVE: usize = 7;
+const SESSION_ENDED: usize = 16;
 
 const ENDS: [EndReason; 7] = [
     EndReason::HostDisconnected,
@@ -109,7 +111,7 @@ fn event(kind: usize, pick: usize) -> HostEvent {
         15 => HostEvent::AuditLogUnavailable {
             reason: "why".into(),
         },
-        16 => HostEvent::SessionEnded {
+        SESSION_ENDED => HostEvent::SessionEnded {
             reason: ENDS[pick % ENDS.len()],
         },
         _ => HostEvent::InviteSpent {
@@ -123,6 +125,10 @@ enum Input {
     Event(usize, usize),
     Act(Act),
     Tick,
+    /// A frame, of a revision this much before the present one.
+    Drawn(u64, Presence),
+    Window(Presence),
+    WindowIsFull,
     StartFailed,
     HostClosed(bool),
     LanguageStored(bool),
@@ -217,6 +223,10 @@ fn act() -> impl Strategy<Value = Act> {
     ]
 }
 
+fn presence() -> impl Strategy<Value = Presence> {
+    prop::sample::select(vec![Presence::Asked, Presence::Away])
+}
+
 fn input() -> impl Strategy<Value = Input> {
     prop_oneof![
         6 => (0..EVENTS, 0..PICKS).prop_map(|(kind, pick)| Input::Event(kind, pick)),
@@ -224,6 +234,9 @@ fn input() -> impl Strategy<Value = Input> {
         3 => prop::sample::select(vec![5usize, 6, 7]).prop_map(|kind| Input::Event(kind, 0)),
         14 => act().prop_map(Input::Act),
         2 => Just(Input::Tick),
+        2 => (0u64..3, presence()).prop_map(|(behind, presence)| Input::Drawn(behind, presence)),
+        1 => presence().prop_map(Input::Window),
+        1 => Just(Input::WindowIsFull),
         1 => Just(Input::StartFailed),
         2 => any::<bool>().prop_map(Input::HostClosed),
         1 => any::<bool>().prop_map(Input::LanguageStored),
@@ -237,6 +250,12 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
         input(),
         prop_oneof![Just(0u64), 1u64..1500, Just(400_000u64)],
     );
+    // Ticks alone for as long as a frame may be missing.
+    let undrawn = vec![(Input::Tick, 1000); VIEW_DEADLINE.as_secs() as usize + 1];
+    let steps = prop_oneof![
+        30 => step.prop_map(|step| vec![step]),
+        1 => Just(undrawn),
+    ];
     let begin = prop_oneof![
         1 => Just(vec![]),
         1 => Just(vec![(Input::Act(Act::GetHelp), 0)]),
@@ -247,8 +266,8 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
             (Input::Act(Act::ClickInWindow), 0),
         ]),
     ];
-    (begin, prop::collection::vec(step, 0..60)).prop_map(|(mut begin, rest)| {
-        begin.extend(rest);
+    (begin, prop::collection::vec(steps, 0..60)).prop_map(|(mut begin, rest)| {
+        begin.extend(rest.into_iter().flatten());
         begin
     })
 }
@@ -269,6 +288,7 @@ fn app(now: Instant) -> App {
             can_show_folder: true,
             log_folder: PathBuf::from("/logs"),
             version: "0.1.0",
+            watch_frames: true,
         },
         now,
     )
@@ -287,6 +307,12 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
         }
         Input::Act(act) => app.action(act.action(), now),
         Input::Tick => app.tick(now),
+        Input::Drawn(behind, presence) => {
+            app.drawn(app.revision().saturating_sub(*behind), *presence, now);
+            Vec::new()
+        }
+        Input::Window(presence) => app.action(Action::Window(*presence), now),
+        Input::WindowIsFull => app.window_is_full(now),
         Input::StartFailed => app.report(Report::StartFailed(HostError::Randomness), now),
         Input::HostClosed(in_time) => app.report(Report::HostClosed { in_time: *in_time }, now),
         Input::LanguageStored(fine) => app.report(Report::LanguageStored(said(*fine)), now),
@@ -421,8 +447,9 @@ proptest! {
         }
     }
 
-    /// "Nobody has access" is on the screen only once the host is over, and a
-    /// session is spoken of only if there was one.
+    /// "Nobody has access" is on the screen only once the host is over, a session
+    /// is spoken of only if there was one, and the person and the window are named
+    /// as the cause only if they can be.
     #[test]
     fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
         let mut now = Instant::now();
@@ -432,8 +459,18 @@ proptest! {
         let mut session = false;
         // A session began although the host was said to be closed.
         let mut taken_back = false;
+        // Who ended the host: the person, or a window that did not show it, by the
+        // watch here or by what the host core says.
+        let (mut person, mut window) = (false, false);
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
+            if let Input::Event(kind @ (SESSION_ENDED | INVITE_SPENT), pick) = input {
+                window |= match event(*kind, *pick) {
+                    HostEvent::SessionEnded { reason } => reason == EndReason::HostClosed,
+                    HostEvent::InviteSpent { reason } => reason == SpendReason::HostClosed,
+                    _ => false,
+                };
+            }
             match (input, app.screen()) {
                 (Input::Event(INVITE_SPENT, _), _)
                 | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
@@ -451,8 +488,19 @@ proptest! {
                     Effect::StartHost => {
                         (told, over, closed, late) = (false, false, false, false);
                         (session, taken_back) = (false, false);
+                        (person, window) = (false, false);
                     }
-                    Effect::Disconnect => told = true,
+                    Effect::Disconnect => {
+                        match input {
+                            Input::Act(_) => person = true,
+                            Input::Tick | Input::WindowIsFull => {
+                                prop_assert!(!told, "told twice by the watch");
+                                window = true;
+                            }
+                            _ => {}
+                        }
+                        told = true;
+                    }
                     _ => {}
                 }
             }
@@ -460,6 +508,15 @@ proptest! {
                     prop_assert_eq!(ended.summary.is_some(), session);
                     if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
                         prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);
+                    }
+                    match ended.sentence {
+                        Text::EndYouDisconnected | Text::SpentYouDisconnected => {
+                            prop_assert!(person);
+                        }
+                        Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
+                            prop_assert!(window);
+                        }
+                        _ => {}
                     }
                     let (heading, nobody) = if session {
                         (Text::EndedHeading, Text::NobodyHasAccess)
