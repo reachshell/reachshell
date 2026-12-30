@@ -38,13 +38,18 @@ const READ_BUFFER: usize = 16 * 1024;
 pub enum Trouble {
     /// The relay's name was not resolved. So it is, too, without a network.
     NameNotFound,
-    /// The certificate of what answered was not accepted.
+    /// The certificate of what answered was not accepted. A wrong clock on
+    /// this computer does that too. A front end offers no way around it: it is
+    /// what someone in between produces.
     CertificateNotTrusted,
     /// Something answered, and not as a relay does.
     NotARelay,
-    /// The connection was not made, or was lost.
+    /// The connection was not made, or was lost. One lost because nothing came
+    /// over it any more is [`NoAnswer`](Self::NoAnswer).
     NoConnection,
-    /// Nothing came in the time there was for it.
+    /// Nothing came in the time there was for it, on a connection being made or
+    /// one that stood; or what stands before the relay says that it got no
+    /// answer from it (HTTP status 502, 503 or 504).
     NoAnswer,
     /// The relay, or what stands before it, has too many.
     TooManyConnections,
@@ -385,16 +390,25 @@ fn handshake_failure(error: Error) -> TunnelError {
             "its certificate is not trusted",
         ),
         Error::Io(error) if error.kind() == io::ErrorKind::InvalidData => {
-            unreachable(Trouble::Other, "the TLS connection could not be verified")
+            // What is no TLS at all is no relay. An alert, and whatever else
+            // TLS refuses, has no kind of its own.
+            let trouble = match tls_cause(&error) {
+                Some(rustls::Error::InvalidMessage(_)) => Trouble::NotARelay,
+                _ => Trouble::Other,
+            };
+            unreachable(trouble, "the TLS connection could not be verified")
         }
         Error::Io(error) => io_failure("the connection was lost", &error),
         Error::Tls(_) => unreachable(Trouble::Other, "the TLS connection could not be set up"),
         Error::Http(response) => {
             let status = response.status();
-            let trouble = if status == StatusCode::TOO_MANY_REQUESTS {
-                Trouble::TooManyConnections
-            } else {
-                Trouble::NotARelay
+            let trouble = match status {
+                StatusCode::TOO_MANY_REQUESTS => Trouble::TooManyConnections,
+                // A proxy before a relay that is stopped or starting.
+                StatusCode::BAD_GATEWAY
+                | StatusCode::SERVICE_UNAVAILABLE
+                | StatusCode::GATEWAY_TIMEOUT => Trouble::NoAnswer,
+                _ => Trouble::NotARelay,
             };
             TunnelError::Unreachable(
                 trouble,
@@ -426,10 +440,12 @@ fn handshake_failure(error: Error) -> TunnelError {
 /// Whether TLS failed because the other end's certificate was not accepted.
 /// Nothing of the certificate is quoted anywhere.
 fn refused_certificate(error: &io::Error) -> bool {
-    let cause = error
-        .get_ref()
-        .and_then(|cause| cause.downcast_ref::<rustls::Error>());
-    matches!(cause, Some(rustls::Error::InvalidCertificate(_)))
+    matches!(tls_cause(error), Some(rustls::Error::InvalidCertificate(_)))
+}
+
+/// What rustls says is wrong, if it was rustls that failed.
+fn tls_cause(error: &io::Error) -> Option<&rustls::Error> {
+    error.get_ref().and_then(|cause| cause.downcast_ref())
 }
 
 fn unreachable(trouble: Trouble, why: &str) -> TunnelError {
@@ -512,6 +528,13 @@ mod tests {
                 )),
                 Trouble::CertificateNotTrusted,
                 "its certificate is not trusted",
+            ),
+            (
+                tls(rustls::Error::InvalidMessage(
+                    rustls::InvalidMessage::InvalidContentType,
+                )),
+                Trouble::NotARelay,
+                "the TLS connection could not be verified",
             ),
             (
                 tls(rustls::Error::HandshakeNotComplete),
@@ -691,6 +714,67 @@ mod tests {
     async fn an_http_429_is_too_many_connections() {
         let answer = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
         assert_eq!(trouble_after(answer).await, Trouble::TooManyConnections);
+    }
+
+    #[tokio::test]
+    async fn a_gateway_that_gets_no_answer_from_the_relay_is_no_answer() {
+        for answer in [
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 504 Gateway Timeout\r\nContent-Length: 0\r\n\r\n",
+        ] {
+            assert_eq!(trouble_after(answer).await, Trouble::NoAnswer, "{answer}");
+        }
+        // The server's own failure says nothing about one behind it.
+        let answer = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(trouble_after(answer).await, Trouble::NotARelay);
+    }
+
+    /// A port that speaks plain HTTP, dialled as `wss://`.
+    #[tokio::test]
+    async fn what_does_not_speak_tls_is_not_a_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("wss://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut tcp, _) = listener.accept().await.unwrap();
+            let mut hello = [0; 4096];
+            let _ = tcp.read(&mut hello).await.unwrap();
+            tcp.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            // Held until the client has given up, so that it reads the answer
+            // and no reset.
+            while tcp.read(&mut hello).await.is_ok_and(|read| read > 0) {}
+        });
+        assert_eq!(trouble_at(&url).await, Trouble::NotARelay);
+        server.await.unwrap();
+    }
+
+    /// The rest of the handshake's errors, which the words do not tell apart.
+    #[test]
+    fn an_invalid_answer_to_the_handshake_has_its_kind() {
+        let cases = [
+            (
+                Error::HttpFormat(
+                    tokio_tungstenite::tungstenite::http::Method::from_bytes(b"")
+                        .unwrap_err()
+                        .into(),
+                ),
+                Trouble::NotARelay,
+            ),
+            (Error::Utf8(String::new()), Trouble::NotARelay),
+            (
+                Error::Capacity(CapacityError::TooManyHeaders),
+                Trouble::NotARelay,
+            ),
+            (Error::AttackAttempt, Trouble::NotARelay),
+            (Error::AlreadyClosed, Trouble::Other),
+        ];
+        for (error, trouble) in cases {
+            let told = format!("{error:?}");
+            let expected = protocol(trouble, "invalid answer to the WebSocket handshake");
+            assert_eq!(handshake_failure(error), expected, "{told}");
+        }
     }
 
     #[tokio::test]
