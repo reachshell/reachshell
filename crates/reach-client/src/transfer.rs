@@ -34,11 +34,10 @@ use reach_proto::transfer::{
     ACK, Direction, Failure, HostInfo, InfoHeader, PullHeader, PushHeader, REPLACED_LINE, Request,
     encode_request,
 };
-use reach_transfer::{Credit, Incoming, Outgoing};
+use reach_transfer::{Credit, Incoming, Outgoing, blocking};
 use russh::client::Msg;
 use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use sha2::{Digest, Sha256};
-use tokio::task::spawn_blocking;
 use tokio::time::{Instant, sleep_until, timeout};
 
 use crate::ssh::{Abandon, ActiveSession, ExecError, Link, STDERR};
@@ -138,7 +137,7 @@ pub(crate) fn is_remote_path(path: &str) -> bool {
 async fn on_disk<T: Send + 'static>(
     step: impl FnOnce() -> Result<T, Failure> + Send + 'static,
 ) -> Result<T, TransferError> {
-    match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
+    match timeout(TRANSFER_IDLE_LIMIT, blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
         Err(_) => Err(Failure::Stalled),
     }
@@ -628,7 +627,7 @@ async fn keep(
         Ok(incoming)
     })
     .await?;
-    spawn_blocking(move || incoming.commit(size, &sha256))
+    blocking(move || incoming.commit(size, &sha256))
         .await
         .unwrap_or(Err(Failure::Io))
         .map_err(TransferError::Local)

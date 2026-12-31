@@ -36,10 +36,9 @@ use reach_proto::limits::{
     TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, PullHeader, PushHeader, REPLACED_LINE};
-use reach_transfer::{Credit, Incoming, Outgoing, resolve};
+use reach_transfer::{Credit, Incoming, Outgoing, blocking, resolve};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
-use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::events::HostEvent;
@@ -321,7 +320,7 @@ pub(crate) async fn on_disk<T: Send + 'static>(
             step()
         }
     };
-    match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
+    match timeout(TRANSFER_IDLE_LIMIT, blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
         Err(_) => Err(Failure::Stalled),
     }
@@ -550,7 +549,7 @@ impl Commands {
             }
         };
         // Without a limit: given up, it could still give the file its name.
-        let replaced = spawn_blocking(move || incoming.commit(size, &sha256))
+        let replaced = blocking(move || incoming.commit(size, &sha256))
             .await
             .unwrap_or(Err(Failure::Io))?;
         Ok(if replaced {

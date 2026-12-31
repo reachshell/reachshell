@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
+use reach_transfer::blocking;
 
 /// Where the time of records and file names comes from.
 pub(crate) type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -38,9 +39,7 @@ impl AuditLog {
         let prefix: String = session.chars().take(8).collect();
         let path = dir.join(format!("{}-{prefix}-host.jsonl", utc_stamp(clock())));
         let file = path.clone();
-        let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&file))
-            .await
-            .map_err(reach_transfer::unfinished)??;
+        let writer = blocking(move || AuditWriter::create(&file)).await??;
         Ok(Arc::new(Self {
             writer: Mutex::new(Some(writer)),
             path,
@@ -65,7 +64,7 @@ impl AuditLog {
     /// Returns once the record is on disk.
     pub(crate) async fn append(self: &Arc<Self>, record: Record) -> Result<(), AuditFailed> {
         let log = self.clone();
-        tokio::task::spawn_blocking(move || log.write(&record, false))
+        blocking(move || log.write(&record, false))
             .await
             .unwrap_or(Err(AuditFailed))
     }
@@ -77,7 +76,7 @@ impl AuditLog {
         let record = Record::SessionClosed {
             reason: reason.to_owned(),
         };
-        let written = tokio::task::spawn_blocking(move || log.write(&record, true)).await;
+        let written = blocking(move || log.write(&record, true)).await;
         let written = written.unwrap_or(Err(AuditFailed));
         if written.is_err() {
             tracing::error!("the audit log could not be closed");

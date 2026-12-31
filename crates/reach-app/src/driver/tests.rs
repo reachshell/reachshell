@@ -1,5 +1,6 @@
 //! The driver over real hosts of the host core whose helpers, and whose events,
 //! come from the test. The clock is paused, and no process is started.
+#![allow(clippy::disallowed_methods)] // A panic in such a task is what fails a test.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc as std_mpsc;

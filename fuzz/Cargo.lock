@@ -1130,6 +1130,7 @@ dependencies = [
  "rustix",
  "sha2",
  "tempfile",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 

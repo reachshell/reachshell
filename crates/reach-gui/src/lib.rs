@@ -331,6 +331,7 @@ mod tests {
         driver.act(Action::GetHelp);
         let host = script.host().await;
         let _until_the_end = before(script);
+        #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
         let runs = tokio::task::spawn_blocking(move || {
             let over = run_window(driver.clone(), effects, limit, toolkit);
             let has_had_its_time = limit < PATIENCE;

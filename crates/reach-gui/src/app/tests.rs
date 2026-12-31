@@ -1,4 +1,5 @@
 //! The window over a real driver, drawn without a window.
+#![allow(clippy::disallowed_methods)] // A panic in such a task is what fails a test.
 
 use std::sync::mpsc::channel;
 use std::time::Duration;

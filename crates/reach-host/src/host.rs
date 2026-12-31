@@ -29,6 +29,7 @@ use reach_proto::limits::{
     MAX_EXTRA_CONNECTIONS, RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN,
     SESSION_ID_LEN,
 };
+use reach_transfer::blocking;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::Config;
@@ -212,21 +213,20 @@ pub(crate) async fn launch<C: Connector>(
         command_files,
     } = config;
     let directory = audit_dir.clone();
-    tokio::task::spawn_blocking(move || prepare_audit_dir(&directory))
+    blocking(move || prepare_audit_dir(&directory))
         .await
-        .map_err(reach_transfer::unfinished)
         .and_then(|created| created)
         .map_err(|error| {
             let named = format!("{}: {error}", audit_dir.display());
             HostError::AuditDir(std::io::Error::other(named))
         })?;
     // Clears away what earlier hosts left, before anything can run.
-    let runner = tokio::task::spawn_blocking(move || match command_files {
+    let runner = blocking(move || match command_files {
         Some(parent) => Runner::in_directory(&parent),
         None => Runner::new(),
     })
     .await
-    .map_err(|error| HostError::Runner(RunError::Io(reach_transfer::unfinished(error))))?
+    .map_err(|error| HostError::Runner(RunError::Io(error)))?
     .map_err(HostError::Runner)?;
     let runner = Arc::new(runner);
 

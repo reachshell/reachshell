@@ -24,6 +24,11 @@ undocumented_unsafe_blocks = "deny"
 reach-proto = { workspace = true }
 sha2 = { workspace = true }
 tempfile = { workspace = true }
+# For `blocking` alone, which the host and the helper core share.
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros"] }
 
 [target.'cfg(unix)'.dependencies]
 # `fs` to create, rename and remove within a directory that is held open.

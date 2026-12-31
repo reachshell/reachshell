@@ -293,6 +293,7 @@ async fn dial(
 
     let connector = if encrypted {
         // Loading the system's certificates may read files.
+        #[expect(clippy::disallowed_methods, reason = "its error is dropped here")]
         let config = tokio::task::spawn_blocking(tls_config)
             .await
             .ok()

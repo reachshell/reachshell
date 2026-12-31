@@ -56,6 +56,7 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
 use reach_proto::relay::TOKEN_VARIABLE;
+use reach_transfer::blocking;
 use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -510,9 +511,8 @@ impl Runner {
             BEFORE_HOLD.set(before_hold);
             Script::create(&dir, shell, &content)
         };
-        let script = tokio::task::spawn_blocking(create)
+        let script = blocking(create)
             .await
-            .map_err(reach_transfer::unfinished)
             .and_then(|script| script)
             .map_err(RunError::Io)?;
         let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);

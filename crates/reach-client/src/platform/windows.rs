@@ -604,6 +604,7 @@ mod tests {
     }
 
     /// What a client with the level `level` gets at the pipe of session `name`.
+    #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
     async fn open_with(place: &Place, name: &str, level: u32) -> Result<(), IpcError> {
         let sid = own_sid().unwrap();
         let path = format!("{PIPES}{}{name}", place.prefix(&sid));

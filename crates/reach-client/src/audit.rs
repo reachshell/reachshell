@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
+use reach_transfer::blocking;
 
 /// A record could not be made durable. After that the writer takes no more.
 #[derive(Clone, Copy, Debug)]
@@ -24,9 +25,7 @@ impl AuditLog {
             "{}-{prefix}-helper.jsonl",
             utc_stamp(SystemTime::now())
         ));
-        let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
-            .await
-            .map_err(reach_transfer::unfinished)??;
+        let writer = blocking(move || AuditWriter::create(&path)).await??;
         Ok(Self(Arc::new(Mutex::new(Some(writer)))))
     }
 
@@ -43,7 +42,7 @@ impl AuditLog {
 
     async fn write(&self, record: Record, last: bool) -> Result<(), AuditFailed> {
         let writer = self.0.clone();
-        tokio::task::spawn_blocking(move || {
+        blocking(move || {
             // A poisoned lock means a write was interrupted: write nothing
             // after it.
             let mut slot = writer.lock().map_err(|_| AuditFailed)?;

@@ -1,5 +1,6 @@
 //! A disk that stands still under the note of an ended session.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::disallowed_methods)] // A panic in such a task is what fails a test.
 
 use std::path::Path;
 use std::process::ExitCode;

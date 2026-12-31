@@ -270,7 +270,8 @@ fn before_hold(before: impl Fn(&Path) + Send + Sync + 'static) {
     BEFORE_HOLD.set(Some(Arc::new(before)));
 }
 
-/// The words of the error are shown to the host person, and sent to the helper.
+/// Of an error like this `Refusal::of` makes a fixed text for the helper, and no
+/// event has it. It must hold nothing all the same, for whoever shows it one day.
 #[tokio::test]
 async fn an_error_does_not_quote_a_panic() {
     let dir = tempfile::tempdir().unwrap();

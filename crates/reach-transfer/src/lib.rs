@@ -7,11 +7,11 @@
 //! with the size and the hash the sender stated.
 //!
 //! Everything here blocks on the disk, so asynchronous callers use
-//! `spawn_blocking`. A failure is one of the closed set
+//! [`blocking`]. A failure is one of the closed set
 //! [`Failure`](reach_proto::transfer::Failure): neither a path nor a text of the
 //! operating system is in it.
 //!
-//! [`windows`] and [`unfinished`] have no part in that: they are what the host and
+//! [`windows`] and [`blocking`] have no part in that: they are what the host and
 //! the helper core share besides.
 //!
 //! This crate logs nothing.
@@ -44,12 +44,27 @@ pub fn resolve(base: &Path, named: &str) -> PathBuf {
     base.join(named)
 }
 
-/// What a step on the disk comes to that a caller gave to `spawn_blocking` and that
-/// did not end by itself: it panicked, or the runtime was over. The runtime's own
-/// error is taken only to be dropped, since it quotes what the panic said, and that
-/// can be anything, a helper's text or a secret among it.
-pub fn unfinished<E>(_: E) -> io::Error {
-    io::Error::other("a step on the disk did not finish")
+/// Runs a step that can wait for the disk on a thread for that, at once and not
+/// only when the result is waited for. Needs a tokio runtime.
+///
+/// It is the one place that calls `spawn_blocking` for such a step: `clippy.toml`
+/// refuses that everywhere else.
+///
+/// # Errors
+///
+/// The step did not end by itself: it panicked, or the runtime was over. The text
+/// is always the same. The runtime's own error is taken only to be dropped, since
+/// it quotes what the panic said, and that can be anything, a helper's text or a
+/// secret among it.
+pub fn blocking<T: Send + 'static>(
+    step: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = io::Result<T>> + Send {
+    #[expect(clippy::disallowed_methods, reason = "its error goes no further")]
+    let step = tokio::task::spawn_blocking(step);
+    async move {
+        let unfinished = |_| io::Error::other("a step on the disk did not finish");
+        step.await.map_err(unfinished)
+    }
 }
 
 /// What an error of the operating system is to the other side.
@@ -67,6 +82,15 @@ fn failure(error: &io::Error) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_step_that_panics_is_an_error_that_does_not_quote_it() {
+        assert_eq!(blocking(|| 7).await.unwrap(), 7);
+        let step = || panic!("a panic that quotes foreign-text-or-a-secret");
+        let error = blocking::<()>(step).await.unwrap_err();
+        assert_eq!(error.to_string(), "a step on the disk did not finish");
+        assert!(!format!("{error:?}").contains("foreign-text"), "{error:?}");
+    }
 
     #[test]
     fn an_error_of_the_system_becomes_one_of_the_closed_set() {

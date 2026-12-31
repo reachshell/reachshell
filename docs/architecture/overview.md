@@ -309,7 +309,9 @@ crates/
                the way. Blocking, no network. Used by the host and helper cores.
                Its `platform` module also holds the Windows code that both cores
                need and that takes `unsafe` (`reach_transfer::windows`): integrity
-               labels, and directories by their handles.
+               labels, and directories by their handles. `blocking` is how both
+               give a step to a thread for the disk, without the error that would
+               quote its panic.
   reach-tunnel    relay client: turns a relay WebSocket into an async byte stream.
                `ReadAhead` keeps such a stream read while a write is held up.
   reach-relay     the relay, as a library.

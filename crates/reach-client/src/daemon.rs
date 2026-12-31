@@ -9,6 +9,7 @@ use reach_proto::code::VerificationCode;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{EXIT_REACHSHELL_ERROR, SESSION_STOP_LIMIT};
 use reach_proto::relay::Role;
+use reach_transfer::blocking;
 use reach_tunnel::TunnelError;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -163,7 +164,7 @@ impl LocalSockets {
         // thread of its own: this one is the only one that looks whether it is
         // told to stop, and the disk may stand still.
         let (sockets, name) = (self.clone(), args.name.clone());
-        let cleared = tokio::task::spawn_blocking(move || drop(sockets.take_note(&name)));
+        let cleared = blocking(move || drop(sockets.take_note(&name)));
         let stopped = tokio::select! {
             biased;
             () = &mut told_to_stop => true,
@@ -258,7 +259,7 @@ impl LocalSockets {
                     let (kind, why) = (*kind, why.clone());
                     // Nobody is left to tell if it cannot be written.
                     let written = move || drop(sockets.leave_note(&name, kind, &why));
-                    let _ = tokio::task::spawn_blocking(written).await;
+                    let _ = blocking(written).await;
                 }
             };
             let goodbye = async {
@@ -285,7 +286,7 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
     use std::io::Write as _;
 
     let at = directory.to_owned();
-    tokio::task::spawn_blocking(move || {
+    blocking(move || {
         reach_audit::prepare_directory(&at)?;
         // A new file under a random name, removed again: no log is touched. It is
         // made by path, so not surely in the directory that was looked at. Whoever
@@ -303,7 +304,6 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
         probe.close()
     })
     .await
-    .map_err(reach_transfer::unfinished)
     .and_then(|made| made)
     .map_err(|error| format!("{}: {error}", directory.display()))
 }

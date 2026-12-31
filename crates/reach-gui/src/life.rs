@@ -47,6 +47,7 @@ pub(crate) fn install(driver: &Driver) -> io::Result<()> {
     let driver = driver.clone();
     tokio::spawn(async move {
         signals.next().await;
+        #[expect(clippy::disallowed_methods, reason = "nobody waits for it")]
         tokio::task::spawn_blocking(move || ends_by_signal(&driver));
         signals.next().await;
         // Somebody does not want to wait for the host. As every call of `exit`
@@ -63,9 +64,16 @@ pub(crate) fn install(driver: &Driver) -> io::Result<()> {
 /// The hook that was there before is not called: it writes what the panic said, and
 /// that can quote anything, a helper's text or a secret among it.
 fn ends_by_panic(panic: &PanicHookInfo<'_>) {
-    disconnect();
-    reach_host::say_where_it_panicked(panic);
+    disconnects_and_says(DRIVER.get(), || reach_host::say_where_it_panicked(panic));
     std::process::exit(PANICKED);
+}
+
+/// The words can take a second, and a helper's command would go on for as long.
+fn disconnects_and_says(driver: Option<&Driver>, say: impl FnOnce()) {
+    if let Some(driver) = driver {
+        driver.disconnect_now();
+    }
+    say();
 }
 
 /// Closes the window as a person does, and the program without it if that takes
@@ -190,6 +198,29 @@ mod tests {
         drop(script);
         let returned = tokio::time::timeout(PATIENCE, told).await;
         assert!(returned.is_ok(), "it waits for nothing");
+    }
+
+    #[tokio::test]
+    async fn a_panic_disconnects_before_it_says_anything() {
+        let (mut script, hosts) = scripted_host();
+        let (to_window, _effects) = mpsc::channel(16);
+        let app = started(Language::En, false);
+        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        driver.act(Action::GetHelp);
+        let host = script.host().await;
+        let (tell, mut told) = oneshot::channel();
+        let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            disconnects_and_says(Some(&driver), || {
+                let _ = tell.send(());
+                // Words that nobody takes.
+                let _ = waits.recv_timeout(PATIENCE * 4);
+            });
+        });
+        (&mut told).await.unwrap();
+        let closed = tokio::time::timeout(PATIENCE / 3, host.closed()).await;
+        assert!(closed.is_ok(), "the host goes on while it is said");
+        drop(goes_on);
     }
 
     #[tokio::test]
