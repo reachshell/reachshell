@@ -92,8 +92,16 @@ pub(crate) struct Painted {
     pub(crate) at: Pos2,
     /// What there is to see of it, which is less than the place it has.
     pub(crate) rect: Rect,
+    /// The place it has.
+    pub(crate) place: Rect,
     pub(crate) clip: Rect,
     pub(crate) color: Color32,
+    /// What it is painted on.
+    pub(crate) ground: Color32,
+    /// In the letters of foreign text.
+    pub(crate) monospace: bool,
+    /// Where each of its lines begins.
+    pub(crate) lines: Vec<f32>,
 }
 
 pub(crate) struct State {
@@ -269,9 +277,18 @@ impl Window {
 
     /// Where the handle of the bar beside the rows is, if there is a bar.
     pub(crate) fn scroll_bar(&self) -> Option<Rect> {
-        let narrow = |rect: Rect| rect.left() > 590.0 && (5.0..15.0).contains(&rect.width());
         // The way it goes in is painted first.
-        self.filled(narrow).get(1).map(|(rect, _)| *rect)
+        self.bar_and_handle().get(1).map(|(rect, _)| *rect)
+    }
+
+    /// The whole of that bar.
+    pub(crate) fn scroll_way(&self) -> Rect {
+        self.bar_and_handle()[0].0
+    }
+
+    fn bar_and_handle(&self) -> Vec<(Rect, Color32)> {
+        let narrow = |rect: Rect| rect.left() > 590.0 && (5.0..15.0).contains(&rect.width());
+        self.filled(narrow)
     }
 
     pub(crate) fn window_rect() -> Rect {
@@ -370,9 +387,21 @@ impl Window {
     }
 
     pub(crate) fn painted(&self) -> Vec<Painted> {
-        let mut painted = Vec::new();
+        let mut painted: Vec<Painted> = Vec::new();
+        let mut grounds: Vec<(Rect, Color32)> = Vec::new();
         for shape in &self.harness.output().shapes {
+            if let Shape::Rect(rect) = &shape.shape
+                && rect.fill.a() == 255
+            {
+                grounds.push((rect.rect.intersect(shape.clip_rect), rect.fill));
+            }
+            let before = painted.len();
             texts(&shape.shape, shape.clip_rect, &mut painted);
+            for text in painted.iter_mut().skip(before) {
+                let on = |(rect, _): &&(Rect, Color32)| rect.contains(text.rect.center());
+                let ground = grounds.iter().rev().find(on);
+                text.ground = ground.map_or(Color32::PLACEHOLDER, |(_, fill)| *fill);
+            }
         }
         painted
     }
@@ -454,11 +483,18 @@ fn texts(shape: &Shape, clip: Rect, painted: &mut Vec<Painted>) {
             assert!(!text.galley.elided, "a text is cut short");
             let section = text.galley.job.sections.first();
             let color = section.map_or(Color32::PLACEHOLDER, |section| section.format.color);
+            let color = text.override_text_color.unwrap_or(color);
+            let family = section.map(|section| &section.format.font_id.family);
+            let lines = text.galley.rows.iter();
             painted.push(Painted {
                 text: text.galley.job.text.to_string(),
                 at: text.pos,
                 rect: text.visual_bounding_rect(),
+                place: Rect::from_min_size(text.pos, text.galley.size()),
                 clip,
+                ground: Color32::PLACEHOLDER,
+                monospace: family == Some(&egui::FontFamily::Monospace),
+                lines: lines.map(|line| text.pos.y + line.pos.y).collect(),
                 color: if color == Color32::PLACEHOLDER {
                     text.fallback_color
                 } else {

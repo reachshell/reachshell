@@ -1,7 +1,7 @@
 //! The live view: the bar above it, its rows, and the line below. Only the rows
 //! scroll.
 
-use egui::Ui;
+use egui::{Align, Layout, Ui, vec2};
 use reach_app::{Control, LiveScreen, Text, Value, fill};
 
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
@@ -55,14 +55,18 @@ fn bar(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
     .map(|filled| fill(&filled, language))
     .join(" · ");
     ui.horizontal_top(|ui| {
-        let room = ui.available_width() - pen.width_of(ui, Control::Disconnect) - GAP;
+        let button = vec2(pen.width_of(ui, Control::Disconnect), BUTTON_HEIGHT);
+        let room = ui.available_width() - button.x - GAP;
         ui.vertical(|ui| {
             ui.set_width(room);
             say(ui, Text::ConnectedTo, language, Tone::Strong);
             label_not_verified(ui, &screen.label, language);
             ui.add(egui::Label::new(Tone::Quiet.of(ui, so_far)).selectable(false));
         });
-        pen.button(ui, Control::Disconnect);
+        // The row begins at the top, and the word stands where the row says. This
+        // one is as high as the button, with the word in the middle.
+        let middle = Layout::left_to_right(Align::Center);
+        ui.allocate_ui_with_layout(button, middle, |ui| pen.button(ui, Control::Disconnect));
     });
     ui.separator();
 }

@@ -250,6 +250,8 @@ impl Pen<'_> {
             let widths = right.iter().map(|control| self.width_of(ui, *control));
             let taken: f32 = widths.filter(|width| *width > 0.0).map(|w| w + GAP).sum();
             // Not less than nothing: then they follow the others.
+            // There is none behind the last one.
+            let taken = (taken - GAP).max(0.0);
             ui.add_space((ui.available_width() - taken).max(0.0));
             for control in right {
                 self.button(ui, *control);

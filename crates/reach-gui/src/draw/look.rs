@@ -11,18 +11,26 @@ use reach_app::Control;
 /// Between two things that belong to different matters.
 pub(super) const GAP: f32 = 10.0;
 /// The row of the language switch.
-pub(super) const HEAD_HEIGHT: f32 = 30.0;
+pub(super) const HEAD_HEIGHT: f32 = 36.0;
+/// Its buttons. What is left of the row keeps a click on them away from a button
+/// below, which can end a session or allow one.
+const SWITCH_HEIGHT: f32 = 24.0;
 pub(super) const BUTTON_HEIGHT: f32 = 34.0;
 /// Both buttons of the language switch and the space between them.
 pub(super) const SWITCH_WIDTH: f32 = 2.0 * SWITCH + 4.0;
 const SWITCH: f32 = 38.0;
 /// Left and right of the words of a button.
 const BUTTON_PADDING: f32 = 14.0;
+/// The line around a button. It adds to its size.
+const BUTTON_LINE: f32 = 1.0;
 /// Left and right of the words of a tag.
 const TAG_PADDING: i8 = 7;
 
 /// The colours of one theme.
 struct Palette {
+    /// What is to be read: 7 to 1 on the ground of the window, at least.
+    text: Color32,
+    /// What can be left unread: 4.5 to 1.
     quiet: Color32,
     red: Color32,
     accent: Color32,
@@ -38,11 +46,12 @@ struct Palette {
 
 /// Behind white words, in both themes.
 const BLUE: Color32 = Color32::from_rgb(31, 111, 235);
-const RED: Color32 = Color32::from_rgb(198, 40, 40);
+const DARK_RED: Color32 = Color32::from_rgb(198, 40, 40);
 
 const LIGHT: Palette = Palette {
+    text: Color32::from_rgb(66, 73, 84),
     quiet: Color32::from_rgb(82, 93, 107),
-    red: RED,
+    red: Color32::from_rgb(165, 24, 24),
     accent: BLUE,
     line: Color32::from_rgb(150, 158, 171),
     chip: Color32::from_rgb(230, 234, 240),
@@ -54,6 +63,7 @@ const LIGHT: Palette = Palette {
 };
 
 const DARK: Palette = Palette {
+    text: Color32::from_rgb(196, 202, 211),
     quiet: Color32::from_rgb(170, 179, 191),
     red: Color32::from_rgb(255, 138, 128),
     accent: Color32::from_rgb(110, 168, 255),
@@ -65,6 +75,12 @@ const DARK: Palette = Palette {
     notice_line: Color32::from_rgb(138, 116, 48),
     notice_ink: Color32::from_rgb(243, 220, 154),
 };
+
+/// The colours of what is secondary, in each theme.
+#[cfg(test)]
+pub(super) fn quiet_colors() -> [Color32; 2] {
+    [LIGHT.quiet, DARK.quiet]
+}
 
 fn palette(ui: &Ui) -> &'static Palette {
     if ui.visuals().dark_mode {
@@ -128,6 +144,13 @@ pub(super) fn apply(ui: &mut Ui) {
         style.text_styles.insert(text, FontId::new(size, family));
     }
     style.text_styles.insert(TextStyle::Monospace, code_font());
+    let palette = if style.visuals.dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    };
+    // Of every text that is given no other.
+    style.visuals.widgets.noninteractive.fg_stroke.color = palette.text;
     let spacing = &mut style.spacing;
     spacing.item_spacing = vec2(GAP, 7.0);
     spacing.button_padding = vec2(BUTTON_PADDING, 6.0);
@@ -142,14 +165,17 @@ pub(super) fn fill_window(ui: &Ui) {
 
 /// The part of the window that is drawn on.
 pub(super) fn page(ui: &Ui) -> Rect {
-    ui.max_rect().shrink2(vec2(24.0, 14.0))
+    // Less above, where the language switch is.
+    let mut page = ui.max_rect().shrink2(vec2(24.0, 14.0));
+    page.min.y -= 6.0;
+    page
 }
 
 /// A button of the program. One that has the focus has a ring around it.
 pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) -> Response {
     let fill = match control {
         Control::GetHelp | Control::CopyInvite | Control::Allow | Control::NewInvite => Some(BLUE),
-        Control::Disconnect => Some(RED),
+        Control::Disconnect => Some(DARK_RED),
         _ => None,
     };
     let mut text = RichText::new(words);
@@ -158,8 +184,8 @@ pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) 
     }
     let mut button = Button::new(text)
         .wrap_mode(egui::TextWrapMode::Extend)
-        .stroke(Stroke::new(1.0, palette(ui).line))
-        .min_size(vec2(0.0, BUTTON_HEIGHT));
+        .stroke(Stroke::new(BUTTON_LINE, palette(ui).line))
+        .min_size(vec2(button_width(ui, words), BUTTON_HEIGHT));
     if let Some(fill) = fill {
         button = button.fill(fill);
     }
@@ -169,7 +195,7 @@ pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) 
 }
 
 pub(super) fn button_width(ui: &Ui, words: &str) -> f32 {
-    width_of(ui, words, TextStyle::Button) + 2.0 * BUTTON_PADDING
+    width_of(ui, words, TextStyle::Button) + 2.0 * (BUTTON_PADDING + BUTTON_LINE)
 }
 
 fn width_of(ui: &Ui, words: &str, style: TextStyle) -> f32 {
@@ -183,12 +209,12 @@ fn width_of(ui: &Ui, words: &str, style: TextStyle) -> f32 {
 /// One of the two buttons of the language switch.
 pub(super) fn switch(ui: &mut Ui, words: &str, in_use: bool, enabled: bool) -> Response {
     ui.spacing_mut().item_spacing.x = 4.0;
-    ui.spacing_mut().button_padding.x = 2.0;
+    ui.spacing_mut().button_padding = vec2(2.0, 1.0);
     let mut text = RichText::new(words);
     if in_use {
         text = text.strong().underline();
     }
-    let button = Button::selectable(in_use, text).min_size(vec2(SWITCH, 24.0));
+    let button = Button::selectable(in_use, text).min_size(vec2(SWITCH, SWITCH_HEIGHT));
     let response = ui.add_enabled(enabled, button);
     ring(ui, &response);
     response
