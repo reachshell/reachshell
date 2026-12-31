@@ -100,7 +100,10 @@ fn open() -> Result<(), &'static str> {
         Instance::Held(_) | Instance::CannotLock => {
             let (at_start, setup) = setup_file::beside_the_program();
             (
-                App::new(start(at_start, log_folder()), Instant::now()),
+                App::new(
+                    start(at_start, log_folder(reach_host::state_dir())),
+                    Instant::now(),
+                ),
                 setup,
             )
         }
@@ -163,8 +166,8 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
 /// The folder of the audit logs. Where the system does not say where this user's
 /// files are it is one that no system can make, so that no host starts, and the
 /// screen says why: a relative one would lie wherever the app was started.
-fn log_folder() -> PathBuf {
-    reach_host::state_dir().map_or_else(
+fn log_folder(state_dir: Option<PathBuf>) -> PathBuf {
+    state_dir.map_or_else(
         || PathBuf::from("\0"),
         |dir| dir.join("reachshell").join("audit"),
     )
@@ -265,9 +268,9 @@ mod tests {
     /// The audit log has no other place to go.
     #[test]
     fn no_folder_can_be_made_where_the_system_names_none() {
-        assert!(std::fs::create_dir_all(PathBuf::from("\0")).is_err());
-        if reach_host::state_dir().is_some() {
-            assert!(log_folder().is_absolute());
-        }
+        let place = tempfile::tempdir().unwrap();
+        let named = log_folder(Some(place.path().to_owned()));
+        assert_eq!(named, place.path().join("reachshell").join("audit"));
+        assert!(std::fs::create_dir_all(log_folder(None)).is_err());
     }
 }
