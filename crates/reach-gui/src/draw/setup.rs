@@ -10,7 +10,8 @@ use std::any::TypeId;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use egui::text::CharIndex;
+use egui::text::{CCursor, CCursorRange, CharIndex};
+use egui::text_edit::TextEditState;
 use egui::{Context, Event, Id, TextBuffer, Ui, ViewportCommand};
 use reach_app::{Control, SetupScreen, Text};
 use reach_proto::limits::MAX_SETUP_TEXT_LEN;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
 use super::start::said;
+use super::turn::wipe;
 use super::{Pen, say, top};
 
 /// What the field takes at the most: a setup text with as much around it as a chat
@@ -133,18 +135,40 @@ pub(super) fn ask_for_the_clipboard(ui: &Ui) {
 /// toolkit's field can copy it. It counts wherever the focus is: there is nothing
 /// else on this screen to paste into.
 fn take_pasted(ui: &Ui, enabled: bool) {
+    let id = Pen::id(Control::SetupField);
+    let has_focus = ui.memory(|memory| memory.has_focus(id));
     let mut pasted = None;
     ui.input_mut(|input| {
+        let is_paste = |event: &Event| matches!(event, Event::Paste(_));
+        let Some(last) = input.events.iter().rposition(is_paste) else {
+            return;
+        };
+        let mut at = 0;
         input.events.retain_mut(|event| {
-            let Event::Paste(text) = event else {
-                return true;
-            };
-            pasted = Some(Zeroizing::new(std::mem::take(text)));
-            false
+            let is_before = at < last;
+            at += 1;
+            match event {
+                Event::Paste(text) => {
+                    pasted = Some(Zeroizing::new(std::mem::take(text)));
+                    false
+                }
+                // What it replaces, and what was being composed, which ends here.
+                Event::Ime(_) => !wipe(event),
+                Event::Text(_) | Event::Key { .. } if has_focus && is_before => !wipe(event),
+                _ => true,
+            }
         });
     });
     if let Some(text) = pasted.filter(|_| enabled) {
         with_field(ui.ctx(), |field| field.paste(&text));
+        // Behind dots nobody would see that the next letter goes into the middle. In
+        // place of all that the toolkit has of the field: then it composes nothing
+        // there any more, and the system is told so too.
+        let end = CCursorRange::one(CCursor::new(MOST_BYTES));
+        let mut state = TextEditState::default();
+        state.cursor.set_char_range(Some(end));
+        state.store(ui.ctx(), id);
+        ui.memory_mut(egui::Memory::interrupt_ime);
     }
 }
 

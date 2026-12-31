@@ -158,19 +158,23 @@ fn only_repeats(ui: &Ui) -> bool {
 /// Takes what was typed or pasted out of the input of this frame, in both places
 /// the toolkit has it, and wipes it.
 pub(super) fn drop_keys(ui: &Ui) {
-    let stays = |event: &mut Event| {
-        match event {
-            Event::Text(text)
-            | Event::Paste(text)
-            | Event::MiddleClickPaste { text, .. }
-            | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => text.zeroize(),
-            Event::Key { .. } | Event::Ime(_) => {}
-            _ => return true,
-        }
-        false
-    };
+    let stays = |event: &mut Event| !wipe(event);
     ui.input_mut(|input| {
         input.events.retain_mut(stays);
         input.raw.events.retain_mut(stays);
     });
+}
+
+/// Wipes what this event has of what was typed or pasted. False if it is of something
+/// else.
+pub(super) fn wipe(event: &mut Event) -> bool {
+    match event {
+        Event::Text(text)
+        | Event::Paste(text)
+        | Event::MiddleClickPaste { text, .. }
+        | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => text.zeroize(),
+        Event::Key { .. } | Event::Ime(_) => {}
+        _ => return false,
+    }
+    true
 }

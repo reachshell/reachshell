@@ -1,12 +1,12 @@
 //! The setup text on its way through the window, the relay that Start names, and the
 //! settings.
 
-use egui::{Event, Key, Modifiers, ViewportCommand};
+use egui::{Event, ImeEvent, Key, Modifiers, ViewportCommand};
 use reach_app::{Action, App, Control, Language, Problem, Screen, Source, Text, fill};
 use reach_proto::limits::MAX_SETUP_TEXT_LEN;
 use reach_proto::setup::RelaySetup;
 
-use super::{are, click, every_frame, tab_to};
+use super::{are, click, every_frame, key, tab_to};
 use crate::draw::scripted::{
     TOKEN, at_settings, every_screen, invited, is_stored, longest_relay, refused, replacing,
     setting_up, settings_with_each_problem, setup_for, setup_with_each_problem, started,
@@ -399,6 +399,98 @@ fn is_whole(window: &Window, words: &str) {
     let text = window.text(words);
     let sight = text.clip.intersect(Window::window_rect());
     assert!(sight.contains_rect(text.rect), "{words} is cut off");
+}
+
+/// Behind dots nobody sees a letter that is in the wrong place.
+#[test]
+fn after_a_paste_the_cursor_stands_at_the_end() {
+    let pasted = || Event::Paste("pasted".to_owned());
+    let typed = |text: &str| Event::Text(text.to_owned());
+    let preedit = |text: &str| {
+        Event::Ime(ImeEvent::Preedit {
+            text: text.to_owned(),
+            active_range_chars: None,
+        })
+    };
+    let commit = |text: &str| Event::Ime(ImeEvent::Commit(text.to_owned()));
+    let cases = [
+        (
+            "paste, type",
+            vec![vec![pasted()], vec![typed("x")]],
+            "pastedx",
+        ),
+        (
+            "type, paste, Backspace",
+            vec![
+                vec![typed("abc")],
+                vec![pasted()],
+                vec![key(Key::Backspace)],
+            ],
+            "paste",
+        ),
+        // In one frame they count in the order in which they came.
+        (
+            "in one frame",
+            vec![vec![
+                typed("abc"),
+                key(Key::Backspace),
+                pasted(),
+                typed("x"),
+            ]],
+            "pastedx",
+        ),
+        (
+            "in a composition",
+            vec![
+                vec![preedit("ab")],
+                vec![pasted()],
+                vec![commit("")],
+                vec![typed("x")],
+            ],
+            "pastedx",
+        ),
+        (
+            "in the frame of a composition",
+            vec![
+                vec![preedit("ab")],
+                vec![preedit("abc"), pasted(), commit("abc")],
+            ],
+            "pasted",
+        ),
+    ];
+    for (name, frames, expected) in cases {
+        let mut window = Window::of_app(setting_up(EN));
+        click(&mut window, hint(EN));
+        for events in frames {
+            let pastes = events.iter().any(|event| matches!(event, Event::Paste(_)));
+            window.frame_with(events);
+            if pastes {
+                let ime = window.harness.output().platform_output.ime;
+                assert!(
+                    ime.is_some_and(|ime| ime.should_interrupt_composition),
+                    "{name}"
+                );
+            }
+        }
+        window.actions();
+        click(&mut window, Text::Continue.in_language(EN));
+        let actions = window.actions();
+        let [Action::PasteSetup(text)] = &actions[..] else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(text.as_str(), expected, "{name}");
+    }
+}
+
+/// A paste drops what was typed into the field before it, and no key that was meant for
+/// a button.
+#[test]
+fn a_paste_takes_no_key_from_a_button() {
+    let mut window = Window::of_app(replacing(EN));
+    tab_to(&mut window, Text::Back.in_language(EN));
+    window.actions();
+    window.frame_with(vec![key(Key::Enter), Event::Paste("pasted".to_owned())]);
+    are(&window.actions(), &[Action::LeaveSettings]);
 }
 
 /// "relay.example.org." at the end of a line looks like a whole name. So a line that
