@@ -466,6 +466,35 @@ fn forget_goes_on_with_the_file_beside_and_names_it() {
     assert_eq!(beside, [(None, Text::BesideCanBeChanged, vec![])]);
 }
 
+/// Who can write that file chooses a relay only as long as it is the file in force.
+#[test]
+fn a_stored_text_takes_back_that_others_can_change_the_relay() {
+    let now = Instant::now();
+    let open = |sentence| Problem {
+        of: None,
+        sentence,
+        rows: Vec::new(),
+    };
+    let start = Start {
+        setup: relay_from(Source::BesideProgram),
+        beside: vec![open(Text::BesideCanBeRead), open(Text::BesideCanBeChanged)],
+        ..start()
+    };
+    let mut app = App::new(start, now);
+    let sentences = |app: &App| -> Vec<_> {
+        let beside = settings(app).beside.iter();
+        beside.map(|problem| problem.sentence).collect()
+    };
+    app.action(Action::OpenSettings, now);
+    let both = [Text::BesideCanBeRead, Text::BesideCanBeChanged];
+    assert_eq!(sentences(&app), both);
+    app.action(Action::ReplaceSetup, now);
+    app.action(pasted(&text()), now);
+    app.report(stored(), now);
+    app.action(Action::OpenSettings, now);
+    assert_eq!(sentences(&app), [Text::BesideCanBeRead]);
+}
+
 #[test]
 fn forget_names_a_file_beside_that_cannot_be_used() {
     let now = Instant::now();

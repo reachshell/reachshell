@@ -165,7 +165,7 @@ impl Found {
                 beside,
             } => {
                 let relay = relay_of(setup, *source);
-                (SetupAtStart::Ready(relay), beside.problems())
+                (SetupAtStart::Ready(relay), beside.problems(Some(*source)))
             }
             Self::Nothing { beside } => {
                 let setup = match beside {
@@ -174,7 +174,7 @@ impl Found {
                     }
                     _ => SetupAtStart::Missing,
                 };
-                (setup, beside.problems())
+                (setup, beside.problems(None))
             }
             Self::StoredUnusable { file, why } => {
                 let problem = why.problem(SettingsFile::Stored(path(file)));
@@ -194,13 +194,16 @@ impl Found {
 }
 
 impl Beside {
-    fn problems(&self) -> Vec<Problem> {
+    /// What the settings say of it, with the setup text from `in_force`.
+    fn problems(&self, in_force: Option<Source>) -> Vec<Problem> {
         match self {
             Self::Unusable(why) => vec![why.problem(SettingsFile::BesideProgram)],
             Self::OpenToOthers { read, write } => {
+                // Who can write it chooses the relay only if it names the one in force.
+                let chooses = *write && in_force == Some(Source::BesideProgram);
                 let sentences = [
                     read.then_some(Text::BesideCanBeRead),
-                    write.then_some(Text::BesideCanBeChanged),
+                    chooses.then_some(Text::BesideCanBeChanged),
                 ];
                 let problem = |sentence| Problem {
                     of: None,

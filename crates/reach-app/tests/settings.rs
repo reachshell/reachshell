@@ -705,29 +705,36 @@ fn an_unusable_file_is_named_with_its_reason() {
 
 #[test]
 fn what_others_can_do_with_the_file_beside_is_said() {
-    for (read, write, expected) in [
-        (true, false, &[Text::BesideCanBeRead][..]),
-        (false, true, &[Text::BesideCanBeChanged]),
-        (
-            true,
-            true,
-            &[Text::BesideCanBeRead, Text::BesideCanBeChanged],
-        ),
+    let read = Text::BesideCanBeRead;
+    let change = Text::BesideCanBeChanged;
+    for (read_it, write_it, in_force, while_stored) in [
+        (true, false, &[read][..], &[read][..]),
+        // They choose no relay as long as another text is in force.
+        (false, true, &[change], &[]),
+        (true, true, &[read, change], &[read]),
     ] {
-        let places = Places::new();
-        places.put_stored(text(STORED));
-        let Found::Setup { setup, source, .. } = places.store().find() else {
-            panic!("no setup");
-        };
-        let found = Found::Setup {
-            setup,
-            source,
-            beside: Beside::OpenToOthers { read, write },
-        };
-        let sentences: Vec<_> = found.at_start().1.iter().map(said).collect();
-        let of_none = |text: &Text| (false, String::new(), *text, vec![]);
-        let expected: Vec<_> = expected.iter().map(of_none).collect();
-        assert_eq!(sentences, expected);
+        for (source, expected) in [
+            (Source::BesideProgram, in_force),
+            (Source::Stored, while_stored),
+        ] {
+            let places = Places::new();
+            places.put_stored(text(STORED));
+            let Found::Setup { setup, .. } = places.store().find() else {
+                panic!("no setup");
+            };
+            let found = Found::Setup {
+                setup,
+                source,
+                beside: Beside::OpenToOthers {
+                    read: read_it,
+                    write: write_it,
+                },
+            };
+            let sentences: Vec<_> = found.at_start().1.iter().map(said).collect();
+            let of_none = |text: &Text| (false, String::new(), *text, vec![]);
+            let expected: Vec<_> = expected.iter().map(of_none).collect();
+            assert_eq!(sentences, expected, "{source:?}");
+        }
     }
 }
 

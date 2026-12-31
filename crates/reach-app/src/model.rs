@@ -1056,6 +1056,9 @@ impl App {
                     match stored {
                         Ok(relay) => {
                             self.start.setup = SetupAtStart::Ready(relay);
+                            // Whatever others write there, this one is in force now.
+                            let beside = &mut self.start.beside;
+                            beside.retain(|one| one.sentence != Text::BesideCanBeChanged);
                             self.starts_over();
                         }
                         // The one before is as it was.
