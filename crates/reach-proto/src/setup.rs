@@ -188,11 +188,14 @@ mod tests {
     fn the_wire_form_is_what_the_design_says() {
         let mut by_hand = b"\x01\x0brelay-token\x00\x1awss://relay.example.com/ws".to_vec();
         assert_eq!(by_hand, body(1, b"relay-token", URL));
-        assert_eq!(*sample().encode(), wire(&by_hand));
+        // Not `assert_eq!`: that would print a whole setup text.
+        let is_as_by_hand = *sample().encode() == wire(&by_hand);
+        assert!(is_as_by_hand, "another text with a token");
         let mut setup = sample();
         setup.access_token = None;
         by_hand = b"\x01\x00\x00\x1awss://relay.example.com/ws".to_vec();
-        assert_eq!(*setup.encode(), wire(&by_hand));
+        let is_as_by_hand = *setup.encode() == wire(&by_hand);
+        assert!(is_as_by_hand, "another text without a token");
     }
 
     #[test]

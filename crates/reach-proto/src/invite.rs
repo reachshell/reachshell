@@ -214,7 +214,9 @@ mod tests {
 
     #[test]
     fn wire_form_is_as_specified() {
-        assert_eq!(*sample().encode(), wire(&body(1, b"relay-token", URL)));
+        // Not `assert_eq!`: that would print a whole invite.
+        let is_as_specified = *sample().encode() == wire(&body(1, b"relay-token", URL));
+        assert!(is_as_specified, "another wire form");
     }
 
     #[test]
