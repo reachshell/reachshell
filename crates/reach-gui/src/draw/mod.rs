@@ -154,11 +154,11 @@ impl Pen<'_> {
         offer.map(|Offer { enabled, .. }| *enabled)
     }
 
-    /// The place of a control in the toolkit. It is the same from frame to frame
-    /// whatever else is drawn, and another one on every screen: a click that began
-    /// on one screen, or the focus, must not carry over to a control of the next.
-    fn id(&self, control: Control) -> Id {
-        Id::unique(("reachshell", name(&self.frame.screen), control))
+    /// Who a control is for the toolkit, whatever else is drawn: a click that began
+    /// on one control never ends on another that has taken its place, and one on
+    /// "Cancel" counts also if the screen changes under it.
+    fn id(control: Control) -> Id {
+        Id::unique(("reachshell", control))
     }
 
     /// The button of an offered control; nothing for any other.
@@ -170,7 +170,7 @@ impl Pen<'_> {
             return;
         };
         let words = text.in_language(self.language());
-        let at = UiBuilder::new().scope_id(self.id(control));
+        let at = UiBuilder::new().scope_id(Self::id(control));
         let clicked =
             ui.scope_builder(at, |ui| look::button(ui, words, control, enabled).clicked());
         if clicked.inner {
@@ -242,7 +242,7 @@ impl Pen<'_> {
         let Some(enabled) = self.offered(Control::LanguageSwitch) else {
             return;
         };
-        let id = self.id(Control::LanguageSwitch);
+        let id = Self::id(Control::LanguageSwitch);
         ui.scope_builder(UiBuilder::new().scope_id(id), |ui| {
             ui.horizontal(|ui| {
                 ui.add_space((ui.available_width() - look::SWITCH_WIDTH).max(0.0));

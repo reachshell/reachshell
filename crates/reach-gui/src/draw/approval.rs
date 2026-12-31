@@ -79,7 +79,7 @@ fn code_boxes(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) {
     let Some(enabled) = pen.offered(Control::CodeBoxes) else {
         return;
     };
-    let id = pen.id(Control::CodeBoxes);
+    let id = Pen::id(Control::CodeBoxes);
     let count = u8::try_from(BOXES).map_or(0.0, f32::from);
     let size = vec2(count * (BOX.x + BETWEEN) - BETWEEN, BOX.y);
     let (_, rect) = ui.allocate_space(size);

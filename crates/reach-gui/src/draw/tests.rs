@@ -8,7 +8,7 @@ use reach_app::{Action, Control, Frame, KEYS_AFTER, Language, Offer, Screen, Tex
 
 use super::scripted::{
     ask, asked, asked_a_while_ago, closing, connecting, ended, every_screen, files_stay, invited,
-    live, longest_labels, relay_fails, relay_is_called, started, with_digits,
+    live, longest_labels, relay_fails, relay_is_called, started, starting, with_digits,
 };
 use super::testing::{LANGUAGES, Window, frame_of, names};
 
@@ -431,6 +431,22 @@ fn a_click_that_began_on_another_screen_presses_nothing() {
             window.harness.run();
             are(&window.actions(), &[]);
         }
+    }
+}
+
+/// The screen can change between the press and the release. "Cancel" is on both,
+/// in the same place, and a way out must not be lost.
+#[test]
+fn a_click_on_cancel_counts_also_if_the_screen_changes_under_it() {
+    for language in LANGUAGES {
+        let cancel = Text::Cancel.in_language(language);
+        let mut window = Window::of(frame_of(&starting(language)));
+        let at = window.control(cancel).rect.center();
+        window.pointer(at, true);
+        window.harness.state_mut().frame = frame_of(&connecting(language));
+        window.harness.step();
+        window.pointer(at, false);
+        are(&window.actions(), &[Action::Cancel]);
     }
 }
 
