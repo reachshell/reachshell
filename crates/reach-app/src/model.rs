@@ -867,7 +867,8 @@ impl App {
     ///
     /// The end screen says only what was heard: one that was made of the end stays
     /// as it is. Of any other host it says what was heard and what is known to
-    /// have been done here, and nothing that a lost event could make untrue.
+    /// have been done here, and nothing that a lost event could make untrue. Each
+    /// says besides why no other invite can be made.
     pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
@@ -880,15 +881,18 @@ impl App {
         if matches!(self.host, HostIs::Running | HostIs::Over) {
             self.host = HostIs::Ending;
         }
-        match self.screen {
+        // The screen the watch put up waits for the last word to be made again. That
+        // word is not heard any more, but a reason can have been.
+        let waits = self.shows_what_the_watch_did() && self.heard.spent.is_none();
+        match &mut self.screen {
             Screen::Closing | Screen::AlreadyOpen => return,
-            // The watch put it up, and it waits for the last word to be made
-            // again. That word is not heard any more, but a reason can have been.
-            Screen::Ended(_) if self.shows_what_the_watch_did() && self.heard.spent.is_none() => {}
             // It was made of the end that was heard, or of the failure of the
             // relay or of the start, or its host is closed. The derivation cannot
             // make all of those again: it knows no words of an error.
-            Screen::Ended(_) if !self.heard.cut_off => return,
+            Screen::Ended(ended) if !self.heard.cut_off && !waits => {
+                ended.no_other_invite = Some(Text::NoOtherInvite);
+                return;
+            }
             _ => {}
         }
         let ended = self.end(now);
@@ -1181,6 +1185,7 @@ impl App {
                 Screen::Ended(ended) => ended.folder.clone(),
                 _ => None,
             },
+            no_other_invite: self.driver_failed.then_some(Text::NoOtherInvite),
             ..self.heard.ended(time_over, now)
         }
     }
@@ -1457,16 +1462,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// What it said of a host that had told how it ended is still true.
+    /// What it said of a host that had told how it ended is still true. Only why
+    /// there is no other invite comes to it.
     #[test]
     fn an_end_that_was_heard_stays_when_the_driver_fails() {
         let now = Instant::now();
         let mut app = at_live(now);
         app.event(spent(SpendReason::SessionEnded), now);
-        let said = format!("{:?}", app.screen());
-        assert!(matches!(app.screen(), Screen::Ended(_)));
+        let mut said = the_end(&app).clone();
+        said.no_other_invite = Some(Text::NoOtherInvite);
         app.driver_has_failed(now);
-        assert_eq!(format!("{:?}", app.screen()), said);
+        assert_eq!(format!("{:?}", the_end(&app)), format!("{said:?}"));
     }
 
     fn the_end(app: &App) -> &EndedScreen {

@@ -355,6 +355,7 @@ impl EndedScreen {
             detail: Vec::new(),
             access: Some(nobody(session)),
             summary,
+            no_other_invite: None,
             offers_settings: false,
             folder: None,
         }
@@ -414,6 +415,7 @@ impl EndedScreen {
         Self {
             heading: Text::NotClosedHeading,
             access: None,
+            no_other_invite: self.no_other_invite,
             folder: self.folder,
             ..Self::new(Text::NotClosedInTime, self.summary)
         }
@@ -440,6 +442,7 @@ impl EndedScreen {
         }
         Self {
             access: None,
+            no_other_invite: self.no_other_invite,
             folder: self.folder,
             ..Self::new(Text::EndProgramError, summary)
         }
@@ -1460,6 +1463,44 @@ mod tests {
 
     // What a failed driver leaves of a cause that was known.
 
+    /// Why "New invite" is disabled stands beside the cause and takes the place of
+    /// none of it, also where the cause has a second sentence or rows.
+    #[test]
+    fn a_failed_driver_adds_why_there_is_no_other_invite() {
+        let now = Instant::now();
+        let mut relay = at_invite(now);
+        let error = ConnectorError::Conflict;
+        relay.event(HostEvent::RelayFailed { error }, now);
+        let mut no_log = allowed(now);
+        let reason = "No space left".to_owned();
+        no_log.event(HostEvent::AuditLogUnavailable { reason }, now);
+        finish(
+            &mut no_log,
+            EndReason::AuditFailed,
+            SpendReason::SessionEnded,
+            now,
+        );
+        let mut late = at_live(now);
+        late.action(Action::Disconnect, now);
+        late.report(closed(false), now);
+        for mut app in [relay, no_log, late] {
+            let cause = |app: &App| {
+                let ended = ended(app);
+                format!("{:?}", (ended.sentence, ended.reason, &ended.detail))
+            };
+            let before = cause(&app);
+            assert_eq!(ended(&app).no_other_invite, None);
+            let revision = app.revision();
+            app.driver_has_failed(now);
+            assert!(app.revision() > revision);
+            assert_eq!(ended(&app).no_other_invite, Some(Text::NoOtherInvite));
+            assert_eq!(cause(&app), before);
+            // Nothing comes after a failure. If a session did, the line stays.
+            app.event(active(), now);
+            assert_eq!(ended(&app).no_other_invite, Some(Text::NoOtherInvite));
+        }
+    }
+
     /// The watch told a host to end whose helper had left already, and the driver
     /// fails before the last word of the host core. The screen of the watch was
     /// made before the reason was heard, so it is made again.
@@ -2260,7 +2301,10 @@ mod tests {
             ended(&app).detail.is_empty() == (cell.sentence != Text::EndNoLog),
             &app,
         );
+        let line = Some(Text::NoOtherInvite);
+        check("the line", ended(&app).no_other_invite == line, &app);
         app.report(closed(true), at);
+        check("the line closed", ended(&app).no_other_invite == line, &app);
         check("closed", says(&app) == cell, &app);
         check("access closed", ended(&app).access == Some(nobody), &app);
         check(
@@ -2291,6 +2335,7 @@ mod tests {
                 for _ in 0..2 {
                     check("late", says(&app) == late, &app);
                     check("access late", ended(&app).access.is_none(), &app);
+                    check("line late", ended(&app).no_other_invite == line, &app);
                     app.report(closed(true), at);
                 }
             } else {
@@ -2321,6 +2366,11 @@ mod tests {
                 } else {
                     check("closing late", says(&app) == late, &app);
                     check("access closing late", ended(&app).access.is_none(), &app);
+                    check(
+                        "line closing late",
+                        ended(&app).no_other_invite == line,
+                        &app,
+                    );
                     let effects = app.action(Action::CloseWindow, at);
                     check("exit closing late", exits(&effects), &app);
                 }

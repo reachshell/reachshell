@@ -291,6 +291,10 @@ pub(super) fn en(text: Text) -> &'static str {
             "This program did not finish closing in time. Check that nothing the helper started \
              is still running."
         }
+        Text::NoOtherInvite => {
+            "This program has had an error and cannot create another invite. Close it and open it \
+             again."
+        }
 
         // After "Show log folder".
         Text::FolderNotShown => "The folder could not be shown. Here are its place and the reason:",

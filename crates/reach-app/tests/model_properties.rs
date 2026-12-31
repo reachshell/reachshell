@@ -1015,10 +1015,19 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
             known = (!kept).then(|| reasons(said, cause, spoken_of));
         }
         if let Screen::Ended(ended) = app.screen() {
+            // On every end screen after a failure, and on none without. Never as
+            // the cause.
+            let line = failed.then_some(Text::NoOtherInvite);
+            prop_assert_eq!(ended.no_other_invite, line);
+            prop_assert_ne!(ended.sentence, Text::NoOtherInvite);
+            prop_assert_ne!(ended.reason, Some(Text::NoOtherInvite));
             if matches!(input, Input::DriverFailed)
                 && let Screen::Ended(before) = &before
             {
                 if kept {
+                    // But for the line that comes with the failure.
+                    let mut before = before.clone();
+                    before.no_other_invite = Some(Text::NoOtherInvite);
                     prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
                 }
                 // What the person asked for stays on any of them.

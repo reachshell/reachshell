@@ -337,6 +337,10 @@ pub(super) fn de(text: Text) -> &'static str {
             "Dieses Programm wurde mit dem Beenden nicht rechtzeitig fertig. Prüfe, ob noch \
              etwas läuft, das der Helfer gestartet hat."
         }
+        Text::NoOtherInvite => {
+            "In diesem Programm ist ein Fehler aufgetreten. Es kann keine neue Einladung mehr \
+             erstellen. Schließe es und öffne es neu."
+        }
 
         // After "Show log folder".
         Text::FolderNotShown => {

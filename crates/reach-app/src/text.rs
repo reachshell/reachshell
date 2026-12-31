@@ -304,6 +304,9 @@ texts! {
     StartRunner,
     StartRandomness,
     NotClosedInTime,
+    /// Below an end screen once the app has failed, in addition to why the host
+    /// ended.
+    NoOtherInvite,
 
     // After "Show log folder".
     /// Followed by two rows: the folder and what the system said.

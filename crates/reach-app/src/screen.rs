@@ -202,6 +202,10 @@ pub struct EndedScreen {
     pub access: Option<Text>,
     /// The session, if one became active.
     pub summary: Option<Summary>,
+    /// Why "New invite" stays disabled: [`Text::NoOtherInvite`], once the app has
+    /// failed. It has a line of its own, apart from [`sentence`](Self::sentence)
+    /// and [`reason`](Self::reason): it is not why the host ended.
+    pub no_other_invite: Option<Text>,
     /// Whether another setup text would help.
     pub offers_settings: bool,
     /// Where the folder of the audit logs is, once it could not be shown.
