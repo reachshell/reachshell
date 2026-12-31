@@ -10,9 +10,9 @@ use reach_app::{Control, Note, Text};
 use super::look::{self, GAP, SMALL_BUTTON_HEIGHT, Tone};
 use super::{Pen, foreign_lines, note};
 
-/// How high it is, `most` at the most.
-pub(super) fn height(ui: &Ui, folder: &Note, pen: &Pen<'_>, most: f32) -> f32 {
-    let width = look::page(ui).width() - button_width(ui, pen) - GAP;
+/// How high it is in this width, `most` at the most.
+pub(super) fn height(ui: &Ui, folder: &Note, pen: &Pen<'_>, width: f32, most: f32) -> f32 {
+    let width = width - button_width(ui, pen) - GAP;
     let words = folder.sentence.in_language(pen.language());
     let sentence = Tone::Plain.height(ui, words, width);
     let spacing = ui.spacing().item_spacing.y;
@@ -25,7 +25,8 @@ pub(super) fn height(ui: &Ui, folder: &Note, pen: &Pen<'_>, most: f32) -> f32 {
 
 /// Draws it, as high as [`height`] says.
 pub(super) fn folder(ui: &mut Ui, folder: &Note, pen: &mut Pen<'_>, most: f32) {
-    let size = vec2(ui.available_width(), height(ui, folder, pen, most));
+    let width = ui.available_width();
+    let size = vec2(width, height(ui, folder, pen, width, most));
     let (place, _) = ui.allocate_exact_size(size, Sense::hover());
     let width = button_width(ui, pen);
     let text = place.with_max_x(place.right() - width - GAP);

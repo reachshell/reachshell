@@ -11,7 +11,7 @@ use egui::{
 };
 use reach_app::{Action, ApprovalScreen, Control, Language, Text, Value};
 
-use super::look::{self, BUTTON_HEIGHT, Tone};
+use super::look::{self, Tone};
 use super::turn::By;
 use super::{Pen, label_not_verified, named, say, toned};
 
@@ -30,12 +30,11 @@ pub(super) fn approval(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) 
         BOX.y,
         Tone::Quiet.height(ui, Text::WrongCodeNote.in_language(language), width),
         Tone::Quiet.height(ui, Text::TimeToAnswer.in_language(language), width),
-        BUTTON_HEIGHT,
     ];
-    let foot = heights.iter().map(|height| height + spacing).sum::<f32>();
+    let above = heights.iter().map(|height| height + spacing).sum::<f32>();
     pen.page(
         ui,
-        foot,
+        above,
         |ui, _| who(ui, screen, language),
         |ui, pen| {
             say(ui, Text::AskForCode, language, Tone::Strong);
@@ -46,6 +45,8 @@ pub(super) fn approval(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) 
                 vec![("time", Value::Clock(screen.left))],
             );
             toned(ui, &left, language, Tone::Quiet);
+        },
+        |ui, pen| {
             pen.buttons(ui, &[Control::Deny], &[Control::Allow]);
         },
     );

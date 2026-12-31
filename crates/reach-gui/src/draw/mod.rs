@@ -30,10 +30,10 @@ mod turn;
 
 use std::sync::Arc;
 
-use egui::{Id, Label, PointerButton, Rect, Ui, UiBuilder};
+use egui::{Id, Label, PointerButton, Rangef, Rect, Ui, UiBuilder};
 use reach_app::{Action, Control, Filled, Frame, Language, Note, Offer, Screen, Shown, Text, fill};
 
-use look::{BUTTON_HEIGHT, GAP, Tone};
+use look::{GAP, Tone};
 use turn::{By, Turn, drop_keys};
 
 /// Draws the screen, with one control for each offer and no other, and adds what
@@ -143,7 +143,7 @@ fn label_not_verified(ui: &mut Ui, label: &Shown, language: Language) {
         let words = Text::NotVerified.in_language(language);
         let room = ui.available_width() - look::tag_width(ui, words) - GAP;
         ui.vertical(|ui| {
-            ui.set_max_width(room);
+            ui.set_max_width(room.max(0.0));
             foreign(ui, label);
         });
         look::tag(ui, words);
@@ -295,14 +295,16 @@ impl Pen<'_> {
     }
 
     /// Every screen: the language switch, then what can be longer than the window
-    /// and scrolls, and at the bottom what always stays in sight. The foot is
-    /// `foot_height` high and stands on the lower edge whatever is above it.
+    /// and scrolls, and at the bottom what always stays in sight: the buttons, which
+    /// stand on the lower edge whatever is above them, and above them what belongs
+    /// to them, `foot_height` high with the space between the two.
     fn page(
         &mut self,
         ui: &mut Ui,
         foot_height: f32,
         body: impl FnOnce(&mut Ui, &mut Self),
         foot: impl FnOnce(&mut Ui, &mut Self),
+        buttons: impl FnOnce(&mut Ui, &mut Self),
     ) {
         let scrolls = |ui: &mut Ui, pen: &mut Self| {
             let mut area = egui::ScrollArea::vertical()
@@ -313,11 +315,15 @@ impl Pen<'_> {
             }
             area.show(ui, |ui| body(ui, pen));
         };
-        self.page_with_bar(ui, |_, _| {}, foot_height, scrolls, foot);
+        self.page_with_bar(ui, |_, _| {}, foot_height, scrolls, foot, buttons);
     }
 
     /// The same with a bar below the language switch that does not scroll, and a
     /// body that sees to that itself.
+    ///
+    /// The window can be lower than all of this. Then the bar goes before the foot
+    /// and the buttons, and those before the body: each is cut off where the one
+    /// before it is.
     fn page_with_bar(
         &mut self,
         ui: &mut Ui,
@@ -325,22 +331,37 @@ impl Pen<'_> {
         foot_height: f32,
         body: impl FnOnce(&mut Ui, &mut Self),
         foot: impl FnOnce(&mut Ui, &mut Self),
+        buttons: impl FnOnce(&mut Ui, &mut Self),
     ) {
         look::fill_window(ui);
         let page = look::page(ui);
-        let (head, below) = page.split_top_bottom_at_y(page.top() + look::HEAD_HEIGHT);
-        let (body_at, foot_at) = below.split_top_bottom_at_y(below.bottom() - foot_height);
+        let head_ends = page.top() + look::HEAD_HEIGHT;
+        let buttons_at = page.bottom() - look::BUTTON_HEIGHT;
+        let foot_at = buttons_at - foot_height;
+        let bar_ends = foot_at.max(head_ends + look::BUTTON_HEIGHT);
+
         let screen = name(&self.frame.screen);
-        let within = |part: &'static str, rect: Rect| {
-            UiBuilder::new().id_salt((screen, part)).max_rect(rect)
-        };
-        ui.scope_builder(within("head", head), |ui| self.language_switch(ui));
-        let bar = ui.scope_builder(within("bar", body_at), |ui| bar(ui, self));
-        let top = bar.response.rect.bottom().min(body_at.bottom());
-        let bottom = (body_at.bottom() - GAP).max(top);
-        let body_at = body_at.with_min_y(top).with_max_y(bottom);
-        ui.scope_builder(within("body", body_at), |ui| body(ui, self));
-        ui.scope_builder(within("foot", foot_at), |ui| foot(ui, self));
+        let within = |begin: f32, end: f32| Rect::from_x_y_ranges(page.x_range(), begin..=end);
+        let all = Rangef::EVERYTHING;
+        let up_to = |end| Rangef::new(all.min, end);
+
+        let place = within(page.top(), head_ends);
+        part(ui, (screen, "head"), place, all, |ui| {
+            self.language_switch(ui);
+        });
+        let place = within(head_ends, bar_ends);
+        let seen = up_to(bar_ends);
+        let bar = part(ui, (screen, "bar"), place, seen, |ui| bar(ui, self));
+        let bar_ends = bar.min(bar_ends);
+
+        let place = within(bar_ends, foot_at - GAP);
+        let seen = up_to(foot_at);
+        part(ui, (screen, "body"), place, seen, |ui| body(ui, self));
+        let place = within(foot_at, buttons_at);
+        let seen = Rangef::new(bar_ends, all.max);
+        part(ui, (screen, "foot"), place, seen, |ui| foot(ui, self));
+        let place = within(buttons_at, page.bottom());
+        part(ui, (screen, "buttons"), place, seen, |ui| buttons(ui, self));
     }
 
     /// The same with only buttons at the bottom.
@@ -351,10 +372,32 @@ impl Pen<'_> {
         right: &[Control],
         body: impl FnOnce(&mut Ui, &mut Self),
     ) {
-        self.page(ui, BUTTON_HEIGHT, body, |ui, pen| {
-            pen.buttons(ui, left, right)
-        });
+        self.page(
+            ui,
+            0.0,
+            body,
+            |_, _| {},
+            |ui, pen| pen.buttons(ui, left, right),
+        );
     }
+}
+
+/// Draws a part of the page at this place, and of it only what is within `seen`:
+/// the rest is neither painted nor can it be clicked. Gives where it ends.
+fn part(
+    ui: &mut Ui,
+    id: (&'static str, &'static str),
+    at: Rect,
+    seen: Rangef,
+    add: impl FnOnce(&mut Ui),
+) -> f32 {
+    let part = ui.scope_builder(UiBuilder::new().id_salt(id).max_rect(at), |ui| {
+        let clip = ui.clip_rect();
+        let seen = Rect::from_x_y_ranges(clip.x_range(), seen);
+        ui.set_clip_rect(clip.intersect(seen));
+        add(ui);
+    });
+    part.response.rect.bottom()
 }
 
 /// A name for each screen, for what the toolkit remembers.

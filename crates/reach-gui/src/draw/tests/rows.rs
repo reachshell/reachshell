@@ -36,7 +36,7 @@ pub(super) fn view(window: &Window) -> Rect {
     Rect::from_x_y_ranges(page.x_range(), top.bottom()..=foot.top())
 }
 
-fn wheel(up: f32) -> Event {
+pub(super) fn wheel(up: f32) -> Event {
     Event::MouseWheel {
         unit: MouseWheelUnit::Point,
         delta: vec2(0.0, up),

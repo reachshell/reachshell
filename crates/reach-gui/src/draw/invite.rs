@@ -17,13 +17,13 @@ pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
     let spacing = ui.spacing().item_spacing.y;
     let to_do = Text::InviteWhatToDo.in_language(language);
     let to_do = Tone::Plain.height(ui, to_do, look::page(ui).width());
-    let foot = match ready {
-        Some(_) => BUTTON_HEIGHT + spacing + to_do + spacing + BUTTON_HEIGHT,
-        None => BUTTON_HEIGHT,
+    let above = match ready {
+        Some(_) => BUTTON_HEIGHT + spacing + to_do + spacing,
+        None => 0.0,
     };
     pen.page(
         ui,
-        foot,
+        above,
         |ui, _| {
             match &screen.state {
                 InviteState::Connecting => {
@@ -65,6 +65,8 @@ pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
                 });
                 say(ui, Text::InviteWhatToDo, language, Tone::Plain);
             }
+        },
+        |ui, pen| {
             ui.horizontal(|ui| {
                 if ready.is_some() {
                     say(ui, Text::WaitingForHelper, language, Tone::Quiet);

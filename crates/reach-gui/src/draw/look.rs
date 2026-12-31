@@ -10,9 +10,9 @@ use reach_app::Control;
 
 /// Between two things that belong to different matters.
 pub(super) const GAP: f32 = 10.0;
-/// The row of the language switch.
 /// Of a button that is not one of those at the bottom.
 pub(super) const SMALL_BUTTON_HEIGHT: f32 = 26.0;
+/// The row of the language switch.
 pub(super) const HEAD_HEIGHT: f32 = 36.0;
 /// Its buttons. What is left of the row keeps a click on them away from a button
 /// below, which can end a session or allow one.

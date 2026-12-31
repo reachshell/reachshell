@@ -541,7 +541,9 @@ fn draw_bar(ui: &Ui, view: Rect, sheet: &Sheet<'_>, place: Place) -> (Option<Rec
     };
     #[expect(clippy::cast_possible_truncation, reason = "a part of 1")]
     let [part, shown] = [part, (shown / total).min(1.0)].map(|part| part as f32);
-    let height = (view.height() * shown).clamp(LEAST_HANDLE, view.height() / 2.0);
+    let height = (view.height() * shown).max(LEAST_HANDLE);
+    // Not a `clamp`, which panics in a view with no room for the least of it.
+    let height = height.min(view.height() / 2.0);
     let top = view.top() + (view.height() - height) * part;
     let handle = Rect::from_x_y_ranges(bar.x_range(), top..=top + height);
     look::scroll_bar(ui, bar, handle);

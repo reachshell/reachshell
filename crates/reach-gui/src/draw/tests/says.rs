@@ -104,6 +104,7 @@ fn approval(elevated: bool, digits: &'static [&'static str], hint: bool) -> Vec<
 
 fn session(disconnect: Text, news: bool) -> Vec<Says> {
     let mut says = vec![
+        S(disconnect),
         S(Text::ConnectedTo),
         Is("anna"),
         S(Text::NotVerified),
@@ -112,7 +113,6 @@ fn session(disconnect: Text, news: bool) -> Vec<Says> {
             (Text::Commands, n(3)),
             (Text::OneFile, vec![]),
         ]),
-        S(disconnect),
         S(Text::RecordedInLog),
     ];
     if news {

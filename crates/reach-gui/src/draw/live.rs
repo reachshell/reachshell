@@ -3,7 +3,7 @@
 
 use std::cell::Cell;
 
-use egui::{Align, Layout, Rect, Ui, UiBuilder, vec2};
+use egui::{Align, Layout, Rect, Sense, Ui, UiBuilder, vec2};
 use reach_app::{Control, LiveScreen, Text, Value, fill};
 
 use super::folder::folder;
@@ -14,12 +14,13 @@ use super::{Pen, label_not_verified, say, toned};
 pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
     let recorded = Text::RecordedInLog.in_language(language);
-    let foot = Tone::Quiet.height(ui, recorded, look::page(ui).width()) + GAP + BUTTON_HEIGHT;
+    let spacing = ui.spacing().item_spacing.y;
+    let above = Tone::Quiet.height(ui, recorded, look::page(ui).width()) + spacing;
     let named = Cell::new(None);
     pen.page_with_bar(
         ui,
         |ui, pen| bar(ui, screen, pen),
-        foot,
+        above,
         |ui, pen| {
             // It answers a click, so it stays in sight, and leaves the rows theirs.
             if let Some(note) = &screen.folder {
@@ -28,8 +29,10 @@ pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
             }
             named.set(rows(ui, pen));
         },
-        |ui, pen| {
+        |ui, _| {
             say(ui, Text::RecordedInLog, language, Tone::Quiet);
+        },
+        |ui, pen| {
             if let Some(command) = named.get() {
                 output_above(ui, command, pen);
             }
@@ -70,19 +73,21 @@ fn bar(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
     ]
     .map(|filled| fill(&filled, language))
     .join(" · ");
-    ui.horizontal_top(|ui| {
-        let button = vec2(pen.width_of(ui, Control::Disconnect), BUTTON_HEIGHT);
-        let room = ui.available_width() - button.x - GAP;
-        ui.vertical(|ui| {
-            ui.set_width(room);
-            say(ui, Text::ConnectedTo, language, Tone::Strong);
-            label_not_verified(ui, &screen.label, language);
-            ui.add(egui::Label::new(Tone::Quiet.of(ui, so_far)).selectable(false));
-        });
-        // The row begins at the top, and the word stands where the row says. This
-        // one is as high as the button, with the word in the middle.
-        let middle = Layout::left_to_right(Align::Center);
-        ui.allocate_ui_with_layout(button, middle, |ui| pen.button(ui, Control::Disconnect));
-    });
+    let row = ui.available_rect_before_wrap();
+    let size = vec2(pen.width_of(ui, Control::Disconnect), BUTTON_HEIGHT);
+    let button = Rect::from_min_size(row.right_top() - vec2(size.x, 0.0), size);
+    // Before the text, and at a place of its own: what is beside it cannot move it.
+    let mut at_right = ui.new_child(UiBuilder::new().max_rect(button));
+    pen.button(&mut at_right, Control::Disconnect);
+    let right = button.left() - GAP;
+    let mut text = ui.new_child(UiBuilder::new().max_rect(row.with_max_x(right)));
+    let clip = text.clip_rect();
+    text.set_clip_rect(clip.with_max_x(clip.right().min(right)));
+    say(&mut text, Text::ConnectedTo, language, Tone::Strong);
+    label_not_verified(&mut text, &screen.label, language);
+    let so_far = Tone::Quiet.of(&text, so_far);
+    text.add(egui::Label::new(so_far).selectable(false));
+    let height = text.min_rect().height().max(size.y);
+    ui.allocate_exact_size(vec2(row.width(), height), Sense::hover());
     ui.separator();
 }

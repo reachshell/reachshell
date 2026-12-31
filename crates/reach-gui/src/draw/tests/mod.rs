@@ -10,6 +10,7 @@ mod invite;
 mod rows;
 mod says;
 mod shape;
+mod size;
 mod turn;
 
 use egui::{Event, Key, Modifiers};
