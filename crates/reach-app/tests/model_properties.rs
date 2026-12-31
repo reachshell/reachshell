@@ -200,11 +200,12 @@ impl Act {
             Self::Allow => Control::Allow,
             Self::Deny => Control::Deny,
             Self::Disconnect => Control::Disconnect,
-            Self::FollowEnd => Control::NewActivity,
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) => return None,
+            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
+                return None;
+            }
         })
     }
 }

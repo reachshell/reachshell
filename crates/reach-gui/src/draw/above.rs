@@ -22,8 +22,8 @@ const STAYS: f64 = 3.0;
 struct Seen {
     /// Which output it is.
     count: u64,
-    /// Whether it was named, or came while the view followed its end: then a scroll
-    /// is the end of it.
+    /// Whether it was named, or came while the view followed its end and nothing
+    /// before it was left to name: then a scroll is the end of it.
     told: bool,
     /// Whether there is nothing to point to any more.
     done: bool,
@@ -49,15 +49,15 @@ impl Above {
         scrolled: bool,
     ) -> Option<u64> {
         let seen = frame.newest_output.iter().map(|one| {
-            let before = self.seen.get(&one.command);
-            let mut seen = before.filter(|seen| seen.count >= one.count).map_or(
-                Seen {
+            let mut seen = match self.seen.get(&one.command) {
+                Some(seen) if seen.count >= one.count => *seen,
+                before => Seen {
                     count: one.count,
-                    told: frame.follows_end,
+                    // What came before it and was never named still has to be.
+                    told: frame.follows_end && before.is_none_or(|seen| seen.told || seen.done),
                     done: false,
                 },
-                |seen| *seen,
-            );
+            };
             seen.done |= in_sight.contains(&one.row) || scrolled && seen.told;
             (one.command, seen)
         });

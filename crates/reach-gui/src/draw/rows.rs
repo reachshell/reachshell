@@ -84,13 +84,10 @@ fn had(frame: &Frame) -> Range<usize> {
     frame.first_row..frame.first_row.saturating_add(frame.rows.len())
 }
 
-/// Where the person wants to go at once.
+/// Where the person wants to go at once: to this row, and to this part of its
+/// height.
 #[derive(Clone, Copy)]
-enum Jump {
-    /// To this row, and to this part of its height.
-    Row(usize, f32),
-    End,
-}
+struct Jump(usize, f32);
 
 /// What the window keeps from frame to frame.
 #[derive(Clone, Default)]
@@ -133,8 +130,7 @@ impl Kept {
         #[expect(clippy::cast_precision_loss, reason = "a page is asked for around it")]
         let to = |row: usize| row as f32 * line;
         let place = match self.jump {
-            Some(Jump::Row(row, _)) => to(row.min(frame.total_rows)),
-            Some(Jump::End) => to(frame.total_rows) - page,
+            Some(Jump(row, _)) => to(row.min(frame.total_rows)),
             None if frame.follows_end => to(frame.total_rows) - page,
             None => to(frame.top.unwrap_or_default()),
         };
@@ -166,6 +162,9 @@ enum Go {
     /// Down by so much, or up.
     By(f32),
     To(Jump),
+    /// To the end, whatever that is by now: past what the view does not show, and
+    /// the view follows it.
+    ToEnd,
 }
 
 /// The rows of a frame, laid out for this width.
@@ -287,15 +286,18 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) -> Option<u64> {
             let area = sheet.area;
             let rect = Rect::from_x_y_ranges(area.x_range(), y..=y + height);
             draw(ui, &sheet, row, rect, pen);
-            // Of the row at the top only its last line has to be there, by half.
-            if rect.bottom() - view.top() >= foreign_line(ui) / 2.0 {
+            // Of a row that an edge cuts half a line has to be there.
+            if rect.intersect(view).height() >= foreign_line(ui) / 2.0 {
                 in_sight.push(row.id);
             }
         }
         y += height;
     }
     (kept.handle, kept.most_above) = draw_bar(ui, view, &sheet, place);
-    if scrolled {
+    if matches!(go, Some(Go::ToEnd)) {
+        // The next frame has it.
+        pen.out.push(Action::FollowEnd);
+    } else if scrolled {
         let top = sheet.row(place.row).map(|row| row.id);
         kept.above = top.map(|id| (id, place.above));
         let at_end = place.at_end;
@@ -311,16 +313,13 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) -> Option<u64> {
 /// Where the view begins now, and whether the person brought it there.
 fn go_to(ui: &Ui, sheet: &Sheet<'_>, kept: &mut Kept, go: Option<Go>) -> (Place, bool) {
     let frame = sheet.frame;
-    let place_of = |jump: Jump| match jump {
-        Jump::End => (sheet.has.end == frame.total_rows).then(|| sheet.end(ui)),
-        Jump::Row(row, part) => {
-            let row = row.min(frame.total_rows.saturating_sub(1));
-            let has = sheet.has.contains(&row);
-            has.then(|| {
-                let above = part * sheet.height(ui, row);
-                end_at_most(ui, sheet, sheet.from(ui, row, above))
-            })
-        }
+    let place_of = |Jump(row, part): Jump| {
+        let row = row.min(frame.total_rows.saturating_sub(1));
+        let has = sheet.has.contains(&row);
+        has.then(|| {
+            let above = part * sheet.height(ui, row);
+            end_at_most(ui, sheet, sheet.from(ui, row, above))
+        })
     };
     // Of the frame before. What this frame has not either is given up.
     let mut place = kept.jump.take().and_then(place_of);
@@ -406,7 +405,7 @@ fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept, language: Language) -> Opti
         look::focus_line(ui, view);
     }
 
-    let dragged = dragged(ui, &bar, view, kept).map(Go::To);
+    let dragged = dragged(ui, &bar, view, kept);
     let turned = if ui.rect_contains_pointer(view) {
         ui.input(|input| -input.smooth_scroll_delta().y)
     } else {
@@ -439,11 +438,11 @@ fn keys(ui: &Ui, page: f32) -> Option<Go> {
             }
             let by = match key {
                 Key::Home => {
-                    go = Some(Go::To(Jump::Row(0, 0.0)));
+                    go = Some(Go::To(Jump(0, 0.0)));
                     continue;
                 }
                 Key::End => {
-                    go = Some(Go::To(Jump::End));
+                    go = Some(Go::ToEnd);
                     continue;
                 }
                 Key::PageUp => line - page,
@@ -467,7 +466,7 @@ fn foreign_line(ui: &Ui) -> f32 {
 }
 
 /// Where the handle of the bar was brought to in this frame.
-fn dragged(ui: &Ui, bar: &egui::Response, view: Rect, kept: &mut Kept) -> Option<Jump> {
+fn dragged(ui: &Ui, bar: &egui::Response, view: Rect, kept: &mut Kept) -> Option<Go> {
     let handle = kept.handle?;
     if !bar.is_pointer_button_down_on() {
         return None;
@@ -497,7 +496,7 @@ fn dragged(ui: &Ui, bar: &egui::Response, view: Rect, kept: &mut Kept) -> Option
     let way = view.height() - handle.height();
     let part = (at - kept.held_at - view.top()) / way;
     if part >= 1.0 {
-        return Some(Jump::End);
+        return Some(Go::ToEnd);
     }
     let above = f64::from(part.max(0.0)) * kept.most_above;
     #[expect(
@@ -505,8 +504,8 @@ fn dragged(ui: &Ui, bar: &egui::Response, view: Rect, kept: &mut Kept) -> Option
         clippy::cast_sign_loss,
         reason = "a place among the rows"
     )]
-    let jump = Jump::Row(above as usize, above.fract() as f32);
-    Some(jump)
+    let jump = Jump(above as usize, above.fract() as f32);
+    Some(Go::To(jump))
 }
 
 /// How many rows are above the view, with the part of the one that is cut.

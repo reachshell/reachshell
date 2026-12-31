@@ -404,7 +404,7 @@ fn scrolling_down_to_the_last_row_brings_what_is_new_and_keeps_the_place() {
         window.frame_with(vec![button(at, false)]);
     };
     focus(&mut window);
-    window.frame_with(vec![key(Key::End)]);
+    window.frame_with(vec![key(Key::PageDown)]);
     assert_eq!(scrolls(&window.actions()), [true]);
     let there = numbers(&window);
     assert_eq!(there.last().unwrap().0, 99);
@@ -414,10 +414,69 @@ fn scrolling_down_to_the_last_row_brings_what_is_new_and_keeps_the_place() {
     assert!(!news(&window));
     assert!(!window.harness.state().frame.follows_end);
     assert_eq!(window.harness.state().frame.total_rows, 203);
-    window.frame_with(vec![let_go(Key::End), key(Key::End)]);
-    window.harness.run();
+    window.frame_with(vec![let_go(Key::PageDown), wheel(-9000.0)]);
+    window.pass(1.0);
     assert_eq!(numbers(&window).last().unwrap().0, 199);
     assert!(window.harness.state().frame.follows_end);
+}
+
+/// A jump that waits for its rows does not come after it.
+#[test]
+fn the_last_of_two_jumps_counts() {
+    let mut window = Window::of_app(lines(2000));
+    let at = view(&window).center();
+    window.click_at(at);
+    scroll(&mut window, 100.0);
+    window.actions();
+    window.frame_with(vec![key(Key::Home)]);
+    are(&window.actions(), &[]);
+    window.frame_with(vec![key(Key::End)]);
+    are(&window.actions(), &[Action::FollowEnd]);
+    window.pass(1.0);
+    assert_eq!(numbers(&window).last().unwrap().0, 1999);
+    assert!(window.harness.state().frame.follows_end);
+}
+
+/// They mean the end and not the last row there was: the same as "New activity
+/// below", also from far away.
+#[test]
+fn the_end_key_and_the_handle_at_the_bottom_go_past_what_was_hidden() {
+    let with_key = |window: &mut Window| {
+        window.frame_with(vec![key(Key::End)]);
+    };
+    let with_handle = |window: &mut Window| {
+        let grab = window.scroll_bar().unwrap().center();
+        window.frame_with(vec![Event::PointerMoved(grab)]);
+        window.frame_with(vec![button(grab, true)]);
+        assert_eq!(window.actions(), []);
+        window.frame_with(vec![Event::PointerMoved(grab + vec2(0.0, 900.0))]);
+    };
+    let ways: [&dyn Fn(&mut Window); 2] = [&with_key, &with_handle];
+    for way in ways {
+        for up in [100.0, 60_000.0] {
+            for more in [0, 100] {
+                let mut window = Window::of_app(lines(2000));
+                let at = view(&window).center();
+                window.click_at(at);
+                scroll(&mut window, up);
+                window.happens(|app, _| write_lines(app, 1, 2000..2000 + more));
+                window.harness.step();
+                assert_eq!(news(&window), more > 0);
+                assert!(!window.harness.state().frame.follows_end);
+                window.actions();
+                way(&mut window);
+                are(&window.actions(), &[Action::FollowEnd]);
+                window.harness.step();
+                assert!(window.harness.state().frame.follows_end);
+                assert!(!news(&window));
+                assert_eq!(numbers(&window).last().unwrap().0, 1999 + more);
+                // And it goes on following.
+                window.happens(|app, _| write_lines(app, 1, 5000..5010));
+                window.harness.step();
+                assert_eq!(numbers(&window).last().unwrap().0, 5009);
+            }
+        }
+    }
 }
 
 /// Everything there is is in sight and nothing hidden, but the view stands still:
@@ -521,7 +580,8 @@ fn keys_scroll_only_for_whoever_came_to_the_rows() {
         assert!(window.harness.state().frame.follows_end);
         let sent = window.actions();
         assert_eq!(sent.len(), 5);
-        assert_eq!(scrolls(&sent), [false, false, false, false, true]);
+        assert_eq!(scrolls(&sent), [false; 4]);
+        assert_eq!(sent.last(), Some(&Action::FollowEnd));
         window.press(Key::Enter);
         window.press(Key::Space);
         // With another key held these are something else.

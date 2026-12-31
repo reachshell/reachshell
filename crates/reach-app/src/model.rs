@@ -140,7 +140,8 @@ pub struct Offer {
 /// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
 /// [`Control::LanguageSwitch`] gives `SetLanguage` and [`Control::NewActivity`]
 /// gives `FollowEnd`. `ClickInWindow`, `CloseWindow`, `Scrolled` and `Window` come
-/// from the window itself and are never offered.
+/// from the window itself and are never offered; so does `FollowEnd` too, from the
+/// other ways to the end.
 ///
 /// `Debug` leaves out what was typed or pasted.
 #[derive(Clone, PartialEq)]
@@ -178,7 +179,9 @@ pub enum Action {
         /// since. None if there is none.
         top: Option<RowId>,
     },
-    /// "New activity below".
+    /// To the end of the live view, whatever that is by now: "New activity below",
+    /// the End key, or the handle of the bar at the bottom. Taken also if nothing
+    /// is hidden: that can change after the window drew.
     FollowEnd,
     /// The window was asked to close.
     CloseWindow,
@@ -207,14 +210,15 @@ impl Action {
             Self::Allow => Control::Allow,
             Self::Deny => Control::Deny,
             Self::Disconnect => Control::Disconnect,
-            Self::FollowEnd => Control::NewActivity,
             Self::Close => Control::Close,
             Self::CopyPath => Control::CopyPath,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::ClickInWindow | Self::CloseWindow | Self::Scrolled { .. } | Self::Window(_) => {
-                return None;
-            }
+            Self::ClickInWindow
+            | Self::CloseWindow
+            | Self::Scrolled { .. }
+            | Self::FollowEnd
+            | Self::Window(_) => return None,
         })
     }
 }

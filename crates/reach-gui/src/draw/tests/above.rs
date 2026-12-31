@@ -217,6 +217,71 @@ fn a_scroll_dismisses_what_was_named_before() {
     assert_eq!(said(&window), None);
 }
 
+/// It was not named so far, and more of the same command does not change that.
+#[test]
+fn what_was_never_named_is_named_also_if_its_command_writes_again() {
+    let mut window = Window::of_app(older(2));
+    scroll(&mut window, 200.0);
+    window.happens(|app, _| {
+        output(app, 1, false, "above\n");
+        output(app, 2, false, "above too\n");
+    });
+    wheel_back(&mut window);
+    assert_eq!(said(&window), Some(2));
+    window.happens(|app, _| output(app, 1, false, "more\n"));
+    window.harness.step();
+    assert_eq!(said(&window), Some(2));
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), Some(1));
+    // Named once, it is dismissed as any other.
+    window.happens(|app, _| output(app, 1, false, "even more\n"));
+    window.harness.step();
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), None);
+}
+
+/// At the lower edge as at the upper one: less than half a line was not seen.
+#[test]
+fn a_sliver_of_a_row_at_the_lower_edge_is_not_in_sight() {
+    for enough in [false, true] {
+        let mut app = live(Language::En, "anna");
+        command(&mut app, 1, "older");
+        write_lines(&mut app, 1, 0..40);
+        command(&mut app, 100, "count");
+        write_lines(&mut app, 100, 0..100);
+        let mut window = Window::quick(app);
+        let at = view(&window).center();
+        window.click_at(at);
+        window.frame_with(vec![super::key(egui::Key::Home)]);
+        window.pass(0.5);
+        window.happens(|app, _| output(app, 1, false, "late\n"));
+        let part = |window: &Window| {
+            let mut late = window
+                .painted()
+                .into_iter()
+                .filter(|one| one.text == "late");
+            late.next().map_or(0.0, |one| {
+                one.place.intersect(one.clip).height() / one.place.height()
+            })
+        };
+        let wanted = if enough { 0.6..1.0 } else { 0.05..0.4 };
+        for _ in 0..2000 {
+            if wanted.contains(&part(&window)) {
+                break;
+            }
+            window.frame_with(vec![super::rows::wheel(-1.0)]);
+        }
+        window.pass(0.5);
+        assert!(wanted.contains(&part(&window)), "{}", part(&window));
+        window.frame_with(vec![super::key(egui::Key::End)]);
+        window.pass(0.5);
+        assert!(window.harness.state().frame.follows_end);
+        assert_eq!(said(&window), (!enough).then_some(1));
+    }
+}
+
 #[test]
 fn output_that_was_in_sight_while_the_view_stood_still_is_not_pointed_to() {
     let mut window = Window::of_app(older(1));
@@ -231,6 +296,29 @@ fn output_that_was_in_sight_while_the_view_stood_still_is_not_pointed_to() {
     assert!(window.has_text("above"));
     wheel_back(&mut window);
     assert!(!window.has_text("above"));
+    assert_eq!(said(&window), None);
+}
+
+/// What was in sight leaves nothing to name behind.
+#[test]
+fn after_output_that_was_in_sight_a_scroll_dismisses_what_came_at_the_end() {
+    let mut window = Window::of_app(older(2));
+    let at = view(&window).center();
+    window.click_at(at);
+    window.frame_with(vec![super::key(egui::Key::Home)]);
+    window.pass(1.0);
+    window.happens(|app, _| output(app, 1, false, "above\n"));
+    scroll(&mut window, -1.0);
+    assert!(window.has_text("above"));
+    wheel_back(&mut window);
+    window.happens(|app, _| {
+        output(app, 1, false, "more\n");
+        output(app, 2, false, "above too\n");
+    });
+    window.harness.step();
+    assert_eq!(said(&window), Some(2));
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
     assert_eq!(said(&window), None);
 }
 

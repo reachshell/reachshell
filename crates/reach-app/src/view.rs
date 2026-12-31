@@ -2012,7 +2012,8 @@ mod tests {
         app.tick(now + secs(2));
         assert_eq!(news(&app), None);
         app.action(Action::FollowEnd, now + secs(2));
-        assert!(!view(&app).follows_end());
+        assert!(view(&app).follows_end());
+        up(&mut app, 0);
         let seen = view(&app).copy_rows(0..2);
         for event in [
             started(2, "b"),
@@ -2413,6 +2414,28 @@ mod tests {
         app.event(output(1, false, "g"), now);
         app.action(bottom, now);
         assert!(view(&app).follows_end());
+    }
+
+    /// The window drew a view with nothing hidden, or something came since: to the
+    /// end is to the end.
+    #[test]
+    fn to_the_end_follows_it_whether_or_not_something_is_hidden() {
+        let now = Instant::now();
+        for hidden in [false, true] {
+            let mut app = at_live(now);
+            app.event(started(1, "a"), now);
+            up(&mut app, 0);
+            if hidden {
+                app.event(output(1, false, "b"), now);
+            }
+            let offered = offer(&app, Control::NewActivity);
+            assert_eq!(offered, hidden.then_some(true));
+            app.action(Action::FollowEnd, now);
+            assert!(view(&app).follows_end());
+            let revision = app.revision();
+            app.action(Action::FollowEnd, now);
+            assert_eq!(app.revision(), revision);
+        }
     }
 
     /// The last row grows in its place, and no row is added.
