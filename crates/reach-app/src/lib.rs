@@ -31,7 +31,8 @@ pub use screen::{
 pub use text::{Language, Text};
 pub use value::{Filled, Value, fill};
 pub use view::{
-    ENTRY_COST, LONG_COMMAND, MAX_ROW_CHARS, Margin, OUTPUT_KEPT_PER_BYTE, OUTPUT_SHOWN, ROW_COST,
-    Row, RowId, RowText, VIEW_KEPT_BYTES, View,
+    ENDED_TOLD, ENTRY_COST, LONG_COMMAND, MAX_ROW_CHARS, Margin, NewestOutput, OUTPUT_IS_NEW,
+    OUTPUT_IS_TOLD, OUTPUT_KEPT_PER_BYTE, OUTPUT_SHOWN, ROW_COST, Row, RowId, RowText,
+    VIEW_KEPT_BYTES, View,
 };
 pub use watch::{Presence, TICK_GAP, VIEW_DEADLINE};

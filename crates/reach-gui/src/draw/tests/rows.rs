@@ -22,13 +22,13 @@ fn lines(count: usize) -> App {
     app
 }
 
-fn write_lines(app: &mut App, seq: u64, lines: std::ops::Range<usize>) {
+pub(super) fn write_lines(app: &mut App, seq: u64, lines: std::ops::Range<usize>) {
     let text: String = lines.map(|n| format!("line {n}\n")).collect();
     output(app, seq, false, &text);
 }
 
 /// Between the bar and the foot.
-fn view(window: &Window) -> Rect {
+pub(super) fn view(window: &Window) -> Rect {
     let language = window.harness.state().frame.language;
     let top = window.control(Text::Disconnect.in_language(language)).rect;
     let foot = window.text(Text::RecordedInLog.in_language(language)).rect;
@@ -47,7 +47,7 @@ fn wheel(up: f32) -> Event {
 }
 
 /// Turns the wheel over the rows, and lets it run out.
-fn scroll(window: &mut Window, up: f32) {
+pub(super) fn scroll(window: &mut Window, up: f32) {
     // Below a note, if there is one.
     let at = view(window).lerp_inside(vec2(0.5, 0.75));
     window.frame_with(vec![Event::PointerMoved(at)]);

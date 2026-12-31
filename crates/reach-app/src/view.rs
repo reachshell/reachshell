@@ -6,7 +6,8 @@
 //! has ended goes once too much is kept, the oldest first, and one that runs
 //! never does.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::num::NonZeroU64;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -421,6 +422,8 @@ struct Command {
     missing: u64,
     began: Instant,
     reader: Reader,
+    /// Which output of the session the newest one in its rows was.
+    newest: Option<NonZeroU64>,
     /// How it ended, and after how long.
     end: Option<(Exit, Duration)>,
 }
@@ -438,6 +441,7 @@ impl Command {
             missing: 0,
             began: now,
             reader: Reader::default(),
+            newest: None,
             end: None,
         }
     }
@@ -458,13 +462,24 @@ impl Command {
         }
     }
 
+    /// The place of the last row of its body among all its rows.
+    fn last_row(&self, body: &Body) -> usize {
+        // The head, and what is said before and after a long text.
+        let program = if self.is_long() { 3 } else { 1 };
+        program + body.rows.len().saturating_sub(1)
+    }
+
+    fn is_long(&self) -> bool {
+        self.bytes > LONG_COMMAND
+    }
+
     fn finish(&mut self, body: &mut Body, exit: Exit, now: Instant) {
         self.reader.finish(body);
         self.end = Some((exit, now.saturating_duration_since(self.began)));
     }
 
     fn walk(&self, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
-        let long = self.bytes > LONG_COMMAND;
+        let long = self.is_long();
         let size = || {
             [
                 ("bytes", Value::Count(count(self.bytes))),
@@ -702,6 +717,29 @@ struct Standing {
     unseen: u64,
 }
 
+/// The newest output of a command, for the window to tell whether it is in sight.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct NewestOutput {
+    /// The number of the command.
+    pub command: u64,
+    /// Rises with each output of the session that is shown in a row.
+    pub count: u64,
+    /// The last row of it.
+    pub row: RowId,
+    /// Whether the command runs, or ended less than [`OUTPUT_IS_NEW`] ago.
+    pub is_new: bool,
+}
+
+/// For how long the output of a command that has ended is still new.
+pub const OUTPUT_IS_NEW: Duration = Duration::from_secs(5);
+
+/// For how long after the end of the command it is told of at all: longer than it is
+/// new, so that a line that names it can stand for the time it takes to read it.
+pub const OUTPUT_IS_TOLD: Duration = Duration::from_secs(8);
+
+/// Of how many commands that have ended it is told at the most.
+pub const ENDED_TOLD: usize = 1024;
+
 /// The rows of a session, the oldest first.
 ///
 /// An entry is a command, a transfer or a question about the computer, and all
@@ -721,6 +759,10 @@ pub struct View {
     next: u64,
     /// The entries that run. The host core bounds them.
     running: Vec<u64>,
+    /// How many outputs there were that are in a row.
+    outputs: u64,
+    /// The last [`ENDED_TOLD`] commands with output that ended, and when.
+    ended: VecDeque<(u64, Instant)>,
     /// The rows of each [`GROUP`] of entries.
     groups: BTreeMap<u64, usize>,
     /// All rows, those of the notes and the one about dropped entries aside.
@@ -744,6 +786,8 @@ impl View {
             entries: BTreeMap::new(),
             next: 0,
             running: Vec::new(),
+            outputs: 0,
+            ended: VecDeque::new(),
             groups: BTreeMap::new(),
             entry_rows: 0,
             kept: 0,
@@ -946,6 +990,32 @@ impl View {
         (place, self.rows_above_entries() + groups + entries + row)
     }
 
+    /// The newest output of each command that runs or ended just now.
+    #[must_use]
+    pub fn newest_output(&self) -> Vec<NewestOutput> {
+        let running = self.running.iter().map(|id| (*id, Duration::ZERO));
+        let ended = self.ended.iter().map(|(id, at)| {
+            let since = self.now.saturating_duration_since(*at);
+            (*id, since)
+        });
+        let told = running
+            .chain(ended)
+            .filter(|(_, since)| *since < OUTPUT_IS_TOLD);
+        let newest = told.filter_map(|(id, since)| {
+            let entry = self.entries.get(&id)?;
+            let What::Command(command) = &entry.what else {
+                return None;
+            };
+            Some(NewestOutput {
+                command: entry.seq,
+                count: command.newest?.get(),
+                row: RowId(Place::Entry(id, command.last_row(&entry.body))),
+                is_new: since < OUTPUT_IS_NEW,
+            })
+        });
+        newest.collect()
+    }
+
     pub(crate) fn set_time(&mut self, now: Instant) {
         self.now = now;
     }
@@ -980,10 +1050,22 @@ impl View {
                 self.add(*seq, What::Command(command), body);
             }
             HostEvent::CommandOutput { seq, stderr, bytes } => {
+                let count = self.outputs + 1;
+                let mut shown = false;
                 self.change(*seq, |what, body| match what {
-                    What::Command(command) => command.output(body, *stderr, bytes),
+                    What::Command(command) => {
+                        let before = body.cost();
+                        command.output(body, *stderr, bytes);
+                        shown = body.cost() != before;
+                        if shown {
+                            command.newest = NonZeroU64::new(count);
+                        }
+                    }
                     What::Transfer(_) | What::Info => {}
                 });
+                if shown {
+                    self.outputs = count;
+                }
             }
             HostEvent::CommandFinished {
                 seq,
@@ -1071,7 +1153,14 @@ impl View {
         let ended = !entry.runs();
         if ended {
             entry.body.close();
+            let has_output = matches!(&entry.what, What::Command(one) if one.newest.is_some());
             self.running.retain(|one| *one != id);
+            if has_output {
+                self.ended.push_back((id, self.now));
+                if self.ended.len() > ENDED_TOLD {
+                    self.ended.pop_front();
+                }
+            }
         }
         let after = (entry.rows(self.now), entry.cost());
         self.count(id, before, after);
@@ -2416,6 +2505,95 @@ mod tests {
         );
     }
 
+    /// Which commands have a newest output, and whether it is new.
+    fn told_of(view: &View) -> Vec<(u64, bool)> {
+        let told = view.newest_output();
+        told.iter().map(|one| (one.command, one.is_new)).collect()
+    }
+
+    #[test]
+    fn output_is_told_of_while_its_command_runs_and_for_a_moment_after() {
+        let now = Instant::now();
+        let mut view = View::new(&[], now);
+        for seq in [1, 2, 3] {
+            view.event(&started(seq, "x"));
+        }
+        view.event(&output(1, false, "one\n"));
+        view.event(&output(2, true, "two\n"));
+        assert_eq!(told_of(&view), [(1, true), (2, true)]);
+        let count = |view: &View, at: usize| view.newest_output()[at].count;
+        assert!(count(&view, 0) < count(&view, 1));
+        view.event(&output(1, false, "more"));
+        assert!(count(&view, 0) > count(&view, 1));
+
+        view.set_time(now + Duration::from_secs(3600));
+        assert_eq!(told_of(&view), [(1, true), (2, true)]);
+        view.event(&finished(1, Exit::Code(0)));
+        view.event(&finished(3, Exit::Code(0)));
+        let ended = now + Duration::from_secs(3600);
+        for (after, one) in [
+            (Duration::ZERO, Some(true)),
+            (OUTPUT_IS_NEW - Duration::from_millis(1), Some(true)),
+            (OUTPUT_IS_NEW, Some(false)),
+            (OUTPUT_IS_TOLD - Duration::from_millis(1), Some(false)),
+            (OUTPUT_IS_TOLD, None),
+        ] {
+            view.set_time(ended + after);
+            let mut told = told_of(&view);
+            told.sort_unstable();
+            let expected: Vec<_> = one.map(|is_new| (1, is_new)).into_iter().collect();
+            assert_eq!(told, [expected, vec![(2, true)]].concat(), "{after:?}");
+        }
+    }
+
+    /// Of what is not shown nobody can be told where it is.
+    #[test]
+    fn output_without_a_row_is_none_to_tell_of() {
+        let mut view = View::new(&[], Instant::now());
+        view.event(&started(1, "x"));
+        view.event(&output(1, false, ""));
+        // The begin of a character whose rest may come.
+        view.event(&output(1, false, "\u{20ac}".as_bytes()[..1].to_vec()));
+        assert_eq!(told_of(&view), []);
+        view.event(&output(1, false, "x".repeat(OUTPUT_SHOWN + 1)));
+        let told = view.newest_output();
+        assert_eq!(told.len(), 1);
+        view.event(&output(1, false, "over the bound"));
+        assert_eq!(view.newest_output(), told);
+    }
+
+    #[test]
+    fn of_many_commands_that_end_at_once_it_tells_of_the_last_ones() {
+        let mut view = View::new(&[], Instant::now());
+        view.event(&started(1, "x"));
+        view.event(&output(1, false, "it runs"));
+        let last = 3000;
+        for seq in 2..=last {
+            view.event(&started(seq, "x"));
+            view.event(&output(seq, false, "x"));
+            view.event(&finished(seq, Exit::Code(0)));
+        }
+        let mut told: Vec<u64> = told_of(&view).iter().map(|(seq, _)| *seq).collect();
+        told.sort_unstable();
+        let ended = last + 1 - u64::try_from(ENDED_TOLD).unwrap()..=last;
+        assert_eq!(told, std::iter::once(1).chain(ended).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn output_that_was_dropped_is_not_told_of() {
+        let mut view = View::new(&[], Instant::now());
+        for seq in [1, 2] {
+            view.event(&started(seq, "x"));
+            view.event(&output(seq, false, "x"));
+            view.event(&finished(seq, Exit::Code(0)));
+        }
+        assert_eq!(told_of(&view).len(), 2);
+        view.most_kept = view.kept;
+        view.event(&started(3, "x"));
+        assert_eq!(view.dropped_entries(), 1);
+        assert_eq!(told_of(&view), [(2, true)]);
+    }
+
     /// A step of a session: what happens to which of the places.
     #[derive(Clone, Debug)]
     enum Step {
@@ -2707,6 +2885,43 @@ mod tests {
                 let shown = told(&view);
                 let more = told(&twin).iter().any(|row| !shown.contains(row));
                 prop_assert_eq!(view.has_news(), more);
+            }
+        }
+
+        /// The row it names is there, and is the last one of the output of that
+        /// command, whatever was sent.
+        #[test]
+        fn the_newest_output_is_the_last_row_of_its_command(
+            steps in prop::collection::vec(step(), 0..40),
+            most_kept in 0usize..40_000,
+        ) {
+            let mut view = View::new(&[], Instant::now());
+            view.most_kept = most_kept;
+            let mut places = Places::default();
+            for (seq, step) in (1..).zip(steps) {
+                play(&mut view, &mut places, seq, step);
+                let rows = from(&view, 0);
+                let told = view.newest_output();
+                let mut newest = std::collections::HashMap::new();
+                let mut command = 0;
+                for row in &rows {
+                    if let RowText::Program((_, values)) = &row.text {
+                        // The head of whatever begins here has its number.
+                        if let Some((_, Value::Number(number))) = values.first() {
+                            command = *number;
+                        }
+                    } else if matches!(row.of, Margin::Output | Margin::Error) {
+                        newest.insert(command, row.id);
+                    }
+                }
+                for one in &told {
+                    prop_assert_eq!(newest.get(&one.command), Some(&one.row));
+                }
+                // None that runs and has output is left out.
+                for (seq, ..) in places.iter().flatten() {
+                    let is_told = told.iter().any(|one| one.command == *seq);
+                    prop_assert_eq!(newest.contains_key(seq), is_told);
+                }
             }
         }
 

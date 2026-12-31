@@ -262,6 +262,13 @@ fn has_to_say(name: &str) -> Vec<Says> {
             says.splice(5..5, no_folder());
             says
         }
+        "Live, output above" => {
+            let mut says = session(Text::Disconnect, false);
+            let line = F(Text::OutputAbove, vec![("n", Value::Number(1))]);
+            says.insert(6, line);
+            says.splice(5..5, [Is("x"), F(Text::CommandRunning, n(0))]);
+            says
+        }
         "Live, disconnecting" => session(Text::Disconnecting, false),
         "Closing" => vec![S(Text::EndingTheSession)],
         "Ended" => end(helper_ended(), one_stopped(), true, false),
@@ -377,7 +384,9 @@ fn every_screen_says_what_it_has_to_and_nothing_else() {
                 Some(_) => "the invite".to_owned(),
                 None => text,
             });
-            let said: Vec<_> = said.collect();
+            let mut said: Vec<_> = said.collect();
+            // How many of these rows have room is not what the table is about.
+            said.dedup_by(|one, before| one == "x" && before == "x");
             assert!(said == expected, "{name}: {}", masked(&said, &expected));
         }
     }

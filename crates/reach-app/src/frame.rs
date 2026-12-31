@@ -3,7 +3,7 @@
 use std::ops::Range;
 
 use crate::screen::title;
-use crate::{App, Language, Offer, Row, Screen, Text};
+use crate::{App, Language, NewestOutput, Offer, Row, Screen, Text};
 
 /// How many rows of the live view one [`Frame`] has at most, whatever was asked
 /// for: they are copied while everything else waits for the model.
@@ -35,6 +35,9 @@ pub struct Frame {
     pub follows_end: bool,
     /// The place of the row to keep at the top while it does not.
     pub top: Option<usize>,
+    /// The newest output of the commands that run or ended just now, also of those
+    /// whose rows are not in this frame.
+    pub newest_output: Vec<NewestOutput>,
 }
 
 impl Frame {
@@ -57,6 +60,7 @@ impl Frame {
             total_rows,
             follows_end: view.is_none_or(crate::View::follows_end),
             top: view.and_then(crate::View::top),
+            newest_output: view.map_or_else(Vec::new, crate::View::newest_output),
         }
     }
 }

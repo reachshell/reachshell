@@ -179,6 +179,7 @@ pub(super) fn de(text: Text) -> &'static str {
         }
         Text::ShowLogFolder => "Protokoll-Ordner anzeigen",
         Text::NewActivity => "Neues weiter unten",
+        Text::OutputAbove => "Neue Ausgabe weiter oben, von Befehl #{n}",
         Text::RowsOfSession => "Was in dieser Sitzung passiert",
 
         // Rows of the live view: commands.

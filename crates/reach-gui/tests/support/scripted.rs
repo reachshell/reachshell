@@ -188,8 +188,12 @@ pub(crate) fn sending(app: &mut App, seq: u64, path: &str) {
 /// The session is over, and with it whatever ran. The live view is there until the
 /// host core has said its last.
 pub(crate) fn session_ends(app: &mut App) {
+    session_ends_at(app, Instant::now());
+}
+
+pub(crate) fn session_ends_at(app: &mut App, now: Instant) {
     let reason = EndReason::HelperDisconnected;
-    app.event(HostEvent::SessionEnded { reason }, Instant::now());
+    app.event(HostEvent::SessionEnded { reason }, now);
 }
 
 /// A command with every kind of row, and a transfer that was cut off.
@@ -200,6 +204,16 @@ pub(crate) fn with_rows(language: Language) -> App {
     output(&mut app, 1, true, "no such file\rtwo\n");
     sending(&mut app, 2, "/home/anna/a");
     session_ends(&mut app);
+    app
+}
+
+/// An older command wrote where nobody sees it.
+pub(crate) fn output_above(language: Language) -> App {
+    let mut app = live(language, "anna");
+    command(&mut app, 1, "older");
+    command(&mut app, 2, "newer");
+    output(&mut app, 2, false, &"x\n".repeat(200));
+    output(&mut app, 1, false, "above\n");
     app
 }
 
@@ -273,6 +287,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Live", live(language, "anna")),
         ("Live, with rows", with_rows(language)),
         ("Live, something new", news),
+        ("Live, output above", output_above(language)),
         ("Live, disconnecting", disconnecting),
         ("Closing", closing(language)),
         ("Ended", ended(language, "anna")),

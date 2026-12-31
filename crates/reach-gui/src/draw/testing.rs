@@ -40,6 +40,7 @@ pub(crate) fn frame_with(app: &App, rows: Range<usize>) -> Frame {
         total_rows,
         follows_end: view.is_none_or(View::follows_end),
         top: view.and_then(View::top),
+        newest_output: view.map_or_else(Vec::new, View::newest_output),
     }
 }
 

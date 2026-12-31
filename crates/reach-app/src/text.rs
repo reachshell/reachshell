@@ -186,6 +186,9 @@ texts! {
     ShowLogFolder,
     NewActivity,
 
+    /// A line and no control. `n` is the command whose output came last of what is
+    /// above.
+    OutputAbove,
     /// The name of the rows for whoever has the screen read out. Not drawn.
     RowsOfSession,
 

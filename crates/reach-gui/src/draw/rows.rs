@@ -23,6 +23,7 @@ use reach_app::{
     Action, FRAME_ROWS, Frame, Language, Row, RowId, RowText, Screen, Shown, Text, fill,
 };
 
+use super::above::Above;
 use super::look::{self, GAP, Tone};
 use super::{Pen, foreign, foreign_lines, toned};
 
@@ -107,6 +108,8 @@ struct Kept {
     handle: Option<Rect>,
     most_above: f64,
     held_at: f32,
+    /// What there is to say of output above the view.
+    output: Above,
 }
 
 impl Kept {
@@ -253,15 +256,16 @@ impl Sheet<'_> {
     }
 }
 
-/// Draws the rows in what is left of `ui`, and takes what scrolls them.
-pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
+/// Draws the rows in what is left of `ui`, and takes what scrolls them. Gives the
+/// command to name whose output arrived above them.
+pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) -> Option<u64> {
     let frame = pen.frame;
     let ctx = ui.ctx().clone();
     let mut kept = Kept::load(&ctx);
     let view = ui.available_rect_before_wrap();
     if frame.rows.is_empty() || !view.is_positive() {
         kept.store(&ctx);
-        return;
+        return None;
     }
     let sheet = Sheet {
         frame,
@@ -272,6 +276,7 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
 
     let go = scrolled_by(ui, view, &mut kept, frame.language);
     let (place, scrolled) = go_to(ui, &sheet, &mut kept, go);
+    let mut in_sight = Vec::new();
     let mut y = view.top() - place.above;
     for at in place.row..sheet.has.end {
         if y >= view.bottom() {
@@ -282,6 +287,10 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
             let area = sheet.area;
             let rect = Rect::from_x_y_ranges(area.x_range(), y..=y + height);
             draw(ui, &sheet, row, rect, pen);
+            // Of the row at the top only its last line has to be there, by half.
+            if rect.bottom() - view.top() >= foreign_line(ui) / 2.0 {
+                in_sight.push(row.id);
+            }
         }
         y += height;
     }
@@ -292,7 +301,9 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
         let at_end = place.at_end;
         pen.out.push(Action::Scrolled { at_end, top });
     }
+    let named = kept.output.name(ui, frame, &in_sight, scrolled);
     kept.store(&ctx);
+    named
 }
 
 /// Where the view begins now, and whether the person brought it there.
