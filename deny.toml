@@ -37,6 +37,9 @@ deny = [
     # The app has no tray icon to hide in (invariant 5).
     { crate = "tray-icon", reason = "the app never runs without its window" },
     { crate = "ksni", reason = "the app never runs without its window" },
+    # The window toolkit writes what it remembers to a file in this format, if its
+    # feature `persistence` is on. It is off: nothing of a screen goes to a disk.
+    { crate = "ron", reason = "the window toolkit keeps nothing on the disk" },
     # AccessKit's data types (`accesskit`) are a fixed part of egui since 0.34. Its
     # platform adapters are not: they bring a second large tree (D-Bus on Linux).
     # Whether the app gets screen-reader support is decided in milestone 4; until
