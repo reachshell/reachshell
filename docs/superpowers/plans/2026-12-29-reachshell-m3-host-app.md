@@ -1193,6 +1193,14 @@ Facts:
 - **Order of letters.** *Observed* in the drawn window: a `Shown` with Hebrew letters between Latin ones is laid out left to right in the order of its characters (`foreign_text_is_laid_out_from_left_to_right_as_it_was_sent`). The fonts have no Hebrew, so each is a box.
 - **`sys-locale`** asks `CFLocaleCopyPreferredLanguages` on macOS and `GetUserPreferredUILanguages` on Windows, with `unsafe`; on Linux it reads `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG`, without.
 
+**Task 22** (2027-01-01; the pre-release workflow, run 53054182959 with a fault for each check, run 53055359683 without). All observed there unless said otherwise.
+
+- **The app on Linux names four libraries at link time:** `libc.so.6`, `libm.so.6`, `ld-linux-x86-64.so.2` and `libgcc_s.so.1`. The last is the compiler's and not glibc's.
+- **Under Xvfb the app stays up and ends on `SIGTERM` with exit code 0,** in well under a second. On a bare Ubuntu 22.04 (a container on the Mac) `xvfb` alone is not enough, the app then says "could not open its window" and exits 2; with `libx11-6`, `libxcursor1`, `libxi6`, `libxkbcommon-x11-0`, `libegl1`, `libgl1`, `libglx-mesa0` and `libgl1-mesa-dri` it opens. The rest are what those bring; which of them could go was not tried.
+- **The signature holds** (`codesign --verify --deep --strict`) after `ditto` has packed and unpacked the bundle, on both macOS targets, with the inner program signed first. It also holds after `zip` has put a `reachshell-setup.txt` beside the bundle into the archive (on the Mac).
+- **macOS refuses the bundle once it is quarantined** (`spctl --assess`: rejected; macOS 26.5.1). What the dialogs say is from Apple's documentation and memory, and nobody has looked.
+- **What is built in and asks for its licence to be handed on:** the Unicode data, five fonts (OFL, the Ubuntu licence, MIT, Bitstream Vera), the packages from crates.io, the Rust standard library, and musl in the static program, which the standard library's file covers. Some packages bring no licence text, `egui` and the `objc2` family among them; the list then names the package, its licence and its source.
+
 **Task 23** (2026-12-30; VM 116, Windows 11 build 26100, NTFS, `tester` over SSH, elevated). All observed, once or twice each, with scripts that hold a file as the runner does (read access, `FILE_SHARE_READ`) while other processes of the same user act on it. `pwsh` 7.7.1 and Git for Windows 2.56.1.2 are not installed there; their official portable archives were unpacked for the time of the test.
 
 - **Every shell runs a held script** (observed). Windows PowerShell 5.1, `pwsh`, `cmd`, Git's `bash` and its `sh`, started with the runner's arguments: whole output, exit code 7 as written. The stop of Step 0 did not apply.
@@ -1262,7 +1270,8 @@ Facts:
 - *Windows, a machine with a real graphics driver:* does `reachshell-app` open and draw its window? Its library rules were seen with WARP only, and a driver brings libraries from its own directory. In Process Explorer, or with `(Get-Process reachshell-app).Modules.FileName`: is every library from `C:\Windows` or the driver's directory?
 - *Windows:* `probe <file> raise` while you type in another program; with `reachshell-app`, a shortcut set to "run minimised".
 - *Windows, done on VM 116 in Task 2:* a planted library with a `reachshell-app.exe.local` directory. Repeat with the release archive's program, and on the oldest Windows 10 at hand.
-- *Once there is an archive:* a double-click on the downloaded program, on each system.
+- *Once there is an archive (Task 22):* follow the `README.txt` in it to the letter, on each system, with the archive downloaded by a browser. Do the system's warnings say what it says, in this order? On Windows 11 with Smart App Control on, too. Is `reachshell` in `command-line` found, and does it start?
+- *Each system, with `reachshell-setup.txt` beside the app (Task 22):* does the app start without Setup and name "from the file beside the program"? On macOS before and after the quarantine is removed: before, it should ask for the setup text.
 - *macOS, once there is a bundle (Task 3):* download it, so that it is quarantined, allow it, and start it by double-click, on the oldest macOS at hand. Does the window open? Old systems passed an argument `-psn_…` at such a start, which the app would refuse with exit code 2. If one still does, `ps -o args= -p <pid>` of any other quarantined app at its first start shows it.
 - *Each system, `reachshell-app` (Task 21), with a setup text of a relay of your own:* copy it, press "Paste from clipboard", then "Continue": does Start name that relay? The same with Ctrl+V or Cmd+V, and with an image on the clipboard: nothing may happen then. The first start on a German system is German. On Linux, a paste with the middle button into the field.
 - *Not reachable with `probe`:* a lost graphics device.
