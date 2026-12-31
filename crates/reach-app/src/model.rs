@@ -2848,12 +2848,14 @@ pub(crate) mod tests {
         ]
         .map(PathBuf::from)
         .into();
+        // A name that is no text, as each system can have one.
         #[cfg(unix)]
-        {
-            use std::os::unix::ffi::OsStringExt;
-            let name = std::ffi::OsString::from_vec(b"/lo\xffgs".to_vec());
-            folders.push(name.into());
-        }
+        let name: std::ffi::OsString =
+            std::os::unix::ffi::OsStringExt::from_vec(b"/lo\xffgs".to_vec());
+        #[cfg(windows)]
+        let name: std::ffi::OsString =
+            std::os::windows::ffi::OsStringExt::from_wide(&[0x43, 0x3a, 0x5c, 0xd800, 0x61]);
+        folders.push(name.into());
         for folder in folders {
             let mut app = live_with(&folder, ShowsFolder::Elevated, now);
             assert!(folder_note(&app).is_some());
