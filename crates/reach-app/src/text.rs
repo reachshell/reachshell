@@ -257,6 +257,8 @@ texts! {
     NewInvite,
 
     // Why a session ended.
+    /// Also where there was no session and no invite on the screen, in place of
+    /// [`SpentYouDisconnected`](Self::SpentYouDisconnected).
     EndYouDisconnected,
     /// This side disconnected and nobody pressed anything.
     EndDisconnectedHere,

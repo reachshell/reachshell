@@ -1098,12 +1098,14 @@ async fn a_panic_of_the_task_ends_a_start_on_the_screen_too() {
         }
         rig.may_start.send_replace(true);
         let end = closed_for_good(&rig).await;
+        // Without a word of an invite, which there never was.
         let sentence = if cancelled {
-            Text::SpentYouDisconnected
+            Text::EndYouDisconnected
         } else {
             Text::EndProgramError
         };
         assert_eq!(end.sentence, sentence);
+        assert_eq!(end.heading, Text::NoSessionHeading);
         assert_eq!(end.access, Some(Text::NobodyHadAccess));
         only_closing_is_left(&mut rig).await;
     }

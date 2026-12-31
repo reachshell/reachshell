@@ -290,6 +290,7 @@ Which sentence: otherwise the model waits for `InviteSpent`, the last event. The
 | No reason, or one that cannot be (`TooManyRefusals` or `HelperStalled` without a session), or a host that closed without a word and without being told to | The reason is an error in this program. (*Der Grund ist ein Fehler in diesem Programm.*) |
 | Spent: `Denied`, the model sent `Deny` | You refused the connection. The invite cannot be used again. |
 | Spent: `Denied`, the model sent `Disconnect` while the request was open | You disconnected. The invite cannot be used again. |
+| `HostDisconnected`, no session, not spent as a refusal (the code was right and the session had not begun), the model sent `Disconnect` while the request was open | the same |
 | Spent: `Denied`, the frame watch or a full channel to the window ended the host while the request was open, and nothing was answered before | the `HostClosed` sentence for no session |
 | Spent: `Denied`, no `Deny` or `Disconnect` sent while there was time, and the time over (a code sent at the last moment is no cause: a wrong one is spent as `WrongCode`) | The request was not answered in time. The invite cannot be used again. |
 | Spent: `Denied`, anything else (nothing the host core does today; the sentence is the default, so that a cause added later is never called the person's doing) | The connection was refused. The invite cannot be used again. |
@@ -305,6 +306,18 @@ Which sentence: otherwise the model waits for `InviteSpent`, the last event. The
 | Not closed within 30 seconds | This program did not finish closing in time. Check that nothing the helper started is still running. |
 
 The host core does not say why it spent an invite as `Denied`; the model knows what it sent, and of that the first counts. Its clock starts later than the host core's: the request can wait up to `EVENT_SEND_TIMEOUT` (5 seconds) for its place among the events. So the time counts as over from 5 seconds before the end of the countdown. If one of the two last events is missing, no cause is guessed: without `InviteSpent` an unanswered request reads "The connection was refused.", since it can have been a wrong code, and a spend reason that is no refusal is never called one.
+
+**The order.** One function makes the sentence, and takes the first of these that applies: without a session, a spend reason that names the cause (a wrong code, too many failures, expiry, and a refusal, of which the model knows whose it was); an end reason that names the cause (the helper, the connection, events nobody took, the audit log, and the two only a session has); without a session, a log that could not be made, also before its end reason is heard; what the model did to end the host, by the person or by the frame watch; what is left of the host core's words (a refusal heard only as the end of the connection, and a host that closed without being told to, which it does if nobody takes its events); and last the error of the program. What the model did comes before the host core's `HostClosed`, because a host that is told to end before a helper has signed in says `HostClosed` too.
+
+**If the driver fails** (its task ends, by a panic or with the runtime), the app disconnects the host, nothing can be started any more, and the end screen says only what was heard, by the same function. Events can be lost then, unless the host had said how it ended or was closed already. An end screen that knew everything stays word for word. For any other:
+
+- The summary is shown only if nothing of the session can be missing: its end was heard, or the host was closed.
+- A session is spoken of if one was heard to become active, and also if events are lost, the code was sent and nothing said what came of it: "No session took place" could be untrue then, so the heading is "The session has ended" and the line about access, once the host is closed, "Nobody has access to this computer any more." With a log that could not be made there was none.
+- The reason is what was heard, in the order above; a cancel stays "You disconnected.", a refusal "You refused the connection.", a window that could not show what happens its sentence, and with nothing known it is the error of the program.
+- After a cancel before any invite was on the screen the sentence is "You disconnected." alone, under "No session took place": there is no invite to speak of.
+- The line about access comes once the host is closed, and "Closing took too long" stands as for any host.
+
+`crates/reach-app/src/ended.rs` has the table of every kind of end with the failure before, between and after its events, as a test.
 
 ### Every event, and what the window shows
 

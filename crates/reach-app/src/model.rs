@@ -523,6 +523,7 @@ impl App {
                     };
                     self.expires_in = expires_in;
                     self.counts_from = Some(now);
+                    self.heard.invite = true;
                 }
             }
             HostEvent::ApprovalRequested {
@@ -542,6 +543,7 @@ impl App {
                         self.heard.did = Did::Nothing;
                     }
                     self.heard.label = shown_label(&label);
+                    self.heard.invite = true;
                     self.counts_from = Some(now);
                     self.screen = Screen::Approval(ApprovalScreen {
                         label: self.heard.label.clone(),

@@ -16,9 +16,9 @@ use crate::Text;
 use crate::model::path;
 use crate::screen::{EndedScreen, Summary};
 
-/// What was done here about an open request, or to end the session: by the
-/// person, or by the watch over the window. A code that was sent is not in it: it
-/// is the cause of [`SpendReason::WrongCode`] and of no other refusal.
+/// What was done here about an open request, or to end the host: by the person,
+/// or by the watch over the window. A code that was sent is not in it: it is the
+/// cause of [`SpendReason::WrongCode`] and of no other refusal.
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum Did {
     #[default]
@@ -46,6 +46,8 @@ pub(crate) struct Heard {
     pub(crate) did: Did,
     /// Whether the typed code was sent. A session can come of it from then on.
     pub(crate) code_sent: bool,
+    /// Whether the person saw the invite, or a request that came of it.
+    pub(crate) invite: bool,
     /// What the helper that asked calls itself.
     pub(crate) label: Shown,
     /// Set once a session became active, whatever screen was shown then.
@@ -87,12 +89,38 @@ impl Heard {
 
     /// The end of a host that did start. `time_over` is whether the time to
     /// answer had run out.
+    ///
+    /// Everything the screen says of the host is decided here, from what was
+    /// heard, in this order. The lines about access and the warning of a host
+    /// that is not closed are the model's, which knows whether it is.
+    ///
+    /// **Whether there was a session** ([`Was`]): yes if it was heard to become
+    /// active. Not known if no more is heard, the code was sent and nothing said
+    /// what came of it. No in every other case. A session is spoken of unless
+    /// there was none: the heading that denies one would be the lie.
+    ///
+    /// **The summary** only for a session that was heard, and only if nothing of
+    /// it can be missing.
+    ///
+    /// **Why**, the first that applies:
+    ///
+    /// 1. Without a session, a spend reason that names the cause: a wrong code,
+    ///    too many failures, expiry, and a refusal, of which what was done here
+    ///    says whose it was.
+    /// 2. The end reason, if it names the cause: the helper, the connection,
+    ///    events that nobody took, the audit log, and the two only a session has.
+    /// 3. Without a session, a log that could not be made, if its end reason is
+    ///    still to come.
+    /// 4. What was done here to end the host: by the person, or by the watch over
+    ///    the window.
+    /// 5. What is left of the host core's words: a refusal that was heard as the
+    ///    end of the connection only, and a host that closed without being told
+    ///    to, which it does if nobody takes its events.
+    /// 6. An error of the program.
     pub(crate) fn ended(&self, time_over: bool, now: Instant) -> EndedScreen {
         // One that lacks something would say too little of what was sent.
         let summary = self.summary(now).filter(|_| !self.cut_off);
-        // If the event is lost that says so, nobody knows whether a session came of
-        // the code. Then the screen does not say that there was none.
-        let session = self.session.is_some() || (self.cut_off && self.code_sent);
+        let session = self.session_was() != Was::No;
         let sentence = if session {
             self.why_the_session_ended()
         } else {
@@ -108,20 +136,30 @@ impl Heard {
         }
     }
 
+    fn session_was(&self) -> Was {
+        if self.session.is_some() {
+            Was::Yes
+        // Only an event that is lost can hide one, it comes only of the code,
+        // and not without its log.
+        } else if self.cut_off && self.code_sent && self.no_log.is_none() {
+            Was::NotKnown
+        } else {
+            Was::No
+        }
+    }
+
     fn why_the_session_ended(&self) -> Text {
-        match self.end {
-            Some((reason, _)) => match reason {
-                EndReason::HostDisconnected => match self.did {
-                    Did::Disconnected => Text::EndYouDisconnected,
-                    Did::WindowCouldNotShow => Text::EndWindowCouldNotShow,
-                    Did::Nothing | Did::Refused => Text::EndDisconnectedHere,
-                },
-                EndReason::HelperDisconnected => Text::EndHelperEnded,
-                EndReason::ConnectionLost => Text::EndConnectionLost,
-                EndReason::HostClosed => Text::EndWindowCouldNotShow,
-                EndReason::AuditFailed => Text::EndLogFailed,
-                EndReason::TooManyRefusals => Text::EndTooManyRefusals,
-                EndReason::HelperStalled => Text::EndHelperStalled,
+        match self.end.map(|(reason, _)| reason) {
+            Some(EndReason::HelperDisconnected) => Text::EndHelperEnded,
+            Some(EndReason::ConnectionLost) => Text::EndConnectionLost,
+            Some(EndReason::HostClosed) => Text::EndWindowCouldNotShow,
+            Some(EndReason::AuditFailed) => Text::EndLogFailed,
+            Some(EndReason::TooManyRefusals) => Text::EndTooManyRefusals,
+            Some(EndReason::HelperStalled) => Text::EndHelperStalled,
+            Some(EndReason::HostDisconnected) => match self.did {
+                Did::Disconnected => Text::EndYouDisconnected,
+                Did::WindowCouldNotShow => Text::EndWindowCouldNotShow,
+                Did::Nothing | Did::Refused => Text::EndDisconnectedHere,
             },
             None => match self.did {
                 Did::Disconnected => Text::EndYouDisconnected,
@@ -131,37 +169,47 @@ impl Heard {
         }
     }
 
-    /// By the spend reason, and by the end reason where that says no more than
-    /// that the connection is over.
     fn why_there_was_none(&self, time_over: bool) -> Text {
         match self.spent {
             Some(SpendReason::Denied) => return self.why_refused(time_over),
             Some(SpendReason::WrongCode) => return Text::SpentWrongCode,
             Some(SpendReason::TooManyFailures) => return Text::SpentTooManyFailures,
             Some(SpendReason::Expired) => return Text::SpentExpired,
+            // They say no more than that the host is over.
             Some(SpendReason::SessionEnded | SpendReason::HostClosed) | None => {}
         }
-        match self.end.map(|(reason, _)| reason) {
-            // Known here, whatever the host core says it was spent as.
-            Some(EndReason::HostDisconnected) | None if self.did == Did::WindowCouldNotShow => {
-                Text::SpentWindowCouldNotShow
+        let end = self.end.map(|(reason, _)| reason);
+        match end {
+            Some(EndReason::HelperDisconnected) => return Text::SpentHelperLeft,
+            Some(EndReason::ConnectionLost) => return Text::SpentConnectionLost,
+            Some(EndReason::HostClosed) => return Text::SpentWindowCouldNotShow,
+            // The end reason of a log that could not be made follows it, and can
+            // be missing.
+            Some(EndReason::AuditFailed) | None if self.no_log.is_some() => return Text::EndNoLog,
+            Some(EndReason::AuditFailed) => return Text::SpentLogFailed,
+            // Not without a session.
+            Some(EndReason::TooManyRefusals | EndReason::HelperStalled) => {
+                return Text::EndProgramError;
             }
+            // The host side, which is this program and the person at it.
+            Some(EndReason::HostDisconnected) | None => {}
+        }
+        // Known here, whatever the host core says the invite was spent as: a host
+        // that was told to end says `HostClosed` too.
+        match self.did {
+            Did::Disconnected => return self.you_disconnected(),
+            Did::WindowCouldNotShow => return Text::SpentWindowCouldNotShow,
+            Did::Refused | Did::Nothing => {}
+        }
+        match (end, self.spent) {
+            (_, None) if self.did == Did::Refused => Text::SpentYouRefused,
             // The word that says which refusal it was is missing: it can have
             // been a wrong code, so nothing is said of the time.
-            Some(EndReason::HostDisconnected) if self.spent.is_none() => self.why_refused(false),
-            // A refusal is spent as one.
-            Some(EndReason::HostDisconnected) => Text::EndProgramError,
-            Some(EndReason::HelperDisconnected) => Text::SpentHelperLeft,
-            Some(EndReason::ConnectionLost) => Text::SpentConnectionLost,
-            Some(EndReason::HostClosed) => Text::SpentWindowCouldNotShow,
-            Some(EndReason::AuditFailed) if self.no_log.is_some() => Text::EndNoLog,
-            Some(EndReason::AuditFailed) => Text::SpentLogFailed,
-            // Not without a session.
-            Some(EndReason::TooManyRefusals | EndReason::HelperStalled) => Text::EndProgramError,
+            (Some(_), None) => Text::SpentRefused,
             // Not told to end, it closes only because nobody takes its events.
-            None if self.spent == Some(SpendReason::HostClosed) => Text::SpentWindowCouldNotShow,
-            None if self.spent.is_none() && self.did != Did::Nothing => self.why_refused(false),
-            None => Text::EndProgramError,
+            (None, Some(SpendReason::HostClosed)) => Text::SpentWindowCouldNotShow,
+            // A refusal is spent as one, and nothing else is known.
+            _ => Text::EndProgramError,
         }
     }
 
@@ -170,12 +218,31 @@ impl Heard {
     fn why_refused(&self, time_over: bool) -> Text {
         match self.did {
             Did::Refused => Text::SpentYouRefused,
-            Did::Disconnected => Text::SpentYouDisconnected,
+            Did::Disconnected => self.you_disconnected(),
             Did::WindowCouldNotShow => Text::SpentWindowCouldNotShow,
             Did::Nothing if time_over => Text::SpentNotAnswered,
             Did::Nothing => Text::SpentRefused,
         }
     }
+
+    /// Without a session. An invite that was never on the screen is not spoken
+    /// of.
+    fn you_disconnected(&self) -> Text {
+        if self.invite {
+            Text::SpentYouDisconnected
+        } else {
+            Text::EndYouDisconnected
+        }
+    }
+}
+
+/// Whether a session became active.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Was {
+    Yes,
+    No,
+    /// The event that would say so can be among those that are lost.
+    NotKnown,
 }
 
 /// Whether content of a file from this computer may have left it, although its
@@ -1350,6 +1417,721 @@ mod tests {
         assert!(folder(&app).is_none());
         app.report(failed(), now);
         assert_named(&app);
+    }
+
+    // What a failed driver leaves of a cause that was known.
+
+    /// A host that is told to end before a helper signed in says that it closed,
+    /// as one does whose events nobody takes. Who told it is known here.
+    #[test]
+    fn a_cancel_is_not_blamed_on_the_window_when_the_driver_fails() {
+        let now = Instant::now();
+        for closes_first in [false, true] {
+            let mut app = at_invite(now);
+            app.action(Action::Cancel, now);
+            app.event(spent(SpendReason::HostClosed), now);
+            if closes_first {
+                app.report(closed(true), now);
+            }
+            app.driver_has_failed(now);
+            app.report(closed(true), now);
+            assert_no_session(&app, Text::SpentYouDisconnected);
+        }
+    }
+
+    /// The host core says that the session does not become active. That is no
+    /// less known for the end reason that would have followed.
+    #[test]
+    fn a_log_that_could_not_be_made_is_the_reason_when_the_driver_fails() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        let reason = "No space left".to_owned();
+        app.event(HostEvent::AuditLogUnavailable { reason }, now);
+        app.driver_has_failed(now);
+        assert_eq!(ended(&app).access, None);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::EndNoLog);
+        assert_eq!(rows(ended(&app)), ["No space left"]);
+    }
+
+    /// The code was right, and the session had not begun yet: the invite is spent
+    /// as by a session, and what ended it was done here.
+    #[test]
+    fn a_disconnect_before_the_session_began_is_yours() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        only_disconnects(&app.action(Action::Deny, now));
+        refused(&mut app, SpendReason::SessionEnded, now);
+        assert_no_session(&app, Text::SpentYouDisconnected);
+    }
+
+    /// Cancelled before an invite was on the screen: there is none to speak of.
+    /// One that was shown cannot be used again, and the screen says so.
+    #[test]
+    fn an_invite_nobody_saw_is_not_spoken_of() {
+        let now = Instant::now();
+        for (mut app, sentence) in [
+            (starting(now), Text::EndYouDisconnected),
+            (connecting(now), Text::EndYouDisconnected),
+            (at_invite(now), Text::SpentYouDisconnected),
+        ] {
+            app.action(Action::Cancel, now);
+            app.driver_has_failed(now);
+            app.report(closed(true), now);
+            assert_no_session(&app, sentence);
+        }
+        // A request came of an invite, whether that was seen here or not.
+        let mut app = starting(now);
+        app.event(request("anna"), now);
+        app.action(Action::ClickInWindow, now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        only_disconnects(&app.action(Action::Deny, now));
+        refused(&mut app, SpendReason::Denied, now);
+        assert_no_session(&app, Text::SpentYouDisconnected);
+    }
+
+    // The table of ends: every kind of end, with the driver failing before,
+    // between and after what is heard of it.
+
+    /// What the driver brings of one host, in the order it happens.
+    enum Step {
+        /// Made anew for each app: an event is no copy.
+        Said(Box<dyn Fn() -> HostEvent>),
+        Does(Action),
+        /// The window takes nothing any more.
+        Full,
+        StartFailed,
+        Closed,
+    }
+
+    /// What an end screen says. The line about access follows from the heading.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Says {
+        heading: Text,
+        sentence: Text,
+        summary: bool,
+    }
+
+    /// No session took place.
+    fn none(sentence: Text) -> Says {
+        Says {
+            heading: Text::NoSessionHeading,
+            sentence,
+            summary: false,
+        }
+    }
+
+    /// A session is spoken of, with its counts or without.
+    fn one(sentence: Text, summary: bool) -> Says {
+        Says {
+            heading: Text::EndedHeading,
+            sentence,
+            summary,
+        }
+    }
+
+    fn says(app: &App) -> Says {
+        let ended = ended(app);
+        Says {
+            heading: ended.heading,
+            sentence: ended.sentence,
+            summary: ended.summary.is_some(),
+        }
+    }
+
+    /// One kind of end: where the app is, what happens then, and what the screen
+    /// says if the driver fails after none, one, two of the steps and so on.
+    struct Kind {
+        name: &'static str,
+        base: fn(Instant) -> App,
+        /// How long after the base the steps and the failure come.
+        after: Duration,
+        steps: Vec<Step>,
+        cells: Vec<Says>,
+    }
+
+    fn kind(
+        name: &'static str,
+        base: fn(Instant) -> App,
+        steps: Vec<Step>,
+        cells: &[Says],
+    ) -> Kind {
+        assert_eq!(cells.len(), steps.len() + 1, "{name}");
+        Kind {
+            name,
+            base,
+            after: Duration::ZERO,
+            steps,
+            cells: cells.to_vec(),
+        }
+    }
+
+    /// The code was typed and sent: a session can come of it.
+    fn allowed(now: Instant) -> App {
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        app
+    }
+
+    fn said(event: impl Fn() -> HostEvent + 'static) -> Step {
+        Step::Said(Box::new(event))
+    }
+
+    fn the_end_of(end: EndReason, why: SpendReason) -> Vec<Step> {
+        vec![said(move || session_ended(end)), said(move || spent(why))]
+    }
+
+    fn every_kind_of_end() -> Vec<Kind> {
+        use Step::{Closed, Does, Full, StartFailed};
+        let error = none(Text::EndProgramError);
+        // A session there was, or can have been, and nothing of how it ended.
+        let unknown = one(Text::EndProgramError, false);
+        let ended = |reason| said(move || session_ended(reason));
+        let spend = |why| said(move || spent(why));
+        let over = SpendReason::SessionEnded;
+        let by_host = EndReason::HostDisconnected;
+        let no_log = || {
+            said(|| HostEvent::AuditLogUnavailable {
+                reason: "why".to_owned(),
+            })
+        };
+        let relay = |refuses: bool| {
+            said(move || HostEvent::RelayFailed {
+                error: if refuses {
+                    ConnectorError::Unauthorized
+                } else {
+                    ConnectorError::Conflict
+                },
+            })
+        };
+        let mut kinds = vec![
+            // Nothing was heard of an end.
+            kind("nothing, at the start", at_start, vec![], &[error]),
+            kind("nothing, starting", starting, vec![], &[error]),
+            kind("nothing, connecting", connecting, vec![], &[error]),
+            kind("nothing, at the invite", at_invite, vec![], &[error]),
+            kind("nothing, asked", at_approval, vec![], &[error]),
+            kind("nothing, the code sent", allowed, vec![], &[unknown]),
+            kind("nothing, in a session", at_live, vec![], &[unknown]),
+            kind(
+                "the start failed",
+                starting,
+                vec![StartFailed],
+                &[error, none(Text::StartRandomness)],
+            ),
+            // The helper, or the way to it.
+            kind(
+                "the helper left while asked",
+                at_approval,
+                the_end_of(EndReason::HelperDisconnected, over),
+                &[
+                    error,
+                    none(Text::SpentHelperLeft),
+                    none(Text::SpentHelperLeft),
+                ],
+            ),
+            kind(
+                "the helper left with the code on its way",
+                allowed,
+                the_end_of(EndReason::HelperDisconnected, over),
+                &[
+                    unknown,
+                    none(Text::SpentHelperLeft),
+                    none(Text::SpentHelperLeft),
+                ],
+            ),
+            kind(
+                "the connection was lost while asked",
+                at_approval,
+                the_end_of(EndReason::ConnectionLost, over),
+                &[
+                    error,
+                    none(Text::SpentConnectionLost),
+                    none(Text::SpentConnectionLost),
+                ],
+            ),
+            // The answer.
+            kind(
+                "a wrong code",
+                allowed,
+                the_end_of(by_host, SpendReason::WrongCode),
+                &[
+                    unknown,
+                    none(Text::SpentRefused),
+                    none(Text::SpentWrongCode),
+                ],
+            ),
+            kind(
+                "denied",
+                at_approval,
+                vec![
+                    Does(Action::Deny),
+                    ended(by_host),
+                    spend(SpendReason::Denied),
+                ],
+                &[
+                    error,
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                ],
+            ),
+            kind(
+                "denied, then disconnected",
+                at_approval,
+                vec![
+                    Does(Action::Deny),
+                    Does(Action::Deny),
+                    ended(by_host),
+                    spend(SpendReason::Denied),
+                ],
+                &[
+                    error,
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                ],
+            ),
+            kind(
+                "refused by nobody here",
+                at_approval,
+                the_end_of(by_host, SpendReason::Denied),
+                &[error, none(Text::SpentRefused), none(Text::SpentRefused)],
+            ),
+            Kind {
+                after: APPROVAL_TIMEOUT,
+                ..kind(
+                    "not answered in time",
+                    at_approval,
+                    the_end_of(by_host, SpendReason::Denied),
+                    &[
+                        error,
+                        none(Text::SpentRefused),
+                        none(Text::SpentNotAnswered),
+                    ],
+                )
+            },
+            kind(
+                "expired",
+                at_invite,
+                vec![spend(SpendReason::Expired)],
+                &[error, none(Text::SpentExpired)],
+            ),
+            kind(
+                "too many failures",
+                at_invite,
+                vec![spend(SpendReason::TooManyFailures)],
+                &[error, none(Text::SpentTooManyFailures)],
+            ),
+            // The relay.
+            kind(
+                "the relay refused access",
+                connecting,
+                vec![relay(true), spend(SpendReason::HostClosed)],
+                &[
+                    error,
+                    none(Text::RelayRefusedAccess),
+                    none(Text::RelayRefusedAccess),
+                ],
+            ),
+            kind(
+                "the relay did not take the host",
+                at_invite,
+                vec![relay(false), spend(SpendReason::HostClosed)],
+                &[
+                    error,
+                    none(Text::RelayNotReached),
+                    none(Text::RelayNotReached),
+                ],
+            ),
+            // A window that could not show what happens.
+            kind(
+                "the watch, at the invite",
+                at_invite,
+                vec![Full, spend(SpendReason::HostClosed)],
+                &[
+                    error,
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            kind(
+                "the watch, while asked",
+                at_approval,
+                vec![Full, ended(by_host), spend(SpendReason::Denied)],
+                &[
+                    error,
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            kind(
+                "the watch, with the right code on its way",
+                allowed,
+                vec![Full, ended(by_host), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndWindowCouldNotShow, false),
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            kind(
+                "the watch, in a session",
+                drawn_live,
+                vec![Full, ended(by_host), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndWindowCouldNotShow, false),
+                    one(Text::EndWindowCouldNotShow, true),
+                    one(Text::EndWindowCouldNotShow, true),
+                ],
+            ),
+            kind(
+                "events nobody took, at the invite",
+                at_invite,
+                vec![spend(SpendReason::HostClosed)],
+                &[error, none(Text::SpentWindowCouldNotShow)],
+            ),
+            kind(
+                "events nobody took, while asked",
+                at_approval,
+                the_end_of(EndReason::HostClosed, SpendReason::HostClosed),
+                &[
+                    error,
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            // The audit log.
+            kind(
+                "no log for the session",
+                allowed,
+                vec![no_log(), ended(EndReason::AuditFailed), spend(over)],
+                &[
+                    unknown,
+                    none(Text::EndNoLog),
+                    none(Text::EndNoLog),
+                    none(Text::EndNoLog),
+                ],
+            ),
+            kind(
+                "the log failed and the window did not take why",
+                at_approval,
+                the_end_of(EndReason::AuditFailed, over),
+                &[
+                    error,
+                    none(Text::SpentLogFailed),
+                    none(Text::SpentLogFailed),
+                ],
+            ),
+            // The person.
+            kind(
+                "disconnected in a session",
+                at_live,
+                vec![Does(Action::Disconnect), ended(by_host), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndYouDisconnected, false),
+                    one(Text::EndYouDisconnected, true),
+                    one(Text::EndYouDisconnected, true),
+                ],
+            ),
+            kind(
+                "disconnected with the code on its way",
+                allowed,
+                vec![
+                    Does(Action::Deny),
+                    ended(by_host),
+                    spend(SpendReason::Denied),
+                ],
+                &[
+                    unknown,
+                    one(Text::EndYouDisconnected, false),
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentYouDisconnected),
+                ],
+            ),
+            kind(
+                "disconnected with the right code on its way",
+                allowed,
+                vec![Does(Action::Deny), ended(by_host), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndYouDisconnected, false),
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentYouDisconnected),
+                ],
+            ),
+            kind(
+                "disconnected with a wrong code on its way",
+                allowed,
+                vec![
+                    Does(Action::Deny),
+                    ended(by_host),
+                    spend(SpendReason::WrongCode),
+                ],
+                &[
+                    unknown,
+                    one(Text::EndYouDisconnected, false),
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentWrongCode),
+                ],
+            ),
+            kind(
+                "cancelled before there was an invite",
+                starting,
+                vec![Does(Action::Cancel), Closed],
+                &[
+                    error,
+                    none(Text::EndYouDisconnected),
+                    none(Text::EndYouDisconnected),
+                ],
+            ),
+            kind(
+                "cancelled while connecting",
+                connecting,
+                vec![Does(Action::Cancel), spend(SpendReason::HostClosed), Closed],
+                &[
+                    error,
+                    none(Text::EndYouDisconnected),
+                    none(Text::EndYouDisconnected),
+                    none(Text::EndYouDisconnected),
+                ],
+            ),
+            kind(
+                "cancelled at the invite",
+                at_invite,
+                vec![Does(Action::Cancel), spend(SpendReason::HostClosed), Closed],
+                &[
+                    error,
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentYouDisconnected),
+                ],
+            ),
+            kind(
+                "cancelled, and a session behind the start screen",
+                at_invite,
+                vec![
+                    Does(Action::Cancel),
+                    said(|| request("anna")),
+                    said(active),
+                    ended(by_host),
+                    spend(over),
+                    Closed,
+                ],
+                &[
+                    error,
+                    none(Text::SpentYouDisconnected),
+                    none(Text::SpentYouDisconnected),
+                    one(Text::EndYouDisconnected, false),
+                    one(Text::EndYouDisconnected, true),
+                    one(Text::EndYouDisconnected, true),
+                    one(Text::EndYouDisconnected, true),
+                ],
+            ),
+            // The host by itself.
+            kind(
+                "disconnected here by nobody",
+                at_live,
+                the_end_of(by_host, over),
+                &[
+                    unknown,
+                    one(Text::EndDisconnectedHere, true),
+                    one(Text::EndDisconnectedHere, true),
+                ],
+            ),
+            kind(
+                "closed without a word, at the invite",
+                at_invite,
+                vec![Closed, Closed],
+                &[error, error, error],
+            ),
+            kind(
+                "closed without a word, in a session",
+                at_live,
+                vec![Closed, Closed],
+                // Of a host that is closed all events came.
+                &[unknown, unknown, one(Text::EndProgramError, true)],
+            ),
+        ];
+        for (end, why, sentence) in [
+            (EndReason::HelperDisconnected, over, Text::EndHelperEnded),
+            (EndReason::ConnectionLost, over, Text::EndConnectionLost),
+            (EndReason::HelperStalled, over, Text::EndHelperStalled),
+            (EndReason::TooManyRefusals, over, Text::EndTooManyRefusals),
+            (EndReason::AuditFailed, over, Text::EndLogFailed),
+            (
+                EndReason::HostClosed,
+                SpendReason::HostClosed,
+                Text::EndWindowCouldNotShow,
+            ),
+        ] {
+            kinds.push(kind(
+                "a session that ended",
+                at_live,
+                the_end_of(end, why),
+                &[unknown, one(sentence, true), one(sentence, true)],
+            ));
+        }
+        kinds
+    }
+
+    fn take(app: &mut App, step: &Step, at: Instant) {
+        match step {
+            Step::Said(event) => drop(app.event(event(), at)),
+            Step::Does(action) => drop(app.action(action.clone(), at)),
+            Step::Full => only_disconnects(&app.window_is_full(at)),
+            Step::StartFailed => drop(app.report(Report::StartFailed(HostError::Randomness), at)),
+            Step::Closed => drop(app.report(closed(true), at)),
+        }
+    }
+
+    fn exits(effects: &[Effect]) -> bool {
+        matches!(effects, [Effect::Exit])
+    }
+
+    /// What is wrong with one cell: the driver fails after `done` steps.
+    fn wrong_in(kind: &Kind, done: usize, now: Instant) -> Vec<String> {
+        let at = now + kind.after;
+        let cell = kind.cells[done];
+        let build = || {
+            let mut app = (kind.base)(now);
+            for step in &kind.steps[..done] {
+                take(&mut app, step, at);
+            }
+            app
+        };
+        let nobody = match cell.heading {
+            Text::EndedHeading => Text::NobodyHasAccess,
+            _ => Text::NobodyHadAccess,
+        };
+        // Whether the host is known to be closed before the failure.
+        let closed_before = exits(&build().action(Action::CloseWindow, at));
+        let mut wrong = Vec::new();
+        let mut check = |what: &str, fine: bool, app: &App| {
+            if !fine {
+                let (name, screen) = (kind.name, ended(app));
+                wrong.push(format!(
+                    "{name}, failed after {done}, {what}: {:?} {:?} {:?} summary {}",
+                    screen.heading,
+                    screen.sentence,
+                    screen.access,
+                    screen.summary.is_some(),
+                ));
+            }
+        };
+        let late = Says {
+            heading: Text::NotClosedHeading,
+            sentence: Text::NotClosedInTime,
+            summary: cell.summary,
+        };
+
+        // The driver fails, and the host closes in time.
+        let mut app = build();
+        app.driver_has_failed(at);
+        check("at once", says(&app) == cell, &app);
+        let access = ended(&app).access;
+        check(
+            "access at once",
+            access.is_none_or(|said| said == nobody),
+            &app,
+        );
+        check(
+            "the detail",
+            ended(&app).detail.is_empty() == (cell.sentence != Text::EndNoLog),
+            &app,
+        );
+        app.report(closed(true), at);
+        check("closed", says(&app) == cell, &app);
+        check("access closed", ended(&app).access == Some(nobody), &app);
+        check(
+            "new invite",
+            offer(&app, Control::NewInvite) == Some(false),
+            &app,
+        );
+        check("exit", exits(&app.action(Action::CloseWindow, at)), &app);
+
+        // It does not close in time, after the failure and before it. One that
+        // was closed already, or was not told to end, is not late.
+        for late_first in [false, true] {
+            let mut app = build();
+            // Whether it is taken for late: not one that is closed, nor one that
+            // nobody told to end.
+            let is_late = if late_first {
+                app.report(closed(false), at);
+                let taken = matches!(app.screen(), Screen::Ended(screen)
+                    if screen.heading == Text::NotClosedHeading);
+                app.driver_has_failed(at);
+                taken
+            } else {
+                app.driver_has_failed(at);
+                app.report(closed(false), at);
+                !closed_before
+            };
+            if is_late {
+                for _ in 0..2 {
+                    check("late", says(&app) == late, &app);
+                    check("access late", ended(&app).access.is_none(), &app);
+                    app.report(closed(true), at);
+                }
+            } else {
+                check("not late", says(&app) == cell, &app);
+            }
+        }
+
+        // The window is closed, before the failure and after it.
+        for close_first in [false, true] {
+            for in_time in [true, false] {
+                let mut app = build();
+                let closing = if close_first {
+                    let effects = app.action(Action::CloseWindow, at);
+                    app.driver_has_failed(at);
+                    effects
+                } else {
+                    app.driver_has_failed(at);
+                    app.action(Action::CloseWindow, at)
+                };
+                if closed_before {
+                    assert!(exits(&closing), "{}", kind.name);
+                    continue;
+                }
+                assert!(matches!(app.screen(), Screen::Closing), "{}", kind.name);
+                let effects = app.report(closed(in_time), at);
+                if in_time {
+                    assert!(exits(&effects), "{}", kind.name);
+                } else {
+                    check("closing late", says(&app) == late, &app);
+                    check("access closing late", ended(&app).access.is_none(), &app);
+                    let effects = app.action(Action::CloseWindow, at);
+                    check("exit closing late", exits(&effects), &app);
+                }
+            }
+        }
+        wrong
+    }
+
+    /// The whole table. After a failure of the driver the screen says only what
+    /// was heard, wherever in the life of a host the failure comes.
+    #[test]
+    fn after_a_failed_driver_every_kind_of_end_says_only_what_was_heard() {
+        let now = Instant::now();
+        let mut wrong = Vec::new();
+        for kind in every_kind_of_end() {
+            for done in 0..=kind.steps.len() {
+                wrong.extend(wrong_in(&kind, done, now));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     // The table of events.
