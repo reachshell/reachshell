@@ -1131,6 +1131,12 @@ impl App {
                 self.asks_the_disk(Order::Store, now);
                 vec![Effect::StoreSetup(setup.encode())]
             }
+            // The field is empty after each "Continue". So nothing is what comes of one
+            // press too many, and what is said of the text before it stays. The model
+            // decides that and not the window, which only it tells what is said.
+            Err(_) if text.is_empty() && self.problems().is_some_and(|said| !said.is_empty()) => {
+                Vec::new()
+            }
             Err(error) => {
                 self.says(vec![Problem {
                     of: None,

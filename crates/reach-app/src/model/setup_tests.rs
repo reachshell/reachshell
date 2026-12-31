@@ -148,6 +148,32 @@ fn something_else_says_that_it_is_no_setup_text() {
     is_refused("hello", Text::SetupNotOne);
 }
 
+/// The field is empty after each "Continue", so whoever presses once more hands on
+/// nothing. What is said then is of the text before it.
+#[test]
+fn an_empty_field_takes_no_reason_away() {
+    let now = Instant::now();
+    let reasons = || {
+        let mut invite = without_one(now);
+        invite.action(pasted("rs1.AAAA"), now);
+        let mut disk = replacing(now);
+        disk.action(pasted(&text()), now);
+        disk.report(Report::SetupStored(Err("denied".into())), now);
+        let file = app_with(SetupAtStart::Problem(damaged_beside()), now);
+        [invite, disk, file]
+    };
+    for mut app in reasons() {
+        let before = format!("{:?}", problems(&app));
+        for _ in 0..2 {
+            nothing(&app.action(pasted(""), now));
+            assert_eq!(format!("{:?}", problems(&app)), before);
+        }
+        // Whatever is in the field is judged.
+        nothing(&app.action(pasted(" "), now));
+        assert_eq!(problems(&app), [(None, Text::SetupNotOne, vec![])]);
+    }
+}
+
 #[test]
 fn a_part_of_a_setup_text_says_that_it_is_damaged() {
     let mut cut = text();
