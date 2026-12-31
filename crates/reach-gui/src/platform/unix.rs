@@ -61,13 +61,12 @@ pub(crate) fn at_exit(run: fn()) -> io::Result<()> {
 
 /// Takes the signals that end `reachshell host` too, so that none of them ends the
 /// process by itself any more, which would leave the commands running. The stop
-/// signal is among them: a program that stands still shows nothing. What is
-/// returned waits for the first one.
+/// signal is among them: a program that stands still shows nothing.
 ///
 /// # Errors
 ///
 /// They could not be taken.
-pub(crate) fn end_signals() -> io::Result<impl Future<Output = ()> + Send> {
+pub(crate) fn end_signals() -> io::Result<EndSignals> {
     let kinds = [
         SignalKind::interrupt(),
         SignalKind::terminate(),
@@ -76,18 +75,25 @@ pub(crate) fn end_signals() -> io::Result<impl Future<Output = ()> + Send> {
         SignalKind::from_raw(libc::SIGTSTP),
     ];
     let signals: io::Result<Vec<Signal>> = kinds.into_iter().map(signal).collect();
-    let mut signals = signals?;
-    Ok(async move {
+    signals.map(EndSignals)
+}
+
+/// What [`end_signals`] took.
+pub(crate) struct EndSignals(Vec<Signal>);
+
+impl EndSignals {
+    /// Waits for the next one. Several of one kind that come at once are one.
+    pub(crate) async fn next(&mut self) {
         poll_fn(|context| {
             let came = |signal: &mut Signal| signal.poll_recv(context).is_ready();
-            if signals.iter_mut().any(came) {
+            if self.0.iter_mut().any(came) {
                 Poll::Ready(())
             } else {
                 Poll::Pending
             }
         })
         .await;
-    })
+    }
 }
 
 /// Creates the directory, and any parent that is missing, for its owner only.
@@ -98,8 +104,20 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 /// Opens a regular file to read, and no link to one. It never waits for the other
 /// end of a pipe that has the name.
 pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
+    open_file(OpenOptions::new().read(true), path)
+}
+
+/// Opens a regular file to lock it, as [`open_no_link`] opens one, and makes it if
+/// it is missing. Nothing is ever in it.
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    open_file(
+        OpenOptions::new().create(true).write(true).truncate(false),
+        path,
+    )
+}
+
+fn open_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    let file = options
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if file.metadata()?.is_file() {
@@ -265,8 +283,21 @@ mod tests {
         let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
         assert!(made.success());
         let (tell, told) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tell.send(open_no_link(&pipe).is_err()));
-        assert!(told.recv_timeout(Duration::from_secs(60)).unwrap());
+        let place_of_pipe = pipe.clone();
+        std::thread::spawn(move || {
+            for open in [open_no_link, open_lock] {
+                let _ = tell.send(open(&place_of_pipe).is_err());
+            }
+        });
+        for what in ["to read", "to lock"] {
+            let refused = told.recv_timeout(Duration::from_secs(60));
+            assert!(refused.expect(what), "{what}");
+        }
+        // With somebody at the other end it can be opened, and is no file still.
+        let mut both = OpenOptions::new();
+        let _other_end = both.read(true).write(true).open(&pipe).unwrap();
+        assert!(open_no_link(&pipe).is_err());
+        assert!(open_lock(&pipe).is_err());
     }
 
     #[test]

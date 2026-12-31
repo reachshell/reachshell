@@ -99,8 +99,18 @@ pub(crate) fn at_exit(_run: fn()) -> io::Result<()> {
 /// # Errors
 ///
 /// Never.
-pub(crate) fn end_signals() -> io::Result<impl Future<Output = ()> + Send> {
-    Ok(std::future::pending())
+pub(crate) fn end_signals() -> io::Result<EndSignals> {
+    Ok(EndSignals)
+}
+
+/// What [`end_signals`] took: nothing.
+pub(crate) struct EndSignals;
+
+impl EndSignals {
+    /// Waits for ever.
+    pub(crate) async fn next(&mut self) {
+        std::future::pending().await
+    }
 }
 
 /// Creates the directory, and any parent that is missing. The access list it
@@ -111,8 +121,20 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 
 /// Opens a regular file to read, and no link to one.
 pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
+    open_file(OpenOptions::new().read(true), path)
+}
+
+/// Opens a regular file to lock it, as [`open_no_link`] opens one, and makes it if
+/// it is missing. Nothing is ever in it.
+pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
+    open_file(
+        OpenOptions::new().create(true).write(true).truncate(false),
+        path,
+    )
+}
+
+fn open_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
+    let file = options
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     if file.metadata()?.is_file() {

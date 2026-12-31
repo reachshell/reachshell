@@ -6,11 +6,12 @@ use std::time::Duration;
 use egui::{OutputCommand, ViewportEvent, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use reach_app::{App, InviteState, Screen};
+use reach_app::{App, CLOSE_TIMEOUT, Hosts, InviteState, Screen};
 use tokio::sync::oneshot;
 
 use super::*;
 use crate::draw::scripted::{self, NeverStarted};
+use crate::platform::testing::on_exit;
 use crate::window::{MIN_WINDOW, first_frame_commands};
 
 const EN: Language = Language::En;
@@ -22,11 +23,16 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// test is the driver's.
 fn parts(app: App) -> (Window, oneshot::Sender<()>) {
     let (ends, end) = oneshot::channel();
+    (over(app, NeverStarted(end), Duration::ZERO), ends)
+}
+
+/// The window over these hosts, whose end waits that long for one.
+fn over(app: App, hosts: impl Hosts, limit: Duration) -> Window {
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
-    let driver = Driver::spawn(app, NeverStarted(end), setup, to_window, || {});
-    let ending = Ending::new(driver.clone(), Duration::ZERO);
-    (Window::new(driver, effects, ending), ends)
+    let driver = Driver::spawn(app, hosts, setup, to_window, || {});
+    let ending = Ending::new(driver.clone(), limit);
+    Window::new(driver, effects, ending, Arc::default())
 }
 
 struct Rig {
@@ -40,6 +46,10 @@ impl Rig {
     /// The window as the toolkit runs it, one second after its first frame.
     fn new(app: App) -> Self {
         let (window, ends) = parts(app);
+        Self::of(window, ends)
+    }
+
+    fn of(window: Window, ends: oneshot::Sender<()>) -> Self {
         let driver = window.driver.clone();
         let harness = Harness::builder()
             .with_size(egui::Vec2::from(MIN_WINDOW) + egui::vec2(16.0, 16.0))
@@ -165,6 +175,40 @@ async fn the_window_closes_on_exit_and_not_before() {
     assert!(!commands.contains(&ViewportCommand::CancelClose));
 }
 
+/// The toolkit can end the program after this call without returning from it.
+#[tokio::test]
+async fn invariant_5_the_last_call_of_the_toolkit_ends_the_host() {
+    let (mut script, hosts) = scripted::scripted_host();
+    let mut window = over(scripted::started(EN, false), hosts, PATIENCE);
+    window.driver.act(Action::GetHelp);
+    let host = script.host().await;
+    drop(script);
+    let exits = tokio::task::spawn_blocking(move || {
+        on_exit(&mut window);
+        window.driver.has_host()
+    });
+    assert!(!exits.await.unwrap(), "the host is still there");
+    tokio::time::timeout(PATIENCE, host.closed()).await.unwrap();
+}
+
+/// The person waited for the host once and has closed the window since: another
+/// half minute would hold a program that nobody sees any more.
+#[tokio::test(start_paused = true)]
+async fn after_exit_nothing_waits_for_the_host_again() {
+    const LIMIT: Duration = Duration::from_secs(3);
+    let (ends, end) = oneshot::channel();
+    let window = over(scripted::started(EN, false), NeverStarted(end), LIMIT);
+    let mut rig = Rig::of(window, ends);
+    rig.driver.act(Action::GetHelp);
+    assert!(!closes(&rig.frame_with_close_request()));
+    tokio::time::sleep(CLOSE_TIMEOUT + Duration::from_secs(1)).await;
+    assert!(closes(&rig.frame_with_close_request()));
+    assert!(rig.driver.has_host(), "it closed after all");
+    let begin = std::time::Instant::now();
+    on_exit(rig.harness.state_mut());
+    assert!(begin.elapsed() < LIMIT, "it waited once more");
+}
+
 /// Without a host there is nothing to wait for.
 #[tokio::test(start_paused = true)]
 async fn a_window_without_a_host_closes_at_once() {
@@ -175,9 +219,9 @@ async fn a_window_without_a_host_closes_at_once() {
     }
 }
 
-/// The driver ends a session of which no frame comes, or none that shows it.
+/// The driver ends a session of which no frame comes.
 #[tokio::test(start_paused = true)]
-async fn every_frame_reports_the_revision_it_drew() {
+async fn every_frame_is_reported() {
     let mut rig = Rig::new(scripted::live(EN, "anna"));
     for second in 0..60 {
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -187,6 +231,44 @@ async fn every_frame_reports_the_revision_it_drew() {
     // The same session without the reports.
     tokio::time::sleep(Duration::from_secs(25)).await;
     assert!(!matches!(rig.screen(), Screen::Live(_)));
+}
+
+/// What happens while a frame is being drawn is not on it. If it counted as seen, a
+/// helper could ask to be let in at a window that hangs from then on.
+#[tokio::test(start_paused = true)]
+async fn what_comes_while_a_frame_is_drawn_does_not_count_as_seen() {
+    let (mut script, hosts) = scripted::scripted_host();
+    let mut window = over(scripted::started(EN, false), hosts, Duration::ZERO);
+    let driver = window.driver.clone();
+    let asks = move |driver: &Driver| matches!(driver.frame(0..0).screen, Screen::Approval(_));
+    driver.act(Action::GetHelp);
+    let _host = script.host().await;
+    // Not on the thread of the driver, which goes on while this one draws. The
+    // paused clock stands still meanwhile.
+    let draws = tokio::task::spawn_blocking(move || {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::logic(&mut window, ui.ctx(), &mut eframe::Frame::_new_kittest());
+            let driver = window.driver.clone();
+            window.show(ui, |_, frame, _| {
+                assert!(!matches!(frame.screen, Screen::Approval(_)));
+                script.asks();
+                let end = std::time::Instant::now() + PATIENCE;
+                while !asks(&driver) {
+                    assert!(std::time::Instant::now() < end, "nobody asks");
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            });
+        });
+        output.textures_delta.clear();
+        (window, script)
+    });
+    let _open = draws.await.unwrap();
+    // No other frame comes. The approval itself would wait for minutes.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(asks(&driver), "not for want of a frame");
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    assert!(!asks(&driver), "a request nobody saw stays open");
 }
 
 /// A frame that `logic` alone ran for was not drawn.

@@ -107,9 +107,9 @@ While a request is open, six digits are the answer, `deny` refuses, and any othe
 
 **The frame watch.** Every frame that was drawn is reported with its revision. What happens has to be drawn within 10 seconds, and while a session is active some frame every 10 seconds; if not, and the system did ask the window to draw, the driver disconnects. A window that is minimised, covered or on another desktop owes none, where the system says so ([ADR 0015](../adr/0015-live-view-in-a-window.md); how time is counted is in the [threat model](threat-model.md), threat 28).
 
-**Closing** disconnects. The window stays, says that the session is being ended, and closes when the host core has; after 30 seconds it says that this took too long, and the next close ends the program. Every other way the program can end, a signal, a panic or a call of `exit`, disconnects first too (the table in the [threat model](threat-model.md#how-the-app-ends)).
+**Closing** disconnects. The window stays, says that the session is being ended, and closes when the host core has; after 30 seconds it says that this took too long, and the next close ends the program. Every other way the program can end, a signal, a panic or a call of `exit`, disconnects first too (the table in the [threat model](threat-model.md#how-the-app-ends)). A window that a driver or the system takes from the app ends it as well; it says so on standard error or in a box, unless a command ran.
 
-**One app for each user.** It holds a lock on `reachshell/app.lock` in the configuration directory. A second one shows that reachshell is open already, and nothing else; where the file system cannot lock, it starts all the same. As root (Unix) the app refuses and names terminal mode.
+**One app for each user.** It holds a lock on `reachshell/app.lock` in the configuration directory. A second one shows that reachshell is open already, and nothing else; where the file system cannot lock, or the file is no regular one, it starts all the same. As root (Unix) the app refuses and names terminal mode.
 
 ### Helper core
 
@@ -314,7 +314,9 @@ crates/
                `ReadAhead` keeps such a stream read while a write is held up.
   reach-relay     the relay, as a library.
   reach-host      host core: SSH server role, authentication, approval state machine,
-               command runner, transfers. Emits events; knows no UI.
+               command runner, transfers. Emits events; knows no UI. What both
+               executables say of a panic is here too
+               (`say_where_it_panicked`): it is the one crate below both.
   reach-client    helper core: SSH client role, session process, local IPC.
   reach-term      terminal front end over reach-host events (`host --no-gui`):
                the lines, markers and wrapping of the terminal over the rules of

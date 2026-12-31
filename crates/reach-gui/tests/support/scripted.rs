@@ -10,13 +10,16 @@ use reach_app::{
     Start, Text,
 };
 use reach_host::{
-    ConnectorError, EndReason, HostError, HostEvent, HostHandle, SpendReason, Trouble,
+    Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
+    HostHandle, SpendReason, Trouble,
 };
 use reach_proto::exec::Shell;
 use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
 use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
-use tokio::sync::oneshot;
+use tempfile::TempDir;
+use tokio::io::DuplexStream;
+use tokio::sync::{mpsc, oneshot};
 
 /// As many characters as the model lets through, and as wide.
 pub(crate) fn longest_labels() -> [String; 5] {
@@ -373,5 +376,128 @@ impl Hosts for NeverStarted {
     async fn start(&mut self, _: &RelaySetup) -> Result<(HostHandle, Silence), HostError> {
         let _ = (&mut self.0).await;
         Err(HostError::Randomness)
+    }
+}
+
+/// A host of the host core to which no helper ever comes, and what the test has it
+/// say. Its own events are taken and not passed on.
+pub(crate) struct Script {
+    says: mpsc::UnboundedSender<HostEvent>,
+    started: oneshot::Receiver<HostHandle>,
+    _files: TempDir,
+}
+
+impl Script {
+    /// The host, once it is started.
+    pub(crate) async fn host(&mut self) -> HostHandle {
+        (&mut self.started).await.expect("a host is started")
+    }
+
+    /// A helper asks to be let in.
+    pub(crate) fn asks(&self) {
+        self.says(HostEvent::ApprovalRequested {
+            label: "anna".to_owned(),
+            device: DeviceKeyFingerprint([7; 32]),
+            elevated: false,
+        });
+    }
+
+    /// A session in which the helper has a command run.
+    pub(crate) fn runs_a_command(&self) {
+        self.asks();
+        self.says(HostEvent::SessionActive { audit_log: None });
+        self.says(HostEvent::CommandStarted {
+            seq: 1,
+            shell: Shell::Sh,
+            text: "ls".to_owned(),
+        });
+    }
+
+    fn says(&self, event: HostEvent) {
+        assert!(self.says.send(event).is_ok(), "the host is over");
+    }
+}
+
+/// Starts the host of a [`Script`], once.
+pub(crate) struct Scripted {
+    config: HostConfig,
+    said: Option<mpsc::UnboundedReceiver<HostEvent>>,
+    started: Option<oneshot::Sender<HostHandle>>,
+}
+
+pub(crate) fn scripted_host() -> (Script, Scripted) {
+    let files = tempfile::tempdir().unwrap();
+    let (says, said) = mpsc::unbounded_channel();
+    let (starts, started) = oneshot::channel();
+    let config = HostConfig {
+        relay: setup().relay,
+        access_token: None,
+        audit_dir: files.path().join("logs"),
+        command_files: Some(files.path().join("command_files")),
+    };
+    let script = Script {
+        says,
+        started,
+        _files: files,
+    };
+    let hosts = Scripted {
+        config,
+        said: Some(said),
+        started: Some(starts),
+    };
+    (script, hosts)
+}
+
+struct NobodyComes;
+
+impl Connector for NobodyComes {
+    type Stream = DuplexStream;
+
+    async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
+        std::future::pending().await
+    }
+}
+
+/// Over once the host is closed and the test has dropped its [`Script`].
+pub(crate) struct ScriptedEvents {
+    said: mpsc::UnboundedReceiver<HostEvent>,
+    host: HostEvents,
+    host_is_closed: bool,
+}
+
+impl Events for ScriptedEvents {
+    async fn next_event(&mut self) -> Option<HostEvent> {
+        loop {
+            tokio::select! {
+                biased;
+                Some(event) = self.said.recv() => return Some(event),
+                event = self.host.recv(), if !self.host_is_closed => {
+                    self.host_is_closed = event.is_none();
+                }
+                else => return None,
+            }
+        }
+    }
+}
+
+impl Hosts for Scripted {
+    type Events = ScriptedEvents;
+
+    async fn start(&mut self, _: &RelaySetup) -> Result<(HostHandle, ScriptedEvents), HostError> {
+        let (said, started) = (self.said.take().unwrap(), self.started.take().unwrap());
+        let config = HostConfig {
+            relay: self.config.relay.clone(),
+            access_token: None,
+            audit_dir: self.config.audit_dir.clone(),
+            command_files: self.config.command_files.clone(),
+        };
+        let (handle, host) = Host::start_with(config, NobodyComes).await?;
+        let _ = started.send(handle.clone());
+        let events = ScriptedEvents {
+            said,
+            host,
+            host_is_closed: false,
+        };
+        Ok((handle, events))
     }
 }

@@ -5,8 +5,8 @@
 //! commands started in the call itself. What waits for more than that, for the end
 //! of the audit log above all, comes after it.
 
-use std::fs::{File, OpenOptions, TryLockError};
-use std::io::{self, Write as _};
+use std::fs::{File, TryLockError};
+use std::io;
 use std::panic::PanicHookInfo;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +27,9 @@ const WINDOW_CLOSES_WITHIN: Duration = Duration::from_secs(3);
 /// The exit code of a Rust program that panicked.
 const PANICKED: i32 = 101;
 
+/// That of an end that was asked for.
+const ENDED_BY_SIGNAL: i32 = 0;
+
 /// Has every end of the program that is not in its own hands disconnect the host of
 /// this driver: a panic, a call of `exit`, a signal. For before the window exists,
 /// once in a program, on its runtime.
@@ -40,11 +43,15 @@ pub(crate) fn install(driver: &Driver) -> io::Result<()> {
     }
     std::panic::set_hook(Box::new(ends_by_panic));
     platform::at_exit(disconnect)?;
-    let signal = platform::end_signals()?;
+    let mut signals = platform::end_signals()?;
     let driver = driver.clone();
     tokio::spawn(async move {
-        signal.await;
+        signals.next().await;
         tokio::task::spawn_blocking(move || ends_by_signal(&driver));
+        signals.next().await;
+        // Somebody does not want to wait for the host. As every call of `exit`
+        // this one disconnects first.
+        std::process::exit(ENDED_BY_SIGNAL);
     });
     Ok(())
 }
@@ -57,13 +64,7 @@ pub(crate) fn install(driver: &Driver) -> io::Result<()> {
 /// that can quote anything, a helper's text or a secret among it.
 fn ends_by_panic(panic: &PanicHookInfo<'_>) {
     disconnect();
-    let thread = std::thread::current();
-    let name = thread.name().unwrap_or("<unnamed>");
-    let mut errors = io::stderr();
-    let _ = match panic.location() {
-        Some(at) => writeln!(errors, "thread '{name}' panicked at {at}"),
-        None => writeln!(errors, "thread '{name}' panicked"),
-    };
+    reach_host::say_where_it_panicked(panic);
     std::process::exit(PANICKED);
 }
 
@@ -74,7 +75,7 @@ fn ends_by_signal(driver: &Driver) {
     driver.act(Action::CloseWindow);
     let _ = driver.wait_closed(CLOSE_TIMEOUT);
     std::thread::sleep(WINDOW_CLOSES_WITHIN);
-    std::process::exit(0);
+    std::process::exit(ENDED_BY_SIGNAL);
 }
 
 fn disconnect() {
@@ -127,8 +128,9 @@ pub(crate) enum Instance {
     Held(#[expect(dead_code, reason = "held, not read")] File),
     /// Another one is open.
     AlreadyOpen,
-    /// The file system does not say. Two apps are a confusion and no danger, so
-    /// that is no reason not to start.
+    /// Nothing says it: the file system cannot lock, or something else has the name
+    /// of the file. Two apps are a confusion and no danger, each with a window that
+    /// shows what its own host does, so that is no reason not to start.
     CannotLock,
 }
 
@@ -137,10 +139,7 @@ pub(crate) fn lock_instance(config_dir: &Path) -> Instance {
     let directory = config_dir.join("reachshell");
     let open = || {
         platform::create_private_dir(&directory)?;
-        // Nothing is ever in it.
-        let mut options = OpenOptions::new();
-        options.create(true).truncate(false).write(true);
-        options.open(directory.join("app.lock"))
+        platform::open_lock(&directory.join("app.lock"))
     };
     match open() {
         Ok(file) => instance(file, File::try_lock),
@@ -164,7 +163,34 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::draw::scripted::{NeverStarted, setup, started};
+    use crate::draw::scripted::{NeverStarted, scripted_host, setup, started};
+
+    /// Longest a test waits for another thread.
+    const PATIENCE: Duration = Duration::from_secs(30);
+
+    /// The window is gone by then: what goes on while it waits, nobody sees.
+    #[tokio::test]
+    async fn invariant_5_an_end_disconnects_before_it_waits() {
+        let (mut script, hosts) = scripted_host();
+        let (to_window, _effects) = mpsc::channel(16);
+        let app = started(Language::En, false);
+        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        driver.act(Action::GetHelp);
+        let host = script.host().await;
+        let ending = Ending::new(driver, PATIENCE * 4);
+        let (tell, mut told) = oneshot::channel();
+        std::thread::spawn(move || {
+            ending.end();
+            let _ = tell.send(());
+        });
+        let closed = tokio::time::timeout(PATIENCE, host.closed()).await;
+        assert!(closed.is_ok(), "it waits for a host that goes on");
+        assert!(told.try_recv().is_err(), "it did not wait");
+        // The last events of the host.
+        drop(script);
+        let returned = tokio::time::timeout(PATIENCE, told).await;
+        assert!(returned.is_ok(), "it waits for nothing");
+    }
 
     #[tokio::test]
     async fn an_end_waits_for_the_host_once() {
@@ -199,7 +225,34 @@ mod tests {
         assert!(matches!(first, Instance::Held(_)));
         assert!(matches!(lock_instance(&config), Instance::AlreadyOpen));
         drop(first);
-        assert!(matches!(lock_instance(&config), Instance::Held(_)));
+        // Another test can start a program at this moment, which has a copy of the
+        // open file until it runs.
+        let end = Instant::now() + PATIENCE;
+        while !matches!(lock_instance(&config), Instance::Held(_)) {
+            assert!(Instant::now() < end, "the lock is held still");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Whoever can write in the folder could have a file made anywhere else.
+    #[test]
+    fn a_link_in_the_place_of_the_lock_is_not_followed() {
+        let place = tempfile::tempdir().unwrap();
+        std::fs::create_dir(place.path().join("reachshell")).unwrap();
+        let elsewhere = place.path().join("elsewhere");
+        let lock = place.path().join("reachshell").join("app.lock");
+        if platform::testing::link(&elsewhere, &lock).is_err() {
+            // Windows lets not every user make one.
+            if cfg!(windows) {
+                return;
+            }
+            panic!("no link could be made");
+        }
+        assert!(matches!(lock_instance(place.path()), Instance::CannotLock));
+        assert!(!elsewhere.exists(), "made through the link");
+        // Nor one to a file that is there.
+        std::fs::write(&elsewhere, "").unwrap();
+        assert!(matches!(lock_instance(place.path()), Instance::CannotLock));
     }
 
     #[test]

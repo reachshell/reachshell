@@ -12,10 +12,11 @@ use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use reach_app::{App, CLOSE_TIMEOUT, Driver, Language, RealHosts, SetupAtStart, Start};
+use reach_app::{App, CLOSE_TIMEOUT, Driver, Hosts, Language, RealHosts, SetupAtStart, Start};
 use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -29,6 +30,11 @@ const NOT_AS_ROOT: &str = "reachshell-app does not run as root. In a terminal, u
 const NO_DISPLAY: &str = "reachshell-app needs a desktop to open its window on, and there is none \
      here. In a terminal, use: reachshell host --no-gui";
 const NO_WINDOW: &str = "reachshell-app could not open its window.";
+const WINDOW_LOST: &str = "reachshell-app lost its window and has ended. No command from the \
+     session is still running.";
+
+/// The exit code of an app that had no window, or has it no more.
+const NO_WINDOW_CODE: u8 = 2;
 
 /// Effects that wait for the window. It takes them in every frame, and the driver
 /// keeps the newest of each kind besides.
@@ -60,9 +66,13 @@ pub fn run() -> ExitCode {
     if !platform::has_display() {
         return refuse(NO_DISPLAY);
     }
-    match open() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(reason) => refuse(reason),
+    let over = open();
+    if let Some(sentence) = over.sentence() {
+        platform::say_no_window(sentence);
+    }
+    match over {
+        Over::Closed => ExitCode::SUCCESS,
+        Over::NeverOpened | Over::Lost { .. } => ExitCode::from(NO_WINDOW_CODE),
     }
 }
 
@@ -85,13 +95,14 @@ fn asked(mut arguments: impl Iterator<Item = OsString>) -> Asked {
 /// Says why there is no window, and gives the exit code for it.
 fn refuse(reason: &'static str) -> ExitCode {
     platform::say_no_window(reason);
-    ExitCode::from(2)
+    ExitCode::from(NO_WINDOW_CODE)
 }
 
-/// Opens the window with a driver behind it, and returns when both are over. An
-/// error says why there was no window.
-fn open() -> Result<(), &'static str> {
-    let runtime = Runtime::new().map_err(|_| NO_WINDOW)?;
+/// Opens the window with a driver behind it, and returns when both are over.
+fn open() -> Over {
+    let Ok(runtime) = Runtime::new() else {
+        return Over::NeverOpened;
+    };
     let inside = runtime.enter();
     let config_dir = reach_host::config_dir();
     let instance = config_dir.map_or(Instance::CannotLock, |dir| life::lock_instance(&dir));
@@ -118,33 +129,79 @@ fn open() -> Result<(), &'static str> {
             window.request_repaint();
         }
     };
-    let (driver, effects) = drive(app, setup, wake).map_err(|_| NO_WINDOW)?;
-    let ending = Ending::new(driver.clone(), CLOSE_TIMEOUT);
-    let drawn = Window::new(driver, effects, ending.clone());
-    let ran = eframe::run_native(
-        window::TITLE,
-        platform::native_options(window::viewport()),
-        Box::new(move |created| {
-            let _ = window.set(created.egui_ctx.clone());
-            Ok(Box::new(drawn))
-        }),
-    );
-    // For whatever reason it returned.
-    ending.end();
+    let hosts = RealHosts::of(&app);
+    let Ok((driver, effects)) = drive(app, hosts, setup, wake) else {
+        return Over::NeverOpened;
+    };
+    let over = run_window(driver, effects, |drawn| {
+        eframe::run_native(
+            window::TITLE,
+            platform::native_options(window::viewport()),
+            Box::new(move |created| {
+                let _ = window.set(created.egui_ctx.clone());
+                Ok(Box::new(drawn))
+            }),
+        )
+    });
     drop(inside);
     // What still waits for the relay or a disk does not hold the program.
     runtime.shutdown_background();
     // Until here no other app of this user starts a host.
     drop(instance);
-    outcome(&ran)
+    over
 }
 
-/// What there is to say of a window that is over.
-fn outcome(ran: &eframe::Result) -> Result<(), &'static str> {
+/// How it ended with the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Over {
+    /// It was closed.
+    Closed,
+    /// It never came to be.
+    NeverOpened,
+    /// It was there, and the system or a driver took it.
+    Lost {
+        /// Whether a process of a command can be left ([`Driver::left_no_process`]).
+        left_no_process: bool,
+    },
+}
+
+impl Over {
+    /// What there is to say of it, once the host is over.
+    fn sentence(self) -> Option<&'static str> {
+        match self {
+            Self::Closed => None,
+            Self::NeverOpened => Some(NO_WINDOW),
+            Self::Lost {
+                left_no_process: true,
+            } => Some(WINDOW_LOST),
+            // After a command the second half could be untrue (threat 12), and
+            // there is no other sentence for it yet.
+            Self::Lost {
+                left_no_process: false,
+            } => None,
+        }
+    }
+}
+
+/// Runs the window over this driver with `toolkit`, and disconnects and waits for
+/// the host for whatever reason that returned.
+fn run_window(
+    driver: Driver,
+    effects: mpsc::Receiver<reach_app::Effect>,
+    toolkit: impl FnOnce(Window) -> eframe::Result,
+) -> Over {
+    let ending = Ending::new(driver.clone(), CLOSE_TIMEOUT);
+    let was_drawn = Arc::<AtomicBool>::default();
+    let window = Window::new(driver.clone(), effects, ending.clone(), was_drawn.clone());
+    let ran = toolkit(window);
+    ending.end();
     match ran {
-        Ok(()) => Ok(()),
+        Ok(()) => Over::Closed,
+        Err(_) if was_drawn.load(Ordering::SeqCst) => Over::Lost {
+            left_no_process: driver.left_no_process(),
+        },
         // The reason is text of the system's or of a driver's, and is not shown.
-        Err(_) => Err(NO_WINDOW),
+        Err(_) => Over::NeverOpened,
     }
 }
 
@@ -177,11 +234,11 @@ fn log_folder(state_dir: Option<PathBuf>) -> PathBuf {
 /// can end looked after. On the runtime that this is called in.
 fn drive(
     app: App,
+    hosts: impl Hosts,
     setup: Option<RelaySetup>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<(Driver, mpsc::Receiver<reach_app::Effect>)> {
     let (to_window, effects) = mpsc::channel(EFFECTS);
-    let hosts = RealHosts::of(&app);
     let driver = Driver::spawn(app, hosts, setup, to_window, wake);
     // No host can have been started: nobody has seen a screen yet.
     life::install(&driver)?;
@@ -195,12 +252,12 @@ pub mod testing {
     use std::path::PathBuf;
     use std::time::Instant;
 
-    use reach_app::{App, Driver, SetupAtStart, Source, relay_of};
+    use reach_app::{App, Driver, Hosts, SetupAtStart, Source, relay_of};
     use reach_proto::setup::RelaySetup;
 
-    /// The driver of the app over real hosts at this relay, with the ways the
-    /// program can end looked after as the app does it, and no window: whoever
-    /// calls plays its part. Until they say that they drew a frame, the driver
+    /// The driver of the app at this relay, over the hosts that `hosts` gives for
+    /// it, with the ways the program can end looked after as the app does it, and
+    /// no window: whoever calls plays its part. Until they say that they drew a frame, the driver
     /// ends a session as it does for a window that hangs. Call it once in a
     /// program, inside a runtime.
     ///
@@ -209,12 +266,17 @@ pub mod testing {
     /// If an end cannot be looked after.
     #[must_use]
     #[allow(clippy::expect_used)] // A helper program of a test.
-    pub fn run_without_a_window(setup: RelaySetup, audit_dir: PathBuf) -> Driver {
+    pub fn run_without_a_window<H: Hosts>(
+        setup: RelaySetup,
+        audit_dir: PathBuf,
+        hosts: impl FnOnce(&App) -> H,
+    ) -> Driver {
         let relay = relay_of(&setup, Source::BesideProgram);
         let start = crate::start(SetupAtStart::Ready(relay), audit_dir);
         let app = App::new(start, Instant::now());
+        let hosts = hosts(&app);
         let (driver, mut effects) =
-            crate::drive(app, Some(setup), || {}).expect("a way to end cannot be set up");
+            crate::drive(app, hosts, Some(setup), || {}).expect("a way to end cannot be set up");
         // Taken and not carried out, `Exit` included: like a window that hangs.
         std::thread::spawn(move || while effects.blocking_recv().is_some() {});
         driver
@@ -234,16 +296,85 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::time::Duration;
 
-    #[test]
-    fn a_window_that_cannot_open_is_said() {
-        assert_eq!(outcome(&Ok(())), Ok(()));
-        let failed = eframe::Error::AppCreation("/home/anna/a driver's words".into());
-        assert_eq!(
-            outcome(&Err(failed)),
-            Err("reachshell-app could not open its window.")
-        );
+    use reach_app::Action;
+
+    use super::*;
+    use crate::draw::scripted::{scripted_host, setup, started};
+
+    const PATIENCE: Duration = Duration::from_secs(60);
+
+    fn failed() -> eframe::Result {
+        let words = "/home/anna/a driver's words";
+        Err(eframe::Error::AppCreation(words.into()))
+    }
+
+    /// One frame, as the toolkit draws it.
+    fn draw(window: &mut Window) {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut frame = eframe::Frame::_new_kittest();
+            eframe::App::logic(window, ui.ctx(), &mut frame);
+            eframe::App::ui(window, ui, &mut frame);
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Runs a window over a host that was started, with this in the place of the
+    /// toolkit. When it returns the host has to be gone.
+    async fn run_over_a_host(
+        has_a_command: bool,
+        toolkit: impl FnOnce(Window) -> eframe::Result + Send + 'static,
+    ) -> Over {
+        let (mut script, hosts) = scripted_host();
+        let (to_window, effects) = mpsc::channel(EFFECTS);
+        let app = started(Language::En, false);
+        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        driver.act(Action::GetHelp);
+        let host = script.host().await;
+        if has_a_command {
+            script.runs_a_command();
+        }
+        drop(script);
+        let runs = tokio::task::spawn_blocking(move || {
+            let over = run_window(driver.clone(), effects, toolkit);
+            assert!(!driver.has_host(), "the host is still there");
+            over
+        });
+        let over = runs.await.unwrap();
+        tokio::time::timeout(PATIENCE, host.closed()).await.unwrap();
+        over
+    }
+
+    #[tokio::test]
+    async fn invariant_5_the_host_is_over_when_the_toolkit_has_returned() {
+        let closed = run_over_a_host(false, |_window| Ok(())).await;
+        assert_eq!(closed.sentence(), None);
+        run_over_a_host(false, |_window| failed()).await;
+    }
+
+    #[tokio::test]
+    async fn a_window_that_cannot_open_is_said() {
+        let over = run_over_a_host(false, |_window| failed()).await;
+        let sentence = "reachshell-app could not open its window.";
+        assert_eq!(over.sentence(), Some(sentence));
+    }
+
+    /// And only what is sure to be so: a command can have left a process that nobody
+    /// can find.
+    #[tokio::test]
+    async fn a_window_that_was_lost_is_said_unless_a_command_ran() {
+        let lost = |mut window: Window| {
+            draw(&mut window);
+            failed()
+        };
+        let sentence = "reachshell-app lost its window and has ended. No command from the \
+                        session is still running.";
+        let over = run_over_a_host(false, lost).await;
+        assert_eq!(over.sentence(), Some(sentence));
+        let over = run_over_a_host(true, lost).await;
+        assert_eq!(over.sentence(), None);
     }
 
     #[test]

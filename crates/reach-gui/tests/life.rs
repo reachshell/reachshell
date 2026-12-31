@@ -18,12 +18,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::example;
+use reach_app::CLOSE_TIMEOUT;
 use reach_client::{ActiveSession, DeviceKey, open};
 use reach_e2e::{Family, LABEL, only_log, process, start_relay, tunnel, within};
 use reach_proto::invite::Invite;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::TcpListener;
+use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// How long what was killed has to be gone.
@@ -62,6 +64,11 @@ impl Drop for Session {
 impl App {
     /// Its host has been asked for when this returns.
     async fn start(name: &str, relay: &str, what: &str) -> Self {
+        Self::start_with(name, relay, what, Stdio::piped()).await
+    }
+
+    /// The same, with this standard error.
+    async fn start_with(name: &str, relay: &str, what: &str, errors: Stdio) -> Self {
         let place = tempfile::tempdir().unwrap();
         let mut command = Command::new(example(name));
         command
@@ -72,7 +79,7 @@ impl App {
             .env("XDG_RUNTIME_DIR", place.path())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(errors)
             .kill_on_drop(true);
         for variable in ["XDG_STATE_HOME", "XDG_CONFIG_HOME"] {
             command.env_remove(variable);
@@ -131,11 +138,12 @@ impl App {
     async fn ended(&mut self) -> (ExitStatus, String) {
         let status = within("the program to end", self.child.wait()).await;
         let mut said = String::new();
-        let mut errors = self.child.stderr.take().unwrap();
-        // Nobody else has it open by now.
-        within("its last words", errors.read_to_string(&mut said))
-            .await
-            .unwrap();
+        if let Some(mut errors) = self.child.stderr.take() {
+            // Nobody else has it open by now.
+            within("its last words", errors.read_to_string(&mut said))
+                .await
+                .unwrap();
+        }
         (status.unwrap(), said)
     }
 
@@ -190,6 +198,35 @@ async fn a_panic_on_any_thread_ends_the_program() {
         assert!(said.contains("ends_by_panic.rs"), "{said}");
         assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
     }
+}
+
+/// Whoever started the app can have left its standard error to nobody.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_ends_the_program_also_if_nobody_takes_its_words() {
+    let (errors, _nobody_reads) = pipe::pipe().unwrap();
+    for size in [4096, 1] {
+        while errors.try_write(&vec![b'x'; size]).is_ok() {}
+    }
+    let errors = Stdio::from(errors.into_blocking_fd().unwrap());
+    let relay = start_relay(None).await;
+    let mut app = App::start_with("ends_by_panic", &relay, "thread", errors).await;
+    let session = app.session().await;
+    app.tell("panic").await;
+    let (status, _) = app.ended().await;
+    assert_eq!(status.code(), Some(101));
+    assert_gone(&session);
+}
+
+/// A host that does not close would hold the program for half a minute.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_ends_the_program_at_once() {
+    let mut app = App::start("ends_by_exit", "ws://127.0.0.1:1", "stuck").await;
+    app.signal("TERM").await;
+    assert_eq!(app.line().await, "closing");
+    app.signal("INT").await;
+    let ended = tokio::time::timeout(CLOSE_TIMEOUT / 2, app.ended()).await;
+    let (status, _) = ended.expect("it waits for its host all the same");
+    assert_eq!(status.code(), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]

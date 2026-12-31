@@ -2,6 +2,8 @@
 //! did, and says what it drew.
 
 use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::ViewportCommand;
 use reach_app::{Action, Driver, Effect, Frame, Language, Text};
@@ -25,10 +27,17 @@ pub(crate) struct Window {
     title: Option<(Text, Language)>,
     /// Whether the model said that the program ends. Only then the window closes.
     exits: bool,
+    /// Set once a frame was drawn, for whoever is there after the window.
+    was_drawn: Arc<AtomicBool>,
 }
 
 impl Window {
-    pub(crate) fn new(driver: Driver, effects: mpsc::Receiver<Effect>, ending: Ending) -> Self {
+    pub(crate) fn new(
+        driver: Driver,
+        effects: mpsc::Receiver<Effect>,
+        ending: Ending,
+        was_drawn: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             driver,
             effects,
@@ -37,6 +46,7 @@ impl Window {
             shown: false,
             title: None,
             exits: false,
+            was_drawn,
         }
     }
 
@@ -60,6 +70,7 @@ impl Window {
         // And before the report, by which the driver judges a full channel.
         self.carry_out(ui.ctx(), None);
         self.driver.drawn(frame.revision, self.signal.presence());
+        self.was_drawn.store(true, Ordering::SeqCst);
         ask_for_the_next_frame(ui.ctx(), &frame.screen);
     }
 
