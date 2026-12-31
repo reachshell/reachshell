@@ -336,8 +336,6 @@ pub struct App {
     /// Whether whatever drives the app has failed. No host can be watched then,
     /// so none is started.
     driver_failed: bool,
-    /// Whether a host of this app, this one or one before it, had a command to run.
-    had_a_command: bool,
     /// What the host found when it started, for the screens that show it.
     notes: Vec<Note>,
     /// When what the screen counts from happened: the invite, the request or the
@@ -398,7 +396,6 @@ impl App {
             revision: 0,
             host: HostIs::Absent,
             driver_failed: false,
-            had_a_command: false,
             notes: Vec::new(),
             counts_from: None,
             expires_in: Duration::ZERO,
@@ -437,13 +434,6 @@ impl App {
     /// Where the audit logs are.
     pub(crate) fn log_folder(&self) -> &Path {
         &self.start.log_folder
-    }
-
-    /// Whether no host of this app had a command to run, as far as that is known.
-    /// Not where events can be lost, nor beside another app, which has its own.
-    pub(crate) fn heard_every_event_and_no_command(&self) -> bool {
-        let is_beside_another = matches!(self.screen, Screen::AlreadyOpen);
-        !self.had_a_command && !self.driver_failed && !is_beside_another
     }
 
     /// Raised by every event, and by every action, tick and report that changes
@@ -525,7 +515,6 @@ impl App {
         if let Some(view) = &mut self.view {
             view.event(&event);
         }
-        self.had_a_command |= matches!(event, HostEvent::CommandStarted { .. });
         match event {
             HostEvent::LeftoversRemain {
                 directory,

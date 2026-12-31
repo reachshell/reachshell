@@ -835,49 +835,6 @@ async fn a_panic_inside_the_model_still_disconnects() {
     rig.over().await;
 }
 
-/// What the app says when it loses its window rests on this.
-#[tokio::test(start_paused = true)]
-async fn that_no_process_is_left_is_said_only_where_it_is_certain() {
-    let mut rig = Rig::new();
-    assert!(rig.driver.left_no_process(), "there was no host");
-    rig.live().await;
-    assert!(!rig.driver.left_no_process(), "a host is there");
-    rig.driver.act(Action::Disconnect);
-    rig.over().await;
-    assert!(rig.driver.left_no_process(), "nothing ran");
-
-    rig.driver.act(Action::NewInvite);
-    let host = rig.host().await;
-    host.says(request("anna"));
-    host.says(active());
-    rig.until("the live view", |frame| live(frame).is_some())
-        .await;
-    // Asked for just before the end, and heard after it.
-    rig.driver.act(Action::Disconnect);
-    host.says(HostEvent::CommandStarted {
-        seq: 1,
-        shell: reach_proto::exec::Shell::Sh,
-        text: "setsid sleep 60".to_owned(),
-    });
-    rig.over().await;
-    assert!(!rig.driver.left_no_process(), "a command ran");
-    rig.driver.act(Action::NewInvite);
-    rig.host().await;
-    rig.driver.act(Action::Cancel);
-    rig.until("Start", |_| !rig.driver.has_host()).await;
-    assert!(
-        !rig.driver.left_no_process(),
-        "it ran in the session before"
-    );
-
-    let rig = Rig::with(8, Starts::Panics, || {});
-    rig.driver.act(Action::GetHelp);
-    rig.until("the failure", |_| !rig.driver.has_host()).await;
-    assert!(!rig.driver.left_no_process(), "events can be lost");
-    let (second, _orders, _window) = alone(App::already_open(Language::En));
-    assert!(!second.left_no_process(), "another app is open");
-}
-
 /// A panic hook runs while the panicking thread still holds what it held.
 #[tokio::test(start_paused = true)]
 async fn disconnect_now_waits_for_no_lock_of_the_model() {
