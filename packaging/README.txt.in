@@ -1,0 +1,97 @@
+reachshell: help from a person and their AI agent, while you watch
+==================================================================
+
+Version @VERSION@, unsigned pre-release build
+Commit: @COMMIT@
+Target: @TARGET@
+
+This is an early build for trying the program out. It is not a release, and it
+has had no outside security review. Do not use it to give anyone access to a
+machine you care about.
+
+
+What it does
+------------
+
+You start reachshell-app and give the person who helps you an invite. Once you
+have typed the code that this person tells you, their AI agent can run commands
+on your computer. The window shows each command and what came of it. "Disconnect"
+or closing the window ends it at any time.
+
+Do this only with a person you know, and only if you asked for help. Nobody
+serious calls you and asks you to start this program.
+
+
+This program is not signed
+--------------------------
+
+So your system cannot tell who made it, and warns you. Go on only if you got the
+file from the person who helps you, in a way you trust.
+
+Windows: unpack the whole .zip first, then start reachshell-app.exe. A blue
+  window says "Windows protected your PC". Press "More info", then "Run anyway".
+  If Smart App Control is on, Windows 11 blocks the program and offers no way
+  past it. Leave it on: this program cannot be used on that computer then.
+
+macOS: open reachshell.app. macOS says that it was not opened, because Apple
+  could not verify it. Press "Done", not "Move to Trash". Then open System
+  Settings, "Privacy & Security", scroll down to the line about reachshell and
+  press "Open Anyway". Or, in a terminal in this folder:
+
+    xattr -dr com.apple.quarantine reachshell.app
+
+Linux: nothing warns you that the program is not signed. Start reachshell-app
+  from the file manager ("Run as a Program") or in a terminal in this folder:
+
+    ./reachshell-app
+
+
+The setup text
+--------------
+
+At its first start the program asks for a setup text. The person who helps you
+sends you one. It starts with rss1. and says which relay to use. Copy it, press
+"Paste from clipboard", then "Continue".
+
+For the person who helps: you make it with the command-line program. With a relay
+at the made-up address wss://relay.example:
+
+    reachshell setup-text --relay wss://relay.example
+
+If the relay asks for an access token, put it into the environment variable
+REACHSHELL_RELAY_TOKEN before. The setup text then has the token in it: give it
+only to the person you help.
+
+Instead of sending the text you can put it into a file beside the program:
+
+    reachshell setup-text --relay wss://relay.example --output reachshell-setup.txt
+
+Put that file into your copy of this folder, beside reachshell-app.exe,
+reachshell.app or reachshell-app, not inside reachshell.app. The download itself
+has no such file. On macOS the program finds it only once the quarantine is
+removed as above; without that it asks for the setup text, which can be copied
+out of the file.
+
+
+Files
+-----
+
+The app, with a window:
+  Windows  reachshell-app.exe
+  macOS    reachshell.app
+  Linux    reachshell-app
+The command-line program, which the app does not need:
+  Windows  command-line\reachshell.exe
+  macOS    reachshell.app/Contents/MacOS/reachshell
+  Linux    reachshell
+
+LICENSE               the licence of reachshell, Apache-2.0
+LICENSE-UNICODE       the licence of the Unicode Character Database, from which a
+                      table of characters in the programs is derived
+LICENSES-OTHERS.txt   the licences of what else is built in: packages of others
+                      and the fonts of the window
+LICENSES-RUST.html    the licences of the Rust standard library
+SHA256SUMS            checksums of the files above. They show a damaged file, not
+                      who made it.
+
+Documentation: https://github.com/reachshell/reachshell

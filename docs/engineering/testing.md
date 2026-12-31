@@ -79,7 +79,14 @@ Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden
 
 Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
 
-Every push to main also builds the unsigned pre-release command-line programs (`prerelease.yml`), starts each once, and checks that the Linux one is static and that the Windows one needs no Visual C++ runtime. It also builds and packs the app, and checks what comes out of each archive: it says its version; on Windows it is a window program that loads libraries from the system directory only; on macOS the bundle is signed (ad hoc) as a whole and has no key that would hide the app; on Linux it needs no glibc above 2.35.
+Every push to main also builds the unsigned pre-release downloads (`prerelease.yml`): the command-line program by itself, and the app with the command-line program beside it. Every check is made on what comes out of the packed archive (for the command-line program by itself, on the files that are uploaded):
+
+- *Every download* (`packaging/check-archive.sh`): it holds the files it should and no other, so no `reachshell-setup.txt`; `README.txt` says that the program is unsigned, what each system says about that and what each licence file is for, and has no setup text in it; `SHA256SUMS` holds and lists every file. The programs start and say their version.
+- *Windows*: the app is a window program, loads libraries from the system directory only and carries its version; neither program needs the Visual C++ runtime.
+- *macOS*: the bundle has no key that would hide the app, both programs are linked for the oldest macOS that it names, and the ad hoc signature holds, that of the program inside too.
+- *Linux*: the app needs no glibc above 2.35 and no library but those of glibc and `libgcc_s`; without a display it says so and exits 2; on a display without a screen (Xvfb, `packaging/check-display.sh`) it stays up for 5 seconds and ends within 10 seconds of `SIGTERM` with exit code 0. The command-line program is static.
+
+Nobody starts the app from a downloaded archive on a real desktop there: that is in the manual session below.
 
 ## Outside automated tests
 

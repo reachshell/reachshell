@@ -7,21 +7,25 @@ Remote support for AI coding agents.
 TeamViewer and AnyDesk let one person help another at their computer. reachshell does the same for an AI agent: the person who needs help starts one program and hands over an invite, and the helper's agent (Claude Code, Codex or similar) can then run commands on that computer, read logs and fix things, while the person watches everything and can disconnect at any moment.
 
 > **Status: early development. No release yet, and not safe to rely on.**
-> The first two milestones are built: the host in a terminal, the relay, the helper's commands (among them files both ways with `push` and `pull`, `info`, `sessions` and the comparison of the two audit logs), and the tests for every security promise. It has had no outside security review. Do not use this to give anyone access to a machine you care about.
+> The first two milestones are built: the host in a terminal, the relay, the helper's commands (among them files both ways with `push` and `pull`, `info`, `sessions` and the comparison of the two audit logs), and the tests for every security promise. The third is under way: the app, a window in which the host person gets help. reachshell has had no outside security review. Do not use this to give anyone access to a machine you care about.
 
 ## How it works
 
-- The person receiving help (the *host*) starts the program and passes on a single-use invite.
+- The person receiving help (the *host*) starts the app, `reachshell-app`, a window in English or German, and passes on a single-use invite. The first time they paste a *setup text* from the helper, which names the relay to use. On a computer without a desktop, `reachshell host --no-gui` does the same in a terminal.
 - The *helper* connects from their agent with `reachshell connect -` (the invite on standard input) and tells the host person a six-digit code; the host person types that code to approve.
 - Both sides dial out to a *relay* that only copies encrypted bytes. Between them runs an end-to-end SSH connection with a hybrid post-quantum key exchange. The relay cannot read or alter anything.
-- The host sees every command and its output live. Both sides keep a tamper-evident audit log.
+- The host person sees every command and its output live, and ends the session with "Disconnect" or by closing the window. Both sides keep a tamper-evident audit log.
 - No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator. For monitoring, `GET /health` answers `200` with `ok` while the relay is up; it needs no access token.
 
 ## Try a pre-release build
 
-There is no release yet, but every change to `main` is built for Windows (x64), Linux (x64) and macOS (Apple silicon and Intel). To get a build: **Actions → [Pre-release](https://github.com/reachshell/reachshell/actions/workflows/prerelease.yml?query=branch%3Amain) → latest run on `main` → Artifacts**. Downloading needs a GitHub login, and a build is kept for 30 days.
+There is no release yet, and until there is one that is signed (milestone 4) there is no public download. Every change to `main` is built for Windows (x64), Linux (x64) and macOS (Apple silicon and Intel), and the helper passes a build on to the person they help:
 
-These builds are **not signed**, so Windows and macOS warn about them; the `README.txt` in each download says how to start the program anyway. The status note above applies to them in full.
+1. **Download it:** **Actions → [Pre-release](https://github.com/reachshell/reachshell/actions/workflows/prerelease.yml?query=branch%3Amain) → latest run on `main` → Artifacts**. This needs a GitHub login, and a build is kept for 30 days. `reachshell-app-<commit>-<target>` has the app with the command-line program beside it; `reachshell-<commit>-<target>` has the command-line program alone. GitHub packs the app's archive into a `.zip` once more: what you pass on is the archive inside.
+2. **Make a setup text** for your relay, here at a made-up address: `reachshell setup-text --relay wss://relay.example`. If the relay asks for an access token, put it into `REACHSHELL_RELAY_TOKEN` first; the setup text then has it in it, so only the person you help may get it.
+3. **Send the archive and the setup text** to that person, in a way they know is you. Instead of the text you can put a file beside the app in your copy, made with `--output reachshell-setup.txt`; the `README.txt` in the archive says where.
+
+These builds are **not signed**, so Windows and macOS warn about them; the `README.txt` in each download says what they say and how to start the program anyway. The status note above applies to them in full.
 
 ## Documents
 
@@ -37,4 +41,4 @@ This tool hands out remote command execution, so flaws matter. Please report vul
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE). A table in `reach-text` is derived from data of the Unicode Character Database, under the [Unicode licence](crates/reach-text/LICENSE-UNICODE).
+Apache-2.0. See [LICENSE](LICENSE). A table in `reach-text` is derived from data of the Unicode Character Database, under the [Unicode licence](crates/reach-text/LICENSE-UNICODE). Each download has the licences of what is built into its programs.
