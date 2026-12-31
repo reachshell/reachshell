@@ -304,10 +304,53 @@ fn spent_as(reason: SpendReason) -> Input {
     Input::Event(INVITE_SPENT, pick.unwrap())
 }
 
+/// What an end screen says: whether a session is spoken of, why it ended or why
+/// there was none, and whether there is a summary.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Says {
+    session: bool,
+    sentence: Text,
+    summary: bool,
+}
+
+/// No session took place.
+fn none(sentence: Text) -> Says {
+    Says {
+        session: false,
+        sentence,
+        summary: false,
+    }
+}
+
+/// A session is spoken of, with its counts or without.
+fn one(sentence: Text, summary: bool) -> Says {
+    Says {
+        session: true,
+        sentence,
+        summary,
+    }
+}
+
+/// One kind of end: what comes before it, what is heard and done then, and what
+/// the screen says if the driver fails after none, one, two of that and so on.
+#[derive(Clone, Debug)]
+struct KindOfEnd {
+    base: Vec<Input>,
+    steps: Vec<Input>,
+    cells: Vec<Says>,
+}
+
 /// Every kind of end the host core and the app know, each as the driver brings
-/// it: what is heard and done, in the order of the host core.
-fn kinds_of_end() -> Vec<Vec<Input>> {
+/// it: what is heard and done, in the order of the host core. The cells are
+/// written out, so they check the order of the reasons by themselves.
+fn kinds_of_end() -> Vec<KindOfEnd> {
     use Input::{Act as Does, Event, HostClosed, WindowIsFull};
+    use Text::{
+        EndDisconnectedHere, EndHelperEnded, EndLogFailed, EndNoLog, EndProgramError,
+        EndWindowCouldNotShow, EndYouDisconnected, RelayNotReached, SpentConnectionLost,
+        SpentExpired, SpentHelperLeft, SpentLogFailed, SpentRefused, SpentTooManyFailures,
+        SpentWindowCouldNotShow, SpentWrongCode, SpentYouDisconnected, SpentYouRefused,
+    };
     let help = || vec![Does(Act::GetHelp)];
     let invited = || vec![Does(Act::GetHelp), Event(INVITE_READY, 0)];
     let asked = || {
@@ -326,117 +369,224 @@ fn kinds_of_end() -> Vec<Vec<Input>> {
         inputs.extend([SESSION_ACTIVE, 8, 10, 11, 12].map(|kind| Event(kind, 0)));
         inputs
     };
-    let then = |mut inputs: Vec<Input>, more: Vec<Input>| {
-        inputs.extend(more);
-        inputs
+    let mut kinds = Vec::new();
+    let mut kind = |base: Vec<Input>, steps: &[&Input], cells: &[Says]| {
+        assert_eq!(cells.len(), steps.len() + 1, "{steps:?}");
+        kinds.push(KindOfEnd {
+            base,
+            steps: steps.iter().map(|step| (*step).clone()).collect(),
+            cells: cells.to_vec(),
+        });
     };
-    let over = spent_as(SpendReason::SessionEnded);
-    let by_host = ended_by(EndReason::HostDisconnected);
-    let helper_left = ended_by(EndReason::HelperDisconnected);
-    let no_word = spent_as(SpendReason::HostClosed);
-    let refused = spent_as(SpendReason::Denied);
-    let (cancel, deny) = (Does(Act::Cancel), Does(Act::Deny));
-    let mut kinds = vec![
-        // Nothing of an end.
+    let over = &spent_as(SpendReason::SessionEnded);
+    let by_host = &ended_by(EndReason::HostDisconnected);
+    let helper_left = &ended_by(EndReason::HelperDisconnected);
+    let lost = &ended_by(EndReason::ConnectionLost);
+    let log_failed = &ended_by(EndReason::AuditFailed);
+    let not_taken = &ended_by(EndReason::HostClosed);
+    let no_word = &spent_as(SpendReason::HostClosed);
+    let refused = &spent_as(SpendReason::Denied);
+    let wrong_code = &spent_as(SpendReason::WrongCode);
+    let (request, active, no_log) = (
+        &Event(REQUEST, 0),
+        &Event(SESSION_ACTIVE, 0),
+        &Event(NO_LOG, 0),
+    );
+    let (cancel, deny) = (&Does(Act::Cancel), &Does(Act::Deny));
+    let (closed, full) = (&HostClosed(true), &WindowIsFull);
+    // Nothing of how it ended: without a session, and with one there was or can
+    // have been.
+    let (error, unknown) = (none(EndProgramError), one(EndProgramError, false));
+
+    kind(help(), &[], &[error]);
+    kind(invited(), &[], &[error]);
+    kind(asked(), &[], &[error]);
+    kind(allowed(), &[], &[unknown]);
+    kind(live(), &[], &[unknown]);
+    // The relay, the invite, the helper.
+    let relay = none(RelayNotReached);
+    kind(
         help(),
+        &[&Event(RELAY_FAILED, 0), no_word],
+        &[error, relay, relay],
+    );
+    kind(
         invited(),
-        asked(),
+        &[&spent_as(SpendReason::Expired)],
+        &[error, none(SpentExpired)],
+    );
+    kind(
+        invited(),
+        &[&spent_as(SpendReason::TooManyFailures)],
+        &[error, none(SpentTooManyFailures)],
+    );
+    let left = none(SpentHelperLeft);
+    kind(asked(), &[helper_left, over], &[error, left, left]);
+    kind(allowed(), &[helper_left, over], &[unknown, left, left]);
+    let cut = none(SpentConnectionLost);
+    kind(allowed(), &[lost, over], &[unknown, cut, cut]);
+    // The answer.
+    kind(
         allowed(),
+        &[by_host, wrong_code],
+        &[unknown, none(SpentRefused), none(SpentWrongCode)],
+    );
+    kind(
+        asked(),
+        &[by_host, refused],
+        &[error, none(SpentRefused), none(SpentRefused)],
+    );
+    let no = none(SpentYouRefused);
+    kind(asked(), &[deny, by_host, refused], &[error, no, no, no]);
+    kind(
+        asked(),
+        &[deny, deny, by_host, refused],
+        &[error, no, no, no, no],
+    );
+    // The person.
+    let bare = none(EndYouDisconnected);
+    let yours = none(SpentYouDisconnected);
+    let gone = one(EndYouDisconnected, false);
+    let gone_after = one(EndYouDisconnected, true);
+    kind(help(), &[cancel, closed], &[error, bare, bare]);
+    kind(
+        invited(),
+        &[cancel, no_word, closed],
+        &[error, yours, yours, yours],
+    );
+    kind(
+        invited(),
+        &[cancel, request, active, by_host, over, closed],
+        &[
+            error, yours, yours, gone, gone_after, gone_after, gone_after,
+        ],
+    );
+    kind(
+        allowed(),
+        &[deny, by_host, refused],
+        &[unknown, gone, yours, yours],
+    );
+    kind(
+        allowed(),
+        &[deny, active, by_host, over],
+        &[unknown, gone, gone, gone_after, gone_after],
+    );
+    kind(
+        allowed(),
+        &[deny, by_host, wrong_code],
+        &[unknown, gone, yours, none(SpentWrongCode)],
+    );
+    kind(
         live(),
-        // The relay, the invite, the helper.
-        then(help(), vec![Event(RELAY_FAILED, 0), no_word.clone()]),
-        then(invited(), vec![spent_as(SpendReason::Expired)]),
-        then(invited(), vec![spent_as(SpendReason::TooManyFailures)]),
-        then(asked(), vec![helper_left.clone(), over.clone()]),
-        then(allowed(), vec![helper_left.clone(), over.clone()]),
-        then(
+        &[&Does(Act::Disconnect), by_host, over],
+        &[unknown, gone, gone_after, gone_after],
+    );
+    // A window that could not show what happens.
+    let hung = none(SpentWindowCouldNotShow);
+    let hung_during = one(EndWindowCouldNotShow, false);
+    let hung_after = one(EndWindowCouldNotShow, true);
+    kind(invited(), &[full, no_word], &[error, hung, hung]);
+    kind(
+        asked(),
+        &[full, by_host, refused],
+        &[error, hung, hung, hung],
+    );
+    kind(
+        allowed(),
+        &[full, by_host, refused],
+        &[unknown, hung_during, hung, hung],
+    );
+    kind(
+        allowed(),
+        &[full, active, by_host, over],
+        &[unknown, hung_during, hung_during, hung_after, hung_after],
+    );
+    kind(
+        live(),
+        &[full, by_host, over],
+        &[unknown, hung_during, hung_after, hung_after],
+    );
+    kind(invited(), &[no_word], &[error, hung]);
+    kind(asked(), &[not_taken, no_word], &[error, hung, hung]);
+    kind(
+        live(),
+        &[not_taken, no_word],
+        &[unknown, hung_after, hung_after],
+    );
+    // Events nobody took, whatever was pressed.
+    kind(allowed(), &[deny, no_word], &[unknown, gone, hung]);
+    // The watch over the window first, and then the host core names another cause.
+    for (end, before, after) in [
+        (helper_left, SpentHelperLeft, EndHelperEnded),
+        (lost, SpentConnectionLost, Text::EndConnectionLost),
+        (log_failed, SpentLogFailed, EndLogFailed),
+    ] {
+        let (before, after) = (none(before), one(after, true));
+        kind(asked(), &[full, end, over], &[error, hung, before, before]);
+        kind(
             allowed(),
-            vec![ended_by(EndReason::ConnectionLost), over.clone()],
-        ),
-        // The answer.
-        then(
+            &[full, end, over],
+            &[unknown, hung_during, before, before],
+        );
+        kind(
             allowed(),
-            vec![by_host.clone(), spent_as(SpendReason::WrongCode)],
-        ),
-        then(asked(), vec![by_host.clone(), refused.clone()]),
-        then(
-            asked(),
-            vec![deny.clone(), by_host.clone(), refused.clone()],
-        ),
-        then(
-            asked(),
-            vec![deny.clone(), deny.clone(), by_host.clone(), refused.clone()],
-        ),
-        // The person.
-        then(help(), vec![cancel.clone(), HostClosed(true)]),
-        then(
-            invited(),
-            vec![cancel.clone(), no_word.clone(), HostClosed(true)],
-        ),
-        then(
-            invited(),
-            vec![
-                cancel,
-                Event(REQUEST, 0),
-                Event(SESSION_ACTIVE, 0),
-                by_host.clone(),
-                over.clone(),
-                HostClosed(true),
-            ],
-        ),
-        then(
-            allowed(),
-            vec![deny.clone(), by_host.clone(), refused.clone()],
-        ),
-        then(allowed(), vec![deny.clone(), by_host.clone(), over.clone()]),
-        then(
-            allowed(),
-            vec![deny, by_host.clone(), spent_as(SpendReason::WrongCode)],
-        ),
-        then(
-            live(),
-            vec![Does(Act::Disconnect), by_host.clone(), over.clone()],
-        ),
-        // A window that could not show what happens.
-        then(invited(), vec![WindowIsFull, no_word.clone()]),
-        then(asked(), vec![WindowIsFull, by_host.clone(), refused]),
-        then(allowed(), vec![WindowIsFull, by_host.clone(), over.clone()]),
-        then(live(), vec![WindowIsFull, by_host.clone(), over.clone()]),
-        then(invited(), vec![no_word.clone()]),
-        then(
-            asked(),
-            vec![ended_by(EndReason::HostClosed), no_word.clone()],
-        ),
-        then(live(), vec![ended_by(EndReason::HostClosed), no_word]),
-        // The audit log.
-        then(
-            allowed(),
-            vec![
-                Event(NO_LOG, 0),
-                ended_by(EndReason::AuditFailed),
-                over.clone(),
-            ],
-        ),
-        then(
-            asked(),
-            vec![ended_by(EndReason::AuditFailed), over.clone()],
-        ),
-        then(live(), vec![ended_by(EndReason::AuditFailed), over.clone()]),
-        // The host by itself.
-        then(live(), vec![helper_left, over.clone()]),
-        then(live(), vec![by_host, over]),
-        then(invited(), vec![HostClosed(true), HostClosed(true)]),
-        then(live(), vec![HostClosed(true), HostClosed(true)]),
-    ];
-    kinds.dedup_by(|one, other| format!("{one:?}") == format!("{other:?}"));
+            &[full, active, end, over],
+            &[unknown, hung_during, hung_during, after, after],
+        );
+    }
+    let unlogged = none(EndNoLog);
+    kind(
+        allowed(),
+        &[full, no_log, log_failed, over],
+        &[unknown, hung_during, unlogged, unlogged, unlogged],
+    );
+    // The audit log.
+    kind(
+        allowed(),
+        &[no_log, log_failed, over],
+        &[unknown, unlogged, unlogged, unlogged],
+    );
+    let no_record = none(SpentLogFailed);
+    kind(asked(), &[log_failed, over], &[error, no_record, no_record]);
+    let unfinished = one(EndLogFailed, true);
+    kind(
+        live(),
+        &[log_failed, over],
+        &[unknown, unfinished, unfinished],
+    );
+    // The host by itself.
+    let helper_ended = one(EndHelperEnded, true);
+    kind(
+        live(),
+        &[helper_left, over],
+        &[unknown, helper_ended, helper_ended],
+    );
+    let here = one(EndDisconnectedHere, true);
+    kind(live(), &[by_host, over], &[unknown, here, here]);
+    kind(invited(), &[closed, closed], &[error, error, error]);
+    kind(
+        live(),
+        &[closed, closed],
+        // Of a host that is closed all events came.
+        &[unknown, unknown, one(EndProgramError, true)],
+    );
     kinds
+}
+
+/// One kind of end with a failure of the driver somewhere in it.
+#[derive(Clone, Debug)]
+struct End {
+    inputs: Vec<(Input, u64)>,
+    /// What the screen says right after the failure, if the table has it.
+    says: Option<Says>,
 }
 
 /// One kind of end with a failure of the driver somewhere in it: before, between
 /// or after what is heard of it. Then what can still come: that the host is
 /// closed or is not, and what a person presses. Half of them have one input more,
-/// anywhere, which the host core would not send there.
-fn ends() -> impl Strategy<Value = Vec<(Input, u64)>> {
+/// anywhere, which the host core would not send there; for those the table has no
+/// cell.
+fn ends() -> impl Strategy<Value = End> {
     let stray = prop::option::of((input(), any::<prop::sample::Index>()));
     let last = prop_oneof![
         4 => any::<bool>().prop_map(Input::HostClosed),
@@ -449,18 +599,52 @@ fn ends() -> impl Strategy<Value = Vec<(Input, u64)>> {
         stray,
         prop::collection::vec(last, 0..4),
     )
-        .prop_map(|(mut inputs, failure, stray, last)| {
+        .prop_map(|(kind, failure, stray, last)| {
+            let (begin, whole) = (kind.base.len(), stray.is_none());
+            let mut inputs = kind.base;
+            inputs.extend(kind.steps);
             if let Some((input, at)) = stray {
                 inputs.insert(at.index(inputs.len() + 1), input);
             }
             // As in `inputs`: after it only reports and actions come.
-            let mut after = inputs.split_off(failure.index(inputs.len() + 1));
+            let failure = failure.index(inputs.len() + 1);
+            let says = failure
+                .checked_sub(begin)
+                .filter(|_| whole)
+                .map(|done| kind.cells[done]);
+            let mut after = inputs.split_off(failure);
             after.retain(|input| matches!(input, Input::Act(_) | Input::HostClosed(_)));
             inputs.push(Input::DriverFailed);
             inputs.extend(after);
             inputs.extend(last);
-            inputs.into_iter().map(|input| (input, 0)).collect()
+            End {
+                inputs: inputs.into_iter().map(|input| (input, 0)).collect(),
+                says,
+            }
         })
+}
+
+/// The screen right after the failure is the one of the table, word for word.
+fn says_what_the_table_has(inputs: &[(Input, u64)], says: Says) -> Result<(), TestCaseError> {
+    let now = Instant::now();
+    let mut app = app(now);
+    for (input, _) in inputs {
+        feed(&mut app, input, now);
+        if matches!(input, Input::DriverFailed) {
+            break;
+        }
+    }
+    let Screen::Ended(ended) = app.screen() else {
+        return Err(TestCaseError::fail(format!("{:?}", app.screen())));
+    };
+    let shown = Says {
+        session: ended.heading == Text::EndedHeading,
+        sentence: ended.sentence,
+        summary: ended.summary.is_some(),
+    };
+    prop_assert_eq!(shown, says);
+    prop_assert!(shown.session || ended.heading == Text::NoSessionHeading);
+    Ok(())
 }
 
 fn app(now: Instant) -> App {
@@ -563,6 +747,9 @@ struct Said {
     no_log: bool,
     /// Whether an invite was on the screen, or a request that came of one.
     invite: bool,
+    /// Whether a helper asked. A host that closed after that did so because
+    /// nobody took its events.
+    asked: bool,
 }
 
 /// The reasons an end screen may give for what was heard and done, if it is made
@@ -571,9 +758,15 @@ struct Said {
 /// 1. without a session, a spend reason that names the cause;
 /// 2. an end reason that names the cause;
 /// 3. without a session, a log that could not be made;
-/// 4. what was done here to end the host;
-/// 5. what is left of the host core's words;
-/// 6. an error of the program.
+/// 4. without a session, a host that closed after a helper had asked;
+/// 5. what was done here to end the host;
+/// 6. what is left of the host core's words;
+/// 7. an error of the program.
+///
+/// This is the order of `Heard::ended` once more. It finds a change of that order
+/// and inputs for which the screen is not made of what was heard, but it does not
+/// say that the order is right. The cells of `kinds_of_end` do: they are written
+/// out and compared without this function.
 ///
 /// Two only where the time decides, which this test does not keep.
 fn reasons(said: Said, cause: Option<Cause>, session: bool) -> Vec<Text> {
@@ -630,6 +823,9 @@ fn reasons(said: Said, cause: Option<Cause>, session: bool) -> Vec<Text> {
     }
     if said.no_log && said.end.is_none() {
         return vec![Text::EndNoLog];
+    }
+    if said.end.is_none() && said.spent == Some(SpendReason::HostClosed) && said.asked {
+        return vec![Text::SpentWindowCouldNotShow];
     }
     if let Some(done) = done {
         return vec![done];
@@ -709,13 +905,7 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
                 said.end = Some(reason);
                 window |= reason == EndReason::HostClosed;
             }
-            (Input::Event(INVITE_SPENT, pick), _) => {
-                let reason = SPENT[pick % SPENT.len()];
-                said.spent = Some(reason);
-                // A host the person told to end says the same, and that is no
-                // word of the window.
-                window |= reason == SpendReason::HostClosed && cause != Some(Cause::Person);
-            }
+            (Input::Event(INVITE_SPENT, pick), _) => said.spent = Some(SPENT[pick % SPENT.len()]),
             (Input::Event(NO_LOG, _), _) => said.no_log = true,
             (Input::Event(INVITE_READY, _), Screen::Starting | Screen::Invite(_))
             | (
@@ -723,6 +913,13 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
                 Screen::Starting | Screen::Invite(_) | Screen::Approval(_),
             ) => said.invite = true,
             _ => {}
+        }
+        said.asked |= matches!(input, Input::Event(REQUEST, _));
+        if matches!(input, Input::Event(INVITE_SPENT | REQUEST, _)) {
+            // A host the person told to end before a helper asked says the same,
+            // and that is no word of the window.
+            window |= said.spent == Some(SpendReason::HostClosed)
+                && (cause != Some(Cause::Person) || said.asked);
         }
         end_said |= matches!(input, Input::Event(SESSION_ENDED, _));
         never_was |= matches!(
@@ -804,18 +1001,29 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
         // something also if one can have come of the code: with a log that could
         // not be made none did.
         let spoken_of = session || (lost && sent && !said.no_log);
+        let mut kept = false;
         if matches!(input, Input::DriverFailed) {
-            // An end screen that knew everything stays as it is. Any other is made
-            // of what was heard, and of that alone.
-            let kept = !lost && matches!(before, Screen::Ended(_) | Screen::Closing);
+            // An end screen that was made of the end stays as it is. Any other is
+            // made of what was heard, and of that alone. So is the one the watch
+            // over the window put up: it comes before the host core says why, and
+            // is made again only with its last word, which was not heard.
+            let waits = matches!(before, Screen::Ended(_))
+                && cause == Some(Cause::Window)
+                && said.spent.is_none()
+                && !closed;
+            kept = !lost && !waits && matches!(before, Screen::Ended(_) | Screen::Closing);
             known = (!kept).then(|| reasons(said, cause, spoken_of));
         }
         if let Screen::Ended(ended) = app.screen() {
             if matches!(input, Input::DriverFailed)
-                && !lost
                 && let Screen::Ended(before) = &before
             {
-                prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
+                if kept {
+                    prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
+                }
+                // What the person asked for stays on any of them.
+                let (had, has) = (&before.folder, &ended.folder);
+                prop_assert_eq!(format!("{had:?}"), format!("{has:?}"));
             }
             prop_assert_eq!(ended.summary.is_some(), session && !lost);
             // After a failure "You disconnected." stands also where there was no
@@ -1059,8 +1267,11 @@ proptest! {
 
     /// The same, where the driver fails in the middle of each kind of end.
     #[test]
-    fn an_end_screen_claims_only_what_is_known_wherever_the_driver_fails(inputs in ends()) {
-        claims_only_what_is_known(&inputs)?;
+    fn an_end_screen_claims_only_what_is_known_wherever_the_driver_fails(end in ends()) {
+        if let Some(says) = end.says {
+            says_what_the_table_has(&end.inputs, says)?;
+        }
+        claims_only_what_is_known(&end.inputs)?;
     }
 }
 
