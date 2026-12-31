@@ -115,7 +115,8 @@ fn open() -> Over {
     let program_dir = program.as_deref().and_then(reach_app::folder_of);
     let store = Store::new(config_dir, program_dir.map(Path::to_owned));
     let log_folder = log_folder(reach_host::state_dir());
-    let (app, setup) = first(&store, &instance, log_folder);
+    let system = sys_locale::get_locale();
+    let (app, setup) = first(&store, &instance, log_folder, system.as_deref());
 
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
     let woken = window.clone();
@@ -155,8 +156,15 @@ fn open() -> Over {
 
 /// The app as it is first shown, and what its driver starts hosts with. The only
 /// look at the settings, before there is a window that would wait for the disk.
-fn first(store: &Store, instance: &Instance, log_folder: PathBuf) -> (App, Option<RelaySetup>) {
-    let language = store.language().unwrap_or(Language::En);
+/// `system` is the language the system names, for a person who has chosen none.
+fn first(
+    store: &Store,
+    instance: &Instance,
+    log_folder: PathBuf,
+    system: Option<&str>,
+) -> (App, Option<RelaySetup>) {
+    let of_system = || system.map_or(Language::En, Language::from_tag);
+    let language = store.language().unwrap_or_else(of_system);
     if matches!(instance, Instance::AlreadyOpen) {
         return (App::already_open(language), None);
     }
@@ -457,7 +465,8 @@ mod tests {
         let program_dir = place.path().join("program");
         std::fs::create_dir(&program_dir).unwrap();
         let store = Store::new(config_dir(), Some(program_dir.clone()));
-        let begins = |store: &Store, instance| first(store, &instance, PathBuf::from("/logs"));
+        let begins =
+            |store: &Store, instance| first(store, &instance, PathBuf::from("/logs"), None);
 
         let (app, found) = begins(&store, Instance::CannotLock);
         assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problems.is_empty()));
@@ -482,6 +491,35 @@ mod tests {
         assert_eq!(app.language(), Language::De);
         assert!(matches!(app.screen(), Screen::AlreadyOpen));
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn the_first_language_is_the_systems() {
+        let place = tempfile::tempdir().unwrap();
+        let store = Store::new(Some(place.path().to_owned()), None);
+        let speaks = |system: Option<&str>, instance| {
+            let (app, _) = first(&store, &instance, PathBuf::from("/logs"), system);
+            app.language()
+        };
+        let tags = [
+            (Some("de-DE"), Language::De),
+            (Some("de"), Language::De),
+            (Some("en-US"), Language::En),
+            (Some("fr-FR"), Language::En),
+            (Some(""), Language::En),
+            (None, Language::En),
+        ];
+        for (system, expected) in tags {
+            assert_eq!(speaks(system, Instance::CannotLock), expected, "{system:?}");
+            assert_eq!(
+                speaks(system, Instance::AlreadyOpen),
+                expected,
+                "{system:?}"
+            );
+        }
+        // What the person chose comes before it.
+        store.set_language(Language::En).unwrap();
+        assert_eq!(speaks(Some("de-DE"), Instance::CannotLock), Language::En);
     }
 
     /// The audit log has no other place to go.

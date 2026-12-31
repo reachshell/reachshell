@@ -56,6 +56,8 @@ reach-host = { workspace = true }
 reach-proto = { workspace = true }
 # The runtime that the driver and its host run on.
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
+# The language the system names, for an app that has not been told one.
+sys-locale = { workspace = true }
 zeroize = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
