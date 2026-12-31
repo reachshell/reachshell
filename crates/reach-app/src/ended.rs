@@ -2566,6 +2566,7 @@ mod tests {
     fn name(screen: &Screen) -> &'static str {
         match screen {
             Screen::Setup(_) => "setup",
+            Screen::Settings(_) => "settings",
             Screen::Start(_) => "start",
             Screen::Starting => "starting",
             Screen::Invite(_) => "invite",

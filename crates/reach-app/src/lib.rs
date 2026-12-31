@@ -2,14 +2,17 @@
 //! and German, and the values the program itself puts into them. No window
 //! toolkit. The model, [`App`], does no I/O and has no clock: whoever calls passes
 //! the time in. That is the [`Driver`], which holds the model against a host of
-//! the host core.
+//! the host core. What a person set is kept by the [`Store`], which is on the disk
+//! and has no part in either: whoever has the window carries it between them.
 #![forbid(unsafe_code)]
 
 mod driver;
 mod ended;
 mod frame;
 mod model;
+mod platform;
 mod screen;
+mod settings;
 mod text;
 mod value;
 mod view;
@@ -21,13 +24,15 @@ pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report,
     SetupAtStart, ShowsFolder, Start,
 };
+pub use platform::folder_of;
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, Source, StartScreen, Summary, relay_of, title,
+    SettingsScreen, SetupScreen, Source, StartScreen, Summary, relay_of, title,
 };
+pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};
 pub use value::{Filled, Value, fill};
 pub use view::{

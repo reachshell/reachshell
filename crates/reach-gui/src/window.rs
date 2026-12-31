@@ -70,7 +70,9 @@ pub(crate) fn commands_for(
             | Effect::CopyInvite(_)
             | Effect::CopyPath(_)
             | Effect::ShowFolder(_)
-            | Effect::StoreLanguage(_) => {}
+            | Effect::StoreLanguage(_)
+            | Effect::StoreSetup(_)
+            | Effect::ForgetSetup => {}
         }
     }
     if let Some((title, language)) = title {

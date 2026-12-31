@@ -85,11 +85,13 @@ fn a_click_on_each_control_gives_its_action() {
         Control::CopyPath => Action::CopyPath,
         Control::ShowLogFolder => Action::ShowLogFolder,
         Control::LanguageSwitch | Control::CodeBoxes => panic!("no button"),
+        other => panic!("not drawn yet: {other:?}"),
     };
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
             for offer in frame.offers.clone() {
-                if !offer.enabled || offer.control == Control::CodeBoxes {
+                let is_drawn = !names(offer, &frame).is_empty();
+                if !offer.enabled || offer.control == Control::CodeBoxes || !is_drawn {
                     continue;
                 }
                 let mut window = Window::of(frame.clone());

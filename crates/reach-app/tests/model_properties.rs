@@ -14,13 +14,14 @@ use proptest::prelude::*;
 use reach_app::{
     Action, App, Control, Effect, InviteState, Language, Margin, Offer, Presence, Relay, Report,
     Row, RowText, Screen, SetupAtStart, Shown, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES,
-    View,
+    View, relay_of,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
-use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
 use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 use reach_text::{Begin, Kind, LineStep, Piece};
 
@@ -139,6 +140,8 @@ enum Input {
     DriverFailed,
     LanguageStored(bool),
     FolderShown(bool),
+    SetupStored(bool),
+    SetupForgotten(bool),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -162,6 +165,12 @@ enum Act {
     Close,
     ShowLogFolder,
     SetLanguage(Language),
+    /// A setup text, or one that is none.
+    PasteSetup(bool),
+    OpenSettings,
+    LeaveSettings,
+    ReplaceSetup,
+    ForgetSetup,
 }
 
 impl Act {
@@ -185,6 +194,12 @@ impl Act {
             Self::Close => Action::Close,
             Self::ShowLogFolder => Action::ShowLogFolder,
             Self::SetLanguage(language) => Action::SetLanguage(language),
+            Self::PasteSetup(true) => Action::PasteSetup(setup().encode()),
+            Self::PasteSetup(false) => Action::PasteSetup("rs1.AAAA".to_owned().into()),
+            Self::OpenSettings => Action::OpenSettings,
+            Self::LeaveSettings => Action::LeaveSettings,
+            Self::ReplaceSetup => Action::ReplaceSetup,
+            Self::ForgetSetup => Action::ForgetSetup,
         }
     }
 
@@ -203,6 +218,11 @@ impl Act {
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
+            Self::PasteSetup(_) => Control::Continue,
+            Self::OpenSettings => Control::Settings,
+            Self::LeaveSettings => Control::Back,
+            Self::ReplaceSetup => Control::ReplaceSetup,
+            Self::ForgetSetup => Control::ForgetSetup,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -231,6 +251,11 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Act::Close),
         1 => Just(Act::ShowLogFolder),
         1 => prop::sample::select(vec![Language::En, Language::De]).prop_map(Act::SetLanguage),
+        3 => any::<bool>().prop_map(Act::PasteSetup),
+        3 => Just(Act::OpenSettings),
+        1 => Just(Act::LeaveSettings),
+        2 => Just(Act::ReplaceSetup),
+        2 => Just(Act::ForgetSetup),
     ]
 }
 
@@ -252,6 +277,8 @@ fn input() -> impl Strategy<Value = Input> {
         2 => any::<bool>().prop_map(Input::HostClosed),
         1 => any::<bool>().prop_map(Input::LanguageStored),
         1 => any::<bool>().prop_map(Input::FolderShown),
+        2 => any::<bool>().prop_map(Input::SetupStored),
+        2 => any::<bool>().prop_map(Input::SetupForgotten),
     ]
 }
 
@@ -270,6 +297,7 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
     let begin = prop_oneof![
         1 => Just(vec![]),
         1 => Just(vec![(Input::Act(Act::GetHelp), 0)]),
+        1 => Just(vec![(Input::Act(Act::OpenSettings), 0)]),
         2 => Just(vec![
             (Input::Act(Act::GetHelp), 0),
             (Input::Event(5, 0), 0),
@@ -669,6 +697,13 @@ fn says_what_the_table_has(inputs: &[(Input, u64)], says: Says) -> Result<(), Te
     Ok(())
 }
 
+fn setup() -> RelaySetup {
+    RelaySetup {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: None,
+    }
+}
+
 fn app(now: Instant) -> App {
     let relay = Relay {
         host_and_port: Shown::new(),
@@ -718,6 +753,11 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
         }
         Input::LanguageStored(fine) => app.report(Report::LanguageStored(said(*fine)), now),
         Input::FolderShown(fine) => app.report(Report::FolderShown(said(*fine)), now),
+        Input::SetupStored(fine) => {
+            let relay = said(*fine).map(|()| relay_of(&setup(), Source::Stored));
+            app.report(Report::SetupStored(relay), now)
+        }
+        Input::SetupForgotten(fine) => app.report(Report::SetupForgotten(said(*fine)), now),
     }
 }
 
@@ -1210,6 +1250,53 @@ proptest! {
     #[test]
     fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
         claims_only_what_is_known(&inputs)?;
+    }
+
+    /// Nor does a host start while it is not known which relay is the next one's.
+    #[test]
+    fn the_relay_changes_only_while_there_is_no_host(inputs in inputs()) {
+        let mut now = Instant::now();
+        let mut app = app(now);
+        // Judged by what went in: whether a host can be there, and what the disk was
+        // asked for and has not answered.
+        let mut host = false;
+        let mut asked: Option<&str> = None;
+        let mut can_start = true;
+        for (input, wait) in &inputs {
+            now += Duration::from_millis(*wait);
+            match input {
+                Input::HostClosed(true) => host = false,
+                Input::StartFailed if !matches!(
+                    app.screen(),
+                    Screen::Ended(_) | Screen::Invite(_) | Screen::Approval(_) | Screen::Live(_)
+                ) => host = false,
+                Input::SetupStored(fine) if asked == Some("store") => {
+                    (asked, can_start) = (None, can_start || *fine);
+                }
+                Input::SetupForgotten(fine) if asked == Some("forget") => {
+                    (asked, can_start) = (None, can_start && !*fine);
+                }
+                _ => {}
+            }
+            for effect in feed(&mut app, input, now) {
+                match effect {
+                    Effect::StartHost => {
+                        prop_assert!(!host && asked.is_none() && can_start);
+                        host = true;
+                    }
+                    Effect::StoreSetup(text) => {
+                        prop_assert!(!host && asked.is_none());
+                        prop_assert_eq!(&*text, &*setup().encode());
+                        asked = Some("store");
+                    }
+                    Effect::ForgetSetup => {
+                        prop_assert!(!host && asked.is_none() && can_start);
+                        asked = Some("forget");
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     #[test]

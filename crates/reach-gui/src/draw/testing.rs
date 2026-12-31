@@ -46,6 +46,7 @@ pub(crate) fn frame_with(app: &App, rows: Range<usize>) -> Frame {
 
 /// The words of a control on this screen. A list of its own, so that it does not
 /// agree with the drawing by itself. The language switch is two buttons.
+/// None for a control that is not drawn yet.
 pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
     let text = match offer.control {
         Control::GetHelp => Text::GetHelp,
@@ -71,6 +72,15 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         },
         Control::ShowLogFolder => Text::ShowLogFolder,
         Control::LanguageSwitch => return vec!["EN", "DE"],
+        // They are not drawn before Task 21 of milestone 3, which takes them out of
+        // here one by one.
+        Control::SetupField
+        | Control::PasteFromClipboard
+        | Control::Continue
+        | Control::Settings
+        | Control::Back
+        | Control::ReplaceSetup
+        | Control::ForgetSetup => return Vec::new(),
     };
     vec![text.in_language(frame.language)]
 }

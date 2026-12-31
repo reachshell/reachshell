@@ -29,11 +29,15 @@ fn parts(app: App) -> (Window, oneshot::Sender<()>) {
 
 /// The window over these hosts, whose end waits that long for one.
 fn over(app: App, hosts: impl Hosts, limit: Duration) -> Window {
+    over_store(app, hosts, limit, Store::new(None, None))
+}
+
+fn over_store(app: App, hosts: impl Hosts, limit: Duration, store: Store) -> Window {
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
     let driver = Driver::spawn(app, hosts, setup, to_window, || {});
     let ending = Ending::new(driver.clone(), limit);
-    Window::new(driver, effects, ending, Arc::default())
+    Window::new(driver, effects, store, ending, Arc::default())
 }
 
 struct Rig {
@@ -378,6 +382,27 @@ async fn a_folder_that_was_not_shown_is_said() {
     }
     rig.frame();
     assert!(rig.has(Text::FolderNotShown));
+}
+
+/// One frame of the window is all it takes, and it does not wait for the disk.
+#[tokio::test]
+async fn the_language_a_person_chose_is_kept_for_the_next_start() {
+    let place = tempfile::tempdir().unwrap();
+    let store = || Store::new(Some(place.path().to_owned()), None);
+    let (_ends, end) = oneshot::channel();
+    let app = scripted::started(EN, false);
+    let mut window = over_store(app, NeverStarted(end), Duration::ZERO, store());
+    window.driver.act(Action::SetLanguage(Language::De));
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| {
+        eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+    });
+    let is_kept = async {
+        while store().language() != Some(Language::De) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let kept = tokio::time::timeout(Duration::from_secs(60), is_kept).await;
+    assert!(kept.is_ok(), "it is on no disk");
 }
 
 #[tokio::test(start_paused = true)]

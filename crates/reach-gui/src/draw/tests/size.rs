@@ -60,7 +60,7 @@ fn the_foot_of_every_screen_ends_at_the_same_height() {
         for (name, frame) in every_frame_and_folder(language) {
             let has_buttons = !matches!(
                 frame.screen,
-                Screen::Setup(_) | Screen::Start(_) | Screen::Closing
+                Screen::Setup(_) | Screen::Settings(_) | Screen::Start(_) | Screen::Closing
             );
             let window = Window::of(frame);
             let bottoms = window.controls().into_iter().map(|one| one.rect.bottom());

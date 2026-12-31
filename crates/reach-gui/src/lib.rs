@@ -5,18 +5,20 @@ mod app;
 mod draw;
 mod life;
 mod platform;
-mod setup_file;
+mod settings;
 mod window;
 
 use std::ffi::OsString;
 use std::io::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use reach_app::{App, CLOSE_TIMEOUT, Driver, Hosts, Language, RealHosts, SetupAtStart, Start};
+use reach_app::{
+    App, CLOSE_TIMEOUT, Driver, Hosts, Language, RealHosts, SetupAtStart, Start, Store,
+};
 use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
@@ -105,20 +107,14 @@ fn open() -> Over {
     };
     let inside = runtime.enter();
     let config_dir = reach_host::config_dir();
-    let instance = config_dir.map_or(Instance::CannotLock, |dir| life::lock_instance(&dir));
-    let (app, setup) = match instance {
-        Instance::AlreadyOpen => (App::already_open(Language::En), None),
-        Instance::Held(_) | Instance::CannotLock => {
-            let (at_start, setup) = setup_file::beside_the_program();
-            (
-                App::new(
-                    start(at_start, log_folder(reach_host::state_dir())),
-                    Instant::now(),
-                ),
-                setup,
-            )
-        }
-    };
+    let instance = config_dir
+        .as_deref()
+        .map_or(Instance::CannotLock, life::lock_instance);
+    let program = std::env::current_exe().ok();
+    let program_dir = program.as_deref().and_then(reach_app::folder_of);
+    let store = Store::new(config_dir, program_dir.map(Path::to_owned));
+    let log_folder = log_folder(reach_host::state_dir());
+    let (app, setup) = first(&store, &instance, log_folder);
 
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
     let woken = window.clone();
@@ -133,7 +129,7 @@ fn open() -> Over {
     let Ok((driver, effects)) = drive(app, hosts, setup, wake) else {
         return Over::NeverOpened;
     };
-    let over = run_window(driver, effects, CLOSE_TIMEOUT, |drawn| {
+    let over = run_window(driver, effects, store, CLOSE_TIMEOUT, |drawn| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
@@ -150,6 +146,23 @@ fn open() -> Over {
     // Until here no other app of this user starts a host.
     drop(instance);
     over
+}
+
+/// The app as it is first shown, and what its driver starts hosts with. The only
+/// look at the settings, before there is a window that would wait for the disk.
+fn first(store: &Store, instance: &Instance, log_folder: PathBuf) -> (App, Option<RelaySetup>) {
+    let language = store.language().unwrap_or(Language::En);
+    if matches!(instance, Instance::AlreadyOpen) {
+        return (App::already_open(language), None);
+    }
+    let found = store.find();
+    let (setup, beside_note) = found.at_start();
+    let start = Start {
+        language,
+        beside_note,
+        ..start(setup, log_folder)
+    };
+    (App::new(start, Instant::now()), found.into_setup())
 }
 
 /// How it ended with the window.
@@ -179,12 +192,13 @@ impl Over {
 fn run_window(
     driver: Driver,
     effects: mpsc::Receiver<reach_app::Effect>,
+    store: Store,
     limit: Duration,
     toolkit: impl FnOnce(Window) -> eframe::Result,
 ) -> Over {
     let ending = Ending::new(driver.clone(), limit);
     let was_drawn = Arc::<AtomicBool>::default();
-    let window = Window::new(driver, effects, ending.clone(), was_drawn.clone());
+    let window = Window::new(driver, effects, store, ending.clone(), was_drawn.clone());
     let ran = toolkit(window);
     ending.end();
     match ran {
@@ -286,7 +300,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use reach_app::Action;
+    use reach_app::{Action, Screen, Text};
 
     use super::*;
     use crate::draw::scripted::{Script, scripted_host, setup, started};
@@ -333,7 +347,8 @@ mod tests {
         let _until_the_end = before(script);
         #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
         let runs = tokio::task::spawn_blocking(move || {
-            let over = run_window(driver.clone(), effects, limit, toolkit);
+            let store = Store::new(None, None);
+            let over = run_window(driver.clone(), effects, store, limit, toolkit);
             let has_had_its_time = limit < PATIENCE;
             assert_eq!(driver.has_host(), has_had_its_time, "the host");
             over
@@ -403,6 +418,40 @@ mod tests {
             };
             assert_eq!(reason, "reachshell-app takes no argument except --version.");
         }
+    }
+
+    #[test]
+    fn the_app_starts_with_what_was_kept() {
+        let place = tempfile::tempdir().unwrap();
+        let config_dir = || Some(place.path().join("config"));
+        let program_dir = place.path().join("program");
+        std::fs::create_dir(&program_dir).unwrap();
+        let store = Store::new(config_dir(), Some(program_dir.clone()));
+        let begins = |store: &Store, instance| first(store, &instance, PathBuf::from("/logs"));
+
+        let (app, found) = begins(&store, Instance::CannotLock);
+        assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problem.is_none()));
+        assert_eq!(app.language(), Language::En);
+        assert!(found.is_none());
+
+        store.set_language(Language::De).unwrap();
+        store.store(&setup().encode()).unwrap();
+        std::fs::write(program_dir.join("reachshell-setup.txt"), "hello").unwrap();
+        let (mut app, found) = begins(&store, Instance::CannotLock);
+        assert_eq!(app.language(), Language::De);
+        assert!(found == Some(setup()));
+        assert!(matches!(app.screen(), Screen::Start(_)));
+        app.action(Action::OpenSettings, Instant::now());
+        let Screen::Settings(settings) = app.screen() else {
+            panic!("{:?}", app.screen());
+        };
+        assert_eq!(settings.beside, Some(Text::SetupNotOne));
+
+        // A second one speaks the same language, and gets nothing to start with.
+        let (app, found) = begins(&store, Instance::AlreadyOpen);
+        assert_eq!(app.language(), Language::De);
+        assert!(matches!(app.screen(), Screen::AlreadyOpen));
+        assert!(found.is_none());
     }
 
     /// The audit log has no other place to go.

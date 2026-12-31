@@ -119,22 +119,13 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
-/// Opens a regular file to read, and no link to one.
-pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
-    open_file(OpenOptions::new().read(true), path)
-}
-
-/// Opens a regular file to lock it, as [`open_no_link`] opens one, and makes it if
-/// it is missing. Nothing is ever in it.
+/// Opens a regular file to lock it, and no link to one, and makes it if it is
+/// missing. Nothing is ever in it.
 pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
-    open_file(
-        OpenOptions::new().create(true).write(true).truncate(false),
-        path,
-    )
-}
-
-fn open_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
     if file.metadata()?.is_file() {
@@ -142,11 +133,6 @@ fn open_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
     } else {
         Err(io::ErrorKind::InvalidInput.into())
     }
-}
-
-/// The folder in which a person sees the app.
-pub(crate) fn folder_of(program: &Path) -> Option<&Path> {
-    program.parent()
 }
 
 /// Windows always has something to open a window on.

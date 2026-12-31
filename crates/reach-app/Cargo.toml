@@ -14,13 +14,23 @@ reach-audit = { workspace = true }
 reach-host = { workspace = true }
 reach-proto = { workspace = true }
 reach-text = { workspace = true }
+# The settings, written beside their name and renamed.
+tempfile = { workspace = true }
 # The driver: its task, its clock and the channel to the window.
 tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
 zeroize = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+# `fs` for the flags that open no link and wait for no pipe, `process` for whose
+# the app is.
+rustix = { workspace = true, features = ["fs", "process"] }
+
+# Only for the flags to open a file.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
 # The real helper, for a request that a real host core lets lapse.
 reach-client = { workspace = true }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "test-util"] }

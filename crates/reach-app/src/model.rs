@@ -12,14 +12,16 @@ use std::time::{Duration, Instant};
 use reach_host::{ConnectorError, Decision, HostError, HostEvent, Trouble};
 use reach_proto::code::VerificationCode;
 use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
+use reach_proto::setup::RelaySetup;
 use reach_text::{Shown, shown_label, shown_line, shown_name};
 use zeroize::Zeroizing;
 
 use crate::ended::{Did, Heard, Session};
 use crate::screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, StartScreen,
+    SettingsScreen, SetupScreen, Source, StartScreen,
 };
+use crate::settings::sentence;
 use crate::view::{RowId, View};
 use crate::watch::{Presence, Watch, says_what_happens};
 use crate::{Language, Text};
@@ -63,8 +65,8 @@ pub enum ShowsFolder {
     Yes,
     /// There is no program for it.
     NoProgram,
-    /// It runs elevated on Windows and starts no file manager. The screens with the
-    /// button say so, and where the folder is.
+    /// It runs elevated on Windows and starts no file manager. The live view and the
+    /// end say so, and where the folder is; the settings name it in any case.
     Elevated,
 }
 
@@ -123,6 +125,21 @@ pub enum Control {
     ShowLogFolder,
     /// Changes the language.
     LanguageSwitch,
+    /// The field for a setup text.
+    SetupField,
+    /// Fills it from the clipboard. The window does that by itself.
+    PasteFromClipboard,
+    /// Takes what is in the field.
+    Continue,
+    /// Opens the settings.
+    Settings,
+    /// Leaves them, or a setup that would replace one.
+    Back,
+    /// Asks for another setup text.
+    ReplaceSetup,
+    /// Removes the stored setup text. Not offered if the file beside the program is
+    /// in force: that one is not the app's.
+    ForgetSetup,
 }
 
 /// A control, and whether it can be used now.
@@ -138,10 +155,13 @@ pub struct Offer {
 ///
 /// Pressing an offered control gives the action of the same name;
 /// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
-/// [`Control::LanguageSwitch`] gives `SetLanguage` and [`Control::NewActivity`]
-/// gives `FollowEnd`. `ClickInWindow`, `CloseWindow`, `Scrolled` and `Window` come
-/// from the window itself and are never offered; so does `FollowEnd` too, from the
-/// other ways to the end.
+/// [`Control::LanguageSwitch`] gives `SetLanguage`, [`Control::NewActivity`]
+/// gives `FollowEnd`, [`Control::Continue`] gives `PasteSetup`, [`Control::Settings`]
+/// gives `OpenSettings` and [`Control::Back`] gives `LeaveSettings`. What is done
+/// in the [field](Control::SetupField), a [paste](Control::PasteFromClipboard)
+/// included, is no action before "Continue". `ClickInWindow`, `CloseWindow`,
+/// `Scrolled` and `Window` come from the window itself and are never offered; so
+/// does `FollowEnd` too, from the other ways to the end.
 ///
 /// `Debug` leaves out what was typed or pasted.
 #[derive(Clone, PartialEq)]
@@ -196,6 +216,17 @@ pub enum Action {
     ShowLogFolder,
     /// The language switch.
     SetLanguage(Language),
+    /// "Continue", with what is in the field. It can hold an access token, and is
+    /// wiped whether it counts or not.
+    PasteSetup(Zeroizing<String>),
+    /// "Settings".
+    OpenSettings,
+    /// Back from the settings, or from a setup that would replace one.
+    LeaveSettings,
+    /// "Replace setup text".
+    ReplaceSetup,
+    /// "Forget".
+    ForgetSetup,
 }
 
 impl Action {
@@ -214,6 +245,11 @@ impl Action {
             Self::CopyPath => Control::CopyPath,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
+            Self::PasteSetup(_) => Control::Continue,
+            Self::OpenSettings => Control::Settings,
+            Self::LeaveSettings => Control::Back,
+            Self::ReplaceSetup => Control::ReplaceSetup,
+            Self::ForgetSetup => Control::ForgetSetup,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
@@ -246,14 +282,19 @@ impl std::fmt::Debug for Action {
             Self::CopyPath => "CopyPath",
             Self::ShowLogFolder => "ShowLogFolder",
             Self::SetLanguage(language) => return write!(f, "SetLanguage({language:?})"),
+            Self::PasteSetup(_) => "PasteSetup(<redacted>)",
+            Self::OpenSettings => "OpenSettings",
+            Self::LeaveSettings => "LeaveSettings",
+            Self::ReplaceSetup => "ReplaceSetup",
+            Self::ForgetSetup => "ForgetSetup",
         })
     }
 }
 
 /// What has to happen outside the model.
 ///
-/// `Debug` shows neither the invite nor the code: both are in types that leave
-/// themselves out.
+/// `Debug` shows neither the invite nor the code nor the setup text: they are in
+/// types that leave themselves out.
 #[derive(Debug)]
 pub enum Effect {
     /// Start a host with the setup text in force. Answered with
@@ -276,6 +317,13 @@ pub enum Effect {
     RaiseWindow,
     /// Remember the language.
     StoreLanguage(Language),
+    /// Keep this setup text and give it to the driver. Answered with
+    /// [`Report::SetupStored`], and until then no host can be started. It is as the
+    /// codec writes it, whatever was pasted around it.
+    StoreSetup(Zeroizing<String>),
+    /// Remove the stored setup text, and take it from the driver. Answered with
+    /// [`Report::SetupForgotten`], as above.
+    ForgetSetup,
     /// Close the window and end the program.
     Exit,
 }
@@ -305,6 +353,20 @@ pub enum Report {
     /// Whether the folder was shown. If not, the screen says where it is, for the
     /// person to find it by hand.
     FolderShown(Result<(), String>),
+    /// Whether the setup text was stored, and the relay it names. Comes once the
+    /// driver has it.
+    SetupStored(Result<Relay, String>),
+    /// Whether the stored setup text is gone. Comes once the driver has none.
+    SetupForgotten(Result<(), String>),
+}
+
+/// What the disk was asked for and has not answered. Which relay a host would use
+/// is not known then, so none is started.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pending {
+    Nothing,
+    Store,
+    Forget,
 }
 
 /// What the model knows of the host outside it.
@@ -333,6 +395,7 @@ pub struct App {
     screen: Screen,
     revision: u64,
     host: HostIs,
+    pending: Pending,
     /// Whether whatever drives the app has failed. No host can be watched then,
     /// so none is started.
     driver_failed: bool,
@@ -395,6 +458,7 @@ impl App {
             screen,
             revision: 0,
             host: HostIs::Absent,
+            pending: Pending::Nothing,
             driver_failed: false,
             notes: Vec::new(),
             counts_from: None,
@@ -452,16 +516,44 @@ impl App {
         let offer = |control, enabled| Offer { control, enabled };
         let mut offers = vec![offer(Control::LanguageSwitch, true)];
         // One host at a time: what the last one still says must not be taken
-        // for the next one's.
-        let can_start = self.host == HostIs::Absent && !self.driver_failed;
+        // for the next one's. And its relay is the one it was started with: that
+        // changes only while there is none.
+        let can_start =
+            self.host == HostIs::Absent && !self.driver_failed && self.pending == Pending::Nothing;
         let log_folder = offer(
             Control::ShowLogFolder,
             self.start.shows_folder == ShowsFolder::Yes,
         );
         let copy_path = self.path_to_copy().map(|_| offer(Control::CopyPath, true));
         match &self.screen {
-            Screen::Setup(_) | Screen::Closing => {}
-            Screen::Start(_) => offers.push(offer(Control::GetHelp, can_start)),
+            Screen::Closing => {}
+            Screen::Setup(setup) => {
+                offers.extend([
+                    offer(Control::SetupField, can_start),
+                    offer(Control::PasteFromClipboard, can_start),
+                ]);
+                if setup.replacing {
+                    offers.push(offer(Control::Back, can_start));
+                }
+                offers.push(offer(Control::Continue, can_start));
+            }
+            Screen::Settings(settings) => {
+                offers.push(offer(Control::ReplaceSetup, can_start));
+                let relay = settings.relay.as_ref();
+                if relay.is_some_and(|relay| relay.source == Source::Stored) {
+                    offers.push(offer(Control::ForgetSetup, can_start));
+                }
+                // The folder is named here in any case, so a button that does
+                // nothing would only ask for a reason.
+                if self.start.shows_folder == ShowsFolder::Yes {
+                    offers.push(log_folder);
+                }
+                offers.push(offer(Control::Back, can_start));
+            }
+            Screen::Start(_) => offers.extend([
+                offer(Control::GetHelp, can_start),
+                offer(Control::Settings, can_start),
+            ]),
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
                 if matches!(invite.state, InviteState::Ready { .. }) {
@@ -488,10 +580,13 @@ impl App {
                 }
                 offers.push(log_folder);
             }
-            Screen::Ended(_) => {
+            Screen::Ended(ended) => {
                 offers.extend(copy_path);
+                offers.push(log_folder);
+                if ended.offers_settings {
+                    offers.push(offer(Control::Settings, can_start));
+                }
                 offers.extend([
-                    log_folder,
                     offer(Control::Close, true),
                     offer(Control::NewInvite, can_start),
                 ]);
@@ -753,6 +848,31 @@ impl App {
                 self.raise();
                 vec![Effect::StoreLanguage(language)]
             }
+            Action::PasteSetup(text) => self.take_setup(&text),
+            Action::OpenSettings => {
+                self.show_settings();
+                Vec::new()
+            }
+            Action::LeaveSettings => {
+                if matches!(self.screen, Screen::Setup(_)) {
+                    self.show_settings();
+                } else {
+                    self.show(first_screen(&self.start));
+                }
+                Vec::new()
+            }
+            Action::ReplaceSetup => {
+                self.show(Screen::Setup(SetupScreen {
+                    problem: None,
+                    replacing: true,
+                }));
+                Vec::new()
+            }
+            Action::ForgetSetup => {
+                self.pending = Pending::Forget;
+                self.has_problem(None);
+                vec![Effect::ForgetSetup]
+            }
         }
     }
 
@@ -915,6 +1035,14 @@ impl App {
                 self.folder_shown(shown);
                 Vec::new()
             }
+            Report::SetupStored(stored) => {
+                self.is_answered(Pending::Store, stored.map(SetupAtStart::Ready));
+                Vec::new()
+            }
+            Report::SetupForgotten(forgotten) => {
+                self.is_answered(Pending::Forget, forgotten.map(|()| SetupAtStart::Missing));
+                Vec::new()
+            }
         }
     }
 
@@ -958,22 +1086,92 @@ impl App {
         });
     }
 
-    /// Says where the folder is if it could not be shown, on the two screens that
-    /// have the button.
+    /// Takes a pasted setup text, or says why it is none. Nothing of it is kept.
+    fn take_setup(&mut self, text: &str) -> Vec<Effect> {
+        match RelaySetup::decode(text) {
+            Ok(setup) => {
+                self.pending = Pending::Store;
+                self.has_problem(None);
+                vec![Effect::StoreSetup(setup.encode())]
+            }
+            Err(error) => {
+                self.has_problem(Some((sentence(&error), Vec::new())));
+                Vec::new()
+            }
+        }
+    }
+
+    /// The disk has answered. With another setup in force the app is where it
+    /// starts with that one.
+    fn is_answered(&mut self, asked: Pending, answer: Result<SetupAtStart, String>) {
+        if self.pending != asked {
+            // Nobody waits for it, so it is not known what it is of.
+            return;
+        }
+        self.pending = Pending::Nothing;
+        match answer {
+            Ok(setup) => {
+                self.start.setup = setup;
+                // Not if the driver has failed meanwhile.
+                if matches!(self.screen, Screen::Setup(_) | Screen::Settings(_)) {
+                    self.screen = first_screen(&self.start);
+                }
+                self.raise();
+            }
+            // No sentence of the design says that a setting could not be stored or
+            // removed. The nearest one stands in until the maintainer has chosen
+            // words (milestone 3, Task 21).
+            Err(said) => self.has_problem(Some((Text::FailedIo, vec![shown_line(&said)]))),
+        }
+    }
+
+    /// Says this on Setup or in the settings, in place of what was said before.
+    fn has_problem(&mut self, now: Option<(Text, Vec<Shown>)>) {
+        match &mut self.screen {
+            Screen::Setup(setup) => setup.problem = now,
+            Screen::Settings(settings) => settings.problem = now,
+            _ => {}
+        }
+        self.raise();
+    }
+
+    fn show_settings(&mut self) {
+        self.show(Screen::Settings(SettingsScreen {
+            relay: match &self.start.setup {
+                SetupAtStart::Ready(relay) => Some(relay.clone()),
+                SetupAtStart::Missing | SetupAtStart::Problem { .. } => None,
+            },
+            beside: self.start.beside_note,
+            log_folder: path(&self.start.log_folder),
+            version: self.start.version,
+            frames_watched: self.watches_frames(),
+            problem: None,
+        }));
+    }
+
+    /// Says where the folder is if it could not be shown, on the screens that have
+    /// the button.
     fn folder_shown(&mut self, shown: Result<(), String>) {
         if self.start.shows_folder != ShowsFolder::Yes {
             // Nobody was asked to.
             return;
         }
-        let place = match &mut self.screen {
-            Screen::Live(live) => &mut live.folder,
-            Screen::Ended(ended) => &mut ended.folder,
-            _ => return,
-        };
         let note = shown.err().map(|said| Note {
             sentence: Text::FolderNotShown,
             rows: vec![path(&self.start.log_folder), shown_line(&said)],
         });
+        let place = match &mut self.screen {
+            Screen::Live(live) => &mut live.folder,
+            Screen::Ended(ended) => &mut ended.folder,
+            Screen::Settings(settings) => {
+                let was = settings.problem.as_ref().map(|problem| problem.0);
+                if note.is_some() || was == Some(Text::FolderNotShown) {
+                    self.has_problem(note.map(|note| (note.sentence, note.rows)));
+                }
+                return;
+            }
+            _ => return,
+        };
         if note.is_some() || place.is_some() {
             *place = note;
             self.raise();
@@ -1269,7 +1467,9 @@ impl App {
             }
             // Cancelled. Only one that may still be there is worth a word.
             Screen::Start(_) if host == HostIs::Overdue => self.end(now),
-            Screen::Start(_) | Screen::Setup(_) | Screen::AlreadyOpen => return Vec::new(),
+            Screen::Start(_) | Screen::Setup(_) | Screen::Settings(_) | Screen::AlreadyOpen => {
+                return Vec::new();
+            }
         };
         self.screen = Screen::Ended(match host {
             HostIs::Overdue => ended.not_closed(),
@@ -1322,7 +1522,10 @@ fn first_screen(start: &Start) -> Screen {
         SetupAtStart::Missing => None,
         SetupAtStart::Problem { sentence, rows } => Some((*sentence, rows.clone())),
     };
-    Screen::Setup(SetupScreen { problem })
+    Screen::Setup(SetupScreen {
+        problem,
+        replacing: false,
+    })
 }
 
 /// A path the host core names, whole. By the rule for names, which is stricter
@@ -1366,6 +1569,9 @@ fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
 }
 
 #[cfg(test)]
+mod setup_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use reach_host::{ConnectorError, EndReason, SpendReason, Trouble};
     use reach_proto::ids::DeviceKeyFingerprint;
@@ -1373,7 +1579,7 @@ pub(crate) mod tests {
     use reach_text::shown_label;
 
     use super::*;
-    use crate::screen::{Source, title};
+    use crate::screen::title;
 
     const INVITE: &str = "rs1.the-invite";
     const EXPIRES_IN: Duration = Duration::from_secs(600);
@@ -1519,7 +1725,7 @@ pub(crate) mod tests {
         HostEvent::InviteSpent { reason }
     }
 
-    fn at_end(now: Instant) -> App {
+    pub(super) fn at_end(now: Instant) -> App {
         let mut app = at_live(now);
         app.event(
             HostEvent::SessionEnded {
@@ -1540,6 +1746,12 @@ pub(crate) mod tests {
     fn without_setup(now: Instant) -> App {
         let setup = SetupAtStart::Missing;
         App::new(Start { setup, ..start() }, now)
+    }
+
+    fn at_settings(now: Instant) -> App {
+        let mut app = at_start(now);
+        app.action(Action::OpenSettings, now);
+        app
     }
 
     /// Nobody would take the events of a host, or see that the window hangs.
@@ -1694,6 +1906,7 @@ pub(crate) mod tests {
     pub(crate) fn on_every_screen(now: Instant) -> Vec<App> {
         let all = vec![
             without_setup(now),
+            at_settings(now),
             at_start(now),
             starting(now),
             at_invite(now),
@@ -1707,6 +1920,7 @@ pub(crate) mod tests {
         for app in &all {
             match app.screen() {
                 Screen::Setup(_)
+                | Screen::Settings(_)
                 | Screen::Start(_)
                 | Screen::Starting
                 | Screen::Invite(_)

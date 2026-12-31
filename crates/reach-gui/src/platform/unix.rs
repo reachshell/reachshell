@@ -101,43 +101,20 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
-/// Opens a regular file to read, and no link to one. It never waits for the other
-/// end of a pipe that has the name.
-pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
-    open_file(OpenOptions::new().read(true), path)
-}
-
-/// Opens a regular file to lock it, as [`open_no_link`] opens one, and makes it if
-/// it is missing. Nothing is ever in it.
+/// Opens a regular file to lock it, and no link to one, and makes it if it is
+/// missing. Nothing is ever in it. It never waits for the other end of a pipe that has
+/// the name.
 pub(crate) fn open_lock(path: &Path) -> io::Result<File> {
-    open_file(
-        OpenOptions::new().create(true).write(true).truncate(false),
-        path,
-    )
-}
-
-fn open_file(options: &mut OpenOptions, path: &Path) -> io::Result<File> {
-    let file = options
+    let file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)?;
     if file.metadata()?.is_file() {
         Ok(file)
     } else {
         Err(io::ErrorKind::InvalidInput.into())
-    }
-}
-
-/// The folder in which a person sees the app: that of the program, on macOS that of
-/// the bundle it is in.
-pub(crate) fn folder_of(program: &Path) -> Option<&Path> {
-    let folder = program.parent()?;
-    let contents = folder
-        .parent()
-        .filter(|_| folder.ends_with("Contents/MacOS"));
-    let bundle = contents.and_then(Path::parent);
-    match bundle.filter(|bundle| bundle.extension().is_some_and(|name| name == "app")) {
-        Some(bundle) if cfg!(target_os = "macos") => bundle.parent(),
-        _ => Some(folder),
     }
 }
 
@@ -277,7 +254,7 @@ mod tests {
 
     /// A pipe that nobody writes to would hold the start up for ever.
     #[test]
-    fn a_pipe_in_the_place_of_a_file_is_refused_at_once() {
+    fn a_pipe_in_the_place_of_the_lock_is_refused_at_once() {
         let place = tempfile::tempdir().unwrap();
         let pipe = place.path().join("pipe");
         let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
@@ -285,18 +262,15 @@ mod tests {
         let (tell, told) = std::sync::mpsc::channel();
         let place_of_pipe = pipe.clone();
         std::thread::spawn(move || {
-            for open in [open_no_link, open_lock] {
-                let _ = tell.send(open(&place_of_pipe).is_err());
-            }
+            let _ = tell.send(open_lock(&place_of_pipe).is_err());
         });
-        for what in ["to read", "to lock"] {
-            let refused = told.recv_timeout(Duration::from_secs(60));
-            assert!(refused.expect(what), "{what}");
-        }
+        assert!(
+            told.recv_timeout(Duration::from_secs(60))
+                .expect("it waits")
+        );
         // With somebody at the other end it can be opened, and is no file still.
         let mut both = OpenOptions::new();
         let _other_end = both.read(true).write(true).open(&pipe).unwrap();
-        assert!(open_no_link(&pipe).is_err());
         assert!(open_lock(&pipe).is_err());
     }
 
@@ -308,22 +282,6 @@ mod tests {
         create_private_dir(&made).unwrap();
         let mode = made.metadata().unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o700);
-    }
-
-    #[test]
-    fn the_app_is_seen_in_the_folder_of_its_bundle() {
-        let folder = |program| folder_of(Path::new(program));
-        let inside = "/a/reachshell.app/Contents/MacOS/reachshell-app";
-        let seen_in = if cfg!(target_os = "macos") {
-            "/a"
-        } else {
-            "/a/reachshell.app/Contents/MacOS"
-        };
-        assert_eq!(folder(inside), Some(Path::new(seen_in)));
-        assert_eq!(folder("/a/reachshell-app"), Some(Path::new("/a")));
-        // Looks alike and is no bundle.
-        let other = "/a/b/Contents/MacOS/reachshell-app";
-        assert_eq!(folder(other), Path::new(other).parent());
     }
 
     #[test]

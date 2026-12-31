@@ -49,6 +49,8 @@ pub enum Source {
 pub enum Screen {
     /// There is no usable setup text, and so no relay to start a host with.
     Setup(SetupScreen),
+    /// The settings, which are reached only while there is no host.
+    Settings(SettingsScreen),
     /// "What would you like to do?"
     Start(StartScreen),
     /// The host is being started and has said nothing yet.
@@ -67,12 +69,34 @@ pub enum Screen {
     AlreadyOpen,
 }
 
-/// Setup. So far only what is wrong; the field for the setup text follows later
-/// in milestone 3.
+/// Setup. What is typed or pasted is not here: the window hands it on with
+/// [`Action::PasteSetup`](crate::Action::PasteSetup), and the model keeps none.
 #[derive(Clone, Debug)]
 pub struct SetupScreen {
-    /// Why the setup text that is there cannot be used, and what belongs to it
-    /// on rows of its own. None if there is no setup text.
+    /// Why the setup text that is there, or the one that was pasted last, cannot be
+    /// used, and what belongs to it on rows of its own.
+    pub problem: Option<(Text, Vec<Shown>)>,
+    /// Whether another one is in force, which this one is to replace. Then there is
+    /// a way back.
+    pub replacing: bool,
+}
+
+/// The settings.
+#[derive(Clone, Debug)]
+pub struct SettingsScreen {
+    /// The relay a host would use.
+    pub relay: Option<Relay>,
+    /// What there is to say of the file beside the program, whether or not it is
+    /// the one in force.
+    pub beside: Option<Text>,
+    /// Where the audit logs are, on a row of its own.
+    pub log_folder: Shown,
+    /// The version of the app.
+    pub version: &'static str,
+    /// Whether a session ends if the window should draw and does not. The settings
+    /// have to say it if not.
+    pub frames_watched: bool,
+    /// What went wrong, and what belongs to it on rows of its own.
     pub problem: Option<(Text, Vec<Shown>)>,
 }
 
@@ -268,6 +292,7 @@ pub fn title(screen: &Screen) -> Text {
         Screen::Approval(_) => Text::TitleRequest,
         Screen::Live(_) => Text::TitleSession,
         Screen::Setup(_)
+        | Screen::Settings(_)
         | Screen::Start(_)
         | Screen::Starting
         | Screen::Invite(_)

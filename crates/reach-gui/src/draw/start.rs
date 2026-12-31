@@ -2,7 +2,7 @@
 //! gets its field later in milestone 3.
 
 use egui::Ui;
-use reach_app::{Control, SetupScreen, StartScreen, Text};
+use reach_app::{Control, SettingsScreen, SetupScreen, StartScreen, Text};
 
 use super::look::{self, GAP, Tone};
 use super::{Pen, said_with_rows, say};
@@ -12,6 +12,18 @@ pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
     pen.page_with_buttons(ui, &[], &[], |ui, _| {
         say(ui, Text::SetupHeading, language, Tone::Heading);
+        if let Some((sentence, rows)) = &screen.problem {
+            said_with_rows(ui, *sentence, rows, language);
+        }
+    });
+}
+
+/// Nobody comes here yet: the button for it is not drawn, nor are those of this
+/// screen (milestone 3, Task 21).
+pub(super) fn settings(ui: &mut Ui, screen: &SettingsScreen, pen: &mut Pen<'_>) {
+    let language = pen.language();
+    pen.page_with_buttons(ui, &[], &[], |ui, _| {
+        say(ui, Text::Settings, language, Tone::Heading);
         if let Some((sentence, rows)) = &screen.problem {
             said_with_rows(ui, *sentence, rows, language);
         }

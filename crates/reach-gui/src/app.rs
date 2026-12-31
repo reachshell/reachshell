@@ -6,12 +6,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::ViewportCommand;
-use reach_app::{Action, Driver, Effect, Frame, Language, Text};
+use reach_app::{Action, Driver, Effect, Frame, Language, Store, Text};
 use tokio::sync::mpsc;
 
 use crate::draw;
 use crate::life::Ending;
 use crate::platform;
+use crate::settings::{Keep, Settings};
 use crate::window::{Signal, ask_for_the_next_frame, commands_for, show_folder};
 
 /// The one window of the app.
@@ -20,6 +21,8 @@ pub(crate) struct Window {
     /// What the driver has for the window to do.
     effects: mpsc::Receiver<Effect>,
     ending: Ending,
+    /// What it hands on to the disk. Nothing here waits for that.
+    settings: Settings,
     signal: Signal,
     /// Whether the first frame's commands have been sent. Later the place of the
     /// window is the person's business.
@@ -35,10 +38,12 @@ impl Window {
     pub(crate) fn new(
         driver: Driver,
         effects: mpsc::Receiver<Effect>,
+        store: Store,
         ending: Ending,
         was_drawn: Arc<AtomicBool>,
     ) -> Self {
         Self {
+            settings: Settings::new(store, driver.clone()),
             driver,
             effects,
             ending,
@@ -99,9 +104,9 @@ impl Window {
                     self.exits = true;
                     self.ending.needs_no_wait();
                 }
-                // Nothing stores it yet: the language is that of the program again
-                // at the next start.
-                Effect::StoreLanguage(_) => {}
+                Effect::StoreLanguage(_) | Effect::StoreSetup(_) | Effect::ForgetSetup => {
+                    keeps(effect, &self.settings);
+                }
                 // Among the commands above.
                 Effect::RaiseWindow => {}
                 // The driver's own.
@@ -114,6 +119,16 @@ impl Window {
     fn is_over(&mut self) {
         self.ending.end();
     }
+}
+
+/// Hands on what is to be kept on the disk, and nothing else.
+pub(crate) fn keeps(effect: Effect, settings: &Settings) {
+    settings.keep(match effect {
+        Effect::StoreLanguage(language) => Keep::Language(language),
+        Effect::StoreSetup(text) => Keep::Setup(text),
+        Effect::ForgetSetup => Keep::NoSetup,
+        _ => return,
+    });
 }
 
 impl eframe::App for Window {

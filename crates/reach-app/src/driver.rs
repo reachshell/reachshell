@@ -121,13 +121,18 @@ impl Driver {
     pub fn report(&self, report: Report) {
         match report {
             Report::StartFailed(_) | Report::HostClosed { .. } => {}
-            Report::LanguageStored(_) | Report::FolderShown(_) => {
+            Report::LanguageStored(_)
+            | Report::FolderShown(_)
+            | Report::SetupStored(_)
+            | Report::SetupForgotten(_) => {
                 self.0.change(|model, now| model.app.report(report, now));
             }
         }
     }
 
-    /// The setup text for the next host.
+    /// The setup text for the next host. The window sets it when it has carried out
+    /// [`Effect::StoreSetup`] or [`Effect::ForgetSetup`], before it reports so: until
+    /// then the model starts none.
     pub fn set_setup(&self, setup: Option<RelaySetup>) {
         self.0.model().0.setup = setup.map(Arc::new);
     }
@@ -341,6 +346,8 @@ impl Shared {
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow
                     | Effect::StoreLanguage(_)
+                    | Effect::StoreSetup(_)
+                    | Effect::ForgetSetup
                     | Effect::Exit => model.for_window.keep(effect),
                 }
             }

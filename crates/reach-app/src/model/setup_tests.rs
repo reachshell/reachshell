@@ -1,0 +1,504 @@
+//! The setup text and the settings: what the model takes, what it keeps of it, and
+//! that a relay never changes under a host.
+
+use std::time::Instant;
+
+use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::setup::RelaySetup;
+
+use super::tests::{at_end, at_start, invite_ready, nothing, offer, on_every_screen, start};
+use super::*;
+use crate::screen::{SettingsScreen, Source, relay_of};
+
+const TOKEN: &str = "a-token-of-a-test";
+
+fn setup(host: &str) -> RelaySetup {
+    RelaySetup {
+        relay: RelayUrl::parse(&format!("wss://{host}/path")).unwrap(),
+        access_token: Some(AccessToken::parse(TOKEN).unwrap()),
+    }
+}
+
+fn text() -> String {
+    setup("new.example").encode().to_string()
+}
+
+fn pasted(text: &str) -> Action {
+    Action::PasteSetup(text.to_owned().into())
+}
+
+fn stored() -> Report {
+    Report::SetupStored(Ok(relay_of(&setup("new.example"), Source::Stored)))
+}
+
+fn app_with(setup: SetupAtStart, now: Instant) -> App {
+    App::new(Start { setup, ..start() }, now)
+}
+
+fn without_one(now: Instant) -> App {
+    app_with(SetupAtStart::Missing, now)
+}
+
+fn relay_from(source: Source) -> SetupAtStart {
+    SetupAtStart::Ready(relay_of(&setup("relay.example"), source))
+}
+
+fn at_settings(now: Instant) -> App {
+    let mut app = at_start(now);
+    nothing(&app.action(Action::OpenSettings, now));
+    app
+}
+
+fn replacing(now: Instant) -> App {
+    let mut app = at_settings(now);
+    nothing(&app.action(Action::ReplaceSetup, now));
+    app
+}
+
+#[track_caller]
+fn settings(app: &App) -> &SettingsScreen {
+    match app.screen() {
+        Screen::Settings(settings) => settings,
+        other => panic!("not the settings: {other:?}"),
+    }
+}
+
+/// The problem that Setup names, with its rows.
+#[track_caller]
+fn setup_problem(app: &App) -> Option<(Text, Vec<&str>)> {
+    match app.screen() {
+        Screen::Setup(setup) => setup.problem.as_ref().map(said),
+        other => panic!("not the setup: {other:?}"),
+    }
+}
+
+fn said(problem: &(Text, Vec<Shown>)) -> (Text, Vec<&str>) {
+    let rows = problem.1.iter().map(Shown::as_str).collect();
+    (problem.0, rows)
+}
+
+#[track_caller]
+fn is_refused(text: &str, sentence: Text) {
+    let now = Instant::now();
+    for mut app in [without_one(now), replacing(now)] {
+        let before = app.revision();
+        nothing(&app.action(pasted(text), now));
+        // No row: what was pasted is never shown again.
+        assert_eq!(setup_problem(&app), Some((sentence, vec![])));
+        assert!(app.revision() > before);
+        assert_eq!(offer(&app, Control::Continue), Some(true));
+        // The next one is judged by itself.
+        let effects = app.action(pasted(&self::text()), now);
+        assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
+        assert_eq!(setup_problem(&app), None);
+    }
+}
+
+#[test]
+fn a_pasted_invite_says_it_is_an_invite() {
+    is_refused("rs1.AAAA", Text::SetupAnInvite);
+}
+
+#[test]
+fn something_else_says_that_it_is_no_setup_text() {
+    is_refused("", Text::SetupNotOne);
+    is_refused("hello", Text::SetupNotOne);
+}
+
+#[test]
+fn a_part_of_a_setup_text_says_that_it_is_damaged() {
+    let mut cut = text();
+    cut.pop();
+    is_refused(&cut, Text::SetupDamaged);
+}
+
+#[test]
+fn a_setup_text_of_a_later_version_says_so() {
+    is_refused("rss9.AAAA", Text::SetupNewer);
+}
+
+#[test]
+fn a_text_that_is_too_long_says_so() {
+    is_refused(&"a".repeat(1025), Text::SetupTooLong);
+    is_refused(&"a".repeat(1 << 20), Text::SetupTooLong);
+}
+
+/// The codec makes no text with such an address, so this one is made by hand.
+#[test]
+fn a_relay_that_is_not_allowed_says_so() {
+    use reach_proto::setup::SetupError;
+    let error = RelayUrl::parse("ws://relay.example").unwrap_err();
+    let sentence = crate::settings::sentence(&SetupError::BadRelay(error));
+    assert_eq!(sentence, Text::SetupBadRelay);
+}
+
+/// It is on its way to the disk, and the one who has that says when it is there.
+#[test]
+fn a_text_that_counts_is_stored_once_and_then_brings_start() {
+    let now = Instant::now();
+    for mut app in [without_one(now), replacing(now)] {
+        // As a chat hands it on.
+        let effects = app.action(pasted(&format!("\u{201c}{}\u{201d}\n", text())), now);
+        assert!(
+            matches!(&effects[..], [Effect::StoreSetup(cleaned)] if **cleaned == text()),
+            "{effects:?}"
+        );
+        nothing(&app.action(pasted(&text()), now));
+        nothing(&app.report(stored(), now));
+        let Screen::Start(start) = app.screen() else {
+            panic!("{:?}", app.screen());
+        };
+        assert_eq!(start.relay.host_and_port.as_str(), "new.example");
+        assert!(start.relay.has_token);
+        assert_eq!(start.relay.source, Source::Stored);
+        assert_eq!(offer(&app, Control::GetHelp), Some(true));
+        // Also after the next look at the settings and back.
+        app.action(Action::OpenSettings, now);
+        let relay = settings(&app).relay.as_ref().unwrap();
+        assert_eq!(relay.host_and_port.as_str(), "new.example");
+        app.action(Action::LeaveSettings, now);
+        assert!(matches!(app.screen(), Screen::Start(start)
+            if start.relay.host_and_port.as_str() == "new.example"));
+    }
+}
+
+#[test]
+fn after_acceptance_the_model_holds_no_text() {
+    let now = Instant::now();
+    let text = text();
+    let mut app = without_one(now);
+    let paste = pasted(&text);
+    assert_eq!(format!("{paste:?}"), "PasteSetup(<redacted>)");
+    let effects = app.action(paste, now);
+    assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
+    let is_silent = |said: String| {
+        assert!(!said.contains(TOKEN) && !said.contains("rss1."), "{said}");
+    };
+    is_silent(format!("{effects:?}"));
+    is_silent(format!("{:?} {:?}", app.screen(), app.start.setup));
+    let report = stored();
+    is_silent(format!("{report:?}"));
+    app.report(report, now);
+    is_silent(format!("{:?} {:?}", app.screen(), app.start.setup));
+    app.action(Action::OpenSettings, now);
+    is_silent(format!("{:?}", app.screen()));
+}
+
+#[test]
+fn a_store_that_fails_says_so_and_stays_on_setup() {
+    let now = Instant::now();
+    for (mut app, was_replacing) in [(without_one(now), false), (replacing(now), true)] {
+        app.action(pasted(&text()), now);
+        nothing(&app.report(Report::SetupStored(Err("no space\u{1b}[2J".into())), now));
+        let expected = (Text::FailedIo, vec!["no space\u{fffd}[2J"]);
+        assert_eq!(setup_problem(&app), Some(expected));
+        assert!(matches!(app.screen(), Screen::Setup(s) if s.replacing == was_replacing));
+        // Nothing changed: without a relay no host, and else the one before.
+        assert_eq!(offer(&app, Control::GetHelp), None);
+        assert_eq!(offer(&app, Control::Continue), Some(true));
+        let effects = app.action(pasted(&text()), now);
+        assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
+        if was_replacing {
+            app.report(Report::SetupStored(Err("no".into())), now);
+            app.action(Action::LeaveSettings, now);
+            let relay = settings(&app).relay.as_ref().unwrap();
+            assert_eq!(relay.host_and_port.as_str(), "relay.example:443");
+        }
+    }
+}
+
+/// Between "Continue" and the answer it is not known which relay the next host
+/// would use.
+#[test]
+fn while_it_is_being_stored_or_forgotten_nothing_else_can_be_done() {
+    let now = Instant::now();
+    let mut storing = replacing(now);
+    storing.action(pasted(&text()), now);
+    let mut forgetting = at_settings(now);
+    forgetting.action(Action::ForgetSetup, now);
+    for mut app in [storing, forgetting] {
+        for one in app.offers() {
+            let harmless = matches!(
+                one.control,
+                Control::LanguageSwitch | Control::ShowLogFolder
+            );
+            assert_eq!(one.enabled, harmless, "{:?}", one.control);
+        }
+        for action in [
+            pasted(&text()),
+            Action::LeaveSettings,
+            Action::ReplaceSetup,
+            Action::ForgetSetup,
+            Action::OpenSettings,
+            Action::GetHelp,
+        ] {
+            nothing(&app.action(action, now));
+        }
+        // The window closes all the same.
+        let effects = app.action(Action::CloseWindow, now);
+        assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+    }
+}
+
+/// Of what nobody asked for nothing is believed.
+#[test]
+fn an_answer_that_nobody_waits_for_changes_nothing() {
+    let now = Instant::now();
+    let answers = || {
+        [
+            stored(),
+            Report::SetupStored(Err("why".into())),
+            Report::SetupForgotten(Ok(())),
+            Report::SetupForgotten(Err("why".into())),
+        ]
+    };
+    for at in 0..on_every_screen(now).len() {
+        for answer in answers() {
+            let mut app = on_every_screen(now).remove(at);
+            let before = format!("{:?} {:?}", app.screen(), app.start.setup);
+            nothing(&app.report(answer, now));
+            assert_eq!(format!("{:?} {:?}", app.screen(), app.start.setup), before);
+        }
+    }
+    // Nor of the other one.
+    let mut app = replacing(now);
+    app.action(pasted(&text()), now);
+    nothing(&app.report(Report::SetupForgotten(Ok(())), now));
+    assert_eq!(offer(&app, Control::Continue), Some(false));
+}
+
+#[test]
+fn settings_are_offered_on_start_only() {
+    let now = Instant::now();
+    for app in on_every_screen(now) {
+        let expected = matches!(app.screen(), Screen::Start(_)).then_some(true);
+        assert_eq!(offer(&app, Control::Settings), expected);
+    }
+    // And where another setup text would help, once that host is closed.
+    let mut app = at_start(now);
+    app.action(Action::GetHelp, now);
+    let error = ConnectorError::Unauthorized;
+    app.event(HostEvent::RelayFailed { error }, now);
+    assert!(matches!(app.screen(), Screen::Ended(_)));
+    assert_eq!(offer(&app, Control::Settings), Some(false));
+    nothing(&app.action(Action::OpenSettings, now));
+    app.report(Report::HostClosed { in_time: true }, now);
+    assert_eq!(offer(&app, Control::Settings), Some(true));
+    app.action(Action::OpenSettings, now);
+    assert!(matches!(app.screen(), Screen::Settings(_)));
+    // What ended before has been left behind.
+    app.action(Action::LeaveSettings, now);
+    assert!(matches!(app.screen(), Screen::Start(_)));
+    // Any other end has none.
+    let mut app = at_end(now);
+    app.report(Report::HostClosed { in_time: true }, now);
+    assert_eq!(offer(&app, Control::Settings), None);
+}
+
+#[test]
+fn a_relay_never_changes_under_a_host() {
+    let now = Instant::now();
+    // Cancelled and not closed yet, and one that never closes.
+    let mut app = at_start(now);
+    app.action(Action::GetHelp, now);
+    app.event(invite_ready(), now);
+    app.action(Action::Cancel, now);
+    assert_eq!(offer(&app, Control::Settings), Some(false));
+    nothing(&app.action(Action::OpenSettings, now));
+    assert!(matches!(app.screen(), Screen::Start(_)));
+    app.report(Report::HostClosed { in_time: true }, now);
+    assert_eq!(offer(&app, Control::Settings), Some(true));
+    for mut app in on_every_screen(now) {
+        if app.host == HostIs::Absent {
+            continue;
+        }
+        for action in [
+            pasted(&text()),
+            Action::ReplaceSetup,
+            Action::ForgetSetup,
+            Action::OpenSettings,
+        ] {
+            nothing(&app.action(action, now));
+        }
+    }
+}
+
+#[test]
+fn setup_offers_a_way_back_only_where_there_is_one() {
+    let now = Instant::now();
+    let controls = |app: &App| {
+        let offers = app.offers().into_iter();
+        offers.map(|one| one.control).collect::<Vec<_>>()
+    };
+    let first = [
+        Control::LanguageSwitch,
+        Control::SetupField,
+        Control::PasteFromClipboard,
+        Control::Continue,
+    ];
+    let mut app = without_one(now);
+    assert_eq!(controls(&app), first);
+    nothing(&app.action(Action::LeaveSettings, now));
+    assert!(matches!(app.screen(), Screen::Setup(_)));
+    let mut app = replacing(now);
+    assert_eq!(
+        controls(&app),
+        [
+            Control::LanguageSwitch,
+            Control::SetupField,
+            Control::PasteFromClipboard,
+            Control::Back,
+            Control::Continue,
+        ]
+    );
+    app.action(Action::LeaveSettings, now);
+    settings(&app);
+}
+
+#[test]
+fn forget_returns_to_setup() {
+    let now = Instant::now();
+    let mut app = at_settings(now);
+    let effects = app.action(Action::ForgetSetup, now);
+    assert!(matches!(effects[..], [Effect::ForgetSetup]), "{effects:?}");
+    settings(&app);
+    nothing(&app.report(Report::SetupForgotten(Ok(())), now));
+    assert_eq!(setup_problem(&app), None);
+    assert!(matches!(app.screen(), Screen::Setup(setup) if !setup.replacing));
+    assert_eq!(offer(&app, Control::GetHelp), None);
+    // The next one is taken as the first was.
+    app.action(pasted(&text()), now);
+    app.report(stored(), now);
+    assert!(matches!(app.screen(), Screen::Start(_)));
+}
+
+#[test]
+fn a_setup_that_could_not_be_forgotten_stays_and_is_said() {
+    let now = Instant::now();
+    let mut app = at_settings(now);
+    app.action(Action::ForgetSetup, now);
+    nothing(&app.report(Report::SetupForgotten(Err("denied".into())), now));
+    let problem = settings(&app).problem.as_ref().map(said);
+    assert_eq!(problem, Some((Text::FailedIo, vec!["denied"])));
+    assert!(settings(&app).relay.is_some());
+    assert_eq!(offer(&app, Control::ForgetSetup), Some(true));
+    // The second time says nothing of the first.
+    app.action(Action::ForgetSetup, now);
+    assert!(settings(&app).problem.is_none());
+}
+
+/// The file beside the program is not the app's to remove.
+#[test]
+fn only_what_was_stored_can_be_forgotten() {
+    let now = Instant::now();
+    for (source, expected) in [(Source::Stored, Some(true)), (Source::BesideProgram, None)] {
+        let mut app = app_with(relay_from(source), now);
+        app.action(Action::OpenSettings, now);
+        assert_eq!(offer(&app, Control::ForgetSetup), expected);
+        assert_eq!(offer(&app, Control::ReplaceSetup), Some(true));
+        let forgets = app.action(Action::ForgetSetup, now);
+        assert_eq!(forgets.len(), usize::from(expected.is_some()));
+    }
+}
+
+#[test]
+fn a_stored_problem_names_file_and_reason_on_rows_of_their_own() {
+    let now = Instant::now();
+    let found = crate::Found::StoredUnusable {
+        file: "/config/reachshell/relay_setup".into(),
+        why: crate::Unusable::Io(std::io::ErrorKind::PermissionDenied),
+    };
+    let app = app_with(found.at_start().0, now);
+    let rows = vec!["/config/reachshell/relay_setup", "permission denied"];
+    assert_eq!(setup_problem(&app), Some((Text::FailedIo, rows)));
+}
+
+#[test]
+fn the_settings_name_the_relay_the_folder_and_the_version() {
+    let now = Instant::now();
+    let beside_note = Some(Text::SetupDamaged);
+    let start = Start {
+        beside_note,
+        log_folder: "/lo\u{202e}gs ".into(),
+        version: "1.2.3",
+        ..start()
+    };
+    let mut app = App::new(start, now);
+    app.action(Action::OpenSettings, now);
+    let shown = settings(&app);
+    let relay = shown.relay.as_ref().unwrap();
+    assert_eq!(relay.host_and_port.as_str(), "relay.example:443");
+    assert!(relay.has_token && relay.source == Source::Stored);
+    assert_eq!(shown.beside, beside_note);
+    // By the rule for names. The folder that is shown is the real one.
+    assert_eq!(shown.log_folder.as_str(), "/lo\u{fffd}gs\u{fffd}");
+    let effects = app.action(Action::ShowLogFolder, now);
+    assert!(
+        matches!(&effects[..], [Effect::ShowFolder(path)] if path.as_os_str() == "/lo\u{202e}gs ")
+    );
+    assert_eq!(settings(&app).version, "1.2.3");
+    assert!(settings(&app).problem.is_none());
+}
+
+#[test]
+fn settings_say_when_frames_are_not_watched() {
+    let now = Instant::now();
+    for watch_frames in [true, false] {
+        let start = Start {
+            watch_frames,
+            ..start()
+        };
+        let mut app = App::new(start, now);
+        app.action(Action::OpenSettings, now);
+        assert_eq!(settings(&app).frames_watched, watch_frames);
+    }
+}
+
+#[test]
+fn a_folder_that_could_not_be_shown_is_said_in_the_settings() {
+    let now = Instant::now();
+    let mut app = at_settings(now);
+    app.report(Report::FolderShown(Err("denied".into())), now);
+    let problem = settings(&app).problem.as_ref().map(said);
+    assert_eq!(
+        problem,
+        Some((Text::FolderNotShown, vec!["/logs", "denied"]))
+    );
+    app.report(Report::FolderShown(Ok(())), now);
+    assert!(settings(&app).problem.is_none());
+    // What is said of something else stays.
+    app.action(Action::ForgetSetup, now);
+    app.report(Report::SetupForgotten(Err("denied".into())), now);
+    app.report(Report::FolderShown(Ok(())), now);
+    assert!(settings(&app).problem.is_some());
+    // Where no folder can be shown there is no button that would have to say why.
+    for shows_folder in [ShowsFolder::NoProgram, ShowsFolder::Elevated] {
+        let start = Start {
+            shows_folder,
+            ..start()
+        };
+        let mut app = App::new(start, now);
+        app.action(Action::OpenSettings, now);
+        assert_eq!(offer(&app, Control::ShowLogFolder), None);
+    }
+}
+
+/// The driver failed while the disk was being waited for: what the answer brings
+/// must not take the end screen away.
+#[test]
+fn an_answer_after_the_driver_failed_leaves_the_end_screen() {
+    let now = Instant::now();
+    let mut storing = replacing(now);
+    storing.action(pasted(&text()), now);
+    let mut forgetting = at_settings(now);
+    forgetting.action(Action::ForgetSetup, now);
+    for (mut app, answer) in [
+        (storing, stored()),
+        (forgetting, Report::SetupForgotten(Ok(()))),
+    ] {
+        app.driver_has_failed(now);
+        nothing(&app.report(answer, now));
+        assert!(matches!(app.screen(), Screen::Ended(_)));
+        assert_eq!(offer(&app, Control::NewInvite), Some(false));
+    }
+}

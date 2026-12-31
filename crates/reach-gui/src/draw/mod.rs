@@ -56,6 +56,7 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
     let mut pen = Pen { frame, turn, out };
     match &frame.screen {
         Screen::Setup(screen) => start::setup(ui, screen, &mut pen),
+        Screen::Settings(screen) => start::settings(ui, screen, &mut pen),
         Screen::Start(screen) => start::start(ui, screen, &mut pen),
         Screen::Starting => start::starting(ui, &mut pen),
         Screen::Invite(screen) => invite::invite(ui, screen, &mut pen),
@@ -201,7 +202,8 @@ impl Pen<'_> {
         }
     }
 
-    /// What a button says and does. None for the two controls that are no button.
+    /// What a button says and does. None for the two controls that are no button,
+    /// and for those that are not drawn yet.
     fn words_of(&self, control: Control) -> Option<(Text, Action)> {
         let screen = &self.frame.screen;
         Some(match control {
@@ -241,6 +243,15 @@ impl Pen<'_> {
             Control::Close => (Text::Close, Action::Close),
             Control::ShowLogFolder => (Text::ShowLogFolder, Action::ShowLogFolder),
             Control::CodeBoxes | Control::LanguageSwitch => return None,
+            // Not drawn yet: Setup and the settings get theirs in Task 21 of
+            // milestone 3, and with them come the words that are missing.
+            Control::SetupField
+            | Control::PasteFromClipboard
+            | Control::Continue
+            | Control::Settings
+            | Control::Back
+            | Control::ReplaceSetup
+            | Control::ForgetSetup => return None,
         })
     }
 
@@ -404,6 +415,7 @@ fn part(
 fn name(screen: &Screen) -> &'static str {
     match screen {
         Screen::Setup(_) => "setup",
+        Screen::Settings(_) => "settings",
         Screen::Start(_) => "start",
         Screen::Starting => "starting",
         Screen::Invite(_) => "invite",
