@@ -84,6 +84,9 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::SetupNotForgotten => {
             "Der Einrichtungs-Text konnte nicht vollständig entfernt werden. Hier ist der Grund:"
         }
+        Text::DiskIsLate => {
+            "Der Datenträger hat noch nicht geantwortet. Sobald er antwortet, geht es hier weiter."
+        }
 
         // The settings file beside the program.
         Text::BesideUnusable => {

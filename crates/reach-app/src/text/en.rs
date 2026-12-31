@@ -72,6 +72,7 @@ pub(super) fn en(text: Text) -> &'static str {
         Text::SetupNotForgotten => {
             "The setup text could not be removed completely. Here is the reason:"
         }
+        Text::DiskIsLate => "The disk has not answered yet. You can go on here as soon as it does.",
 
         // The settings file beside the program.
         Text::BesideUnusable => "The settings file beside the program cannot be used:",

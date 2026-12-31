@@ -1,8 +1,6 @@
 //! The setup text on its way through the window, the relay that Start names, and the
 //! settings.
 
-use std::time::Instant;
-
 use egui::{Event, Key, Modifiers, ViewportCommand};
 use reach_app::{Action, App, Control, Language, Problem, Screen, Source, Text, fill};
 use reach_proto::limits::MAX_SETUP_TEXT_LEN;
@@ -529,41 +527,28 @@ fn the_settings_say_each_problem() {
     }
 }
 
-/// A sentence that is to say that the disk has not answered has its place among the
-/// problems of all three screens: what is there, as long as it will be, moves no
-/// button out of the window.
+/// On the three screens that wait for the disk, in the smallest window: the sentence is
+/// whole, and it moves no button out.
 #[test]
-fn a_problem_has_a_place_on_each_screen_that_waits_for_the_disk() {
-    let now = Instant::now();
+fn a_disk_that_is_late_is_said_on_each_screen_that_waits_for_it() {
     for language in LANGUAGES {
-        let mut asks = [
-            setting_up(language),
-            replacing(language),
-            at_settings(started(language, false)),
-            started(language, false),
-        ];
-        for app in &mut asks {
-            app.tick(now);
-            let mut frame = frame_of(app);
-            // Of the length of the one that is proposed.
-            let sentence = Text::SetupDamaged;
-            let problem = Problem {
-                of: None,
-                sentence,
-                rows: Vec::new(),
-            };
-            match &mut frame.screen {
-                Screen::Setup(screen) => screen.problems.push(problem),
-                Screen::Settings(screen) => screen.problems.push(problem),
-                Screen::Start(screen) => screen.problems.push(problem),
-                other => panic!("{other:?}"),
-            }
+        let late = every_screen(language);
+        let late: Vec<_> = late
+            .iter()
+            .filter(|(name, _)| name.ends_with("the disk is late"))
+            .collect();
+        assert_eq!(late.len(), 3);
+        for (screen, app) in late {
+            let frame = frame_of(app);
             let window = Window::of(frame.clone());
-            is_whole(&window, sentence.in_language(language));
+            is_whole(&window, Text::DiskIsLate.in_language(language));
             for offer in &frame.offers {
                 for name in names(*offer, &frame) {
                     let place = window.control(name).rect;
-                    assert!(Window::window_rect().contains_rect(place), "{name}");
+                    assert!(
+                        Window::window_rect().contains_rect(place),
+                        "{screen}: {name}"
+                    );
                 }
             }
         }

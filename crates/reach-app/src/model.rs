@@ -381,9 +381,8 @@ enum Order {
 struct Asked {
     order: Order,
     at: Instant,
-    /// Whether the time it had is over. Then the person can go away from it. A
-    /// sentence that says so has its place at the top of the problems of Setup, the
-    /// settings and Start, for as long as this is so.
+    /// Whether the time it had is over. Then the person can go away from it,
+    /// and the screen says why nothing can be started.
     is_late: bool,
 }
 
@@ -1280,7 +1279,24 @@ impl App {
 
     fn show(&mut self, screen: Screen) {
         self.screen = screen;
+        self.says_if_late();
         self.raise();
+    }
+
+    /// Says on a screen that has just come, or on the one that is there when the time is
+    /// over, that the disk is late. Each answer puts something else in the place of all
+    /// that is said, so this goes with it.
+    fn says_if_late(&mut self) {
+        if self.asked.as_ref().is_some_and(|asked| asked.is_late)
+            && let Some(problems) = self.problems()
+        {
+            let late = Problem {
+                of: None,
+                sentence: Text::DiskIsLate,
+                rows: Vec::new(),
+            };
+            problems.insert(0, late);
+        }
     }
 
     /// Brings what the screen shows of the time up to date.
@@ -1297,6 +1313,7 @@ impl App {
             && now.saturating_duration_since(asked.at) >= DISK_ANSWERS_WITHIN
         {
             asked.is_late = true;
+            self.says_if_late();
             self.raise();
         }
         let since = |from: Option<Instant>| {

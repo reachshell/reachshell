@@ -277,13 +277,19 @@ fn settings(relay: [Says; 3], stored: bool) -> Vec<Says> {
     says
 }
 
+/// This screen, while an answer of the disk is late: that is said below its heading.
+fn late(mut says: Vec<Says>) -> Vec<Says> {
+    says.insert(1, S(Text::DiskIsLate));
+    says
+}
+
 fn has_to_say(name: &str) -> Vec<Says> {
     match name {
         "Setup" => setup(false),
         "Setup, replacing" | "Setup, the disk is asked" => setup(true),
-        "Settings" | "Settings, the disk is asked" | "Settings, the disk is late" => {
-            settings(usual_relay(), true)
-        }
+        "Setup, the disk is late" => late(setup(true)),
+        "Settings" | "Settings, the disk is asked" => settings(usual_relay(), true),
+        "Settings, the disk is late" => late(settings(usual_relay(), true)),
         "Settings, beside" => {
             let source = Text::FromBesideProgram;
             let relay = relay("relay.example.org:8443", Text::WithoutToken, source);
@@ -294,7 +300,8 @@ fn has_to_say(name: &str) -> Vec<Says> {
             says.insert(1, S(Text::FramesNotWatched));
             says
         }
-        "Start" | "Start, the disk is late" => start(Text::RunningAsUser),
+        "Start" => start(Text::RunningAsUser),
+        "Start, the disk is late" => late(start(Text::RunningAsUser)),
         "Start, elevated" => start(Text::RunningAsAdministrator),
         "Start, a problem" => {
             let mut says = start(Text::RunningAsUser);

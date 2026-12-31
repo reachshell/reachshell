@@ -511,6 +511,9 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
     let asked_before = || asked_a_while_ago(language, "anna");
     let mut storing = replacing(language);
     storing.action(Action::PasteSetup(setup().encode()), now);
+    let mut storing_late = replacing(language);
+    storing_late.action(Action::PasteSetup(setup().encode()), now);
+    storing_late.tick(now + DISK_ANSWERS_WITHIN);
     let mut forgetting = at_settings(started(language, false));
     forgetting.action(Action::ForgetSetup, now);
     let late = || {
@@ -531,6 +534,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Setup", setting_up(language)),
         ("Setup, replacing", replacing(language)),
         ("Setup, the disk is asked", storing),
+        ("Setup, the disk is late", storing_late),
         ("Settings", at_settings(started(language, false))),
         ("Settings, beside", at_settings(beside)),
         ("Settings, the disk is asked", forgetting),

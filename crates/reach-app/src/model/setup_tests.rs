@@ -621,6 +621,99 @@ fn a_disk_that_does_not_answer_holds_nobody() {
     }
 }
 
+/// "Get help", "Continue", "Replace setup text" and "Forget" are held back then, and
+/// this says why: on each of the three screens, not before, and no longer than so.
+#[test]
+fn a_disk_that_is_late_is_said_until_it_answers() {
+    let begin = Instant::now();
+    let now = begin + DISK_ANSWERS_WITHIN;
+    let late = || (None, Text::DiskIsLate, vec![]);
+    let storing = || {
+        let mut app = replacing(begin);
+        app.action(pasted(&text()), begin);
+        app
+    };
+    let forgetting = || {
+        let mut app = at_settings(begin);
+        app.action(Action::ForgetSetup, begin);
+        app
+    };
+    let first = || {
+        let mut app = app_with(SetupAtStart::Missing, begin);
+        app.action(pasted(&text()), begin);
+        app
+    };
+    for mut app in [storing(), forgetting(), first()] {
+        nothing(&app.tick(now - Duration::from_millis(1)));
+        assert_eq!(problems(&app), []);
+        // Once, however often time passes.
+        for seconds in 0..3 {
+            nothing(&app.tick(now + Duration::from_secs(seconds)));
+            assert_eq!(problems(&app), [late()]);
+        }
+    }
+    // Also if the press itself comes as the time is over, and on every screen that a
+    // person goes to and comes back to.
+    for mut app in [storing(), forgetting()] {
+        for action in [
+            Action::LeaveSettings,
+            Action::LeaveSettings,
+            Action::OpenSettings,
+            Action::LeaveSettings,
+        ] {
+            app.action(action, now);
+            assert_eq!(problems(&app), [late()], "{:?}", app.screen());
+        }
+    }
+    // What is said of the folder stands below it, and takes nothing of it away.
+    let mut app = forgetting();
+    app.tick(now);
+    app.report(Report::FolderShown(Err("denied".into())), now);
+    let not_shown = (None, Text::FolderNotShown, vec!["/logs", "denied"]);
+    assert_eq!(problems(&app), [late(), not_shown]);
+    app.report(Report::FolderShown(Ok(())), now);
+    assert_eq!(problems(&app), [late()]);
+
+    // With the answer it goes, whatever that is and wherever the person is.
+    for times in 0..=2 {
+        for answer in [stored(), Report::SetupStored(Err("denied".into()))] {
+            let mut app = storing();
+            for _ in 0..times {
+                app.action(Action::LeaveSettings, now);
+            }
+            app.tick(now);
+            assert_eq!(problems(&app), [late()]);
+            app.report(answer, now);
+            app.tick(now + Duration::from_secs(1));
+            assert!(!problems(&app).contains(&late()), "{times}");
+        }
+    }
+    for times in 0..=1 {
+        let left = || relay_from(Source::Stored);
+        for answer in [
+            forgotten(SetupAtStart::Missing),
+            not_forgotten("denied", left()),
+        ] {
+            let mut app = forgetting();
+            for _ in 0..times {
+                app.action(Action::LeaveSettings, now);
+            }
+            app.tick(now);
+            assert_eq!(problems(&app), [late()]);
+            app.report(answer, now);
+            app.tick(now + Duration::from_secs(1));
+            assert!(!problems(&app).contains(&late()), "{times}");
+        }
+    }
+    // The end screen has a sentence of its own for what holds it back: there nothing
+    // goes on with the answer.
+    let mut app = storing();
+    app.tick(now);
+    app.driver_has_failed(now);
+    assert!(matches!(app.screen(), Screen::Ended(ended)
+        if ended.no_other_invite == Some(Text::NoOtherInvite)));
+}
+
 /// Wherever the person is by then.
 #[test]
 fn an_answer_that_comes_late_counts() {

@@ -598,7 +598,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 34. Invariant 11 for an elevated Windows host.
 35. The window draws from a copy and never holds the model's lock while drawing.
 36. "Copy path" / "Pfad kopieren" beside the path of the folder, and four sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; and where an elevated app on Windows does not open the folder of the logs, the one in "Ended". In English as above.
-37. "Forget" looks again for a setup text, and goes to Start with a usable file beside the program. After 10 seconds without an answer of the disk the person can leave the screen; no host starts before the answer.
+37. "Forget" looks again for a setup text, and goes to Start with a usable file beside the program. After 10 seconds without an answer of the disk the person can leave the screen, and Setup, Settings and Start say so until it comes; no host starts before the answer.
 38. The sentences of Setup and Settings, by the maintainer on 2026-12-31, and "a step on the disk did not finish" as the detail of an error, in English only:
 
    | English | German |
@@ -611,6 +611,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
    | This file could not be read. Here is the reason: | Diese Datei konnte nicht gelesen werden. Hier ist der Grund: |
    | The setup text could not be stored. Here is the reason: | Der Einrichtungs-Text konnte nicht gespeichert werden. Hier ist der Grund: |
    | The setup text could not be removed completely. Here is the reason: | Der Einrichtungs-Text konnte nicht vollständig entfernt werden. Hier ist der Grund: |
+   | The disk has not answered yet. You can go on here as soon as it does. (*Decided, number 149.*) | Der Datenträger hat noch nicht geantwortet. Sobald er antwortet, geht es hier weiter. |
    | The settings file beside the program cannot be used: | Die Einstellungsdatei neben dem Programm kann nicht verwendet werden: |
    | Others can read the settings file beside the program, and an access token that is in it. | Andere können die Einstellungsdatei neben dem Programm lesen, auch einen Zugangsschlüssel darin. |
    | Others can change the settings file beside the program, and with it the relay. | Andere können die Einstellungsdatei neben dem Programm ändern und damit das Relay. |

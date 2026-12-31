@@ -107,6 +107,8 @@ texts! {
     SettingNotRead,
     SetupNotStored,
     SetupNotForgotten,
+    /// As long as an answer of the disk is late and something waits for it.
+    DiskIsLate,
 
     // The settings file beside the program.
     /// Above the sentence that says why.
