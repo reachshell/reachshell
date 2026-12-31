@@ -266,7 +266,7 @@ fn while_it_is_being_stored_or_forgotten_nothing_else_can_be_done() {
         for one in app.offers() {
             let harmless = matches!(
                 one.control,
-                Control::LanguageSwitch | Control::ShowLogFolder
+                Control::LanguageSwitch | Control::CopyPath | Control::ShowLogFolder
             );
             assert_eq!(one.enabled, harmless, "{:?}", one.control);
         }
@@ -737,6 +737,44 @@ fn a_folder_that_could_not_be_shown_is_said_in_the_settings() {
         app.action(Action::OpenSettings, now);
         assert_eq!(offer(&app, Control::ShowLogFolder), None);
     }
+}
+
+/// The folder is named there in any case, and "Copy path" beside it says so for as
+/// long as elsewhere. Only a path that stands there as it is can be copied.
+#[test]
+fn the_settings_copy_the_path_of_the_folder() {
+    let begin = Instant::now();
+    let mut app = at_settings(begin);
+    let controls = |app: &App| -> Vec<_> {
+        let offers = app.offers().into_iter();
+        offers.map(|one| one.control).collect()
+    };
+    let expected = [
+        Control::LanguageSwitch,
+        Control::ReplaceSetup,
+        Control::ForgetSetup,
+        Control::CopyPath,
+        Control::ShowLogFolder,
+        Control::Back,
+    ];
+    assert_eq!(controls(&app), expected);
+    assert!(!settings(&app).folder_copied);
+    let effects = app.action(Action::CopyPath, begin);
+    assert!(matches!(&effects[..], [Effect::CopyPath(path)] if path == "/logs"));
+    assert!(settings(&app).folder_copied);
+    let before = app.revision();
+    app.tick(begin + COPIED_FOR);
+    assert!(!settings(&app).folder_copied);
+    assert!(app.revision() > before, "the window would not know");
+
+    let start = Start {
+        log_folder: "/lo\u{202e}gs".into(),
+        ..start()
+    };
+    let mut app = App::new(start, begin);
+    app.action(Action::OpenSettings, begin);
+    assert_eq!(offer(&app, Control::CopyPath), None);
+    nothing(&app.action(Action::CopyPath, begin));
 }
 
 /// The driver failed while the disk was being waited for: what the answer brings

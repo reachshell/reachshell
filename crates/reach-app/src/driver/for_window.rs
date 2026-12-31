@@ -34,7 +34,10 @@ impl ForWindow {
     pub(super) fn shows(&mut self, screen: &Screen) {
         self.0.retain(|one| match one {
             Effect::CopyInvite(_) => matches!(screen, Screen::Invite(_)),
-            Effect::CopyPath(_) => matches!(screen, Screen::Live(_) | Screen::Ended(_)),
+            Effect::CopyPath(_) => matches!(
+                screen,
+                Screen::Live(_) | Screen::Ended(_) | Screen::Settings(_)
+            ),
             Effect::RaiseWindow => matches!(screen, Screen::Approval(_)),
             _ => true,
         });

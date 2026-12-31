@@ -560,6 +560,7 @@ impl App {
                 if relay.is_some_and(|relay| relay.source == Source::Stored) {
                     offers.push(offer(Control::ForgetSetup, can_start));
                 }
+                offers.extend(copy_path);
                 // The folder is named here in any case, so a button that does
                 // nothing would only ask for a reason.
                 if self.start.shows_folder == ShowsFolder::Yes {
@@ -1206,6 +1207,7 @@ impl App {
             },
             beside: self.start.beside.clone(),
             log_folder: path(&self.start.log_folder),
+            folder_copied: false,
             version: self.start.version,
             frames_watched: self.watches_frames(),
             problems: Vec::new(),
@@ -1415,19 +1417,15 @@ impl App {
     /// it is: a character that is not printed is a sign there, and one that is no
     /// text cannot be written.
     fn path_to_copy(&self) -> Option<&str> {
-        let folder = match &self.screen {
-            Screen::Live(live) => &live.folder,
-            Screen::Ended(ended) => &ended.folder,
+        let named = |folder: &Option<Note>| folder.as_ref()?.rows.first().cloned();
+        let drawn = match &self.screen {
+            Screen::Live(live) => named(&live.folder)?,
+            Screen::Ended(ended) => named(&ended.folder)?,
+            Screen::Settings(settings) => settings.log_folder.clone(),
             _ => return None,
         };
         let exact = self.start.log_folder.to_str()?;
-        let is_drawn = |row: &Shown| row.as_str() == exact;
-        folder
-            .as_ref()?
-            .rows
-            .first()
-            .is_some_and(is_drawn)
-            .then_some(exact)
+        (drawn.as_str() == exact).then_some(exact)
     }
 
     fn copy_path(&mut self, now: Instant) -> Vec<Effect> {
@@ -1447,6 +1445,7 @@ impl App {
         match &mut self.screen {
             Screen::Live(live) => Some(&mut live.folder_copied),
             Screen::Ended(ended) => Some(&mut ended.folder_copied),
+            Screen::Settings(settings) => Some(&mut settings.folder_copied),
             _ => None,
         }
     }
@@ -3137,7 +3136,9 @@ pub(crate) mod tests {
             assert_eq!(offer(&app, Control::CopyPath), expected);
         }
         for app in on_every_screen(now) {
-            assert_eq!(offer(&app, Control::CopyPath), None);
+            // These name it in any case.
+            let expected = matches!(app.screen(), Screen::Settings(_)).then_some(true);
+            assert_eq!(offer(&app, Control::CopyPath), expected);
         }
     }
 

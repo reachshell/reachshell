@@ -134,6 +134,8 @@ pub struct SettingsScreen {
     pub beside: Vec<Problem>,
     /// Where the audit logs are, on a row of its own.
     pub log_folder: Shown,
+    /// Whether its path was copied just now.
+    pub folder_copied: bool,
     /// The version of the app.
     pub version: &'static str,
     /// Whether a session ends if the window should draw and does not. The settings

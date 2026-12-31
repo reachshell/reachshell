@@ -684,7 +684,16 @@ fn a_path_is_not_copied_once_its_screen_is_gone() {
         folder: None,
         folder_copied: true,
     });
-    for (screen, is_copied) in [(live, true), (Screen::Closing, false)] {
+    let settings = Screen::Settings(crate::SettingsScreen {
+        relay: None,
+        beside: Vec::new(),
+        log_folder: reach_text::Shown::new(),
+        folder_copied: true,
+        version: "1.2.3",
+        frames_watched: true,
+        problems: Vec::new(),
+    });
+    for (screen, is_copied) in [(live, true), (settings, true), (Screen::Closing, false)] {
         let mut kept = super::for_window::ForWindow::default();
         kept.keep(Effect::CopyPath("/logs".to_owned()));
         kept.shows(&screen);
