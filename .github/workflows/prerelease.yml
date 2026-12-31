@@ -97,6 +97,7 @@ jobs:
           Documentation: https://github.com/reachshell/reachshell
           END
           (cd dist && sha256sum "$program" LICENSE LICENSE-UNICODE README.txt > SHA256SUMS && sha256sum -c SHA256SUMS)
+          packaging/check-archive.sh dist "$sha" "$TARGET" "$program"
           ls -l dist
           echo "program=dist/$program" >> "$GITHUB_OUTPUT"
           echo "artifact=reachshell-${sha:0:7}-$TARGET" >> "$GITHUB_OUTPUT"
@@ -150,6 +151,7 @@ jobs:
           # it on 17 April 2027.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
+            command-line: x86_64-unknown-linux-musl
           - target: aarch64-apple-darwin
             os: macos-latest
           - target: x86_64-apple-darwin
@@ -161,8 +163,12 @@ jobs:
         shell: bash
     env:
       TARGET: ${{ matrix.target }}
+      # The command-line program that lies beside the app, for the same system. On
+      # Linux it is the static one, as above.
+      COMMAND_LINE_TARGET: ${{ matrix.command-line || matrix.target }}
       # As above.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: ''
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C link-arg=-Wl,--no-as-needed -C link-arg=-l:libz.so.1
       # The oldest macOS that the app is for, read by the compiler and written
       # into the bundle.
       MACOSX_DEPLOYMENT_TARGET: '11.0'
@@ -174,29 +180,50 @@ jobs:
       - name: Install pinned toolchain
         run: |
           rustup toolchain install
-          rustup target add "$TARGET"
+          rustup target add "$TARGET" "$COMMAND_LINE_TARGET"
+      - name: Install the musl C compiler
+        # As above.
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends musl-tools
       - name: Name the download
         id: name
         run: |
           sha="$(git rev-parse HEAD)"
           name="reachshell-app-${sha:0:7}-$TARGET"
-          # Where the program is once the download is unpacked.
+          root="unpacked/$name"
+          # Where the two programs are once the download is unpacked.
           case "$RUNNER_OS" in
-            Windows) archive="$name.zip" program=reachshell-app.exe ;;
-            macOS) archive="$name.zip" program=reachshell.app/Contents/MacOS/reachshell-app ;;
-            Linux) archive="$name.tar.gz" program=reachshell-app ;;
+            Windows) archive="$name.zip" program=reachshell-app.exe command_line=command-line/reachshell.exe ;;
+            macOS)
+              archive="$name.zip"
+              program=reachshell.app/Contents/MacOS/reachshell-app
+              command_line=reachshell.app/Contents/MacOS/reachshell
+              ;;
+            Linux) archive="$name.tar.gz" program=reachshell-app command_line=reachshell ;;
           esac
           {
+            echo "commit=$sha"
             echo "name=$name"
             echo "archive=$archive"
-            echo "program=unpacked/$name/$program"
-            echo "bundle=unpacked/$name/reachshell.app"
+            echo "root=$root"
+            echo "program=$root/$program"
+            echo "command_line=$root/$command_line"
+            echo "bundle=$root/reachshell.app"
             echo "version=$(cargo pkgid -p reach-gui | sed 's/.*[#@]//')"
           } >> "$GITHUB_OUTPUT"
       - name: Build
-        run: cargo build -p reach-gui --release --locked --target "$TARGET"
+        run: |
+          # FAULTS, one for each check that would hold already. This commit only: it
+          # shows that each check can fail.
+          sed -i.bak 's/.set("ProductName", "reachshell")/&.set("FileVersion", "0.0.9")/' crates/reach-gui/build.rs
+          sed -i.bak 's/reach_gui::run()/{ let _ = reach_gui::run(); std::process::ExitCode::from(3) }/' crates/reach-gui/src/main.rs
+          cargo build -p reach-gui --release --locked --target "$TARGET"
       - name: Pack, and unpack for the checks
+        id: pack
         env:
+          COMMIT: ${{ steps.name.outputs.commit }}
           NAME: ${{ steps.name.outputs.name }}
           ARCHIVE: ${{ steps.name.outputs.archive }}
           VERSION: ${{ steps.name.outputs.version }}
@@ -219,6 +246,8 @@ jobs:
                 packaging/macos/Info.plist.in > "$contents/Info.plist"
               # Ad hoc, by nobody: it only makes the parts of the bundle agree.
               codesign --force --sign - "$NAME/reachshell.app"
+              # A FAULT, as above: a file changed after it was signed.
+              echo >> "$contents/Resources/reachshell.icns"
               ditto -c -k --keepParent "$NAME" "$ARCHIVE"
               ditto -x -k "$ARCHIVE" unpacked
               ;;
@@ -229,20 +258,45 @@ jobs:
               ;;
           esac
           ls -l "$ARCHIVE"
-      # From here on the checks, all of what comes out of the packed archive.
-      - name: The app starts and knows its version
+      # From here on the checks, all of what comes out of the packed archive. Each runs
+      # also if another failed; the upload needs all of them.
+      - name: The archive holds what it should, and says that it is unsigned
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
+        env:
+          ROOT: ${{ steps.name.outputs.root }}
+          COMMIT: ${{ steps.name.outputs.commit }}
+        run: |
+          case "$RUNNER_OS" in
+            Windows) files=(reachshell-app.exe command-line/reachshell.exe) ;;
+            macOS)
+              files=(
+                reachshell.app/Contents/MacOS/reachshell-app
+                reachshell.app/Contents/MacOS/reachshell
+                reachshell.app/Contents/Info.plist
+                reachshell.app/Contents/Resources/reachshell.icns
+                reachshell.app/Contents/_CodeSignature/CodeResources
+              ) ;;
+            Linux) files=(reachshell-app reachshell) ;;
+          esac
+          packaging/check-archive.sh "$ROOT" "$COMMIT" "$TARGET" "${files[@]}"
+      - name: The programs start and know their version
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' }}
         # One that opened its window instead would never end.
         timeout-minutes: 2
         env:
           PROGRAM: ${{ steps.name.outputs.program }}
+          COMMAND_LINE: ${{ steps.name.outputs.command_line }}
           VERSION: ${{ steps.name.outputs.version }}
         run: |
           # The Windows program has no console. It writes to the pipe it is given.
           said="$("$PROGRAM" --version)"
           echo "$said"
           [ "$said" = "reachshell-app $VERSION" ]
+          said="$("$COMMAND_LINE" --version)"
+          echo "$said"
+          [ "$said" = "reachshell $VERSION" ]
       - name: The Windows app opens no console and takes libraries from the system only
-        if: runner.os == 'Windows'
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         env:
           PROGRAM: ${{ steps.name.outputs.program }}
@@ -257,8 +311,38 @@ jobs:
           $flag
           # LOAD_LIBRARY_SEARCH_SYSTEM32
           if (-not ($flag -match '^\s*0*800 Dependent Load Flag')) { throw 'libraries beside the program would be loaded' }
+      - name: The Windows programs need no Visual C++ runtime
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+          COMMAND_LINE: ${{ steps.name.outputs.command_line }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          foreach ($program in $env:PROGRAM, $env:COMMAND_LINE) {
+            $needs = & $dumpbin /dependents $program
+            $needs
+            # As above.
+            if (-not ($needs -match 'KERNEL32\.dll')) { throw "dumpbin listed no libraries of $program" }
+            if ($needs -match 'VCRUNTIME|MSVCP') { throw "$program needs the Visual C++ runtime" }
+          }
+      - name: The Windows app names its version to the system
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+          VERSION: ${{ steps.name.outputs.version }}
+        run: |
+          $info = (Get-Item $env:PROGRAM).VersionInfo
+          $info | Format-List ProductName, FileVersion, ProductVersion, FileVersionRaw, ProductVersionRaw
+          if (-not $env:VERSION) { throw 'no version to compare with' }
+          $number = "$($env:VERSION -replace '-.*').0"
+          if ($info.FileVersion -ne $env:VERSION -or $info.ProductVersion -ne $env:VERSION) { throw 'another version' }
+          if ("$($info.FileVersionRaw)" -ne $number -or "$($info.ProductVersionRaw)" -ne $number) { throw 'another number' }
       - name: The macOS bundle is whole and does not hide
-        if: runner.os == 'macOS'
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'macOS' }}
         env:
           BUNDLE: ${{ steps.name.outputs.bundle }}
         run: |
@@ -270,14 +354,28 @@ jobs:
             echo 'the bundle would run without a place in the Dock'
             exit 1
           fi
-          codesign --verify --strict --verbose=2 "$BUNDLE"
-          # The oldest macOS that the bundle names is the one it was linked for.
-          linked="$(vtool -show-build "$BUNDLE/Contents/MacOS/reachshell-app" | awk '$1 == "minos" { print $2 }')"
+          # The oldest macOS that the bundle names is the one its programs were linked
+          # for. Without a value on both sides nothing was compared.
           named="$(plutil -extract LSMinimumSystemVersion raw "$BUNDLE/Contents/Info.plist")"
-          echo "linked for macOS $linked, the bundle names $named"
-          [ "$linked" = "$named" ]
+          [ -n "$named" ]
+          for program in reachshell-app reachshell; do
+            linked="$(vtool -show-build "$BUNDLE/Contents/MacOS/$program" | awk '$1 == "minos" { print $2 }')"
+            echo "$program is linked for macOS $linked, the bundle names $named"
+            [ -n "$linked" ]
+            [ "$linked" = "$named" ]
+          done
+      - name: The signature of the macOS bundle holds after packing and unpacking
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'macOS' }}
+        env:
+          BUNDLE: ${{ steps.name.outputs.bundle }}
+        run: |
+          codesign --verify --deep --strict --verbose=2 "$BUNDLE"
+          # And by itself: a program that is not there would be missed above.
+          codesign --verify --strict --verbose=2 "$BUNDLE/Contents/MacOS/reachshell"
+          # Signed by nobody, and it does not look otherwise.
+          codesign --display --verbose=2 "$BUNDLE" 2>&1 | grep -x 'Signature=adhoc'
       - name: The Linux app needs no glibc above 2.35
-        if: runner.os == 'Linux'
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Linux' }}
         env:
           PROGRAM: ${{ steps.name.outputs.program }}
         run: |
@@ -287,6 +385,52 @@ jobs:
           # A name that is no version, such as GLIBC_PRIVATE, sorts last and fails.
           newest="$(printf '%s\n' "$versions" GLIBC_2.35 | sort -V | tail -n 1)"
           [ "$newest" = GLIBC_2.35 ]
+      - name: The Linux app needs glibc and nothing else, its command-line program nothing
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Linux' }}
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+          COMMAND_LINE: ${{ steps.name.outputs.command_line }}
+        run: |
+          linked="$(readelf --dynamic --wide "$PROGRAM")"
+          # Nor a place of its own to look for libraries in.
+          if grep -E 'RPATH|RUNPATH' <<< "$linked"; then exit 1; fi
+          linked="$(sed -n 's/.*(NEEDED).*\[\(.*\)\]$/\1/p' <<< "$linked")"
+          echo "$linked"
+          # An empty list was not read.
+          [ -n "$linked" ]
+          # libgcc_s unwinds the stack. It is the compiler's, and glibc's own package
+          # depends on it.
+          if grep -vxE 'libc\.so\.6|libm\.so\.6|ld-linux-x86-64\.so\.2|libgcc_s\.so\.1' <<< "$linked"; then
+            echo 'the app is linked to something else than glibc'
+            exit 1
+          fi
+          file "$COMMAND_LINE" | grep -E 'static-pie linked|statically linked'
+      - name: The Linux app without a display says so and ends
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Linux' }}
+        timeout-minutes: 2
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+        run: |
+          code=0
+          said="$(env -u DISPLAY -u WAYLAND_DISPLAY "$PROGRAM" 2>&1)" || code=$?
+          echo "exit code $code: $said"
+          [ "$code" = 2 ]
+          [ "$said" = 'reachshell-app needs a desktop to open its window on, and there is none here. In a terminal, use: reachshell host --no-gui' ]
+      - name: Install a display without a screen
+        # For the check below, from Ubuntu's own archive: Xvfb, which is an X server
+        # that draws into memory, and the libraries for X11 and OpenGL that the app
+        # loads when it runs and every desktop has.
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Linux' }}
+        run: >
+          sudo apt-get install --yes --no-install-recommends xvfb xauth
+          libx11-6 libxcursor1 libxi6 libxkbcommon-x11-0 libegl1 libgl1 libglx-mesa0 libgl1-mesa-dri
+      - name: The Linux app stays up on a display and ends when it is told to
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Linux' }}
+        timeout-minutes: 2
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+        run: |
+          HOME="$(mktemp -d)" xvfb-run --auto-servernum packaging/check-display.sh "$PROGRAM"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         # As above. The archive goes up as it is packed, since the artifact store
         # keeps no permissions and would break the bundle.

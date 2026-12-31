@@ -1,0 +1,2 @@
+# A script with the line ends of Windows does not run in its Git Bash.
+*.sh text eol=lf
