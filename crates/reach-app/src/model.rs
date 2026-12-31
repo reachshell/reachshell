@@ -325,6 +325,9 @@ pub struct App {
     answered: bool,
     /// What there is to tell of the host once it is over.
     heard: Heard,
+    /// Whether the watch over the window put up the end screen of this host, before
+    /// the host core said why it ended.
+    end_shown_early: bool,
     /// The rows of the session that is shown, from its begin.
     view: Option<View>,
     watch: Watch,
@@ -374,6 +377,7 @@ impl App {
             copied_at: None,
             answered: false,
             heard: Heard::default(),
+            end_shown_early: false,
             view: None,
         }
     }
@@ -580,12 +584,14 @@ impl App {
             }
             HostEvent::AuditLogUnavailable { reason } => {
                 self.heard.no_log = Some(shown_line(&reason));
+                self.say_the_end_again(now);
             }
             // The request is withdrawn. The screen waits for `InviteSpent`: this
             // is `HostDisconnected` for a wrong code as well.
             HostEvent::SessionEnded { reason } => {
                 self.answered = true;
                 self.heard.end = Some((reason, now));
+                self.say_the_end_again(now);
             }
             HostEvent::RelayFailed { error } => {
                 // The host core sends it only without a helper. If one were
@@ -603,8 +609,7 @@ impl App {
                 let ends_here = match &self.screen {
                     Screen::Invite(invite) => matches!(invite.state, InviteState::Ready { .. }),
                     Screen::Approval(_) | Screen::Live(_) => true,
-                    // That screen came before the host core said why.
-                    Screen::Ended(_) => self.shows_what_the_watch_did(),
+                    Screen::Ended(_) => self.end_is_early(),
                     _ => false,
                 };
                 if ends_here {
@@ -647,6 +652,7 @@ impl App {
                 self.host = HostIs::Running;
                 self.notes.clear();
                 self.heard = Heard::default();
+                self.end_shown_early = false;
                 self.watch.forget();
                 self.show(Screen::Starting);
                 vec![Effect::StartHost]
@@ -767,11 +773,21 @@ impl App {
     }
 
     /// Whether the end screen came of the watch over the window, which puts it up
-    /// before the host core says how the host ended.
-    fn shows_what_the_watch_did(&self) -> bool {
+    /// before the host core says how the host ended, and the host can still say so.
+    fn end_is_early(&self) -> bool {
         matches!(self.screen, Screen::Ended(_))
             && self.host == HostIs::Ending
-            && self.heard.did == Did::WindowCouldNotShow
+            && self.end_shown_early
+    }
+
+    /// Makes an end screen that came early again of what has been heard since, so
+    /// that it does not go on naming the window if something else ended the host,
+    /// also if the last word never comes. Only that word, and a host that is closed,
+    /// say that it is over.
+    fn say_the_end_again(&mut self, now: Instant) {
+        if self.end_is_early() {
+            self.screen = Screen::Ended(self.end(now).not_known_closed());
+        }
     }
 
     /// Ends a host whose window is no live view. One that was told to disconnect,
@@ -787,6 +803,7 @@ impl App {
             self.screen,
             Screen::Starting | Screen::Invite(_) | Screen::Approval(_)
         ) {
+            self.end_shown_early = true;
             self.screen = Screen::Ended(self.end(now).not_known_closed());
         }
         effects
@@ -881,15 +898,12 @@ impl App {
         if matches!(self.host, HostIs::Running | HostIs::Over) {
             self.host = HostIs::Ending;
         }
-        // The screen the watch put up waits for the last word to be made again. That
-        // word is not heard any more, but a reason can have been.
-        let waits = self.shows_what_the_watch_did() && self.heard.spent.is_none();
         match &mut self.screen {
             Screen::Closing | Screen::AlreadyOpen => return,
             // It was made of the end that was heard, or of the failure of the
             // relay or of the start, or its host is closed. The derivation cannot
             // make all of those again: it knows no words of an error.
-            Screen::Ended(ended) if !self.heard.cut_off && !waits => {
+            Screen::Ended(ended) if !self.heard.cut_off => {
                 ended.no_other_invite = Some(Text::NoOtherInvite);
                 return;
             }
@@ -1042,12 +1056,14 @@ impl App {
             // The host core asks first. A session it says is active gets its
             // live view and Disconnect whatever it left out.
             Screen::Approval(_) | Screen::Starting | Screen::Invite(_) => {}
-            Screen::Ended(_) if self.shows_what_the_watch_did() => {
-                self.screen = Screen::Ended(self.end(now).not_known_closed());
+            Screen::Ended(_) if self.end_is_early() => {
+                self.say_the_end_again(now);
                 return;
             }
-            // Of a host that was told to end after an unexpected report, or that
-            // had said its last word already.
+            // Of a host that was told to end after an unexpected report, that had
+            // said its last word already, or that is overdue: the code was sent, the
+            // person disconnected, and making the log took longer than a host is
+            // waited for.
             Screen::Ended(ended) if ended.summary.is_none() => {
                 let summary = self.heard.summary(now);
                 self.screen = Screen::Ended(ended.clone().session_began(summary));

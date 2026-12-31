@@ -432,10 +432,14 @@ impl EndedScreen {
     /// A session became active although this screen was up already. What it said
     /// of an end without one is taken back.
     ///
-    /// Not from [`Heard`], and only where the screen was made of an end or of a
-    /// report nobody expected: the host core sends no session after either. The
-    /// words that were heard contradict each other, and the order there would
-    /// choose one of them as the reason.
+    /// Of a host that was not closed in time only the summary is new. The host core
+    /// does send a session then: the code was sent, the person disconnected, and
+    /// making the log took longer than a host is waited for.
+    ///
+    /// Any other is not made from [`Heard`]. It was made of an end or of a report
+    /// nobody expected, and the host core sends no session after either: the words
+    /// that were heard contradict each other, and the order there would choose one
+    /// of them as the reason.
     pub(crate) fn session_began(self, summary: Option<Summary>) -> Self {
         if self.heading == Text::NotClosedHeading {
             return Self { summary, ..self };
@@ -1095,16 +1099,99 @@ mod tests {
         assert_eq!(ended(&app).sentence, Text::EndYouDisconnected);
     }
 
+    /// The watch put up the end screen, and what ended the host is heard after it.
+    /// That is on the screen at once, whether the last word comes or not.
+    #[test]
+    fn a_cause_that_is_heard_after_the_watch_is_told_without_a_last_word() {
+        let now = Instant::now();
+        for (end, without, with) in [
+            (
+                EndReason::HelperDisconnected,
+                Text::SpentHelperLeft,
+                Text::EndHelperEnded,
+            ),
+            (
+                EndReason::ConnectionLost,
+                Text::SpentConnectionLost,
+                Text::EndConnectionLost,
+            ),
+        ] {
+            for base in [at_approval, allowed] {
+                let mut app = base(now);
+                only_disconnects(&app.window_is_full(now));
+                assert_eq!(ended(&app).sentence, Text::SpentWindowCouldNotShow);
+                app.report(Report::FolderShown(Err("why".to_owned())), now);
+                app.event(session_ended(end), now);
+                assert_eq!(says(&app), none(without));
+                // The host is not known to be over.
+                assert_eq!(ended(&app).access, None);
+                assert!(ended(&app).folder.is_some());
+                app.report(closed(true), now);
+                assert_no_session(&app, without);
+            }
+
+            let mut app = allowed(now);
+            only_disconnects(&app.window_is_full(now));
+            app.event(active(), now);
+            app.event(session_ended(end), now);
+            assert_eq!(says(&app), one(with, true));
+            assert_eq!(ended(&app).access, None);
+            app.report(closed(true), now);
+            assert_eq!(says(&app), one(with, true));
+        }
+
+        let mut app = allowed(now);
+        only_disconnects(&app.window_is_full(now));
+        let reason = "No space left".to_owned();
+        app.event(HostEvent::AuditLogUnavailable { reason }, now);
+        assert_eq!(ended(&app).access, None);
+        app.report(closed(true), now);
+        assert_no_session(&app, Text::EndNoLog);
+        assert_eq!(rows(ended(&app)), ["No space left"]);
+    }
+
+    /// The same where something else than the watch was the first cause known
+    /// here: the screen it put up came before the last word all the same.
+    #[test]
+    fn a_full_window_after_another_cause_keeps_no_last_word_from_the_screen() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        app.action(Action::Deny, now);
+        only_disconnects(&app.window_is_full(now));
+        assert_eq!(ended(&app).sentence, Text::SpentYouRefused);
+        app.event(session_ended(EndReason::HelperDisconnected), now);
+        assert_eq!(says(&app), none(Text::SpentHelperLeft));
+        assert_eq!(ended(&app).access, None);
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert_no_session(&app, Text::SpentHelperLeft);
+
+        let mut app = allowed(now);
+        app.event(session_ended(EndReason::HostDisconnected), now);
+        only_disconnects(&app.window_is_full(now));
+        assert_eq!(ended(&app).sentence, Text::SpentRefused);
+        app.event(spent(SpendReason::WrongCode), now);
+        assert_no_session(&app, Text::SpentWrongCode);
+    }
+
     #[test]
     fn a_full_channel_after_the_relay_failed_changes_no_sentence() {
         let now = Instant::now();
-        let mut app = at_invite(now);
-        let error = ConnectorError::Unauthorized;
-        app.event(HostEvent::RelayFailed { error }, now);
-        only_disconnects(&app.window_is_full(now));
-        app.event(spent(SpendReason::HostClosed), now);
-        app.report(closed(true), now);
-        assert_no_session(&app, Text::RelayRefusedAccess);
+        // Also after a host whose end screen the watch did put up.
+        let mut second = at_invite(now);
+        only_disconnects(&second.window_is_full(now));
+        second.event(spent(SpendReason::HostClosed), now);
+        second.report(closed(true), now);
+        second.action(Action::NewInvite, now);
+        second.event(invite_ready(), now);
+        for mut app in [at_invite(now), second] {
+            let error = ConnectorError::Unauthorized;
+            app.event(HostEvent::RelayFailed { error }, now);
+            only_disconnects(&app.window_is_full(now));
+            app.event(session_ended(EndReason::HostDisconnected), now);
+            app.event(spent(SpendReason::HostClosed), now);
+            app.report(closed(true), now);
+            assert_no_session(&app, Text::RelayRefusedAccess);
+        }
     }
 
     /// The code was right, and the begin of the session was on its way.
@@ -1955,6 +2042,34 @@ mod tests {
                     unknown,
                     one(Text::EndWindowCouldNotShow, false),
                     none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWrongCode),
+                ],
+            ),
+            kind(
+                "denied, then the watch, and the helper had left",
+                at_approval,
+                vec![
+                    Does(Action::Deny),
+                    Full,
+                    ended(EndReason::HelperDisconnected),
+                    spend(over),
+                ],
+                &[
+                    error,
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentYouRefused),
+                    none(Text::SpentHelperLeft),
+                    none(Text::SpentHelperLeft),
+                ],
+            ),
+            kind(
+                "a wrong code, and the watch before the last word",
+                allowed,
+                vec![ended(by_host), Full, spend(SpendReason::WrongCode)],
+                &[
+                    unknown,
+                    none(Text::SpentRefused),
+                    none(Text::SpentRefused),
                     none(Text::SpentWrongCode),
                 ],
             ),

@@ -506,6 +506,23 @@ fn kinds_of_end() -> Vec<KindOfEnd> {
         &[full, by_host, over],
         &[unknown, hung_during, hung_after, hung_after],
     );
+    // Something else was the first cause known here, and the watch put up the
+    // screen before the last word.
+    kind(
+        asked(),
+        &[deny, full, helper_left, over],
+        &[error, no, no, left, left],
+    );
+    kind(
+        allowed(),
+        &[by_host, full, wrong_code],
+        &[
+            unknown,
+            none(SpentRefused),
+            none(SpentRefused),
+            none(SpentWrongCode),
+        ],
+    );
     kind(invited(), &[no_word], &[error, hung]);
     kind(asked(), &[not_taken, no_word], &[error, hung, hung]);
     kind(
@@ -897,6 +914,9 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
     // failure of the driver made of it.
     let mut said = Said::default();
     let mut known = None;
+    // Whether the watch over the window put up the end screen, before the host
+    // core said why.
+    let mut early = false;
     for (input, wait) in inputs {
         now += Duration::from_millis(*wait);
         match (input, app.screen()) {
@@ -961,6 +981,7 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
                     (told, over, closed, late) = (false, false, false, false);
                     (session, taken_back) = (false, false);
                     (person, window) = (false, false);
+                    early = false;
                 }
                 Effect::Disconnect => {
                     match input {
@@ -968,6 +989,7 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
                         Input::Tick | Input::WindowIsFull => {
                             prop_assert!(!told, "told twice by the watch");
                             window = true;
+                            early = !matches!(before, Screen::Live(_) | Screen::Ended(_));
                         }
                         _ => {}
                     }
@@ -1003,16 +1025,30 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseErro
         let spoken_of = session || (lost && sent && !said.no_log);
         let mut kept = false;
         if matches!(input, Input::DriverFailed) {
-            // An end screen that was made of the end stays as it is. Any other is
-            // made of what was heard, and of that alone. So is the one the watch
-            // over the window put up: it comes before the host core says why, and
-            // is made again only with its last word, which was not heard.
-            let waits = matches!(before, Screen::Ended(_))
-                && cause == Some(Cause::Window)
-                && said.spent.is_none()
-                && !closed;
-            kept = !lost && !waits && matches!(before, Screen::Ended(_) | Screen::Closing);
+            // An end screen that was made of the end stays as it is, also one the
+            // watch over the window put up: it is made again with every cause that
+            // is heard. Any other is made of what was heard, and of that alone.
+            kept = !lost && matches!(before, Screen::Ended(_) | Screen::Closing);
             known = (!kept).then(|| reasons(said, cause, spoken_of));
+        }
+        // The screen the watch put up says what was heard since, with the last word
+        // of the host core or without it, for as long as it was not waited for in
+        // vain.
+        if early
+            && !late
+            && !failed
+            && !closed
+            && let Screen::Ended(ended) = app.screen()
+        {
+            let may = reasons(said, cause, spoken_of);
+            prop_assert!(
+                may.contains(&ended.sentence),
+                "{:?} for {:?}, {:?}: {:?}",
+                ended.sentence,
+                said,
+                cause,
+                may
+            );
         }
         if let Screen::Ended(ended) = app.screen() {
             // On every end screen after a failure, and on none without. Never as
