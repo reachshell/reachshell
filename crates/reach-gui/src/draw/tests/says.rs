@@ -1,0 +1,414 @@
+//! What each screen has to say, sentence by sentence in the order of reading. The
+//! table is written from the design ("Screens"), not from the drawing: a sentence
+//! that is left out, put elsewhere or added makes it fail.
+
+use std::time::{Duration, Instant};
+
+use reach_app::{Frame, Language, Screen, Text, Value, fill};
+
+use crate::draw::scripted::{
+    ask, connecting, ended, every_screen, files_stay, invite_ends, invited, live, longest_labels,
+    relay_fails, started, with_digits,
+};
+use crate::draw::testing::{LANGUAGES, Window, frame_of};
+
+/// One text of a screen: a sentence, one with something filled in, or what is no
+/// sentence of the program.
+enum Says {
+    S(Text),
+    F(Text, Vec<(&'static str, Value)>),
+    /// The time and the counts of the bar, which stand in one line.
+    Bar(Vec<(Text, Vec<(&'static str, Value)>)>),
+    Is(&'static str),
+}
+use Says::{Bar, F, Is, S};
+
+fn n(count: u64) -> Vec<(&'static str, Value)> {
+    vec![("n", Value::Count(count))]
+}
+
+fn time(seconds: u64) -> Vec<(&'static str, Value)> {
+    vec![("time", Value::Clock(Duration::from_secs(seconds)))]
+}
+
+const FINGERPRINT: &str = "SHA256:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+const LOG: &str = "/logs/2026-12-31/one.jsonl";
+const INVITE_LEFT: u64 = 582;
+const ANSWER_LEFT: u64 = 271;
+const SINCE: u64 = 252;
+
+/// The frame with times of the test's own, so that none depends on the clock.
+fn at_known_times(mut frame: Frame) -> Frame {
+    match &mut frame.screen {
+        Screen::Invite(invite) => {
+            if let reach_app::InviteState::Ready { left, .. } = &mut invite.state {
+                *left = Duration::from_secs(INVITE_LEFT);
+            }
+        }
+        Screen::Approval(approval) => approval.left = Duration::from_secs(ANSWER_LEFT),
+        Screen::Live(live) => {
+            live.since = Duration::from_secs(SINCE);
+            live.commands = 3;
+            live.files = 1;
+        }
+        _ => {}
+    }
+    frame
+}
+
+fn invite(trouble: bool, copy: Text) -> Vec<Says> {
+    let mut says = vec![S(Text::Warning), S(Text::WarningAbout)];
+    if trouble {
+        says.extend([S(Text::TroubleCertificateNotTrusted), S(Text::StillTrying)]);
+    }
+    says.extend([
+        S(Text::InviteHeading),
+        Is("the invite"),
+        S(copy),
+        F(Text::InviteValid, time(INVITE_LEFT)),
+        S(Text::InviteWhatToDo),
+        S(Text::WaitingForHelper),
+        S(Text::Cancel),
+    ]);
+    says
+}
+
+fn approval(elevated: bool, digits: &'static [&'static str]) -> Vec<Says> {
+    let mut says = vec![
+        S(Text::ApprovalHeading),
+        S(Text::CallsThemselves),
+        Is("anna"),
+        S(Text::NotVerified),
+        S(Text::DeviceFingerprint),
+        Is(FINGERPRINT),
+        S(Text::RightsOfProgram),
+    ];
+    if elevated {
+        says.push(S(Text::AdministratorRights));
+    } else {
+        says.extend([S(Text::UserRights), S(Text::NotAnAdministrator)]);
+    }
+    says.extend([S(Text::AiNotice), S(Text::AskForCode)]);
+    says.extend(digits.iter().map(|digit| Is(digit)));
+    says.extend([
+        S(Text::WrongCodeNote),
+        F(Text::TimeToAnswer, time(ANSWER_LEFT)),
+        S(Text::Deny),
+        S(Text::AllowConnection),
+    ]);
+    says
+}
+
+fn session(disconnect: Text, news: bool) -> Vec<Says> {
+    let mut says = vec![
+        S(Text::ConnectedTo),
+        Is("anna"),
+        S(Text::NotVerified),
+        Bar(vec![
+            (Text::ConnectedFor, time(SINCE)),
+            (Text::Commands, n(3)),
+            (Text::OneFile, vec![]),
+        ]),
+        S(disconnect),
+        S(Text::RecordedInLog),
+    ];
+    if news {
+        says.push(S(Text::NewActivity));
+    }
+    says.push(S(Text::ShowLogFolder));
+    says
+}
+
+fn end(first: Vec<Says>, commands: Says, broken_off: bool, no_other: bool) -> Vec<Says> {
+    let mut says = first;
+    says.extend([
+        S(Text::SummaryHelper),
+        Is("anna"),
+        S(Text::NotVerified),
+        S(Text::SummaryDuration),
+        S(Text::UnderOneMinute),
+        S(Text::SummaryCommands),
+        commands,
+        S(Text::SummaryFiles),
+        F(
+            Text::FilesSentAndReceived,
+            vec![("sent", Value::Count(0)), ("received", Value::Count(0))],
+        ),
+    ]);
+    if broken_off {
+        says.push(F(Text::FilesBrokenOff, n(1)));
+    }
+    says.extend([S(Text::SummaryLog), Is(LOG)]);
+    if no_other {
+        says.push(S(Text::NoOtherInvite));
+    }
+    says.extend([S(Text::ShowLogFolder), S(Text::Close), S(Text::NewInvite)]);
+    says
+}
+
+fn no_folder() -> [Says; 3] {
+    [S(Text::FolderNotShown), Is("/logs"), Is("it is gone")]
+}
+
+fn helper_ended() -> Vec<Says> {
+    vec![
+        S(Text::EndedHeading),
+        S(Text::EndHelperEnded),
+        S(Text::NobodyHasAccess),
+    ]
+}
+
+fn one_stopped() -> Says {
+    let counts = vec![("n", Value::Count(1)), ("stopped", Value::Count(1))];
+    F(Text::CommandsStopped, counts)
+}
+
+/// Screens with what is seldom there.
+fn with_more_to_say(language: Language) -> [(&'static str, Frame); 3] {
+    let mut start = frame_of(&started(language, false));
+    if let Screen::Start(screen) = &mut start.screen {
+        screen.problem = Some((Text::StartRunner, Vec::new()));
+    }
+    let [session, mut end] = [live(language, "anna"), ended(language, "anna")].map(|mut app| {
+        let said = Err("it is gone".to_owned());
+        app.report(reach_app::Report::FolderShown(said), Instant::now());
+        frame_of(&app)
+    });
+    if let Screen::Ended(screen) = &mut end.screen {
+        screen.detail = screen.folder.as_ref().unwrap().rows.clone();
+    }
+    [
+        ("Start, a problem", start),
+        ("Live, no folder", session),
+        ("Ended, a detail and no folder", end),
+    ]
+}
+
+/// The table.
+fn has_to_say(name: &str) -> Vec<Says> {
+    let start = |rights| {
+        vec![
+            S(Text::StartHeading),
+            S(Text::GetHelp),
+            S(Text::GetHelpAbout),
+            S(Text::GetHelp),
+            S(rights),
+        ]
+    };
+    match name {
+        "Setup" => vec![S(Text::SetupHeading)],
+        "Setup, a problem" => vec![S(Text::SetupHeading), S(Text::SetupDamaged)],
+        "Start" => start(Text::RunningAsUser),
+        "Start, elevated" => start(Text::RunningAsAdministrator),
+        "Start, a problem" => vec![
+            S(Text::StartHeading),
+            S(Text::StartRunner),
+            S(Text::GetHelp),
+            S(Text::GetHelpAbout),
+            S(Text::GetHelp),
+            S(Text::RunningAsUser),
+        ],
+        "Starting" => vec![S(Text::Starting), S(Text::Cancel)],
+        "Invite, connecting" => vec![
+            S(Text::ConnectingToRelay),
+            Is("relay.example:443"),
+            S(Text::Cancel),
+        ],
+        "Invite, unreachable" => vec![
+            S(Text::TroubleCertificateNotTrusted),
+            S(Text::StillTrying),
+            S(Text::Cancel),
+        ],
+        "Invite, ready" => invite(false, Text::CopyInvite),
+        "Invite, ready, and trouble" => invite(true, Text::CopyInvite),
+        "Invite, copied" => invite(false, Text::Copied),
+        "Approval, just asked" | "Approval, no digit" => approval(false, &[]),
+        "Approval, elevated" => approval(true, &[]),
+        "Approval, five digits" => approval(false, &["1", "2", "3", "4", "5"]),
+        "Approval, six digits" | "Approval, answered" => {
+            approval(false, &["1", "2", "3", "4", "5", "6"])
+        }
+        "Live" => session(Text::Disconnect, false),
+        "Live, something new" => session(Text::Disconnect, true),
+        "Live, no folder" => {
+            let mut says = session(Text::Disconnect, false);
+            says.splice(5..5, no_folder());
+            says
+        }
+        "Live, disconnecting" => session(Text::Disconnecting, false),
+        "Closing" => vec![S(Text::EndingTheSession)],
+        "Ended" => end(helper_ended(), one_stopped(), true, false),
+        "Ended, the driver failed" => end(helper_ended(), one_stopped(), true, true),
+        "Ended, a detail and no folder" => {
+            let mut first = helper_ended();
+            first.splice(2..2, [Is("/logs"), Is("it is gone")]);
+            let mut says = end(first, one_stopped(), true, false);
+            let buttons = says.len() - 3;
+            says.splice(buttons..buttons, no_folder());
+            says
+        }
+        "Ended, not closed in time" => end(
+            vec![S(Text::NotClosedHeading), S(Text::NotClosedInTime)],
+            F(Text::Commands, n(0)),
+            false,
+            false,
+        ),
+        "Ended, no session" => vec![
+            S(Text::NoSessionHeading),
+            S(Text::SpentExpired),
+            S(Text::NobodyHadAccess),
+            S(Text::ShowLogFolder),
+            S(Text::Close),
+            S(Text::NewInvite),
+        ],
+        "Already open" => vec![S(Text::AlreadyOpen), S(Text::Close)],
+        "Invite, connecting, with files" => vec![
+            S(Text::ConnectingToRelay),
+            Is("relay.example:443"),
+            S(Text::LeftoversRemain),
+            Is("/run"),
+            Is("/run"),
+            Is("/run"),
+            S(Text::Cancel),
+        ],
+        other => panic!("no row for {other}"),
+    }
+}
+
+#[test]
+fn every_screen_says_what_it_has_to_and_nothing_else() {
+    let now = Instant::now();
+    for language in LANGUAGES {
+        let mut elevated = invited(language);
+        ask(&mut elevated, "anna", true, now);
+        let mut no_session = invited(language);
+        invite_ends(&mut no_session, now);
+        let mut files = connecting(language);
+        files_stay(&mut files, "/run", now);
+        let mut screens = every_screen(language);
+        screens.extend([
+            ("Approval, elevated", elevated),
+            ("Ended, no session", no_session),
+            ("Invite, connecting, with files", files),
+        ]);
+        let mut frames: Vec<_> = screens
+            .iter()
+            .map(|(name, app)| (*name, frame_of(app)))
+            .collect();
+        frames.extend(with_more_to_say(language));
+        for (name, frame) in frames {
+            let frame = at_known_times(frame);
+            let mut expected = Vec::new();
+            if name != "Already open" {
+                expected.extend(["EN".to_owned(), "DE".to_owned()]);
+            }
+            expected.extend(has_to_say(name).into_iter().map(|says| match says {
+                S(text) => text.in_language(language).to_owned(),
+                F(text, values) => fill(&(text, values), language),
+                Bar(all) => {
+                    let all = all.iter().map(|one| fill(one, language));
+                    all.collect::<Vec<_>>().join(" · ")
+                }
+                Is(what) => what.to_owned(),
+            }));
+            let window = Window::tall(frame);
+            let said = window.painted().into_iter().map(|painted| {
+                // Not in a failure, though it is nobody's.
+                if painted.text.starts_with("rs1.") {
+                    "the invite".to_owned()
+                } else {
+                    painted.text
+                }
+            });
+            assert_eq!(said.collect::<Vec<_>>(), expected, "{name}, {language:?}");
+        }
+    }
+}
+
+/// The counts have words of their own for one, and each cause of an end is said.
+#[test]
+fn the_counts_and_the_reason_are_said_as_they_are() {
+    for language in LANGUAGES {
+        let mut frame = at_known_times(frame_of(&live(language, "anna")));
+        let Screen::Live(screen) = &mut frame.screen else {
+            panic!("not the session");
+        };
+        (screen.commands, screen.files) = (1, 2);
+        let line = [
+            fill(&(Text::ConnectedFor, time(SINCE)), language),
+            fill(&(Text::OneCommand, vec![]), language),
+            fill(&(Text::Files, n(2)), language),
+        ];
+        assert!(Window::of(frame).has_text(&line.join(" · ")));
+
+        for (minutes, commands, duration, count) in [
+            (1, 1, (Text::OneMinute, vec![]), (Text::OneCommand, vec![])),
+            (12, 4, (Text::Minutes, n(12)), (Text::Commands, n(4))),
+        ] {
+            let mut frame = frame_of(&ended(language, "anna"));
+            let Screen::Ended(screen) = &mut frame.screen else {
+                panic!("not the end");
+            };
+            screen.reason = Some(Text::RelayConflict);
+            let summary = screen.summary.as_mut().unwrap();
+            summary.duration = Duration::from_secs(minutes * 60 + 30);
+            (summary.commands, summary.stopped) = (commands, 0);
+            let window = Window::tall(frame);
+            for said in [duration, count, (Text::RelayConflict, vec![])] {
+                assert!(window.has_text(&fill(&said, language)), "{:?}", said.0);
+            }
+        }
+    }
+}
+
+/// What a person has to have seen before they go on is in sight at the smallest
+/// size without scrolling, whatever the helper calls itself.
+#[test]
+fn what_protects_the_person_is_in_sight_without_scrolling() {
+    let now = Instant::now();
+    let in_sight = |window: &Window, words: &str, language: Language| {
+        let painted = window.text(words);
+        let sight = painted.clip.intersect(Window::window_rect());
+        assert!(
+            sight.contains_rect(painted.rect),
+            "{words}, {language:?}: {:?} in {sight:?}",
+            painted.rect
+        );
+    };
+    for language in LANGUAGES {
+        let mut trouble = invited(language);
+        relay_fails(&mut trouble, now);
+        for app in [invited(language), trouble] {
+            let window = Window::of_app(app);
+            for text in [Text::Warning, Text::WarningAbout] {
+                in_sight(&window, text.in_language(language), language);
+            }
+        }
+        for label in longest_labels() {
+            for elevated in [false, true] {
+                let mut app = invited(language);
+                ask(&mut app, &label, elevated, now);
+                app.tick(now + reach_app::KEYS_AFTER);
+                let window = Window::of_app(with_digits(app, 6));
+                let rights = if elevated {
+                    Text::AdministratorRights
+                } else {
+                    Text::UserRights
+                };
+                for text in [
+                    Text::ApprovalHeading,
+                    Text::NotVerified,
+                    Text::DeviceFingerprint,
+                    Text::RightsOfProgram,
+                    rights,
+                    Text::AiNotice,
+                    Text::AskForCode,
+                    Text::WrongCodeNote,
+                ] {
+                    in_sight(&window, text.in_language(language), language);
+                }
+                in_sight(&window, FINGERPRINT, language);
+            }
+        }
+    }
+}

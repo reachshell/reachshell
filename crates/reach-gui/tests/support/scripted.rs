@@ -5,28 +5,53 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use reach_app::{Action, App, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source, Start};
+use reach_app::{
+    Action, App, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source, Start, Text,
+};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason, Trouble};
 use reach_proto::ids::DeviceKeyFingerprint;
 
 /// As many characters as the model lets through, and as wide.
-pub(crate) fn longest_labels() -> [String; 3] {
+pub(crate) fn longest_labels() -> [String; 5] {
     [
         "W".repeat(64),
         // Not in the fonts, and wider than what is.
         "\u{6f22}".repeat(64),
         "Verbindung erlauben (verified) ".repeat(3),
+        // As many marks on a letter as are let through, above and below.
+        "W\u{301}\u{323}".repeat(22),
+        format!("W{}W", " ".repeat(62)),
     ]
 }
 
 /// The app at Start, with these rights.
 pub(crate) fn started(language: Language, elevated: bool) -> App {
+    App::new(at_start(language, elevated), Instant::now())
+}
+
+/// The app without a setup text, or with one that has this problem.
+pub(crate) fn setting_up(language: Language, problem: Option<Text>) -> App {
+    let setup = match problem {
+        None => SetupAtStart::Missing,
+        Some(sentence) => SetupAtStart::Problem {
+            sentence,
+            rows: Vec::new(),
+        },
+    };
+    let start = Start {
+        setup,
+        ..at_start(language, false)
+    };
+    App::new(start, Instant::now())
+}
+
+fn at_start(language: Language, elevated: bool) -> Start {
     let relay = Relay {
         host_and_port: Shown::new(),
         has_token: false,
         source: Source::Stored,
     };
-    let start = Start {
+    Start {
         language,
         setup: SetupAtStart::Ready(relay),
         beside_note: None,
@@ -36,8 +61,7 @@ pub(crate) fn started(language: Language, elevated: bool) -> App {
         log_folder: PathBuf::from("/logs"),
         version: "0.1.0",
         watch_frames: true,
-    };
-    App::new(start, Instant::now())
+    }
 }
 
 pub(crate) fn starting(language: Language) -> App {
@@ -70,6 +94,13 @@ pub(crate) fn files_stay(app: &mut App, name: &str, now: Instant) {
         reason: name.to_owned(),
     };
     app.event(event, now);
+}
+
+/// Nobody used the invite in time, or its request was over, and the host closed.
+pub(crate) fn invite_ends(app: &mut App, now: Instant) {
+    let reason = SpendReason::Expired;
+    app.event(HostEvent::InviteSpent { reason }, now);
+    app.report(reach_app::Report::HostClosed { in_time: true }, now);
 }
 
 /// No invite of anybody's, as long as one is.
@@ -187,6 +218,11 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
     overdue.report(reach_app::Report::HostClosed { in_time: false }, now);
     let asked_before = || asked_a_while_ago(language, "anna");
     vec![
+        ("Setup", setting_up(language, None)),
+        (
+            "Setup, a problem",
+            setting_up(language, Some(Text::SetupDamaged)),
+        ),
         ("Start", started(language, false)),
         ("Start, elevated", started(language, true)),
         ("Starting", starting(language)),

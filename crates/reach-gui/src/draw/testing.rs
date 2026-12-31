@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 use egui::accesskit::Role;
-use egui::{Color32, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
+use egui::{Color32, CursorIcon, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::AccessKitNode;
 use reach_app::{Action, App, Control, Frame, KEYS_AFTER, Language, Offer, Screen, Text, title};
@@ -93,10 +93,27 @@ pub(crate) struct Window {
 /// The harness keeps this free around what it draws.
 const AROUND: f32 = 8.0;
 
+/// How long a frame takes: as it is by itself, and so short that two clicks are
+/// a double click.
+const SLOW: f32 = 0.25;
+const QUICK: f32 = 0.02;
+
 impl Window {
     pub(crate) fn of_app(app: App) -> Self {
         let frame = frame_of(&app);
         Self::new(Some(app), frame, egui::Theme::Light, 0.0)
+    }
+
+    /// With quick frames, and a screen that stays whatever the person does.
+    pub(crate) fn quick_and_still(app: &App) -> Self {
+        let frame = frame_of(app);
+        Self::with_frames_of(QUICK, None, frame, egui::Theme::Light, 0.0)
+    }
+
+    /// The same with quick frames.
+    pub(crate) fn quick(app: App) -> Self {
+        let frame = frame_of(&app);
+        Self::with_frames_of(QUICK, Some(app), frame, egui::Theme::Light, 0.0)
     }
 
     pub(crate) fn of(frame: Frame) -> Self {
@@ -113,6 +130,17 @@ impl Window {
     }
 
     fn new(app: Option<App>, frame: Frame, theme: egui::Theme, higher: f32) -> Self {
+        Self::with_frames_of(SLOW, app, frame, theme, higher)
+    }
+
+    /// The screen has been there for more than a second when this returns.
+    fn with_frames_of(
+        step: f32,
+        app: Option<App>,
+        frame: Frame,
+        theme: egui::Theme,
+        higher: f32,
+    ) -> Self {
         let state = State {
             app,
             frame,
@@ -124,6 +152,7 @@ impl Window {
         let mut harness = Harness::builder()
             .with_size(size)
             .with_theme(theme)
+            .with_step_dt(step)
             .allow_missing_glyphs()
             .build_ui_state(
                 |ui, state: &mut State| {
@@ -140,7 +169,57 @@ impl Window {
                 state,
             );
         harness.run();
-        Self { harness }
+        let mut window = Self { harness };
+        window.pass(1.1);
+        window
+    }
+
+    /// Lets this many seconds pass, in frames in which nobody does anything.
+    pub(crate) fn pass(&mut self, seconds: f64) {
+        let until = self.time() + seconds;
+        while self.time() < until {
+            self.harness.step();
+        }
+    }
+
+    fn time(&self) -> f64 {
+        self.harness.ctx.input(|input| input.time)
+    }
+
+    /// Presses and releases in one frame each, and nothing after it.
+    pub(crate) fn tap(&mut self, at: Pos2) {
+        for events in [
+            vec![Event::PointerMoved(at)],
+            vec![button(at, true)],
+            vec![button(at, false)],
+        ] {
+            self.frame_with(events);
+        }
+    }
+
+    /// Another screen, drawn once.
+    pub(crate) fn turn_to(&mut self, app: App) {
+        self.happens(|old, _| *old = app);
+        self.harness.step();
+    }
+
+    /// The shape of the pointer where it is.
+    pub(crate) fn pointer_shape(&self) -> CursorIcon {
+        self.harness.output().platform_output.cursor_icon
+    }
+
+    /// How thick the thickest frame of a filled box is in this part.
+    pub(crate) fn thickest_frame(&self, within: Rect) -> f32 {
+        let mut widest: f32 = 0.0;
+        for shape in &self.harness.output().shapes {
+            if let Shape::Rect(shape) = &shape.shape
+                && shape.fill != Color32::TRANSPARENT
+                && within.contains_rect(shape.rect)
+            {
+                widest = widest.max(shape.stroke.width);
+            }
+        }
+        widest
     }
 
     pub(crate) fn window_rect() -> Rect {
@@ -204,12 +283,7 @@ impl Window {
 
     pub(crate) fn pointer(&mut self, pos: Pos2, pressed: bool) {
         self.harness.event(Event::PointerMoved(pos));
-        self.harness.event(Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        });
+        self.harness.event(button(pos, pressed));
         self.harness.step();
     }
 
@@ -251,6 +325,15 @@ impl Window {
 
     pub(crate) fn has_text(&self, words: &str) -> bool {
         self.painted().iter().any(|painted| painted.text == words)
+    }
+}
+
+pub(crate) fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton {
+        pos,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
     }
 }
 

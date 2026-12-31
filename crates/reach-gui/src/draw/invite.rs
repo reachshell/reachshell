@@ -8,10 +8,23 @@ use super::{Pen, foreign, note, say, toned};
 
 pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
+    let ready = match &screen.state {
+        InviteState::Ready { left, .. } => Some(*left),
+        _ => None,
+    };
+    // "Copy invite" and what to do with it stay in sight, however long the invite
+    // and what is above it are.
+    let spacing = ui.spacing().item_spacing.y;
+    let to_do = Text::InviteWhatToDo.in_language(language);
+    let to_do = Tone::Plain.height(ui, to_do, look::page(ui).width());
+    let foot = match ready {
+        Some(_) => BUTTON_HEIGHT + spacing + to_do + spacing + BUTTON_HEIGHT,
+        None => BUTTON_HEIGHT,
+    };
     pen.page(
         ui,
-        BUTTON_HEIGHT,
-        |ui, pen| {
+        foot,
+        |ui, _| {
             match &screen.state {
                 InviteState::Connecting => {
                     say(ui, Text::ConnectingToRelay, language, Tone::Plain);
@@ -20,8 +33,8 @@ pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
                 InviteState::Unreachable(why) => trouble(ui, *why, language),
                 InviteState::Ready {
                     invite,
-                    left,
                     relay_trouble,
+                    ..
                 } => {
                     look::notice(ui, |ui| {
                         say(ui, Text::Warning, language, Tone::Strong);
@@ -36,12 +49,6 @@ pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
                         let text = egui::RichText::new(invite.as_str()).monospace();
                         ui.add(egui::Label::new(text).wrap().selectable(true));
                     });
-                    ui.horizontal(|ui| {
-                        pen.button(ui, Control::CopyInvite);
-                        let valid = (Text::InviteValid, vec![("time", Value::Clock(*left))]);
-                        toned(ui, &valid, language, Tone::Quiet);
-                    });
-                    say(ui, Text::InviteWhatToDo, language, Tone::Plain);
                 }
             }
             for found in &screen.notes {
@@ -50,8 +57,16 @@ pub(super) fn invite(ui: &mut Ui, screen: &InviteScreen, pen: &mut Pen<'_>) {
             }
         },
         |ui, pen| {
+            if let Some(left) = ready {
+                ui.horizontal(|ui| {
+                    pen.button(ui, Control::CopyInvite);
+                    let valid = (Text::InviteValid, vec![("time", Value::Clock(left))]);
+                    toned(ui, &valid, language, Tone::Quiet);
+                });
+                say(ui, Text::InviteWhatToDo, language, Tone::Plain);
+            }
             ui.horizontal(|ui| {
-                if matches!(screen.state, InviteState::Ready { .. }) {
+                if ready.is_some() {
                     say(ui, Text::WaitingForHelper, language, Tone::Quiet);
                 }
                 pen.buttons(ui, &[], &[Control::Cancel]);

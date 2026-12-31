@@ -6,7 +6,7 @@
 //! changes, for as long as the window lives.
 
 use egui::accesskit::Role;
-use egui::{Align2, FontId, Rect, Sense, Ui, UiBuilder, Vec2, WidgetInfo, vec2};
+use egui::{Align2, CursorIcon, FontId, Rect, Sense, Ui, UiBuilder, Vec2, WidgetInfo, vec2};
 use reach_app::{Action, ApprovalScreen, Control, Language, Text, Value};
 
 use super::look::{self, BUTTON_HEIGHT, Tone};
@@ -88,16 +88,20 @@ fn code_boxes(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) {
         builder = builder.disabled();
     }
     let response = ui.new_child(builder).interact(rect, id, Sense::click());
+    // It says that they are for typing, also in the first second.
+    if response.contains_pointer() {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+    }
 
     // A click on them counts also if it comes before they take keys, which it
     // brings about: they get the focus as soon as they do.
     let waiting = id.with("clicked");
-    if pen.fresh {
+    if pen.turn.fresh {
         ui.data_mut(|data| data.remove::<bool>(waiting));
     }
     let pressed_here = ui.input(|input| {
         let at = input.pointer.interact_pos();
-        !pen.fresh && input.pointer.primary_pressed() && at.is_some_and(|at| rect.contains(at))
+        !pen.turn.fresh && input.pointer.primary_pressed() && at.is_some_and(|at| rect.contains(at))
     });
     // Those of the frame that brought the focus were typed before it.
     if response.has_focus() && !response.gained_focus() {
@@ -118,14 +122,14 @@ fn code_boxes(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) {
         info.current_text_value = Some("•".repeat(screen.digits.len()));
         info
     });
-    draw_digits(ui, screen, rect, enabled);
+    draw_digits(ui, screen, rect, enabled, response.has_focus());
     look::ring(ui, &response);
 }
 
 /// Makes actions of the keys, in the order they were typed. Whether they count is
 /// the model's to say.
 fn take_keys(ui: &Ui, pen: &mut Pen<'_>) {
-    let allow = pen.offered(Control::Allow) == Some(true);
+    let allow = pen.offered(Control::Allow) == Some(true) && pen.turn.counts(ui, Control::Allow);
     ui.input(|input| {
         for event in &input.events {
             match event {
@@ -151,12 +155,12 @@ fn take_keys(ui: &Ui, pen: &mut Pen<'_>) {
     });
 }
 
-fn draw_digits(ui: &Ui, screen: &ApprovalScreen, rect: Rect, enabled: bool) {
+fn draw_digits(ui: &Ui, screen: &ApprovalScreen, rect: Rect, enabled: bool, focused: bool) {
     const DIGITS: [&str; 10] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"];
     let mut place = Rect::from_min_size(rect.min, BOX);
     for at in 0..BOXES {
         let digit = screen.digits.get(at);
-        let next = at == screen.digits.len();
+        let next = focused && at == screen.digits.len();
         look::code_box(ui, place, digit.is_some(), next, enabled);
         if let Some(digit) = digit.and_then(|digit| DIGITS.get(usize::from(*digit))) {
             // One by one, so that the toolkit never has two of them in one text.

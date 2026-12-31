@@ -23,31 +23,32 @@ mod start;
 pub(crate) mod testing;
 #[cfg(test)]
 mod tests;
+mod turn;
 
-use std::time::Duration;
-
-use egui::{Id, Key, Label, Rect, Ui, UiBuilder};
+use egui::{Id, Label, Rect, Ui, UiBuilder};
 use reach_app::{Action, Control, Filled, Frame, Language, Note, Offer, Screen, Shown, Text, fill};
 
 use look::{BUTTON_HEIGHT, GAP, Tone};
+use turn::{Turn, drop_keys};
 
 /// Draws the screen, with one control for each offer and no other, and adds what
 /// the person did to `out`, in the order it was done.
 pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
-    let fresh = has_turned_to(ui, frame);
+    let turn = Turn::of(ui, frame);
+    let fresh = turn.fresh;
     let waits_for_keys =
         matches!(&frame.screen, Screen::Approval(approval) if !approval.takes_keys);
     let no_keys = fresh || waits_for_keys;
     if no_keys {
         // They were meant for the screen before, or for another program.
-        drop_keys(ui, |_| true);
+        drop_keys(ui);
     }
     // A click of the frame of the raise was made before the request was in sight.
     if waits_for_keys && !fresh && ui.input(|input| input.pointer.any_pressed()) {
         out.push(Action::ClickInWindow);
     }
     look::apply(ui);
-    let mut pen = Pen { frame, fresh, out };
+    let mut pen = Pen { frame, turn, out };
     match &frame.screen {
         Screen::Setup(screen) => start::setup(ui, screen, &mut pen),
         Screen::Start(screen) => start::start(ui, screen, &mut pen),
@@ -67,7 +68,7 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
     if matches!(frame.screen, Screen::Approval(_)) {
         // The toolkit keeps the input of a frame until the next one, and that can
         // be long after the code was used.
-        drop_keys(ui, may_be_of_the_code);
+        drop_keys(ui);
     }
 }
 
@@ -137,8 +138,7 @@ fn label_not_verified(ui: &mut Ui, label: &Shown, language: Language) {
 /// What the drawing of one frame has at hand.
 struct Pen<'a> {
     frame: &'a Frame,
-    /// Whether the screen before was another one.
-    fresh: bool,
+    turn: Turn,
     out: &'a mut Vec<Action>,
 }
 
@@ -173,8 +173,11 @@ impl Pen<'_> {
         let at = UiBuilder::new().scope_id(Self::id(control));
         let clicked =
             ui.scope_builder(at, |ui| look::button(ui, words, control, enabled).clicked());
-        if clicked.inner {
+        if clicked.inner && self.turn.counts(ui, control) {
             self.out.push(action);
+            if matches!(control, Control::GetHelp | Control::NewInvite) {
+                self.turn.has_started(ui);
+            }
         }
     }
 
@@ -299,7 +302,7 @@ impl Pen<'_> {
             let mut area = egui::ScrollArea::vertical()
                 .id_salt("scroll")
                 .auto_shrink(false);
-            if self.fresh {
+            if self.turn.fresh {
                 area = area.vertical_scroll_offset(0.0);
             }
             area.show(ui, |ui| body(ui, self));
@@ -333,64 +336,5 @@ fn name(screen: &Screen) -> &'static str {
         Screen::Closing => "closing",
         Screen::Ended(_) => "ended",
         Screen::AlreadyOpen => "already open",
-    }
-}
-
-/// What was drawn last: which screen, and of a request how long there was to
-/// answer.
-#[derive(Clone, Copy)]
-struct Last(&'static str, Option<Duration>);
-
-/// Whether this screen was not there in the frame before. A request that has more
-/// time than the last one had is another request.
-fn has_turned_to(ui: &Ui, frame: &Frame) -> bool {
-    let left = match &frame.screen {
-        Screen::Approval(approval) => Some(approval.left),
-        _ => None,
-    };
-    let now = Last(name(&frame.screen), left);
-    let last = ui.data_mut(|data| {
-        let place = data
-            .get_temp_mut_or_insert_with(Id::unique("reachshell last drawn"), || Last("", None));
-        std::mem::replace(place, now)
-    });
-    last.0 != now.0 || last.1 < now.1
-}
-
-/// Takes what was typed or pasted out of the input of this frame, in both places
-/// the toolkit has it, if `which` says so.
-fn drop_keys(ui: &Ui, which: fn(&egui::Event) -> bool) {
-    use egui::Event::{Ime, Key, MiddleClickPaste, Paste, Text};
-    let stays = |event: &egui::Event| {
-        let typed = matches!(
-            event,
-            Key { .. } | Text(_) | Paste(_) | MiddleClickPaste { .. } | Ime(_)
-        );
-        !typed || !which(event)
-    };
-    ui.input_mut(|input| {
-        input.events.retain(stays);
-        input.raw.events.retain(stays);
-    });
-}
-
-/// Everything typed but the keys that are no digit, such as those that change the
-/// size of what is drawn.
-fn may_be_of_the_code(event: &egui::Event) -> bool {
-    const DIGITS: [Key; 10] = [
-        Key::Num0,
-        Key::Num1,
-        Key::Num2,
-        Key::Num3,
-        Key::Num4,
-        Key::Num5,
-        Key::Num6,
-        Key::Num7,
-        Key::Num8,
-        Key::Num9,
-    ];
-    match event {
-        egui::Event::Key { key, modifiers, .. } => DIGITS.contains(key) && !modifiers.command,
-        _ => true,
     }
 }

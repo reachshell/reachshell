@@ -1,0 +1,107 @@
+//! The drawn screens, at the smallest size of the window. Here is what the files
+//! share.
+
+mod approval;
+mod ended;
+mod every_screen;
+mod invite;
+mod says;
+mod turn;
+
+use egui::{Event, Key, Modifiers};
+use reach_app::{Action, Frame, Language, Screen, Text};
+
+use crate::draw::scripted::{ended, every_screen};
+use crate::draw::testing::{Window, frame_of};
+
+/// Whether these are exactly the actions, without saying which digits.
+fn are(actions: &[Action], expected: &[Action]) {
+    assert!(
+        actions == expected,
+        "{} actions, {actions:?} and not {expected:?}",
+        actions.len()
+    );
+}
+
+fn key(key: Key) -> Event {
+    Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    }
+}
+
+fn tab_to(window: &mut Window, name: &str) {
+    for _ in 0..10 {
+        window.press(Key::Tab);
+        if window.focused().as_deref() == Some(name) {
+            return;
+        }
+    }
+    panic!("the tab key does not reach {name}");
+}
+
+fn boxes(language: Language) -> &'static str {
+    Text::AskForCode.in_language(language)
+}
+
+fn click(window: &mut Window, name: &str) {
+    let at = window.control(name).rect.center();
+    window.click_at(at);
+}
+
+/// Every end screen there can be, by its sentence: over a session, without one,
+/// and with the line for a failure of the program.
+fn every_end(language: Language) -> Vec<(&'static str, Frame)> {
+    let frame = frame_of(&ended(language, "anna"));
+    let Screen::Ended(screen) = &frame.screen else {
+        panic!("not the end");
+    };
+    let sentences = [
+        Text::EndYouDisconnected,
+        Text::EndDisconnectedHere,
+        Text::EndHelperEnded,
+        Text::EndConnectionLost,
+        Text::EndHelperStalled,
+        Text::EndTooManyRefusals,
+        Text::EndNoLog,
+        Text::EndLogFailed,
+        Text::EndWindowCouldNotShow,
+        Text::EndProgramError,
+        Text::SpentYouRefused,
+        Text::SpentYouDisconnected,
+        Text::SpentNotAnswered,
+        Text::SpentRefused,
+        Text::SpentWrongCode,
+        Text::SpentTooManyFailures,
+        Text::SpentExpired,
+        Text::SpentHelperLeft,
+        Text::SpentConnectionLost,
+        Text::SpentLogFailed,
+        Text::SpentWindowCouldNotShow,
+        Text::RelayRefusedAccess,
+        Text::RelayNotReached,
+        Text::StartAuditDir,
+        Text::StartRunner,
+        Text::StartRandomness,
+        Text::NotClosedInTime,
+    ];
+    let with = |sentence| {
+        let mut frame = frame.clone();
+        let mut screen = screen.clone();
+        screen.sentence = sentence;
+        screen.reason = Some(Text::TroubleCertificateNotTrusted);
+        frame.screen = Screen::Ended(screen);
+        ("Ended, each sentence", frame)
+    };
+    sentences.into_iter().map(with).collect()
+}
+
+fn every_frame(language: Language) -> Vec<(&'static str, Frame)> {
+    let screens = every_screen(language).into_iter();
+    let mut frames: Vec<_> = screens.map(|(name, app)| (name, frame_of(&app))).collect();
+    frames.extend(every_end(language));
+    frames
+}

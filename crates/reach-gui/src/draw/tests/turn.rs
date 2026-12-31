@@ -1,0 +1,409 @@
+//! The moment in which a screen comes: what was meant for the one before, or for
+//! another program, does nothing on it.
+
+use std::time::Duration;
+
+use egui::{Event, Key, Modifiers};
+use reach_app::{Action, KEYS_AFTER, Language, Screen, Text};
+
+use super::{are, boxes, click, key, tab_to};
+use crate::draw::scripted::{
+    asked, asked_a_while_ago, connecting, ended, invite_ends, invited, live, relay_is_called,
+    started, starting, with_digits,
+};
+use crate::draw::testing::{LANGUAGES, Window, button, frame_of};
+
+/// What a person types into another program while the window comes to the front
+/// lands here.
+#[test]
+fn enter_and_space_on_a_raised_approval_confirm_nothing() {
+    for language in LANGUAGES {
+        // The person was at a button of the screen before.
+        let mut window = Window::of_app(invited(language));
+        tab_to(&mut window, Text::Cancel.in_language(language));
+        window.actions();
+        window.asked_by("anna");
+        // In the frame of the raise.
+        window.frame_with(vec![
+            key(Key::Enter),
+            key(Key::Space),
+            Event::Text(" ".to_owned()),
+        ]);
+        assert!(matches!(window.screen(), Screen::Approval(_)));
+        assert_eq!(window.focused(), None);
+        for wait in [Duration::ZERO, KEYS_AFTER] {
+            window.wait(wait);
+            window.press(Key::Enter);
+            window.press(Key::Space);
+            assert_eq!(window.focused(), None);
+            are(&window.actions(), &[]);
+        }
+    }
+}
+
+/// The tab key pressed on the last screen, or in the frame of the raise, or in
+/// the first second, brings nobody to a control of this one.
+#[test]
+fn no_tab_key_from_before_gives_a_raised_approval_a_focus() {
+    let cancel = Text::Cancel.in_language(Language::En);
+    for back in [false, true] {
+        let tab = || Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: if back {
+                Modifiers::SHIFT
+            } else {
+                Modifiers::NONE
+            },
+        };
+        for before in [false, true] {
+            let mut window = Window::of_app(invited(Language::En));
+            tab_to(&mut window, cancel);
+            if before {
+                window.frame_with(vec![tab()]);
+            }
+            window.actions();
+            window.asked_by("anna");
+            window.frame_with(vec![tab(), key(Key::Enter)]);
+            window.frame_with(vec![tab(), key(Key::Enter)]);
+            window.frame_with(vec![key(Key::Enter)]);
+            assert_eq!(window.focused(), None);
+            are(&window.actions(), &[]);
+        }
+    }
+}
+
+#[test]
+fn the_code_boxes_have_no_focus_after_a_raise() {
+    let mut window = Window::of_app(invited(Language::En));
+    window.asked_by("anna");
+    // In the frame of the raise, in the first second and after it.
+    window.frame_with(vec![Event::Text("1".to_owned()), key(Key::Num1)]);
+    window.type_text("234");
+    window.wait(KEYS_AFTER);
+    window.type_text("567");
+    window.frame_with(vec![Event::Paste("123456".to_owned())]);
+    assert_eq!(window.focused(), None);
+    are(&window.actions(), &[]);
+}
+
+/// The window can have been away for longer than the first second when its first
+/// frame of the request is drawn. The toolkit keeps for that frame what came
+/// meanwhile.
+#[test]
+fn the_first_frame_of_a_request_takes_no_keys_however_late_it_comes() {
+    let mut window = Window::of_app(invited(Language::En));
+    tab_to(&mut window, Text::Cancel.in_language(Language::En));
+    window.actions();
+    window.asked_by("anna");
+    window.wait(KEYS_AFTER);
+    let tab = || key(Key::Tab);
+    let mut keys = vec![tab(), tab(), tab(), Event::Text("123456".to_owned())];
+    keys.extend([key(Key::Enter), key(Key::Space)]);
+    window.frame_with(keys);
+    window.frame_with(vec![]);
+    assert_eq!(window.focused(), None);
+    are(&window.actions(), &[]);
+}
+
+/// The host core asks once for each connection. If it asked again, that would be
+/// a raise like the first.
+#[test]
+fn a_second_request_starts_without_a_focus() {
+    let mut window = Window::of_app(asked_a_while_ago(Language::En, "anna"));
+    window.wait(Duration::from_secs(5));
+    click(&mut window, boxes(Language::En));
+    assert!(window.focused().is_some());
+    window.actions();
+    window.asked_by("ben");
+    window.wait(KEYS_AFTER);
+    window.frame_with(vec![Event::Text("123456".to_owned())]);
+    window.type_text("1");
+    assert_eq!(window.focused(), None);
+    are(&window.actions(), &[]);
+}
+
+/// A request that is there within a second of another, where the clock on the
+/// screen does not tell them apart.
+#[test]
+fn a_request_right_after_another_has_no_focus_either() {
+    let mut window = Window::of_app(asked_a_while_ago(Language::En, "anna"));
+    click(&mut window, boxes(Language::En));
+    let mut frame = window.harness.state().frame.clone();
+    let Screen::Approval(approval) = &mut frame.screen else {
+        panic!("not the approval");
+    };
+    approval.takes_keys = false;
+    let mut window = Window::of(window.harness.state().frame.clone());
+    click(&mut window, boxes(Language::En));
+    assert!(window.focused().is_some());
+    window.harness.state_mut().frame = frame;
+    window.harness.step();
+    window.harness.step();
+    assert_eq!(window.focused(), None);
+}
+
+/// They clicked the boxes of a request that is gone.
+#[test]
+fn a_click_on_the_boxes_of_one_request_gives_no_focus_in_the_next() {
+    let mut window = Window::of(frame_of(&asked(Language::En, "anna")));
+    click(&mut window, boxes(Language::En));
+    for app in [
+        invited(Language::En),
+        asked(Language::En, "ben"),
+        asked_a_while_ago(Language::En, "ben"),
+    ] {
+        window.harness.state_mut().frame = frame_of(&app);
+        window.harness.run();
+        assert_eq!(window.focused(), None);
+    }
+}
+
+/// It was made before the person could see the request, so it is neither a click
+/// on what is there now nor a reason to take keys.
+#[test]
+fn a_click_in_the_frame_of_the_raise_counts_for_nothing() {
+    for name in [boxes(Language::En), Text::Deny.in_language(Language::En)] {
+        let next = frame_of(&asked(Language::En, "anna"));
+        let at = Window::of(next).control(name).rect.center();
+        let mut window = Window::of_app(invited(Language::En));
+        window.asked_by("anna");
+        window.frame_with(vec![
+            Event::PointerMoved(at),
+            button(at, true),
+            button(at, false),
+        ]);
+        window.wait(KEYS_AFTER);
+        window.type_text("1");
+        assert_eq!(window.focused(), None);
+        are(&window.actions(), &[]);
+    }
+}
+
+#[test]
+fn a_click_that_began_on_another_screen_presses_nothing() {
+    for language in LANGUAGES {
+        for enabled in [Text::Deny, Text::AllowConnection] {
+            // Where the button will be, while the invite is still there.
+            let next = with_digits(asked_a_while_ago(language, "anna"), 6);
+            let next = frame_of(&next);
+            let name = enabled.in_language(language);
+            let at = Window::of(next.clone()).control(name).rect.center();
+            let mut window = Window::of(frame_of(&invited(language)));
+            window.pointer(at, true);
+            window.harness.state_mut().frame = next;
+            window.harness.step();
+            window.actions();
+            window.pointer(at, false);
+            window.harness.run();
+            are(&window.actions(), &[]);
+        }
+    }
+}
+
+/// The screen can change between the press and the release. "Cancel" is on both,
+/// in the same place, and a way out must not be lost.
+#[test]
+fn a_click_on_cancel_counts_also_if_the_screen_changes_under_it() {
+    for language in LANGUAGES {
+        let cancel = Text::Cancel.in_language(language);
+        let mut window = Window::of(frame_of(&starting(language)));
+        let at = window.control(cancel).rect.center();
+        window.pointer(at, true);
+        window.harness.state_mut().frame = frame_of(&connecting(language));
+        window.harness.step();
+        window.pointer(at, false);
+        are(&window.actions(), &[Action::Cancel]);
+    }
+}
+
+/// Ends a screen with an invite, and stands on the one after it.
+fn at_the_end(language: Language) -> Window {
+    let mut app = invited(language);
+    invite_ends(&mut app, std::time::Instant::now());
+    Window::quick(app)
+}
+
+fn place(window: &Window, text: Text, language: Language) -> egui::Pos2 {
+    window.control(text.in_language(language)).rect.center()
+}
+
+/// "Cancel" lies where "New invite" was a moment ago.
+#[test]
+fn a_double_click_on_new_invite_starts_one_host_and_does_not_cancel_it() {
+    for language in LANGUAGES {
+        let mut window = at_the_end(language);
+        let at = place(&window, Text::NewInvite, language);
+        window.tap(at);
+        window.tap(at);
+        window.pass(2.0);
+        are(&window.actions(), &[Action::NewInvite]);
+        assert!(
+            window
+                .control(Text::Cancel.in_language(language))
+                .rect
+                .contains(at)
+        );
+    }
+}
+
+/// The host can be over at once, and the button there again.
+#[test]
+fn a_double_click_on_new_invite_starts_one_host_also_if_that_one_fails_at_once() {
+    let mut app = invited(Language::En);
+    invite_ends(&mut app, std::time::Instant::now());
+    let mut window = Window::quick_and_still(&app);
+    let at = place(&window, Text::NewInvite, Language::En);
+    window.tap(at);
+    window.tap(at);
+    are(&window.actions(), &[Action::NewInvite]);
+    window.pass(1.1);
+    window.tap(at);
+    are(&window.actions(), &[Action::NewInvite]);
+}
+
+/// Whoever holds the invite can choose the moment in which it is spent.
+#[test]
+fn a_click_that_was_meant_for_the_screen_before_starts_no_host() {
+    for language in LANGUAGES {
+        for aimed_at in [Text::Cancel, Text::AllowConnection] {
+            for frames in [0, 1, 10, 40] {
+                let mut window = Window::quick(if aimed_at == Text::Cancel {
+                    invited(language)
+                } else {
+                    with_digits(asked_a_while_ago(language, "anna"), 6)
+                });
+                let at = place(&window, aimed_at, language);
+                window.happens(invite_ends);
+                window.harness.run_steps(1 + frames);
+                assert!(matches!(window.screen(), Screen::Ended(_)));
+                let new = window.control(Text::NewInvite.in_language(language));
+                assert!(new.rect.contains(at), "the two are not in one place");
+                assert!(new.enabled, "it is not shown as disabled");
+                window.tap(at);
+                window.pass(2.0);
+                are(&window.actions(), &[]);
+                window.tap(at);
+                are(&window.actions(), &[Action::NewInvite]);
+            }
+        }
+    }
+}
+
+/// What counts is when the press began, and the keyboard is no way around it.
+#[test]
+fn a_press_that_begins_in_the_first_second_starts_nothing() {
+    let new = Text::NewInvite.in_language(Language::En);
+    let mut window = Window::quick(invited(Language::En));
+    window.happens(invite_ends);
+    window.harness.run_steps(5);
+    let at = window.control(new).rect.center();
+    window.frame_with(vec![Event::PointerMoved(at)]);
+    window.pass(0.7);
+    window.frame_with(vec![button(at, true)]);
+    window.pass(0.4);
+    window.frame_with(vec![button(at, false)]);
+    are(&window.actions(), &[]);
+
+    let mut window = Window::quick(invited(Language::En));
+    window.happens(invite_ends);
+    window.harness.step();
+    for _ in 0..5 {
+        window.frame_with(vec![key(Key::Tab)]);
+    }
+    assert_eq!(window.focused().as_deref(), Some(new));
+    window.frame_with(vec![key(Key::Enter)]);
+    window.frame_with(vec![key(Key::Space)]);
+    are(&window.actions(), &[]);
+    window.pass(1.0);
+    window.frame_with(vec![key(Key::Enter)]);
+    are(&window.actions(), &[Action::NewInvite]);
+}
+
+/// "Get help" and "Allow connection" are held back as "New invite" is.
+#[test]
+fn nothing_is_started_or_allowed_in_the_first_second() {
+    let six = || with_digits(asked_a_while_ago(Language::En, "anna"), 6);
+    for (next, text, action) in [
+        (started(Language::En, false), Text::GetHelp, Action::GetHelp),
+        (six(), Text::AllowConnection, Action::Allow),
+    ] {
+        let mut window = Window::quick(invited(Language::En));
+        window.turn_to(next);
+        let at = place(&window, text, Language::En);
+        window.tap(at);
+        are(&window.actions(), &[]);
+        window.pass(1.0);
+        window.tap(at);
+        are(&window.actions(), &[action]);
+    }
+    // Enter in the code boxes is the same as the button.
+    let mut window = Window::quick(invited(Language::En));
+    window.turn_to(six());
+    let at = window.control(boxes(Language::En)).rect.center();
+    window.tap(at);
+    window.frame_with(vec![]);
+    assert!(window.focused().is_some());
+    window.frame_with(vec![key(Key::Enter)]);
+    are(&window.actions(), &[]);
+    window.pass(1.0);
+    window.frame_with(vec![key(Key::Enter)]);
+    are(&window.actions(), &[Action::Allow]);
+}
+
+/// With the first input after its screen was drawn once.
+#[test]
+fn every_way_out_works_from_the_first_frame_of_its_screen() {
+    for language in LANGUAGES {
+        for (next, text, action) in [
+            (starting(language), Text::Cancel, Action::Cancel),
+            (invited(language), Text::Cancel, Action::Cancel),
+            (asked(language, "anna"), Text::Deny, Action::Deny),
+            (live(language, "anna"), Text::Disconnect, Action::Disconnect),
+            (ended(language, "anna"), Text::Close, Action::Close),
+        ] {
+            let mut window = Window::quick(started(language, false));
+            window.turn_to(next);
+            let at = place(&window, text, language);
+            // Moved, pressed and released in the second frame.
+            window.frame_with(vec![
+                Event::PointerMoved(at),
+                button(at, true),
+                button(at, false),
+            ]);
+            let mut actions = window.actions();
+            actions.retain(|action| *action != Action::ClickInWindow);
+            are(&actions, &[action]);
+        }
+    }
+}
+
+/// Only the second click of that double click is held back.
+#[test]
+fn a_deliberate_click_on_cancel_after_new_invite_cancels() {
+    let mut window = at_the_end(Language::En);
+    let at = place(&window, Text::NewInvite, Language::En);
+    // Later than a double click.
+    window.tap(at);
+    window.pass(0.3);
+    window.tap(at);
+    are(&window.actions(), &[Action::NewInvite, Action::Cancel]);
+
+    // As soon as that, but in another place.
+    let mut window = at_the_end(Language::En);
+    window.tap(at);
+    window.harness.step();
+    let cancel = window.control(Text::Cancel.in_language(Language::En)).rect;
+    window.tap(at + egui::vec2(-10.0, 0.0));
+    assert!(cancel.contains(at + egui::vec2(-10.0, 0.0)));
+    are(&window.actions(), &[Action::NewInvite, Action::Cancel]);
+
+    // After a click on something else.
+    let mut window = Window::quick(starting(Language::En));
+    let at = place(&window, Text::Cancel, Language::En);
+    window.happens(|app, now| relay_is_called(app, "relay.example:443", now));
+    window.tap(at);
+    are(&window.actions(), &[Action::Cancel]);
+}

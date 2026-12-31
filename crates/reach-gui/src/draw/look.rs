@@ -247,7 +247,7 @@ pub(super) fn field(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
 }
 
 /// One box for a digit of the code: its ground and its frame, which is thicker
-/// where the next digit goes.
+/// where the next digit goes, if the boxes take one.
 pub(super) fn code_box(ui: &Ui, rect: Rect, filled: bool, next: bool, enabled: bool) {
     let palette = palette(ui);
     let (width, color) = match (enabled, next) {
