@@ -4,6 +4,21 @@ use std::path::{Path, PathBuf};
 
 pub const PROGRAM: &str = env!("CARGO_BIN_EXE_reachshell-app");
 
+/// A standard error that takes nothing, as long as what is beside it is there.
+#[cfg(unix)]
+pub async fn nobody_reads() -> (std::process::Stdio, tokio::net::unix::pipe::Receiver) {
+    let (errors, reader) = tokio::net::unix::pipe::pipe().unwrap();
+    // Before it was waited for once, the runtime says of every pipe that it is full.
+    errors.writable().await.unwrap();
+    // One by one, so that there is no room for a short line either.
+    let mut filled = 0;
+    while errors.try_write(b"x").is_ok() {
+        filled += 1;
+    }
+    assert!(filled >= 4096, "not full: {filled}");
+    (errors.into_blocking_fd().unwrap().into(), reader)
+}
+
 /// Files of which nothing is in a helper program: the executable's own, those of
 /// the other systems, and the tests inside the crate.
 fn is_elsewhere(path: &Path) -> bool {

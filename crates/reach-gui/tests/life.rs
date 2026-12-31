@@ -17,7 +17,7 @@ use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use common::example;
+use common::{example, nobody_reads};
 use reach_app::CLOSE_TIMEOUT;
 use reach_client::{ActiveSession, DeviceKey, open};
 use reach_e2e::{Family, LABEL, only_log, process, start_relay, tunnel, within};
@@ -25,7 +25,6 @@ use reach_proto::invite::Invite;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
 use tokio::net::TcpListener;
-use tokio::net::unix::pipe;
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
 /// How long what was killed has to be gone.
@@ -134,17 +133,22 @@ impl App {
         assert!(sent.success());
     }
 
-    /// Waits for the end of the program, and gives what it wrote to standard error.
-    async fn ended(&mut self) -> (ExitStatus, String) {
+    /// Waits for the end of the program.
+    async fn ended(&mut self) -> ExitStatus {
         let status = within("the program to end", self.child.wait()).await;
+        status.unwrap()
+    }
+
+    /// What it wrote to standard error until its end. On macOS a program that
+    /// another test starts at the wrong moment has the pipe open too, and this waits
+    /// for the end of that one as well: only for a test that needs the words.
+    async fn said(&mut self) -> String {
         let mut said = String::new();
-        if let Some(mut errors) = self.child.stderr.take() {
-            // Nobody else has it open by now.
-            within("its last words", errors.read_to_string(&mut said))
-                .await
-                .unwrap();
-        }
-        (status.unwrap(), said)
+        let mut errors = self.child.stderr.take().unwrap();
+        within("its last words", errors.read_to_string(&mut said))
+            .await
+            .unwrap();
+        said
     }
 
     fn logs(&self) -> PathBuf {
@@ -153,7 +157,11 @@ impl App {
 }
 
 fn assert_gone(session: &Session) {
-    let end = Instant::now() + GONE_WITHIN;
+    assert_gone_within(session, GONE_WITHIN);
+}
+
+fn assert_gone_within(session: &Session, limit: Duration) {
+    let end = Instant::now() + limit;
     loop {
         let pids = session.family.pids.iter();
         let left: Vec<_> = pids.filter(|pid| process::alive(**pid)).collect();
@@ -175,7 +183,7 @@ async fn invariant_6_an_exit_or_a_panic_ends_every_process() {
         let mut app = App::start(name, &relay, what).await;
         let session = app.session().await;
         app.tell("end").await;
-        let (status, _) = app.ended().await;
+        let status = app.ended().await;
         assert_gone(&session);
         assert_eq!(status.code(), Some(code), "{name}");
     }
@@ -190,7 +198,8 @@ async fn a_panic_on_any_thread_ends_the_program() {
         let mut app = App::start("ends_by_panic", &relay, what).await;
         let session = app.session().await;
         app.tell("panic").await;
-        let (status, said) = app.ended().await;
+        let status = app.ended().await;
+        let said = app.said().await;
         assert_eq!(status.code(), Some(101), "{what}");
         assert_gone(&session);
         // Where it was, and nothing of what it said: that can quote anything.
@@ -203,18 +212,17 @@ async fn a_panic_on_any_thread_ends_the_program() {
 /// Whoever started the app can have left its standard error to nobody.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_panic_ends_the_program_also_if_nobody_takes_its_words() {
-    let (errors, _nobody_reads) = pipe::pipe().unwrap();
-    for size in [4096, 1] {
-        while errors.try_write(&vec![b'x'; size]).is_ok() {}
-    }
-    let errors = Stdio::from(errors.into_blocking_fd().unwrap());
+    let (errors, _full) = nobody_reads().await;
     let relay = start_relay(None).await;
-    let mut app = App::start_with("ends_by_panic", &relay, "thread", errors).await;
+    let mut app = App::start_with("ends_by_panic", &relay, "held", errors).await;
     let session = app.session().await;
     app.tell("panic").await;
-    let (status, _) = app.ended().await;
-    assert_eq!(status.code(), Some(101));
-    assert_gone(&session);
+    // The panic itself has killed them, and not the end of the program: that waits
+    // for this test.
+    assert_gone_within(&session, LIMIT / 10);
+    assert!(app.child.try_wait().unwrap().is_none(), "it has ended");
+    app.tell("end").await;
+    assert_eq!(app.ended().await.code(), Some(101));
 }
 
 /// A host that does not close would hold the program for half a minute.
@@ -224,9 +232,9 @@ async fn a_second_signal_ends_the_program_at_once() {
     app.signal("TERM").await;
     assert_eq!(app.line().await, "closing");
     app.signal("INT").await;
-    let ended = tokio::time::timeout(CLOSE_TIMEOUT / 2, app.ended()).await;
-    let (status, _) = ended.expect("it waits for its host all the same");
-    assert_eq!(status.code(), Some(0));
+    let ended = tokio::time::timeout(CLOSE_TIMEOUT / 2, app.child.wait()).await;
+    let status = ended.expect("it waits for its host all the same");
+    assert_eq!(status.unwrap().code(), Some(0));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -236,7 +244,7 @@ async fn a_signal_ends_the_session_in_order() {
         let mut app = App::start("ends_by_exit", &relay, "session").await;
         let session = app.session().await;
         app.signal(signal).await;
-        let (status, _) = app.ended().await;
+        let status = app.ended().await;
         assert_eq!(status.code(), Some(0), "{signal}");
         assert_gone(&session);
         assert!(only_log(&app.logs()).closed, "{signal}");
@@ -258,14 +266,14 @@ async fn an_end_while_a_host_is_starting_leaves_no_host() {
 
     // While its start is under way.
     let mut app = App::start("ends_by_exit", &url, "starting").await;
-    let (status, _) = app.ended().await;
+    let status = app.ended().await;
     assert_eq!(status.code(), Some(0));
 
     // And while the host is on its way to the relay.
     let mut app = App::start("ends_by_exit", &url, "waiting").await;
     let (mut host, _) = within("the host", relay.accept()).await.unwrap();
     app.signal("TERM").await;
-    let (status, _) = app.ended().await;
+    let status = app.ended().await;
     assert_eq!(status.code(), Some(0));
     // The host has let go of the relay.
     let mut request = Vec::new();
