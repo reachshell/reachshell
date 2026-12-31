@@ -5,7 +5,7 @@ use egui::{Align, Layout, Ui, vec2};
 use reach_app::{Control, Language, Problem, Relay, SettingsFile, StartScreen, Text};
 
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
-use super::{NAMES, Pen, foreign, foreign_lines, named, said_with_rows, say, top};
+use super::{NAMES, Pen, foreign, named, relay_name, relay_name_height, said_with_rows, say, top};
 
 /// The file on top, then why, then what the system said.
 pub(super) fn said(ui: &mut Ui, problems: &[Problem], language: Language) {
@@ -32,7 +32,7 @@ fn how(relay: &Relay, language: Language) -> String {
 /// name can be long, and all of it is there.
 pub(super) fn relay(ui: &mut Ui, relay: &Relay, language: Language) {
     named(ui, Text::Relay, language, |ui| {
-        foreign(ui, &relay.host_and_port);
+        relay_name(ui, &relay.host_and_port);
         let how = Tone::Quiet.of(ui, how(relay, language));
         ui.add(egui::Label::new(how).wrap().selectable(false));
     });
@@ -41,7 +41,7 @@ pub(super) fn relay(ui: &mut Ui, relay: &Relay, language: Language) {
 /// How high [`relay`] is in this width.
 pub(super) fn relay_height(ui: &Ui, relay: &Relay, language: Language, width: f32) -> f32 {
     let width = width - NAMES - GAP;
-    let name = foreign_lines(ui, &relay.host_and_port, width).size().y;
+    let name = relay_name_height(ui, &relay.host_and_port, width);
     let how = Tone::Quiet.height(ui, &how(relay, language), width);
     name + ui.spacing().item_spacing.y + how
 }

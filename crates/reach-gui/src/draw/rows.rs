@@ -25,11 +25,8 @@ use reach_app::{
 
 use super::above::Above;
 use super::look::{self, GAP, Tone};
-use super::{Pen, foreign, foreign_lines, toned};
+use super::{BEHIND_MARGIN, MARGIN, Pen, foreign, foreign_lines, toned};
 
-/// The ground beside foreign text, and the space behind it.
-const MARGIN: f32 = 30.0;
-const BEHIND_MARGIN: f32 = 8.0;
 /// The bar at the right that shows the place and can be dragged.
 const BAR: f32 = 10.0;
 const LEAST_HANDLE: f32 = 24.0;

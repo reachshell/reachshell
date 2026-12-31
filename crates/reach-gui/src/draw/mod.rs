@@ -95,6 +95,38 @@ fn letters(text: &Shown) -> egui::RichText {
     egui::RichText::new(text.as_str()).monospace()
 }
 
+/// The ground beside foreign text that has a margin, and the space behind it.
+const MARGIN: f32 = 30.0;
+const BEHIND_MARGIN: f32 = 8.0;
+
+/// The name of a relay. If it needs more than one line, each that goes on has the sign
+/// of the live view before it, so that no line passes for the whole name.
+fn relay_name(ui: &mut Ui, name: &Shown) {
+    let width = ui.available_width();
+    if foreign_lines(ui, name, width).rows.len() <= 1 {
+        foreign(ui, name);
+        return;
+    }
+    let lines = foreign_lines(ui, name, width - MARGIN - BEHIND_MARGIN);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, lines.size().y));
+    let left = rect.left() + MARGIN;
+    let text = UiBuilder::new().max_rect(rect.with_min_x(left + BEHIND_MARGIN));
+    let mut text = ui.new_child(text);
+    let output = reach_app::Margin::Output;
+    look::margin(&mut text, rect.with_max_x(left), &lines, output, output);
+    foreign(&mut text, name);
+}
+
+/// How high [`relay_name`] is in this width.
+fn relay_name_height(ui: &Ui, name: &Shown, width: f32) -> f32 {
+    let lines = foreign_lines(ui, name, width);
+    if lines.rows.len() <= 1 {
+        return lines.size().y;
+    }
+    let width = width - MARGIN - BEHIND_MARGIN;
+    foreign_lines(ui, name, width).size().y
+}
+
 /// The lines in which [`foreign`] draws this text in this width.
 fn foreign_lines(ui: &Ui, text: &Shown, width: f32) -> Arc<egui::Galley> {
     let wrap = Some(egui::TextWrapMode::Wrap);

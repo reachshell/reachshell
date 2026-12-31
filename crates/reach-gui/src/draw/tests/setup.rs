@@ -401,6 +401,60 @@ fn is_whole(window: &Window, words: &str) {
     assert!(sight.contains_rect(text.rect), "{words} is cut off");
 }
 
+/// "relay.example.org." at the end of a line looks like a whole name. So a line that
+/// goes on has the sign of the live view before it, in a margin of the program's.
+#[test]
+fn a_relay_name_that_wraps_says_so_on_each_line() {
+    let long = format!(
+        "{}.{}.a-stranger.example",
+        "relay.example.org",
+        "w".repeat(60)
+    );
+    for relay in [long, longest_relay()] {
+        for source in [Source::Stored, Source::BesideProgram] {
+            let start = || started_with(EN, false, &setup_for(&relay, true), source);
+            for app in [start(), at_settings(start())] {
+                let window = Window::of_app(app);
+                let name = window.text(&relay);
+                let signs = window.texts("+");
+                assert!(name.lines.len() > 1);
+                let at: Vec<f32> = signs.iter().map(|sign| sign.at.y).collect();
+                assert_eq!(at, name.lines[1..], "{relay}");
+                for sign in &signs {
+                    assert!(sign.rect.right() < name.rect.left());
+                }
+            }
+        }
+    }
+    let window = Window::of_app(started(EN, false));
+    assert!(window.texts("+").is_empty(), "nothing goes on there");
+}
+
+/// The margin takes width, so a name can need a line more than without it. What scrolls
+/// above the card gives the room for that, and "Get help" stays where it is.
+#[test]
+fn a_relay_name_that_wraps_moves_no_button() {
+    let get_help = Text::GetHelp.in_language(EN);
+    let mut places = Vec::new();
+    for length in 1..=60 {
+        let name = format!("{}.{}.example", "w".repeat(63), "w".repeat(length));
+        let app = started_with(EN, false, &setup_for(&name, false), Source::Stored);
+        let Screen::Start(start) = without_a_host_and_long(EN, &"why ".repeat(500))[0]
+            .screen()
+            .clone()
+        else {
+            panic!("not Start");
+        };
+        let mut frame = frame_of(&app);
+        let Screen::Start(now) = &mut frame.screen else {
+            panic!("not Start");
+        };
+        now.problems = start.problems;
+        places.push(Window::of(frame).control(get_help).rect.bottom());
+    }
+    assert!(places.iter().all(|at| *at == places[0]), "{places:?}");
+}
+
 /// Everything a relay can be called, with and without a token, from each source,
 /// and as much above it as there can be.
 fn starts(language: Language) -> Vec<(String, App)> {

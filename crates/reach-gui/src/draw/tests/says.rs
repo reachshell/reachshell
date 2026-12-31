@@ -221,7 +221,6 @@ fn rows() -> Vec<Says> {
     says
 }
 
-/// The table.
 /// Which relay a host would use, and how.
 fn relay(host_and_port: &'static str, access: Text, source: Text) -> [Says; 3] {
     let how = vec![(access, vec![]), (source, vec![])];
@@ -283,6 +282,7 @@ fn late(mut says: Vec<Says>) -> Vec<Says> {
     says
 }
 
+/// The table.
 fn has_to_say(name: &str) -> Vec<Says> {
     match name {
         "Setup" => setup(false),
