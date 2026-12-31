@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use reach_app::{
     Action, App, Control, Driver, Effect, EndedScreen, FRAME_ROWS, Frame, Hosts, InviteState,
     Language, LiveScreen, Presence, RealHosts, RowText, Screen, SetupAtStart, Source, Start, Text,
-    fill,
+    fill, relay_of,
 };
 use reach_client::{ActiveSession, DeviceKey, PendingSession, open};
 use reach_host::{Host, HostConfig, HostError, HostEvents, HostHandle};
@@ -23,7 +23,6 @@ use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::setup::RelaySetup;
-use reach_text::shown_line;
 use reach_tunnel::TunnelStream;
 use tempfile::TempDir;
 use tokio::sync::{mpsc, watch};
@@ -99,11 +98,7 @@ impl AppWindow {
         };
         let start = Start {
             language: Language::En,
-            setup: SetupAtStart::Ready(reach_app::Relay {
-                host_and_port: shown_line(setup.relay.authority()),
-                has_token: token.is_some(),
-                source: Source::Stored,
-            }),
+            setup: SetupAtStart::Ready(relay_of(&setup, Source::Stored)),
             beside_note: None,
             elevated: false,
             can_elevate: false,

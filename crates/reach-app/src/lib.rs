@@ -26,7 +26,7 @@ pub use model::{
 pub use reach_text::Shown;
 pub use screen::{
     ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SetupScreen, Source, StartScreen, Summary, title,
+    SetupScreen, Source, StartScreen, Summary, relay_of, title,
 };
 pub use text::{Language, Text};
 pub use value::{Filled, Value, fill};

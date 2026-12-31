@@ -5,7 +5,8 @@
 
 use std::time::Duration;
 
-use reach_text::Shown;
+use reach_proto::setup::RelaySetup;
+use reach_text::{Shown, shown_line};
 use zeroize::Zeroizing;
 
 use crate::Text;
@@ -20,6 +21,16 @@ pub struct Relay {
     pub has_token: bool,
     /// Where the setup text came from.
     pub source: Source,
+}
+
+/// What a screen may know of the relay in this setup text.
+#[must_use]
+pub fn relay_of(setup: &RelaySetup, source: Source) -> Relay {
+    Relay {
+        host_and_port: shown_line(setup.relay.authority()),
+        has_token: setup.access_token.is_some(),
+        source,
+    }
 }
 
 /// Where the setup text in force came from.
@@ -263,5 +274,27 @@ pub fn title(screen: &Screen) -> Text {
         | Screen::Closing
         | Screen::Ended(_)
         | Screen::AlreadyOpen => Text::Title,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reach_proto::ids::{AccessToken, RelayUrl};
+
+    use super::*;
+
+    #[test]
+    fn a_screen_learns_where_the_relay_is_and_nothing_of_the_token() {
+        let url = "wss://relay.example:8443/a/path";
+        let setup = |token: Option<&str>| RelaySetup {
+            relay: RelayUrl::parse(url).unwrap(),
+            access_token: token.map(|token| AccessToken::parse(token).unwrap()),
+        };
+        let relay = relay_of(&setup(Some("a-token-of-a-test")), Source::BesideProgram);
+        assert_eq!(relay.host_and_port.as_str(), "relay.example:8443");
+        assert!(relay.has_token);
+        assert_eq!(relay.source, Source::BesideProgram);
+        assert!(!format!("{relay:?}").contains("a-token"));
+        assert!(!relay_of(&setup(None), Source::Stored).has_token);
     }
 }
