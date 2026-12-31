@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reach_app::{App, CLOSE_TIMEOUT, Driver, Hosts, Language, RealHosts, SetupAtStart, Start};
 use reach_proto::setup::RelaySetup;
@@ -30,8 +30,8 @@ const NOT_AS_ROOT: &str = "reachshell-app does not run as root. In a terminal, u
 const NO_DISPLAY: &str = "reachshell-app needs a desktop to open its window on, and there is none \
      here. In a terminal, use: reachshell host --no-gui";
 const NO_WINDOW: &str = "reachshell-app could not open its window.";
-const WINDOW_LOST: &str = "reachshell-app lost its window and has ended. No command from the \
-     session is still running.";
+const WINDOW_LOST: &str = "reachshell-app lost its window and has ended. If there was a session \
+     in it, it is disconnected.";
 
 /// The exit code of an app that had no window, or has it no more.
 const NO_WINDOW_CODE: u8 = 2;
@@ -72,7 +72,7 @@ pub fn run() -> ExitCode {
     }
     match over {
         Over::Closed => ExitCode::SUCCESS,
-        Over::NeverOpened | Over::Lost { .. } => ExitCode::from(NO_WINDOW_CODE),
+        Over::NeverOpened | Over::Lost => ExitCode::from(NO_WINDOW_CODE),
     }
 }
 
@@ -133,7 +133,7 @@ fn open() -> Over {
     let Ok((driver, effects)) = drive(app, hosts, setup, wake) else {
         return Over::NeverOpened;
     };
-    let over = run_window(driver, effects, |drawn| {
+    let over = run_window(driver, effects, CLOSE_TIMEOUT, |drawn| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
@@ -144,7 +144,8 @@ fn open() -> Over {
         )
     });
     drop(inside);
-    // What still waits for the relay or a disk does not hold the program.
+    // What still waits for the relay or a disk does not hold the program. A
+    // connection that is not closed yet goes with the runtime, in moments.
     runtime.shutdown_background();
     // Until here no other app of this user starts a host.
     drop(instance);
@@ -159,10 +160,7 @@ enum Over {
     /// It never came to be.
     NeverOpened,
     /// It was there, and the system or a driver took it.
-    Lost {
-        /// Whether a process of a command can be left ([`Driver::left_no_process`]).
-        left_no_process: bool,
-    },
+    Lost,
 }
 
 impl Over {
@@ -171,35 +169,27 @@ impl Over {
         match self {
             Self::Closed => None,
             Self::NeverOpened => Some(NO_WINDOW),
-            Self::Lost {
-                left_no_process: true,
-            } => Some(WINDOW_LOST),
-            // After a command the second half could be untrue (threat 12), and
-            // there is no other sentence for it yet.
-            Self::Lost {
-                left_no_process: false,
-            } => None,
+            Self::Lost => Some(WINDOW_LOST),
         }
     }
 }
 
 /// Runs the window over this driver with `toolkit`, and disconnects and waits for
-/// the host for whatever reason that returned.
+/// up to `limit` for the host, for whatever reason that returned.
 fn run_window(
     driver: Driver,
     effects: mpsc::Receiver<reach_app::Effect>,
+    limit: Duration,
     toolkit: impl FnOnce(Window) -> eframe::Result,
 ) -> Over {
-    let ending = Ending::new(driver.clone(), CLOSE_TIMEOUT);
+    let ending = Ending::new(driver.clone(), limit);
     let was_drawn = Arc::<AtomicBool>::default();
-    let window = Window::new(driver.clone(), effects, ending.clone(), was_drawn.clone());
+    let window = Window::new(driver, effects, ending.clone(), was_drawn.clone());
     let ran = toolkit(window);
     ending.end();
     match ran {
         Ok(()) => Over::Closed,
-        Err(_) if was_drawn.load(Ordering::SeqCst) => Over::Lost {
-            left_no_process: driver.left_no_process(),
-        },
+        Err(_) if was_drawn.load(Ordering::SeqCst) => Over::Lost,
         // The reason is text of the system's or of a driver's, and is not shown.
         Err(_) => Over::NeverOpened,
     }
@@ -296,12 +286,10 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use reach_app::Action;
 
     use super::*;
-    use crate::draw::scripted::{scripted_host, setup, started};
+    use crate::draw::scripted::{Script, scripted_host, setup, started};
 
     const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -324,7 +312,16 @@ mod tests {
     /// Runs a window over a host that was started, with this in the place of the
     /// toolkit. When it returns the host has to be gone.
     async fn run_over_a_host(
-        has_a_command: bool,
+        toolkit: impl FnOnce(Window) -> eframe::Result + Send + 'static,
+    ) -> Over {
+        run_over(PATIENCE, drop, toolkit).await
+    }
+
+    /// The same, after `before`, with an end that waits that long for the host. It
+    /// need not be closed by then, but has to be disconnected.
+    async fn run_over<T>(
+        limit: Duration,
+        before: impl FnOnce(Script) -> T,
         toolkit: impl FnOnce(Window) -> eframe::Result + Send + 'static,
     ) -> Over {
         let (mut script, hosts) = scripted_host();
@@ -333,13 +330,11 @@ mod tests {
         let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
-        if has_a_command {
-            script.runs_a_command();
-        }
-        drop(script);
+        let _until_the_end = before(script);
         let runs = tokio::task::spawn_blocking(move || {
-            let over = run_window(driver.clone(), effects, toolkit);
-            assert!(!driver.has_host(), "the host is still there");
+            let over = run_window(driver.clone(), effects, limit, toolkit);
+            let has_had_its_time = limit < PATIENCE;
+            assert_eq!(driver.has_host(), has_had_its_time, "the host");
             over
         });
         let over = runs.await.unwrap();
@@ -349,32 +344,45 @@ mod tests {
 
     #[tokio::test]
     async fn invariant_5_the_host_is_over_when_the_toolkit_has_returned() {
-        let closed = run_over_a_host(false, |_window| Ok(())).await;
+        let closed = run_over_a_host(|_window| Ok(())).await;
         assert_eq!(closed.sentence(), None);
-        run_over_a_host(false, |_window| failed()).await;
+        run_over_a_host(|_window| failed()).await;
     }
 
     #[tokio::test]
     async fn a_window_that_cannot_open_is_said() {
-        let over = run_over_a_host(false, |_window| failed()).await;
+        let over = run_over_a_host(|_window| failed()).await;
         let sentence = "reachshell-app could not open its window.";
         assert_eq!(over.sentence(), Some(sentence));
     }
 
-    /// And only what is sure to be so: a command can have left a process that nobody
-    /// can find.
+    /// In every case, and in every case it is so.
     #[tokio::test]
-    async fn a_window_that_was_lost_is_said_unless_a_command_ran() {
+    async fn a_window_that_was_lost_is_said_and_its_session_is_disconnected() {
         let lost = |mut window: Window| {
             draw(&mut window);
             failed()
         };
-        let sentence = "reachshell-app lost its window and has ended. No command from the \
-                        session is still running.";
-        let over = run_over_a_host(false, lost).await;
-        assert_eq!(over.sentence(), Some(sentence));
-        let over = run_over_a_host(true, lost).await;
-        assert_eq!(over.sentence(), None);
+        let sentence = "reachshell-app lost its window and has ended. If there was a session in \
+                        it, it is disconnected.";
+        let over = run_over_a_host(lost).await;
+        assert_eq!(over.sentence(), Some(sentence), "no session");
+        let runs_a_command = |script: Script| script.runs_a_command();
+        let over = run_over(PATIENCE, runs_a_command, lost).await;
+        assert_eq!(over.sentence(), Some(sentence), "a command ran");
+        // Its last event does not come as long as the script is there.
+        let does_not_close = |script: Script| {
+            script.runs_a_command();
+            script
+        };
+        let over = run_over(Duration::from_millis(100), does_not_close, lost).await;
+        assert_eq!(over.sentence(), Some(sentence), "not closed in time");
+        let fails = |script: Script| {
+            script.runs_a_command();
+            script.fails_the_driver();
+        };
+        let over = run_over(PATIENCE, fails, lost).await;
+        assert_eq!(over.sentence(), Some(sentence), "the driver failed");
     }
 
     #[test]

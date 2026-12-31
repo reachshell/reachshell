@@ -382,7 +382,7 @@ impl Hosts for NeverStarted {
 /// A host of the host core to which no helper ever comes, and what the test has it
 /// say. Its own events are taken and not passed on.
 pub(crate) struct Script {
-    says: mpsc::UnboundedSender<HostEvent>,
+    says: mpsc::UnboundedSender<Option<HostEvent>>,
     started: oneshot::Receiver<HostHandle>,
     _files: TempDir,
 }
@@ -413,15 +413,21 @@ impl Script {
         });
     }
 
+    /// The task of the driver panics over what the host says next, without a word on
+    /// the output of the test.
+    pub(crate) fn fails_the_driver(&self) {
+        assert!(self.says.send(None).is_ok(), "the host is over");
+    }
+
     fn says(&self, event: HostEvent) {
-        assert!(self.says.send(event).is_ok(), "the host is over");
+        assert!(self.says.send(Some(event)).is_ok(), "the host is over");
     }
 }
 
 /// Starts the host of a [`Script`], once.
 pub(crate) struct Scripted {
     config: HostConfig,
-    said: Option<mpsc::UnboundedReceiver<HostEvent>>,
+    said: Option<mpsc::UnboundedReceiver<Option<HostEvent>>>,
     started: Option<oneshot::Sender<HostHandle>>,
 }
 
@@ -460,7 +466,8 @@ impl Connector for NobodyComes {
 
 /// Over once the host is closed and the test has dropped its [`Script`].
 pub(crate) struct ScriptedEvents {
-    said: mpsc::UnboundedReceiver<HostEvent>,
+    /// None is a panic.
+    said: mpsc::UnboundedReceiver<Option<HostEvent>>,
     host: HostEvents,
     host_is_closed: bool,
 }
@@ -470,7 +477,10 @@ impl Events for ScriptedEvents {
         loop {
             tokio::select! {
                 biased;
-                Some(event) = self.said.recv() => return Some(event),
+                Some(event) = self.said.recv() => match event {
+                    Some(event) => return Some(event),
+                    None => std::panic::resume_unwind(Box::new("in a test")),
+                },
                 event = self.host.recv(), if !self.host_is_closed => {
                     self.host_is_closed = event.is_none();
                 }
