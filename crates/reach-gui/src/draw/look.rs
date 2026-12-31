@@ -296,21 +296,27 @@ pub(super) fn code_box(ui: &Ui, rect: Rect, filled: bool, next: bool, enabled: b
         .rect(rect, 8.0, ground, stroke, egui::StrokeKind::Inside);
 }
 
-/// What stands in front of a row of foreign text: a ground as high as the row, with
-/// what the row is of on the left and how it goes on from the one above behind it.
-/// Both signs stand in its first line. The text in `ui` gets a colour of its own.
-pub(super) fn margin(ui: &mut Ui, ground: Rect, margin: reach_app::Margin, of: reach_app::Margin) {
+/// What stands in front of a row of foreign text: a ground as high as the row, and
+/// on each line of it what the row is of and, behind that, how the line goes on
+/// from the one above. Without a sign is only a line of output, and only its begin.
+/// The text in `ui` gets a colour of its own.
+pub(super) fn margin(
+    ui: &mut Ui,
+    ground: Rect,
+    lines: &egui::Galley,
+    margin: reach_app::Margin,
+    of: reach_app::Margin,
+) {
     use reach_app::Margin::{Error, Output, Program, Rest, Return, Text};
     let palette = palette(ui);
-    let strong = ui.visuals().strong_text_color();
     let (sign, fill, ink) = match of {
-        Text => (">", palette.chip, strong),
+        Text => (">", palette.chip, ui.visuals().strong_text_color()),
         Error => ("!", palette.error, palette.red),
         // The other three are of no row.
-        Output | Rest | Return | Program => ("", palette.chip, ui.visuals().text_color()),
+        Output | Rest | Return | Program => ("", palette.chip, palette.text),
     };
-    let how = match margin {
-        Rest => "+",
+    let first = match margin {
+        Rest => WRAPPED,
         Return => "^",
         Text | Output | Error | Program => "",
     };
@@ -318,14 +324,22 @@ pub(super) fn margin(ui: &mut Ui, ground: Rect, margin: reach_app::Margin, of: r
     painter.rect_filled(ground, 0.0, fill);
     let edge = Stroke::new(1.0, palette.line);
     painter.vline(ground.right(), ground.y_range(), edge);
-    for (sign, x) in [(sign, 5.0), (how, 17.0)] {
-        if !sign.is_empty() {
-            let at = pos2(ground.left() + x, ground.top());
-            painter.text(at, Align2::LEFT_TOP, sign, code_font(), ink);
+    let hows = std::iter::once(first).chain(std::iter::repeat(WRAPPED));
+    for (line, how) in lines.rows.iter().zip(hows) {
+        let y = ground.top() + line.pos.y;
+        for (sign, x) in [(sign, 5.0), (how, 17.0)] {
+            if !sign.is_empty() {
+                let at = pos2(ground.left() + x, y);
+                painter.text(at, Align2::LEFT_TOP, sign, code_font(), ink);
+            }
         }
     }
     ui.visuals_mut().override_text_color = Some(ink);
 }
+
+/// Before a line that goes on from the one above, as in terminal mode: the model
+/// cut there, or the window wrapped.
+const WRAPPED: &str = "+";
 
 /// The bar beside what scrolls, with its handle.
 pub(super) fn scroll_bar(ui: &Ui, bar: Rect, handle: Rect) {

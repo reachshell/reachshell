@@ -26,6 +26,8 @@ pub(crate) mod testing;
 mod tests;
 mod turn;
 
+use std::sync::Arc;
+
 use egui::{Id, Label, PointerButton, Rect, Ui, UiBuilder};
 use reach_app::{Action, Control, Filled, Frame, Language, Note, Offer, Screen, Shown, Text, fill};
 
@@ -84,12 +86,11 @@ fn letters(text: &Shown) -> egui::RichText {
     egui::RichText::new(text.as_str()).monospace()
 }
 
-/// How high [`foreign`] draws this text in this width.
-fn foreign_height(ui: &Ui, text: &Shown, width: f32) -> f32 {
+/// The lines in which [`foreign`] draws this text in this width.
+fn foreign_lines(ui: &Ui, text: &Shown, width: f32) -> Arc<egui::Galley> {
     let wrap = Some(egui::TextWrapMode::Wrap);
     let text = egui::WidgetText::from(letters(text));
-    let galley = text.into_galley(ui, wrap, width, egui::TextStyle::Body);
-    galley.size().y
+    text.into_galley(ui, wrap, width, egui::TextStyle::Body)
 }
 
 /// Draws a sentence of the program.
@@ -249,9 +250,9 @@ impl Pen<'_> {
             }
             let widths = right.iter().map(|control| self.width_of(ui, *control));
             let taken: f32 = widths.filter(|width| *width > 0.0).map(|w| w + GAP).sum();
-            // Not less than nothing: then they follow the others.
             // There is none behind the last one.
             let taken = (taken - GAP).max(0.0);
+            // Not less than nothing: then they follow the others.
             ui.add_space((ui.available_width() - taken).max(0.0));
             for control in right {
                 self.button(ui, *control);

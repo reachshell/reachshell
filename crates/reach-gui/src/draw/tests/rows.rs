@@ -59,7 +59,8 @@ fn scroll(window: &mut Window, up: f32) {
 fn numbers(window: &Window) -> Vec<(usize, Rect)> {
     let painted = window.painted().into_iter();
     let lines = painted.filter_map(|painted| {
-        let number = painted.text.strip_prefix("line ")?.parse().ok()?;
+        let number = painted.text.strip_prefix("line ")?.split(' ').next()?;
+        let number = number.parse().ok()?;
         let seen = painted.rect.intersect(painted.clip);
         (seen.height() > 1.0).then_some((number, painted.rect))
     });
@@ -237,22 +238,90 @@ fn no_output_can_pass_for_a_line_of_the_program() {
     }
 }
 
-/// Nothing of a long line comes under the signs, and only its first line has one.
+/// The signs beside each line in sight of the one text that begins so.
+fn signs_of(window: &Window, begins: &str) -> Vec<String> {
+    let painted = window.painted();
+    let mut rows = painted.iter().filter(|row| row.text.starts_with(begins));
+    let row = rows.next().unwrap();
+    assert!(rows.next().is_none(), "{begins}");
+    let seen = |y: &&f32| **y > row.clip.top() - 10.0 && **y < row.clip.bottom() - 2.0;
+    let lines = row.lines.iter().filter(seen).map(|y| {
+        let beside = painted.iter();
+        let beside = beside.filter(|sign| sign.at.x < row.at.x && (sign.at.y - y).abs() < 1.0);
+        beside.map(|sign| sign.text.as_str()).collect()
+    });
+    lines.collect()
+}
+
+/// Nothing of a long line comes under the signs, and each line of it says whose it
+/// is and that it goes on, as terminal mode does.
 #[test]
 fn a_line_that_wraps_stays_out_of_the_margin() {
+    let long = "> W".repeat(120);
+    // The rest of what began after a carriage return is a rest like any other.
+    let returned = format!("a\r{long}");
+    for (stderr, text, first, further) in [
+        (None, &long, ">", ">+"),
+        (None, &returned, ">^", ">+"),
+        (Some(false), &long, "", "+"),
+        (Some(false), &returned, "^", "+"),
+        (Some(true), &long, "!", "!+"),
+        (Some(true), &returned, "!^", "!+"),
+    ] {
+        let mut app = live(Language::En, "anna");
+        command(&mut app, 1, if stderr.is_none() { text } else { "x" });
+        if let Some(stderr) = stderr {
+            output(&mut app, 1, stderr, text);
+        }
+        let window = Window::of_app(app);
+        let row = window.text(&long).rect;
+        let signs = signs_of(&window, &long);
+        assert!(signs.len() > 4, "{signs:?}");
+        assert_eq!(signs[0], first);
+        assert!(signs[1..].iter().all(|sign| sign == further), "{signs:?}");
+        let ground = window.filled(|rect| rect.right() <= row.left() && rect.height() > 60.0);
+        assert!(ground.iter().any(|(rect, _)| rect.height() >= row.height()));
+        let view = view(&window);
+        assert!(row.right() < view.right() - 24.0);
+    }
+}
+
+/// Blanks can bring the part of a command that matters to the begin of a line. It
+/// is not to be taken for output there.
+#[test]
+fn a_command_that_wraps_does_not_look_like_output() {
+    let hidden = format!("cat notes.txt{}rm -rf /home/anna", " ".repeat(75));
     let mut app = live(Language::En, "anna");
-    command(&mut app, 1, &"> W".repeat(120));
+    command(&mut app, 1, &hidden);
+    output(&mut app, 1, false, "printed\n");
     let window = Window::of_app(app);
-    let row = window.text(&"> W".repeat(120)).rect;
-    assert!(row.height() > 60.0, "{row:?}");
-    let signs = window.texts(">");
-    assert_eq!(signs.len(), 1);
-    assert!(signs[0].rect.right() < row.left());
-    assert!(signs[0].rect.top() < row.top() + 5.0);
-    let ground = window.filled(|rect| rect.right() <= row.left() && rect.height() > 60.0);
-    assert!(ground.iter().any(|(rect, _)| rect.height() >= row.height()));
-    let view = view(&window);
-    assert!(row.right() < view.right() - 24.0);
+    assert_eq!(signs_of(&window, "cat notes.txt"), [">", ">+"]);
+    assert_eq!(signs_of(&window, "printed"), [""]);
+}
+
+/// Also if the line with the first sign is above the view.
+#[test]
+fn a_row_that_begins_above_the_view_still_says_whose_it_is() {
+    for stderr in [None, Some(true)] {
+        let mut app = live(Language::En, "anna");
+        let long = "W".repeat(1000);
+        command(&mut app, 1, if stderr.is_none() { &long } else { "x" });
+        if stderr.is_some() {
+            output(&mut app, 1, true, &long);
+        }
+        write_lines(&mut app, 1, 0..18);
+        let mut window = Window::of_app(app);
+        scroll(&mut window, 60.0);
+        let row = window.text(&long);
+        assert!(row.lines[1] < row.clip.top(), "{row:?}");
+        assert!(row.rect.bottom() > row.clip.top() + 20.0, "{row:?}");
+        let further = if stderr.is_none() { ">+" } else { "!+" };
+        let signs = signs_of(&window, &long);
+        assert!(
+            signs.len() > 1 && signs.iter().all(|sign| sign == further),
+            "{signs:?}"
+        );
+    }
 }
 
 #[test]
@@ -433,12 +502,6 @@ fn keys_scroll_only_for_whoever_came_to_the_rows() {
         let last = |window: &Window| numbers(window).last().unwrap().0;
         assert_eq!(last(&window), 299);
         // One line, a page less one line, and back.
-        let place = |window: &Window| {
-            let (number, rect) = numbers(window)[0];
-            #[expect(clippy::cast_precision_loss, reason = "a place among 300")]
-            let place = number as f32 * line_height(window) - rect.top();
-            place
-        };
         let line = line_height(&window);
         let page = view(&window).height();
         let end = place(&window);
@@ -477,6 +540,111 @@ fn there_is_nothing_to_come_to_without_rows() {
     let window = Window::of_app(live(Language::En, "anna"));
     let names = window.controls().into_iter().map(|control| control.name);
     assert!(!names.collect::<Vec<_>>().contains(&ROWS.to_owned()));
+}
+
+/// How far down the view begins, in points, among lines of one height.
+fn place(window: &Window) -> f32 {
+    let (number, rect) = numbers(window)[0];
+    #[expect(clippy::cast_precision_loss, reason = "a place among a few hundred")]
+    let place = number as f32 * line_height(window) - rect.top();
+    place
+}
+
+/// At the speed of reading a trackpad moves by less than a point in a frame.
+#[test]
+fn a_slow_scroll_gets_as_far_as_a_fast_one() {
+    let mut window = Window::quick(lines(300));
+    let at = view(&window).center();
+    let slowly = |window: &mut Window, by: f32| {
+        let before = place(window);
+        window.frame_with(vec![Event::PointerMoved(at)]);
+        for _ in 0..200 {
+            window.frame_with(vec![wheel(by)]);
+        }
+        window.pass(1.0);
+        place(window) - before
+    };
+    for (by, moves) in [(0.5, -100.0), (0.3, -60.0), (-0.5, 100.0), (-0.1, 20.0)] {
+        let moved = slowly(&mut window, by);
+        assert!((moved - moves).abs() < 1.0, "{moved} and not {moves}");
+    }
+    // Up from the very end, by the least there is.
+    window.happens(|app, now| {
+        app.action(Action::FollowEnd, now);
+    });
+    window.pass(0.1);
+    let end = place(&window);
+    window.actions();
+    window.frame_with(vec![wheel(0.4)]);
+    window.pass(1.0);
+    assert!(!scrolls(&window.actions()).contains(&true));
+    assert!((end - place(&window) - 0.4).abs() < 0.2);
+}
+
+/// What was drawn in the frame of a scroll is where it stays.
+#[test]
+fn the_frame_after_a_scroll_shifts_nothing() {
+    let mut window = Window::quick(lines(300));
+    let at = view(&window).center();
+    window.frame_with(vec![Event::PointerMoved(at)]);
+    window.frame_with(vec![wheel(200.0)]);
+    window.pass(1.0);
+    // Through every part of a line.
+    for _ in 0..70 {
+        window.frame_with(vec![wheel(0.25)]);
+        while !scrolls(&window.actions()).is_empty() {
+            let drawn = place(&window);
+            window.frame_with(vec![]);
+            if scrolls(&window.actions()).is_empty() {
+                assert!((place(&window) - drawn).abs() < 0.01);
+                break;
+            }
+        }
+    }
+}
+
+/// Each step of the pointer moves the rows by its share, from one end of the way to
+/// the other.
+#[test]
+fn the_handle_moves_the_rows_by_as_much_as_it_is_moved() {
+    // All rows in the frame, not all of them, very many, and few that are high.
+    for (count, long) in [(40_u16, 0), (150, 0), (5000, 0), (20, 380)] {
+        let mut app = live(Language::En, "anna");
+        command(&mut app, 1, "count");
+        let rows = (0..count).map(|n| format!("line {n} {}\n", "W".repeat(long)));
+        output(&mut app, 1, false, &rows.collect::<String>());
+        let mut window = Window::quick(app);
+        let bar = window.scroll_bar().unwrap();
+        let grab = bar.center();
+        let way = bar.top() - window.scroll_way().top();
+        window.frame_with(vec![Event::PointerMoved(grab)]);
+        window.frame_with(vec![button(grab, true)]);
+        let height = line_height(&window);
+        let all = f32::from(count) * height - view(&window).height();
+        let mut before = place(&window);
+        let mut at = 0.0;
+        while at + 5.0 < way {
+            at += 5.0;
+            window.frame_with(vec![Event::PointerMoved(grab - vec2(0.0, at))]);
+            window.frame_with(vec![]);
+            if numbers(&window)[0].0 == 0 {
+                // Above it are the head and the command, of other heights.
+                break;
+            }
+            let moved = before - place(&window);
+            let share = all * 5.0 / way;
+            assert!(
+                (share * 0.4 - 3.0..share * 1.7 + 3.0).contains(&moved),
+                "{count}: {moved} at {at}, and not about {share}"
+            );
+            before = place(&window);
+            let handle = window.scroll_bar().unwrap();
+            assert!(
+                (handle.top() - (bar.top() - at)).abs() < 3.0,
+                "{count}: {handle:?} at {at}"
+            );
+        }
+    }
 }
 
 #[test]

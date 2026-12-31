@@ -15,13 +15,14 @@
 //! itself, where no foreign text can be.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use egui::accesskit::Role;
-use egui::{Context, Event, EventFilter, Id, Key, Rect, Sense, Ui, UiBuilder, WidgetInfo};
-use reach_app::{Action, FRAME_ROWS, Frame, Row, RowId, RowText, Screen, Text, fill};
+use egui::{Context, Event, EventFilter, Galley, Id, Key, Rect, Sense, Ui, UiBuilder, WidgetInfo};
+use reach_app::{Action, FRAME_ROWS, Frame, Row, RowId, RowText, Screen, Shown, Text, fill};
 
 use super::look::{self, GAP, Tone};
-use super::{Pen, foreign, foreign_height, toned};
+use super::{Pen, foreign, foreign_lines, toned};
 
 /// The ground beside foreign text, and the space behind it.
 const MARGIN: f32 = 30.0;
@@ -83,7 +84,8 @@ fn had(frame: &Frame) -> Range<usize> {
 /// Where the person wants to go at once.
 #[derive(Clone, Copy)]
 enum Jump {
-    Row(usize),
+    /// To this row, and to this part of its height.
+    Row(usize, f32),
     End,
 }
 
@@ -98,8 +100,10 @@ struct Kept {
     jump: Option<Jump>,
     /// Whether the last press of the pointer began on the rows.
     pressed: bool,
-    /// The handle of the bar as it was drawn, and where the person holds it.
+    /// The handle of the bar as it was drawn, how many rows are above the view at
+    /// the end of its way, and where the person holds it.
     handle: Option<Rect>,
+    most_above: f64,
     held_at: f32,
 }
 
@@ -124,7 +128,7 @@ impl Kept {
         #[expect(clippy::cast_precision_loss, reason = "a page is asked for around it")]
         let to = |row: usize| row as f32 * line;
         let place = match self.jump {
-            Some(Jump::Row(row)) => to(row.min(frame.total_rows)),
+            Some(Jump::Row(row, _)) => to(row.min(frame.total_rows)),
             Some(Jump::End) => to(frame.total_rows) - page,
             None if frame.follows_end => to(frame.total_rows) - page,
             None => to(frame.top.unwrap_or_default()),
@@ -142,6 +146,13 @@ struct Place {
     above: f32,
     /// Whether the last row there is ends in sight.
     at_end: bool,
+}
+
+impl Place {
+    /// Whether nothing is above the view.
+    fn is_begin(&self) -> bool {
+        self.row == 0 && self.above <= 0.0
+    }
 }
 
 /// What the person did to scroll.
@@ -170,11 +181,15 @@ impl Sheet<'_> {
         self.area.width() - MARGIN - BEHIND_MARGIN
     }
 
+    fn lines(&self, ui: &Ui, text: &Shown) -> Arc<Galley> {
+        foreign_lines(ui, text, self.text_width())
+    }
+
     /// How high a row is. A row that the frame does not have has no height.
     fn height(&self, ui: &Ui, row: usize) -> f32 {
         match self.row(row).map(|row| &row.text) {
             None => 0.0,
-            Some(RowText::Foreign(text)) => foreign_height(ui, text, self.text_width()),
+            Some(RowText::Foreign(text)) => self.lines(ui, text).size().y,
             Some(RowText::Program((text, values))) => {
                 let words = fill(&(*text, values.clone()), self.frame.language);
                 let height = tone(*text).height(ui, &words, self.area.width());
@@ -253,7 +268,7 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
     };
     ui.set_clip_rect(view.intersect(ui.clip_rect()));
 
-    let go = scrolled_by(ui, view, &mut kept, frame);
+    let go = scrolled_by(ui, view, &mut kept);
     let (place, scrolled) = go_to(ui, &sheet, &mut kept, go);
     let mut y = view.top() - place.above;
     for at in place.row..sheet.has.end {
@@ -264,11 +279,11 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
         if let Some(row) = sheet.row(at) {
             let area = sheet.area;
             let rect = Rect::from_x_y_ranges(area.x_range(), y..=y + height);
-            draw(ui, row, rect, pen);
+            draw(ui, &sheet, row, rect, pen);
         }
         y += height;
     }
-    kept.handle = draw_bar(ui, view, &sheet, place);
+    (kept.handle, kept.most_above) = draw_bar(ui, view, &sheet, place);
     if scrolled {
         let top = sheet.row(place.row).map(|row| row.id);
         kept.above = top.map(|id| (id, place.above));
@@ -283,10 +298,13 @@ fn go_to(ui: &Ui, sheet: &Sheet<'_>, kept: &mut Kept, go: Option<Go>) -> (Place,
     let frame = sheet.frame;
     let place_of = |jump: Jump| match jump {
         Jump::End => (sheet.has.end == frame.total_rows).then(|| sheet.end(ui)),
-        Jump::Row(row) => {
+        Jump::Row(row, part) => {
             let row = row.min(frame.total_rows.saturating_sub(1));
             let has = sheet.has.contains(&row);
-            has.then(|| end_at_most(ui, sheet, sheet.from(ui, row, 0.0)))
+            has.then(|| {
+                let above = part * sheet.height(ui, row);
+                end_at_most(ui, sheet, sheet.from(ui, row, above))
+            })
         }
     };
     // Of the frame before. What this frame has not either is given up.
@@ -307,15 +325,24 @@ fn go_to(ui: &Ui, sheet: &Sheet<'_>, kept: &mut Kept, go: Option<Go>) -> (Place,
                 .above
                 .filter(|(id, _)| sheet.row(top).is_some_and(|row| row.id == *id))
                 // In another width the row is less high than it was.
-                .map_or(0.0, |(_, above)| {
-                    above.clamp(0.0, (sheet.height(ui, top) - 1.0).max(0.0))
-                });
+                .map_or(0.0, |(_, above)| above.min(sheet.height(ui, top)));
             sheet.from(ui, top, above)
         }
         _ => sheet.end(ui),
     });
     if let Some(Go::By(down)) = go {
-        place = end_at_most(ui, sheet, sheet.from(ui, place.row, place.above + down));
+        let there = sheet.from(ui, place.row, place.above + down);
+        let end = sheet.end(ui);
+        place = if down < 0.0 && !end.is_begin() {
+            // Up is never the end, however little it is, or a slow hand would not
+            // get away from it.
+            Place {
+                at_end: false,
+                ..there
+            }
+        } else {
+            end_at_most(ui, sheet, there)
+        };
         scrolled = true;
     }
     (place, scrolled)
@@ -328,7 +355,7 @@ fn end_at_most(ui: &Ui, sheet: &Sheet<'_>, place: Place) -> Place {
 }
 
 /// What the person did in this frame to scroll, put together.
-fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept, frame: &Frame) -> Option<Go> {
+fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept) -> Option<Go> {
     let id = Id::unique("reachshell rows");
     let rows = ui.interact(view, id, Sense::click());
     // Without words: there is no sentence for it.
@@ -364,7 +391,7 @@ fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept, frame: &Frame) -> Option<Go
         look::focus_line(ui, view);
     }
 
-    let dragged = dragged(ui, &bar, view, kept, frame).map(Go::To);
+    let dragged = dragged(ui, &bar, view, kept).map(Go::To);
     let turned = if ui.rect_contains_pointer(view) {
         ui.input(|input| -input.smooth_scroll_delta().y)
     } else {
@@ -397,7 +424,7 @@ fn keys(ui: &Ui, page: f32) -> Option<Go> {
             }
             let by = match key {
                 Key::Home => {
-                    go = Some(Go::To(Jump::Row(0)));
+                    go = Some(Go::To(Jump::Row(0, 0.0)));
                     continue;
                 }
                 Key::End => {
@@ -425,13 +452,7 @@ fn foreign_line(ui: &Ui) -> f32 {
 }
 
 /// Where the handle of the bar was brought to in this frame.
-fn dragged(
-    ui: &Ui,
-    bar: &egui::Response,
-    view: Rect,
-    kept: &mut Kept,
-    frame: &Frame,
-) -> Option<Jump> {
+fn dragged(ui: &Ui, bar: &egui::Response, view: Rect, kept: &mut Kept) -> Option<Jump> {
     let handle = kept.handle?;
     if !bar.is_pointer_button_down_on() {
         return None;
@@ -463,40 +484,56 @@ fn dragged(
     if part >= 1.0 {
         return Some(Jump::End);
     }
+    let above = f64::from(part.max(0.0)) * kept.most_above;
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
         reason = "a place among the rows"
     )]
-    let row = (part.max(0.0) * frame.total_rows as f32) as usize;
-    Some(Jump::Row(row))
+    let jump = Jump::Row(above as usize, above.fract() as f32);
+    Some(jump)
 }
 
-/// Draws the bar if something is out of sight. Gives its handle.
-fn draw_bar(ui: &Ui, view: Rect, sheet: &Sheet<'_>, place: Place) -> Option<Rect> {
-    if place.at_end && place.row == 0 && place.above <= 0.0 {
-        return None;
+/// How many rows are above the view, with the part of the one that is cut.
+fn rows_above(ui: &Ui, sheet: &Sheet<'_>, place: Place) -> f64 {
+    let high = sheet.height(ui, place.row).max(1.0);
+    #[expect(clippy::cast_precision_loss, reason = "a place in a bar")]
+    let row = place.row as f64;
+    row + f64::from(place.above / high)
+}
+
+/// Draws the bar if something is out of sight. Gives its handle, and how many rows
+/// are above the view at the end of its way.
+fn draw_bar(ui: &Ui, view: Rect, sheet: &Sheet<'_>, place: Place) -> (Option<Rect>, f64) {
+    if place.at_end && place.is_begin() {
+        return (None, 0.0);
     }
     let bar = view.with_min_x(view.right() - BAR);
     #[expect(clippy::cast_precision_loss, reason = "a place in a bar")]
-    let [total, row] = [sheet.frame.total_rows, place.row].map(|rows| rows as f32);
-    let shown = view.height() / foreign_line(ui);
-    let height = (view.height() * shown / total).clamp(LEAST_HANDLE, view.height() / 2.0);
-    let way = view.height() - height;
+    let total = sheet.frame.total_rows as f64;
+    let shown = f64::from(view.height() / foreign_line(ui));
+    let end = sheet.end(ui);
+    // Far from the end nobody knows how high its rows are.
+    let most_above = if end.at_end {
+        rows_above(ui, sheet, end)
+    } else {
+        (total - shown).max(1.0)
+    };
     let part = if place.at_end {
         1.0
     } else {
-        let high = sheet.height(ui, place.row).max(1.0);
-        ((row + place.above / high) / total).clamp(0.0, 1.0)
+        (rows_above(ui, sheet, place) / most_above.max(f64::EPSILON)).clamp(0.0, 1.0)
     };
-    let top = view.top() + way * part;
+    #[expect(clippy::cast_possible_truncation, reason = "a part of 1")]
+    let [part, shown] = [part, (shown / total).min(1.0)].map(|part| part as f32);
+    let height = (view.height() * shown).clamp(LEAST_HANDLE, view.height() / 2.0);
+    let top = view.top() + (view.height() - height) * part;
     let handle = Rect::from_x_y_ranges(bar.x_range(), top..=top + height);
     look::scroll_bar(ui, bar, handle);
-    Some(handle)
+    (Some(handle), most_above)
 }
 
-fn draw(ui: &mut Ui, row: &Row, rect: Rect, pen: &Pen<'_>) {
+fn draw(ui: &mut Ui, sheet: &Sheet<'_>, row: &Row, rect: Rect, pen: &Pen<'_>) {
     // By which row it is: what a person selected stays with its row.
     let scope = Id::unique(("reachshell row", row.id));
     let mut place = |rect: Rect| {
@@ -513,7 +550,9 @@ fn draw(ui: &mut Ui, row: &Row, rect: Rect, pen: &Pen<'_>) {
         RowText::Foreign(text) => {
             let left = rect.left() + MARGIN;
             let mut place = place(rect.with_min_x(left + BEHIND_MARGIN));
-            look::margin(&mut place, rect.with_max_x(left), row.margin, row.of);
+            let ground = rect.with_max_x(left);
+            let lines = sheet.lines(&place, text);
+            look::margin(&mut place, ground, &lines, row.margin, row.of);
             foreign(&mut place, text);
         }
     }
