@@ -531,6 +531,7 @@ impl App {
                 device,
                 elevated,
             } => {
+                self.heard.asked = true;
                 // Never in place of a live view: that has the only Disconnect.
                 if matches!(
                     self.screen,
@@ -603,9 +604,7 @@ impl App {
                     Screen::Invite(invite) => matches!(invite.state, InviteState::Ready { .. }),
                     Screen::Approval(_) | Screen::Live(_) => true,
                     // That screen came before the host core said why.
-                    Screen::Ended(_) => {
-                        self.host == HostIs::Ending && self.heard.did == Did::WindowCouldNotShow
-                    }
+                    Screen::Ended(_) => self.shows_what_the_watch_did(),
                     _ => false,
                 };
                 if ends_here {
@@ -767,6 +766,14 @@ impl App {
         self.watch.is_on()
     }
 
+    /// Whether the end screen came of the watch over the window, which puts it up
+    /// before the host core says how the host ended.
+    fn shows_what_the_watch_did(&self) -> bool {
+        matches!(self.screen, Screen::Ended(_))
+            && self.host == HostIs::Ending
+            && self.heard.did == Did::WindowCouldNotShow
+    }
+
     /// Ends a host whose window is no live view. One that was told to disconnect,
     /// or is over, is not told again.
     fn window_could_not_show(&mut self, now: Instant) -> Vec<Effect> {
@@ -858,9 +865,9 @@ impl App {
     /// now on nothing can be started, and closing is what is left. The host has
     /// been told to disconnect; [`Report::HostClosed`] is still to come.
     ///
-    /// The end screen says only what was heard: an end that was heard stays as it
-    /// is. Of any other host it says what is known to have been done here, and
-    /// nothing that a lost event could make untrue.
+    /// The end screen says only what was heard: one that was made of the end stays
+    /// as it is. Of any other host it says what was heard and what is known to
+    /// have been done here, and nothing that a lost event could make untrue.
     pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
@@ -875,6 +882,12 @@ impl App {
         }
         match self.screen {
             Screen::Closing | Screen::AlreadyOpen => return,
+            // The watch put it up, and it waits for the last word to be made
+            // again. That word is not heard any more, but a reason can have been.
+            Screen::Ended(_) if self.shows_what_the_watch_did() && self.heard.spent.is_none() => {}
+            // It was made of the end that was heard, or of the failure of the
+            // relay or of the start, or its host is closed. The derivation cannot
+            // make all of those again: it knows no words of an error.
             Screen::Ended(_) if !self.heard.cut_off => return,
             _ => {}
         }
@@ -1025,13 +1038,12 @@ impl App {
             // The host core asks first. A session it says is active gets its
             // live view and Disconnect whatever it left out.
             Screen::Approval(_) | Screen::Starting | Screen::Invite(_) => {}
-            Screen::Ended(_)
-                if self.host == HostIs::Ending && self.heard.did == Did::WindowCouldNotShow =>
-            {
+            Screen::Ended(_) if self.shows_what_the_watch_did() => {
                 self.screen = Screen::Ended(self.end(now).not_known_closed());
                 return;
             }
-            // Of a host that was told to end after an unexpected report.
+            // Of a host that was told to end after an unexpected report, or that
+            // had said its last word already.
             Screen::Ended(ended) if ended.summary.is_none() => {
                 let summary = self.heard.summary(now);
                 self.screen = Screen::Ended(ended.clone().session_began(summary));

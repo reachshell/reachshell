@@ -48,6 +48,10 @@ pub(crate) struct Heard {
     pub(crate) code_sent: bool,
     /// Whether the person saw the invite, or a request that came of it.
     pub(crate) invite: bool,
+    /// Whether a helper asked, on whatever screen. From then on the host core
+    /// spends the invite as [`SpendReason::HostClosed`] only if its events are
+    /// not taken.
+    pub(crate) asked: bool,
     /// What the helper that asked calls itself.
     pub(crate) label: Shown,
     /// Set once a session became active, whatever screen was shown then.
@@ -111,12 +115,21 @@ impl Heard {
     ///    events that nobody took, the audit log, and the two only a session has.
     /// 3. Without a session, a log that could not be made, if its end reason is
     ///    still to come.
-    /// 4. What was done here to end the host: by the person, or by the watch over
+    /// 4. Without a session, the spend reason of a host whose events nobody took,
+    ///    if a helper had asked: only then does that reason name the cause.
+    /// 5. What was done here to end the host: by the person, or by the watch over
     ///    the window.
-    /// 5. What is left of the host core's words: a refusal that was heard as the
+    /// 6. What is left of the host core's words: a refusal that was heard as the
     ///    end of the connection only, and a host that closed without being told
     ///    to, which it does if nobody takes its events.
-    /// 6. An error of the program.
+    /// 7. An error of the program.
+    ///
+    /// So a cause the host core names comes before what was done here, also if
+    /// that was heard first. Whether it was told to end is what the host core
+    /// looks at before the helper, the connection and a fault of the session. If
+    /// it names one of those, that had ended the connection already. A log that
+    /// could not be made or closed it names whatever else there was, and those
+    /// sentences say no more than that.
     pub(crate) fn ended(&self, time_over: bool, now: Instant) -> EndedScreen {
         // One that lacks something would say too little of what was sent.
         let summary = self.summary(now).filter(|_| !self.cut_off);
@@ -194,8 +207,13 @@ impl Heard {
             // The host side, which is this program and the person at it.
             Some(EndReason::HostDisconnected) | None => {}
         }
-        // Known here, whatever the host core says the invite was spent as: a host
-        // that was told to end says `HostClosed` too.
+        // Once a helper has asked, the host core says `HostClosed` only if its
+        // events were not taken, whatever it was told besides.
+        if end.is_none() && self.spent == Some(SpendReason::HostClosed) && self.asked {
+            return Text::SpentWindowCouldNotShow;
+        }
+        // Known here. Before a helper has asked, a host that is told to end says
+        // `HostClosed` too, so that word names no cause then.
         match self.did {
             Did::Disconnected => return self.you_disconnected(),
             Did::WindowCouldNotShow => return Text::SpentWindowCouldNotShow,
@@ -343,6 +361,8 @@ impl EndedScreen {
     }
 
     /// The relay will not take the host. `why` is the sentence for its error.
+    /// Not from [`Heard`]: there is no helper then and nothing else to weigh, and
+    /// the error has a sentence of its own.
     pub(crate) fn relay_failed(why: Text) -> Self {
         if why == Text::RelayRefusedAccess {
             return Self {
@@ -356,6 +376,7 @@ impl EndedScreen {
         }
     }
 
+    /// Not from [`Heard`]: there is no host, so nothing was heard of one.
     pub(crate) fn start_failed(error: &HostError, log_folder: &Path) -> Self {
         let (sentence, detail) = match error {
             HostError::AuditDir(error) => {
@@ -408,6 +429,11 @@ impl EndedScreen {
 
     /// A session became active although this screen was up already. What it said
     /// of an end without one is taken back.
+    ///
+    /// Not from [`Heard`], and only where the screen was made of an end or of a
+    /// report nobody expected: the host core sends no session after either. The
+    /// words that were heard contradict each other, and the order there would
+    /// choose one of them as the reason.
     pub(crate) fn session_began(self, summary: Option<Summary>) -> Self {
         if self.heading == Text::NotClosedHeading {
             return Self { summary, ..self };
@@ -1419,7 +1445,77 @@ mod tests {
         assert_named(&app);
     }
 
+    /// Once a helper has asked, the host core spends the invite as closed only if
+    /// its events were not taken; a disconnect is spent as a refusal.
+    #[test]
+    fn events_nobody_took_are_not_called_your_disconnect() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        type_digits(&mut app, "123456", now);
+        app.action(Action::Allow, now);
+        only_disconnects(&app.action(Action::Deny, now));
+        app.event(spent(SpendReason::HostClosed), now);
+        assert_no_session(&app, Text::SpentWindowCouldNotShow);
+    }
+
     // What a failed driver leaves of a cause that was known.
+
+    /// The watch told a host to end whose helper had left already, and the driver
+    /// fails before the last word of the host core. The screen of the watch was
+    /// made before the reason was heard, so it is made again.
+    #[test]
+    fn a_failed_driver_does_not_leave_the_watch_blamed_for_another_cause() {
+        let now = Instant::now();
+        for (end, without, with) in [
+            (
+                EndReason::HelperDisconnected,
+                Text::SpentHelperLeft,
+                Text::EndHelperEnded,
+            ),
+            (
+                EndReason::ConnectionLost,
+                Text::SpentConnectionLost,
+                Text::EndConnectionLost,
+            ),
+            (
+                EndReason::AuditFailed,
+                Text::SpentLogFailed,
+                Text::EndLogFailed,
+            ),
+        ] {
+            let mut app = allowed(now);
+            only_disconnects(&app.window_is_full(now));
+            app.event(session_ended(end), now);
+            app.driver_has_failed(now);
+            assert_eq!(ended(&app).access, None);
+            app.report(closed(true), now);
+            assert_no_session(&app, without);
+
+            let mut app = allowed(now);
+            only_disconnects(&app.window_is_full(now));
+            app.event(active(), now);
+            app.event(session_ended(end), now);
+            app.driver_has_failed(now);
+            assert_eq!(ended(&app).access, None);
+            app.report(closed(true), now);
+            assert_eq!(says(&app), one(with, true));
+            assert_eq!(ended(&app).access, Some(Text::NobodyHasAccess));
+        }
+    }
+
+    /// With the last word heard the screen of the watch was made again already, and
+    /// says that nobody had access. A failure after that takes nothing back.
+    #[test]
+    fn a_failed_driver_leaves_the_screen_the_last_word_made() {
+        let now = Instant::now();
+        let mut app = at_approval(now);
+        only_disconnects(&app.window_is_full(now));
+        app.event(session_ended(EndReason::HelperDisconnected), now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        assert_no_session(&app, Text::SpentHelperLeft);
+        app.driver_has_failed(now);
+        assert_no_session(&app, Text::SpentHelperLeft);
+    }
 
     /// A host that is told to end before a helper signed in says that it closed,
     /// as one does whose events nobody takes. Who told it is known here.
@@ -1456,8 +1552,9 @@ mod tests {
         assert_eq!(rows(ended(&app)), ["No space left"]);
     }
 
-    /// The code was right, and the session had not begun yet: the invite is spent
-    /// as by a session, and what ended it was done here.
+    /// Nothing the host core does: it says that the session is active before it
+    /// looks at whether it was told to end. If that word is not heard, the invite
+    /// is spent as by a session, and what ended the host was done here.
     #[test]
     fn a_disconnect_before_the_session_began_is_yours() {
         let now = Instant::now();
@@ -1544,23 +1641,21 @@ mod tests {
         }
     }
 
+    /// Where the app is before the steps of a kind of end.
+    type Base = fn(Instant) -> App;
+
     /// One kind of end: where the app is, what happens then, and what the screen
     /// says if the driver fails after none, one, two of the steps and so on.
     struct Kind {
         name: &'static str,
-        base: fn(Instant) -> App,
+        base: Base,
         /// How long after the base the steps and the failure come.
         after: Duration,
         steps: Vec<Step>,
         cells: Vec<Says>,
     }
 
-    fn kind(
-        name: &'static str,
-        base: fn(Instant) -> App,
-        steps: Vec<Step>,
-        cells: &[Says],
-    ) -> Kind {
+    fn kind(name: &'static str, base: Base, steps: Vec<Step>, cells: &[Says]) -> Kind {
         assert_eq!(cells.len(), steps.len() + 1, "{name}");
         Kind {
             name,
@@ -1773,15 +1868,53 @@ mod tests {
                     none(Text::SpentWindowCouldNotShow),
                 ],
             ),
+            // The host core looks at the answer before it looks at whether it
+            // was told to end, or the other way round.
             kind(
-                "the watch, with the right code on its way",
+                "the watch, before the code was looked at",
                 allowed,
-                vec![Full, ended(by_host), spend(over)],
+                vec![Full, ended(by_host), spend(SpendReason::Denied)],
                 &[
                     unknown,
                     one(Text::EndWindowCouldNotShow, false),
                     none(Text::SpentWindowCouldNotShow),
                     none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            kind(
+                "the watch, with the right code on its way",
+                allowed,
+                vec![Full, said(active), ended(by_host), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndWindowCouldNotShow, false),
+                    one(Text::EndWindowCouldNotShow, false),
+                    one(Text::EndWindowCouldNotShow, true),
+                    one(Text::EndWindowCouldNotShow, true),
+                ],
+            ),
+            // The watch first, and then the host core names another cause.
+            kind(
+                "the watch, and no log for the session",
+                allowed,
+                vec![Full, no_log(), ended(EndReason::AuditFailed), spend(over)],
+                &[
+                    unknown,
+                    one(Text::EndWindowCouldNotShow, false),
+                    none(Text::EndNoLog),
+                    none(Text::EndNoLog),
+                    none(Text::EndNoLog),
+                ],
+            ),
+            kind(
+                "the watch, a wrong code",
+                allowed,
+                vec![Full, ended(by_host), spend(SpendReason::WrongCode)],
+                &[
+                    unknown,
+                    one(Text::EndWindowCouldNotShow, false),
+                    none(Text::SpentWindowCouldNotShow),
+                    none(Text::SpentWrongCode),
                 ],
             ),
             kind(
@@ -1863,12 +1996,45 @@ mod tests {
             kind(
                 "disconnected with the right code on its way",
                 allowed,
-                vec![Does(Action::Deny), ended(by_host), spend(over)],
+                vec![
+                    Does(Action::Deny),
+                    said(active),
+                    ended(by_host),
+                    spend(over),
+                ],
                 &[
                     unknown,
                     one(Text::EndYouDisconnected, false),
+                    one(Text::EndYouDisconnected, false),
+                    one(Text::EndYouDisconnected, true),
+                    one(Text::EndYouDisconnected, true),
+                ],
+            ),
+            // After a request the host core says this only if nobody took its
+            // events, whatever was pressed.
+            kind(
+                "disconnected, and events nobody took",
+                allowed,
+                vec![Does(Action::Deny), spend(SpendReason::HostClosed)],
+                &[
+                    unknown,
+                    one(Text::EndYouDisconnected, false),
+                    none(Text::SpentWindowCouldNotShow),
+                ],
+            ),
+            kind(
+                "cancelled, a helper asked, and events nobody took",
+                at_invite,
+                vec![
+                    Does(Action::Cancel),
+                    said(|| request("anna")),
+                    spend(SpendReason::HostClosed),
+                ],
+                &[
+                    error,
                     none(Text::SpentYouDisconnected),
                     none(Text::SpentYouDisconnected),
+                    none(Text::SpentWindowCouldNotShow),
                 ],
             ),
             kind(
@@ -1982,6 +2148,49 @@ mod tests {
                 the_end_of(end, why),
                 &[unknown, one(sentence, true), one(sentence, true)],
             ));
+            // The same, and the watch had told the host to end before the
+            // session was heard of.
+            let watched = one(Text::EndWindowCouldNotShow, false);
+            kinds.push(kind(
+                "the watch, then a session that ended",
+                allowed,
+                vec![
+                    Step::Full,
+                    said(active),
+                    said(move || session_ended(end)),
+                    said(move || spent(why)),
+                ],
+                &[
+                    unknown,
+                    watched,
+                    watched,
+                    one(sentence, true),
+                    one(sentence, true),
+                ],
+            ));
+        }
+        // The same before there was a session, with and without a code sent.
+        for (end, sentence) in [
+            (EndReason::HelperDisconnected, Text::SpentHelperLeft),
+            (EndReason::ConnectionLost, Text::SpentConnectionLost),
+            (EndReason::AuditFailed, Text::SpentLogFailed),
+        ] {
+            let bases: [(Base, _, _); 2] = [
+                (at_approval, error, none(Text::SpentWindowCouldNotShow)),
+                (allowed, unknown, one(Text::EndWindowCouldNotShow, false)),
+            ];
+            for (base, before, watched) in bases {
+                kinds.push(kind(
+                    "the watch, then another cause without a session",
+                    base,
+                    vec![
+                        Step::Full,
+                        said(move || session_ended(end)),
+                        said(move || spent(over)),
+                    ],
+                    &[before, watched, none(sentence), none(sentence)],
+                ));
+            }
         }
         kinds
     }
