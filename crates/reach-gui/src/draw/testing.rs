@@ -231,13 +231,16 @@ impl Window {
 
     /// Lets this many seconds pass, in frames in which nobody does anything.
     pub(crate) fn pass(&mut self, seconds: f64) {
-        let until = self.time() + seconds;
-        while self.time() < until {
+        self.pass_until(self.time() + seconds);
+    }
+
+    pub(crate) fn pass_until(&mut self, time: f64) {
+        while self.time() < time {
             self.harness.step();
         }
     }
 
-    fn time(&self) -> f64 {
+    pub(crate) fn time(&self) -> f64 {
         self.harness.ctx.input(|input| input.time)
     }
 

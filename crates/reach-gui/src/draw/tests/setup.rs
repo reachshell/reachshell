@@ -483,6 +483,58 @@ fn a_double_click_on_continue_does_not_pass_start_by() {
     }
 }
 
+/// Two clicks on "Continue" so far apart, with the answer of the disk between them. The
+/// first finds the button as it is, or disabled because an earlier one was taken.
+#[track_caller]
+fn does_not_pass_start_by(apart: f64, disabled: bool) {
+    // `tap` presses in the second of its three frames.
+    const FRAME: f64 = 0.02;
+    let text = new_setup().encode();
+    for language in LANGUAGES {
+        let mut window = quick_with(setting_up(language), &text);
+        let words = Text::Continue.in_language(language);
+        let at = window.control(words).rect.center();
+        window.tap(at);
+        if disabled {
+            window.pass(2.0);
+            assert!(!window.control(words).enabled);
+            window.tap(at);
+        }
+        let first = window.time() - FRAME;
+        window.happens(|app, now| is_stored(app, &new_setup(), now));
+        window.pass_until(first + apart - 2.5 * FRAME);
+        let settings = window.control(Text::Settings.in_language(language));
+        assert!(settings.rect.contains(at) && settings.enabled);
+        window.tap(at);
+        let took = window.time() - FRAME - first;
+        assert!((took - apart).abs() < FRAME, "{took} and not {apart}");
+        is_handed_on(&mut window, &text);
+        assert!(matches!(window.screen(), Screen::Start(_)));
+        window.pass(0.5);
+        window.tap(at);
+        are(&window.actions(), &[Action::OpenSettings]);
+    }
+}
+
+/// For the toolkit a double click takes at most 0.3 seconds, for Windows 0.5.
+#[test]
+fn a_click_on_continue_and_one_after_0_35_seconds_do_not_pass_start_by() {
+    does_not_pass_start_by(0.35, false);
+}
+
+#[test]
+fn a_click_on_continue_and_one_after_0_45_seconds_do_not_pass_start_by() {
+    does_not_pass_start_by(0.45, false);
+}
+
+/// A click on a disabled button does nothing, so the next one is not its second.
+#[test]
+fn a_click_on_the_disabled_continue_and_one_right_after_do_not_pass_start_by() {
+    for apart in [0.1, 0.35, 0.45] {
+        does_not_pass_start_by(apart, true);
+    }
+}
+
 /// The same with the keys: pressed twice, and held.
 #[test]
 fn the_keys_on_continue_take_no_reason_away_and_do_not_pass_start_by() {

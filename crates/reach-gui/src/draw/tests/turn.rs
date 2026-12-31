@@ -607,29 +607,38 @@ fn nothing_is_started_or_allowed_in_the_first_second() {
     are(&window.actions(), &[Action::Allow]);
 }
 
-/// With the first input after its screen was drawn once.
+/// With the first input after its screen was drawn once, and at any time after that:
+/// what holds the other buttons back for half a second does not hold these.
 #[test]
 fn every_way_out_works_from_the_first_frame_of_its_screen() {
     for language in LANGUAGES {
-        for (next, text, action) in [
-            (starting(language), Text::Cancel, Action::Cancel),
-            (invited(language), Text::Cancel, Action::Cancel),
-            (asked(language, "anna"), Text::Deny, Action::Deny),
-            (live(language, "anna"), Text::Disconnect, Action::Disconnect),
-            (ended(language, "anna"), Text::Close, Action::Close),
-        ] {
-            let mut window = Window::quick(started(language, false));
-            window.turn_to(next);
-            let at = place(&window, text, language);
-            // Moved, pressed and released in the second frame.
-            window.frame_with(vec![
-                Event::PointerMoved(at),
-                button(at, true),
-                button(at, false),
-            ]);
-            let mut actions = window.actions();
-            actions.retain(|action| *action != Action::ClickInWindow);
-            are(&actions, &[action]);
+        let ways: [(&dyn Fn() -> App, Text, Action); 5] = [
+            (&|| starting(language), Text::Cancel, Action::Cancel),
+            (&|| invited(language), Text::Cancel, Action::Cancel),
+            (&|| asked(language, "anna"), Text::Deny, Action::Deny),
+            (
+                &|| live(language, "anna"),
+                Text::Disconnect,
+                Action::Disconnect,
+            ),
+            (&|| ended(language, "anna"), Text::Close, Action::Close),
+        ];
+        for (next, text, action) in ways {
+            for after in [0.0, 0.1, 0.3, 0.45] {
+                let mut window = Window::quick(started(language, false));
+                window.turn_to(next());
+                window.pass(after);
+                let at = place(&window, text, language);
+                // Moved, pressed and released in one frame.
+                window.frame_with(vec![
+                    Event::PointerMoved(at),
+                    button(at, true),
+                    button(at, false),
+                ]);
+                let mut actions = window.actions();
+                actions.retain(|action| *action != Action::ClickInWindow);
+                are(&actions, std::slice::from_ref(&action));
+            }
         }
     }
 }

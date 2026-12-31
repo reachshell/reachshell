@@ -161,9 +161,11 @@ fn take_pasted(ui: &Ui, enabled: bool) {
     });
     if let Some(text) = pasted.filter(|_| enabled) {
         with_field(ui.ctx(), |field| field.paste(&text));
-        // Behind dots nobody would see that the next letter goes into the middle. In
-        // place of all that the toolkit has of the field: then it composes nothing
-        // there any more, and the system is told so too.
+        // In place of all that the toolkit has of the field: then it composes nothing
+        // there any more, and the system is told so too. Behind dots nobody would see
+        // that the next letter goes into the middle. A fresh state has its cursor at
+        // the end anyway; it is said here in case a later version puts it elsewhere,
+        // and no test fails without it.
         let end = CCursorRange::one(CCursor::new(MOST_BYTES));
         let mut state = TextEditState::default();
         state.cursor.set_char_range(Some(end));

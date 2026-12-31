@@ -6,7 +6,9 @@
 //!
 //! The person's own press can bring another screen too, or change this one. Whoever
 //! clicks twice out of habit has not seen what the second press falls on, so of a
-//! double click only the first press counts, whatever lies there by then.
+//! double click only the first press counts, whatever lies there by then. What the
+//! toolkit takes for one is shorter than what a system may, so for half a second a new
+//! screen takes no press but on a way out.
 
 use std::time::Duration;
 
@@ -15,6 +17,10 @@ use reach_app::{Control, Frame, KEYS_AFTER, Screen, Source};
 use zeroize::Zeroize as _;
 
 use super::name;
+
+/// Seconds. Windows takes two clicks so far apart for a double click if nobody changed
+/// that; the toolkit's own limit is shorter.
+const SLOW_DOUBLE_CLICK: f64 = 0.5;
 
 /// When, and where.
 type Moment = (f64, Pos2);
@@ -156,6 +162,11 @@ impl Turn {
             Some((first, last)) => !first.again && !last.again,
             None => !only_repeats(ui),
         };
+        let began = match ended {
+            Some((first, _)) => first.at.0,
+            None => ui.input(|input| input.time),
+        };
+        let here_for = began - self.since;
         match control {
             // They take the access away, and wait for nothing.
             Control::Disconnect | Control::Deny => true,
@@ -164,13 +175,11 @@ impl Turn {
             Control::Cancel | Control::Close => !ended.is_some_and(|(_, last)| last.soon),
             // What starts or allows something waits as long as the code boxes do.
             Control::GetHelp | Control::NewInvite | Control::Allow => {
-                let began = match ended {
-                    Some((first, _)) => first.at.0,
-                    None => ui.input(|input| input.time),
-                };
-                once && began - self.since >= KEYS_AFTER.as_secs_f64()
+                once && here_for >= KEYS_AFTER.as_secs_f64()
             }
-            _ => once,
+            // On a screen that has just come the press before may have been on the last
+            // one, slower than the toolkit's double click or on a disabled button.
+            _ => once && here_for >= SLOW_DOUBLE_CLICK,
         }
     }
 
