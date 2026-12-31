@@ -102,6 +102,8 @@ impl eframe::App for Window {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.shown {
             self.shown = true;
+            // It could push "Disconnect" out of the window.
+            ctx.options_mut(|options| options.zoom_with_keyboard = false);
             for command in first_frame_commands() {
                 ctx.send_viewport_cmd(command);
             }
@@ -255,6 +257,46 @@ mod tests {
             let back = signal.ui();
             assert!(matches!(back, Some(Action::Window(Presence::Asked))));
             assert_eq!(signal.presence(), Presence::Asked);
+        }
+    }
+
+    /// It would push "Disconnect" out of a small window. The scaling of the system
+    /// is another thing and stays.
+    #[test]
+    fn no_key_makes_what_is_drawn_larger_or_smaller() {
+        use egui::{Event, Key, Modifiers};
+        for modifiers in [
+            Modifiers::CTRL,
+            Modifiers::COMMAND,
+            Modifiers::MAC_CMD | Modifiers::COMMAND,
+            Modifiers::CTRL | Modifiers::COMMAND,
+        ] {
+            for key in [Key::Plus, Key::Equals, Key::Minus] {
+                let ctx = egui::Context::default();
+                let mut window = Window::default();
+                // In the first frame as in every other.
+                for _ in 0..3 {
+                    let press = Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    };
+                    let input = egui::RawInput {
+                        events: vec![press],
+                        ..Default::default()
+                    };
+                    let mut output = ctx.run_ui(input, |ui| {
+                        let mut frame = eframe::Frame::_new_kittest();
+                        eframe::App::logic(&mut window, ui.ctx(), &mut frame);
+                    });
+                    output.textures_delta.clear();
+                }
+                let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+                output.textures_delta.clear();
+                assert_eq!(ctx.zoom_factor(), 1.0, "{modifiers:?} {key:?}");
+            }
         }
     }
 
