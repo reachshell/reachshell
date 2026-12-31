@@ -5,6 +5,7 @@ mod approval;
 mod ended;
 mod every_screen;
 mod invite;
+mod rows;
 mod says;
 mod turn;
 

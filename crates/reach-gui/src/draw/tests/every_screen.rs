@@ -9,13 +9,13 @@ use crate::draw::scripted::{
     ask, asked_a_while_ago, connecting, ended, every_screen, files_stay, invited, live,
     longest_labels, relay_fails, relay_is_called, started, with_digits,
 };
-use crate::draw::testing::{LANGUAGES, Window, frame_of, names};
+use crate::draw::testing::{LANGUAGES, ROWS, Window, frame_of, names};
 
 #[test]
 fn the_drawn_controls_are_the_offered_ones_enabled_as_said() {
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
-            let offered: Vec<(String, bool)> = frame
+            let mut offered: Vec<(String, bool)> = frame
                 .offers
                 .iter()
                 .flat_map(|offer| {
@@ -23,6 +23,10 @@ fn the_drawn_controls_are_the_offered_ones_enabled_as_said() {
                     names.map(|name| (name.to_owned(), offer.enabled))
                 })
                 .collect();
+            if !frame.rows.is_empty() {
+                // They have the focus for the keys that scroll.
+                offered.insert(3, (ROWS.to_owned(), true));
+            }
             let window = Window::of(frame);
             let drawn: Vec<(String, bool)> = window
                 .controls()
@@ -45,7 +49,8 @@ fn a_control_that_is_not_offered_is_not_drawn_and_a_disabled_one_does_nothing() 
             }
             let mut window = Window::of(frame.clone());
             for control in window.controls() {
-                assert!(!control.enabled, "{name}: {}", control.name);
+                let rows = control.name == ROWS;
+                assert!(!control.enabled || rows, "{name}: {}", control.name);
                 window.click_at(control.rect.center());
             }
             let mut actions = window.actions();
@@ -53,7 +58,9 @@ fn a_control_that_is_not_offered_is_not_drawn_and_a_disabled_one_does_nothing() 
             are(&actions, &[]);
 
             frame.offers.clear();
-            assert!(Window::of(frame).controls().is_empty(), "{name}");
+            let mut left = Window::of(frame).controls();
+            left.retain(|control| control.name != ROWS);
+            assert!(left.is_empty(), "{name}");
         }
     }
 }

@@ -106,10 +106,10 @@ pub struct Row {
 }
 
 /// Which row of a live view a row is. It stays the same while its place changes.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct RowId(Place);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Place {
     /// Among the notes, which come first and never go.
     Note(usize),

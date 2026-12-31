@@ -1,11 +1,18 @@
 //! Windows.
 
+use std::ffi::OsString;
+use std::io;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
 /// From here on a library that is asked for by its bare name comes from the
 /// system directory or not at all. Without it Windows looks first in the
@@ -85,4 +92,108 @@ pub(crate) fn renderer_setup() -> WgpuSetupCreateNew {
 pub(crate) fn renderer_setup_printed() -> String {
     let options = native_options(egui::ViewportBuilder::default());
     format!("{:?}", options.wgpu_options.wgpu_setup)
+}
+
+/// The directory Windows is in, as the system says it. The variables that name it
+/// can be set by a program without elevation, for an elevated app too.
+#[allow(unsafe_code)]
+fn windows_directory() -> io::Result<PathBuf> {
+    // As long as a path to a directory can be here.
+    let mut buffer = [0_u16; 260];
+    let size = u32::try_from(buffer.len()).map_err(io::Error::other)?;
+    // SAFETY: the pointer is to `size` units that may be written, which live until
+    // the end of this function, and the call keeps none of them.
+    let written = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), size) };
+    // 0 is a failure, and more than there is room for says how much it needs.
+    match usize::try_from(written).ok().and_then(|n| buffer.get(..n)) {
+        Some(path) if !path.is_empty() => Ok(OsString::from_wide(path).into()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+/// Whether [`show_folder`] has a program to do it with.
+#[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
+pub(crate) fn can_show_folder() -> bool {
+    windows_directory().is_ok_and(|windows| windows.join("explorer.exe").is_file())
+}
+
+/// Shows a folder in Explorer. What comes of it nobody is told: Explorer hands the
+/// folder to the one that runs already, and ends with 1 if all went well.
+pub(crate) fn show_folder(folder: &Path) -> io::Result<()> {
+    command(folder)?.spawn().map(drop)
+}
+
+/// No shell and one argument. Neither the working directory nor `PATH` is of the
+/// person's or of a program's making, so nothing is looked for in them.
+fn command(folder: &Path) -> io::Result<Command> {
+    // No path has a quotation mark in it, and one would end the argument.
+    let has_quote = folder
+        .as_os_str()
+        .encode_wide()
+        .any(|c| c == u16::from(b'"'));
+    if has_quote || !folder.is_absolute() || !folder.metadata()?.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    let windows = windows_directory()?;
+    let system = windows.join("System32");
+    let path = std::env::join_paths([&system, &windows]).map_err(io::Error::other)?;
+    // Explorer reads its command line itself, and takes a comma that is not in
+    // quotation marks for the end of the path.
+    let mut quoted = OsString::from("\"");
+    quoted.push(folder);
+    quoted.push("\"");
+    let mut command = Command::new(windows.join("explorer.exe"));
+    command
+        .raw_arg(quoted)
+        .current_dir(&system)
+        .env("PATH", path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    Ok(command)
+}
+
+/// None of these opens Explorer.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn a_folder_is_shown_by_the_explorer_of_the_system_with_one_argument() {
+        let place = tempfile::tempdir().unwrap();
+        let folder = place.path().join("a name, %PATH% & more");
+        std::fs::create_dir(&folder).unwrap();
+        let command = command(&folder).unwrap();
+        let program = Path::new(command.get_program());
+        assert!(program.is_absolute() && program.is_file());
+        assert_eq!(program.file_name(), Some(OsStr::new("explorer.exe")));
+        let windows = program.parent().unwrap();
+        assert!(windows.join("System32").join("kernel32.dll").is_file());
+        let quoted = format!("\"{}\"", folder.display());
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [OsStr::new(&quoted)]
+        );
+        let system = windows.join("System32");
+        assert_eq!(command.get_current_dir(), Some(system.as_path()));
+        let path = command.get_envs().find(|(name, _)| *name == "PATH");
+        let path = path.unwrap().1.unwrap();
+        let path: Vec<PathBuf> = std::env::split_paths(path).collect();
+        assert_eq!(path, [system, windows.to_owned()]);
+        assert!(can_show_folder());
+    }
+
+    #[test]
+    fn what_is_no_folder_is_not_handed_to_explorer() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let gone = place.path().join("gone");
+        let quoted = place.path().join("a\" /select,\"b");
+        for path in [&file, &gone, &quoted, Path::new("."), Path::new("")] {
+            assert!(command(path).is_err(), "{}", path.display());
+            assert!(show_folder(path).is_err(), "{}", path.display());
+        }
+    }
 }

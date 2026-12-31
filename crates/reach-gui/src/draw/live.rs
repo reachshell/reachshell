@@ -1,10 +1,11 @@
-//! The live view: so far the bar above it and the line below. Its rows follow in
-//! the next change, and no host is started by the window before that.
+//! The live view: the bar above it, its rows, and the line below. Only the rows
+//! scroll.
 
 use egui::Ui;
 use reach_app::{Control, LiveScreen, Text, Value, fill};
 
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
+use super::rows::rows;
 use super::{Pen, label_not_verified, note, say};
 
 pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
@@ -15,10 +16,17 @@ pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
         ui,
         |ui, pen| bar(ui, screen, pen),
         foot,
-        |ui, _| {
+        |ui, pen| {
+            // It answers a click, so it stays in sight, and leaves the rows theirs.
             if let Some(folder) = &screen.folder {
-                note(ui, folder, language);
+                egui::ScrollArea::vertical()
+                    .id_salt("folder")
+                    .max_height(ui.available_height() * 0.45)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| note(ui, folder, language));
+                ui.add_space(GAP);
             }
+            rows(ui, pen);
         },
         |ui, pen| {
             say(ui, Text::RecordedInLog, language, Tone::Quiet);

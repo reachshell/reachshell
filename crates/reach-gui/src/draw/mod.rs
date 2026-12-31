@@ -15,6 +15,7 @@ mod ended;
 mod invite;
 mod live;
 mod look;
+pub(crate) mod rows;
 #[cfg(test)]
 #[path = "../../tests/support/scripted.rs"]
 pub(crate) mod scripted;
@@ -76,8 +77,19 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
 /// of its own, laid out by itself, as it is. Nothing in it is a link or a format,
 /// and the letters are those of no sentence of the program.
 pub(crate) fn foreign(ui: &mut Ui, text: &Shown) {
-    let text = egui::RichText::new(text.as_str()).monospace();
-    ui.add(Label::new(text).wrap().selectable(true));
+    ui.add(Label::new(letters(text)).wrap().selectable(true));
+}
+
+fn letters(text: &Shown) -> egui::RichText {
+    egui::RichText::new(text.as_str()).monospace()
+}
+
+/// How high [`foreign`] draws this text in this width.
+fn foreign_height(ui: &Ui, text: &Shown, width: f32) -> f32 {
+    let wrap = Some(egui::TextWrapMode::Wrap);
+    let text = egui::WidgetText::from(letters(text));
+    let galley = text.into_galley(ui, wrap, width, egui::TextStyle::Body);
+    galley.size().y
 }
 
 /// Draws a sentence of the program.
@@ -278,10 +290,20 @@ impl Pen<'_> {
         body: impl FnOnce(&mut Ui, &mut Self),
         foot: impl FnOnce(&mut Ui, &mut Self),
     ) {
-        self.page_with_bar(ui, |_, _| {}, foot_height, body, foot);
+        let scrolls = |ui: &mut Ui, pen: &mut Self| {
+            let mut area = egui::ScrollArea::vertical()
+                .id_salt("scroll")
+                .auto_shrink(false);
+            if pen.turn.fresh {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| body(ui, pen));
+        };
+        self.page_with_bar(ui, |_, _| {}, foot_height, scrolls, foot);
     }
 
-    /// The same with a bar below the language switch that does not scroll.
+    /// The same with a bar below the language switch that does not scroll, and a
+    /// body that sees to that itself.
     fn page_with_bar(
         &mut self,
         ui: &mut Ui,
@@ -303,15 +325,7 @@ impl Pen<'_> {
         let top = bar.response.rect.bottom().min(body_at.bottom());
         let bottom = (body_at.bottom() - GAP).max(top);
         let body_at = body_at.with_min_y(top).with_max_y(bottom);
-        ui.scope_builder(within("body", body_at), |ui| {
-            let mut area = egui::ScrollArea::vertical()
-                .id_salt("scroll")
-                .auto_shrink(false);
-            if self.turn.fresh {
-                area = area.vertical_scroll_offset(0.0);
-            }
-            area.show(ui, |ui| body(ui, self));
-        });
+        ui.scope_builder(within("body", body_at), |ui| body(ui, self));
         ui.scope_builder(within("foot", foot_at), |ui| foot(ui, self));
     }
 

@@ -3,8 +3,8 @@
 
 use egui::text::LayoutJob;
 use egui::{
-    Button, Color32, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Stroke,
-    TextStyle, Ui, vec2,
+    Align2, Button, Color32, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Stroke,
+    TextStyle, Ui, pos2, vec2,
 };
 use reach_app::Control;
 
@@ -29,6 +29,8 @@ struct Palette {
     line: Color32,
     chip: Color32,
     field: Color32,
+    /// Beside standard error.
+    error: Color32,
     notice: Color32,
     notice_line: Color32,
     notice_ink: Color32,
@@ -45,6 +47,7 @@ const LIGHT: Palette = Palette {
     line: Color32::from_rgb(150, 158, 171),
     chip: Color32::from_rgb(230, 234, 240),
     field: Color32::from_rgb(255, 255, 255),
+    error: Color32::from_rgb(250, 218, 215),
     notice: Color32::from_rgb(255, 246, 221),
     notice_line: Color32::from_rgb(227, 197, 106),
     notice_ink: Color32::from_rgb(92, 69, 0),
@@ -57,6 +60,7 @@ const DARK: Palette = Palette {
     line: Color32::from_rgb(110, 119, 132),
     chip: Color32::from_rgb(56, 64, 76),
     field: Color32::from_rgb(20, 24, 30),
+    error: Color32::from_rgb(92, 38, 36),
     notice: Color32::from_rgb(58, 48, 22),
     notice_line: Color32::from_rgb(138, 116, 48),
     notice_ink: Color32::from_rgb(243, 220, 154),
@@ -107,6 +111,11 @@ impl Tone {
     }
 }
 
+/// The letters of foreign text.
+pub(super) fn code_font() -> FontId {
+    FontId::monospace(13.0)
+}
+
 /// Sizes and spaces for everything drawn in `ui`.
 pub(super) fn apply(ui: &mut Ui) {
     let style = ui.style_mut();
@@ -115,10 +124,10 @@ pub(super) fn apply(ui: &mut Ui) {
         (TextStyle::Body, 14.5, FontFamily::Proportional),
         (TextStyle::Button, 14.5, FontFamily::Proportional),
         (TextStyle::Small, 12.0, FontFamily::Proportional),
-        (TextStyle::Monospace, 13.0, FontFamily::Monospace),
     ] {
         style.text_styles.insert(text, FontId::new(size, family));
     }
+    style.text_styles.insert(TextStyle::Monospace, code_font());
     let spacing = &mut style.spacing;
     spacing.item_spacing = vec2(GAP, 7.0);
     spacing.button_padding = vec2(BUTTON_PADDING, 6.0);
@@ -259,4 +268,49 @@ pub(super) fn code_box(ui: &Ui, rect: Rect, filled: bool, next: bool, enabled: b
     let stroke = Stroke::new(width, color);
     ui.painter()
         .rect(rect, 8.0, ground, stroke, egui::StrokeKind::Inside);
+}
+
+/// What stands in front of a row of foreign text: a ground as high as the row, with
+/// what the row is of on the left and how it goes on from the one above behind it.
+/// Both signs stand in its first line. The text in `ui` gets a colour of its own.
+pub(super) fn margin(ui: &mut Ui, ground: Rect, margin: reach_app::Margin, of: reach_app::Margin) {
+    use reach_app::Margin::{Error, Output, Program, Rest, Return, Text};
+    let palette = palette(ui);
+    let strong = ui.visuals().strong_text_color();
+    let (sign, fill, ink) = match of {
+        Text => (">", palette.chip, strong),
+        Error => ("!", palette.error, palette.red),
+        // The other three are of no row.
+        Output | Rest | Return | Program => ("", palette.chip, ui.visuals().text_color()),
+    };
+    let how = match margin {
+        Rest => "+",
+        Return => "^",
+        Text | Output | Error | Program => "",
+    };
+    let painter = ui.painter();
+    painter.rect_filled(ground, 0.0, fill);
+    let edge = Stroke::new(1.0, palette.line);
+    painter.vline(ground.right(), ground.y_range(), edge);
+    for (sign, x) in [(sign, 5.0), (how, 17.0)] {
+        if !sign.is_empty() {
+            let at = pos2(ground.left() + x, ground.top());
+            painter.text(at, Align2::LEFT_TOP, sign, code_font(), ink);
+        }
+    }
+    ui.visuals_mut().override_text_color = Some(ink);
+}
+
+/// The bar beside what scrolls, with its handle.
+pub(super) fn scroll_bar(ui: &Ui, bar: Rect, handle: Rect) {
+    let palette = palette(ui);
+    ui.painter().rect_filled(bar, 3.0, palette.chip);
+    ui.painter().rect_filled(handle, 3.0, palette.line);
+}
+
+/// Shows that the keys scroll here. Inside, for what is around is cut off.
+pub(super) fn focus_line(ui: &Ui, around: Rect) {
+    let stroke = Stroke::new(2.0, palette(ui).accent);
+    let painter = ui.painter();
+    painter.rect_stroke(around, 0.0, stroke, egui::StrokeKind::Inside);
 }

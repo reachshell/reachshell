@@ -4,7 +4,7 @@ Living document. It describes the intended shape; update it in the same change t
 
 ## The three roles
 
-One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and the host app (the same host core with a window; milestone 3, not built yet).
+One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and `reachshell-app`, the app: the same host core behind a window ([ADR 0012](../adr/0012-one-app-beside-the-command-line-program.md); milestone 3). The app's screens are drawn and tested, but the program does not run them yet: it opens a window that starts no host.
 
 ```
    HELPER'S COMPUTER                 RELAY                    HOST'S COMPUTER
@@ -27,7 +27,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443); they refu
 
 ## Connection sequence
 
-1. **Host starts.** Takes the relay address from `--relay` or `REACHSHELL_RELAY`; there is no built-in default. Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret. Registers the session ID at the relay, and shows the invite only once that has worked: until then it says which relay it is connecting to, and why it cannot (see "Host core and front end").
+1. **Host starts.** `reachshell host` takes the relay address from `--relay` or `REACHSHELL_RELAY`. The app takes it from the setup text that this person stored, else from the one in the file beside the program ([ADR 0013](../adr/0013-relay-set-up-by-one-pasted-text.md); designed, neither is read yet). There is no built-in default. Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret. Registers the session ID at the relay, and shows the invite only once that has worked: until then it says which relay it is connecting to, and why it cannot (see "Host core and front end").
 2. **Invite travels** from host person to helper over a channel they already use (chat, mail).
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
@@ -94,6 +94,20 @@ Everything a helper or a command wrote passes one sanitiser: what is not printab
 While a request is open, six digits are the answer, `deny` refuses, and any other line asks again without deciding. Other input is ignored. The end of the input disconnects, like the interrupt.
 
 **The view is timely.** Events are taken from the host at once, whatever the terminal does, and wait in the front end; text is made only when it is about to be written. Output that has waited 5 seconds, or does not fit in 128 KiB, is left out, oldest first. Everything else is never left out and has to be on the screen within 10 seconds of being taken (`VIEW_DEADLINE`). If it is not, or more than 12 MiB of it waits (the longest command text on each of the 8 places, and half as much again; below the 16 MiB the host core lets wait), or the terminal fails or does not take a piece of at most 4 KiB within 10 seconds, there is no live view: nothing further is written, the host is disconnected, a last line says why once the host is closed (a screen too slow, or more arriving than is kept), and `run` returns an error. A command text of up to 1 MiB is one such event, so a terminal too slow for it ends the session. Once closing, `run` returns within 30 seconds.
+
+### The app
+
+`reach-app` holds the state and `reach-gui` draws it. The driver, a task of its own, takes the events of the host core at once, whatever the window does, and ticks once a second. It keeps the model; the window asks it for a **frame**, a copy to draw, and hands back what the person did. Neither waits for the other.
+
+**Screens**, one after the other in the one window: start ("Get help"), the invite, the approval with its six code boxes, the live view, closing, and the end with what is known of it; besides these a setup screen when there is no relay, whose text field is not built yet, and one that says the app is open already. Each says which controls it has, and the window draws those and no other. On a screen that has just come nothing has the focus, and for a second nothing can be started or allowed.
+
+**The live view** has a bar that does not scroll (who is connected, not verified, since when, how much, and "Disconnect"), the rows, and below them the way back to the end and to the log folder. A row is a line of a command, a path or output, or a sentence of the program; before a foreign one stands a margin with the signs of terminal mode, drawn by the program in a column of its own. The view follows its end. When the person scrolls up, with the wheel, the bar at the side or, having gone to the rows, the keys, it stands still until they are at the end again or press "New activity below".
+
+**Bounds.** The view keeps 256 KiB of output for each command and 96 MiB in all, and drops the oldest entries that have ended, which it says. A row has at most 1024 characters. A frame is a copy of at most 512 rows (`FRAME_ROWS`): the window asks for those in sight and a page around them, since how high a row is depends on the width of the window and is known to nobody else. Of these it lays out the ones in sight.
+
+**The frame watch.** Every frame that was drawn is reported with its revision. What happens has to be drawn within 10 seconds, and while a session is active some frame every 10 seconds; if not, and the system did ask the window to draw, the driver disconnects. A window that is minimised, covered or on another desktop owes none, where the system says so ([ADR 0015](../adr/0015-live-view-in-a-window.md); how time is counted is in the [threat model](threat-model.md), threat 28).
+
+**Closing** disconnects. The window stays, says that the session is being ended, and closes when the host core has; after 30 seconds it says that this took too long, and the next close ends the program. The model does this; the window is not connected to it yet.
 
 ### Helper core
 
@@ -319,8 +333,10 @@ crates/
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. `draw` makes of a frame of `reach-app` what is on the
                screen, one control for each that is offered, and of clicks and
-               keys the actions; it decides nothing. So far only tests call it,
-               and the program opens an empty window (milestone 3).
+               keys the actions; it decides nothing. `window` is how the window is
+               built and all it is ever told. So far only tests draw a screen, and
+               the program opens an empty window (milestone 3). Its `platform`
+               module also shows a folder in the file manager.
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
                that need all three roles.

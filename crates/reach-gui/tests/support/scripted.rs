@@ -6,10 +6,12 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source, Start, Text,
+    Action, App, Effect, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source, Start, Text,
 };
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason, Trouble};
+use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::transfer::Direction;
 
 /// As many characters as the model lets through, and as wide.
 pub(crate) fn longest_labels() -> [String; 5] {
@@ -114,13 +116,13 @@ pub(crate) fn invited(language: Language) -> App {
     app
 }
 
-pub(crate) fn ask(app: &mut App, label: &str, elevated: bool, now: Instant) {
+pub(crate) fn ask(app: &mut App, label: &str, elevated: bool, now: Instant) -> Vec<Effect> {
     let event = HostEvent::ApprovalRequested {
         label: label.to_owned(),
         device: DeviceKeyFingerprint([7; 32]),
         elevated,
     };
-    app.event(event, now);
+    app.event(event, now)
 }
 
 /// Just asked: the code boxes take no keys yet.
@@ -147,8 +149,57 @@ pub(crate) fn with_digits(mut app: App, how_many: u8) -> App {
 pub(crate) fn live(language: Language, label: &str) -> App {
     let mut app = with_digits(asked_a_while_ago(language, label), 6);
     app.action(Action::Allow, Instant::now() + KEYS_AFTER);
+    session_begins(&mut app);
+    app
+}
+
+pub(crate) fn session_begins(app: &mut App) {
     let audit_log = Some(PathBuf::from("/logs/2026-12-31/one.jsonl"));
     app.event(HostEvent::SessionActive { audit_log }, Instant::now());
+}
+
+pub(crate) fn command(app: &mut App, seq: u64, text: &str) {
+    let event = HostEvent::CommandStarted {
+        seq,
+        shell: Shell::Bash,
+        text: text.to_owned(),
+    };
+    app.event(event, Instant::now());
+}
+
+pub(crate) fn output(app: &mut App, seq: u64, stderr: bool, text: &str) {
+    let bytes = text.as_bytes().to_vec().into();
+    let event = HostEvent::CommandOutput { seq, stderr, bytes };
+    app.event(event, Instant::now());
+}
+
+/// A file that is sent from this computer.
+pub(crate) fn sending(app: &mut App, seq: u64, path: &str) {
+    let event = HostEvent::TransferStarted {
+        seq,
+        direction: Direction::FromHost,
+        path: path.to_owned(),
+        size: None,
+        force: false,
+    };
+    app.event(event, Instant::now());
+}
+
+/// The session is over, and with it whatever ran. The live view is there until the
+/// host core has said its last.
+pub(crate) fn session_ends(app: &mut App) {
+    let reason = EndReason::HelperDisconnected;
+    app.event(HostEvent::SessionEnded { reason }, Instant::now());
+}
+
+/// A command with every kind of row, and a transfer that was cut off.
+pub(crate) fn with_rows(language: Language) -> App {
+    let mut app = live(language, "anna");
+    command(&mut app, 1, "ls -l\rx");
+    output(&mut app, 1, false, "one\n");
+    output(&mut app, 1, true, "no such file\rtwo\n");
+    sending(&mut app, 2, "/home/anna/a");
+    session_ends(&mut app);
     app
 }
 
@@ -157,26 +208,9 @@ pub(crate) fn live(language: Language, label: &str) -> App {
 pub(crate) fn ended(language: Language, label: &str) -> App {
     let now = Instant::now();
     let mut app = live(language, label);
-    app.event(
-        HostEvent::TransferStarted {
-            seq: 1,
-            direction: reach_proto::transfer::Direction::FromHost,
-            path: "/home/anna/a".to_owned(),
-            size: None,
-            force: false,
-        },
-        now,
-    );
-    app.event(
-        HostEvent::CommandStarted {
-            seq: 2,
-            shell: reach_proto::exec::Shell::Bash,
-            text: "ls".to_owned(),
-        },
-        now,
-    );
-    let reason = EndReason::HelperDisconnected;
-    app.event(HostEvent::SessionEnded { reason }, now);
+    sending(&mut app, 1, "/home/anna/a");
+    command(&mut app, 2, "ls");
+    session_ends(&mut app);
     let reason = SpendReason::SessionEnded;
     app.event(HostEvent::InviteSpent { reason }, now);
     app.report(reach_app::Report::HostClosed { in_time: true }, now);
@@ -237,6 +271,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Approval, six digits", with_digits(asked_before(), 6)),
         ("Approval, answered", answered),
         ("Live", live(language, "anna")),
+        ("Live, with rows", with_rows(language)),
         ("Live, something new", news),
         ("Live, disconnecting", disconnecting),
         ("Closing", closing(language)),

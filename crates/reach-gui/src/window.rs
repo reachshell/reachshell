@@ -1,9 +1,13 @@
 //! The one window: how it is built, and what it draws.
 
+use std::io;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use egui::ViewportCommand;
-use reach_app::{Action, Presence, Screen};
+use reach_app::{Action, Effect, Language, Presence, Report, Screen, Text};
+
+use crate::platform;
 
 /// What the title bar and the task bar say.
 pub(crate) const TITLE: &str = "reachshell";
@@ -33,6 +37,62 @@ pub(crate) fn first_frame_commands() -> [ViewportCommand; 3] {
         ViewportCommand::Minimized(false),
         ViewportCommand::Focus,
     ]
+}
+
+/// What the window is told, and the only source of it. It comes to the front if
+/// the model says so and at no other time, and nothing here hides or minimises it
+/// (invariant 5). `title` is given if it is another than before; it is a sentence
+/// of the program's, so no label can be in it.
+pub(crate) fn commands_for(
+    effects: &[Effect],
+    first_frame: bool,
+    title: Option<(Text, Language)>,
+) -> Vec<ViewportCommand> {
+    let mut commands = Vec::new();
+    if first_frame {
+        commands.extend(first_frame_commands());
+    }
+    for effect in effects {
+        match effect {
+            Effect::RaiseWindow => {
+                commands.extend(first_frame_commands());
+                // Not every desktop lets a window come to the front by itself.
+                // This one lights its entry in the task bar.
+                commands.push(ViewportCommand::RequestUserAttention(
+                    egui::UserAttentionType::Informational,
+                ));
+            }
+            Effect::Exit => commands.push(ViewportCommand::Close),
+            // Not the window's.
+            Effect::StartHost
+            | Effect::Decide(_)
+            | Effect::Disconnect
+            | Effect::CopyInvite(_)
+            | Effect::ShowFolder(_)
+            | Effect::StoreLanguage(_) => {}
+        }
+    }
+    if let Some((title, language)) = title {
+        let title = title.in_language(language).to_owned();
+        commands.push(ViewportCommand::Title(title));
+    }
+    commands
+}
+
+/// Shows a folder in the file manager, on a thread of its own: the other program
+/// can take its time, and "Disconnect" cannot. That thread gives the answer to
+/// `report`. Without a thread the answer is returned.
+#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
+#[must_use]
+pub(crate) fn show_folder(
+    folder: PathBuf,
+    report: impl FnOnce(Report) + Send + 'static,
+) -> Option<Report> {
+    let answer =
+        |shown: io::Result<()>| Report::FolderShown(shown.map_err(|error| error.to_string()));
+    let shows = move || report(answer(platform::show_folder(&folder)));
+    let thread = std::thread::Builder::new().spawn(shows);
+    thread.err().map(|error| answer(Err(error)))
 }
 
 /// How long the window of a live session goes without a frame at the most.
@@ -104,7 +164,7 @@ impl eframe::App for Window {
             self.shown = true;
             // It could push "Disconnect" out of the window.
             ctx.options_mut(|options| options.zoom_with_keyboard = false);
-            for command in first_frame_commands() {
+            for command in commands_for(&[], true, None) {
                 ctx.send_viewport_cmd(command);
             }
         }
@@ -117,7 +177,11 @@ impl eframe::App for Window {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
+    use crate::draw::scripted::{ask, every_screen};
+    use crate::draw::testing::LANGUAGES;
 
     #[test]
     fn invariant_5_the_window_is_built_visible_and_shows_itself() {
@@ -173,6 +237,93 @@ mod tests {
                 ViewportCommand::Focus
             ]
         ));
+
+        // Afterwards the window comes to the front when the model says so, and
+        // nothing else touches it. Here through every screen.
+        let raises = [
+            ViewportCommand::Visible(true),
+            ViewportCommand::Minimized(false),
+            ViewportCommand::Focus,
+            ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational),
+        ];
+        let now = Instant::now();
+        let (mut raised, mut first_frame) = (0, true);
+        for language in LANGUAGES {
+            for (name, mut app) in every_screen(language) {
+                let mut run: Vec<Vec<Effect>> = vec![Vec::new()];
+                run.push(app.action(Action::SetLanguage(other(language)), now));
+                for action in [Action::ShowLogFolder, Action::GetHelp, Action::NewInvite] {
+                    run.push(app.action(action, now));
+                }
+                run.push(ask(&mut app, "anna", false, now));
+                for action in [Action::Disconnect, Action::Cancel, Action::CloseWindow] {
+                    run.push(app.action(action, now));
+                }
+                for effects in run {
+                    let title = Some((reach_app::title(app.screen()), language));
+                    let mut commands = commands_for(&effects, first_frame, title);
+                    commands.retain(|command| !matches!(command, ViewportCommand::Title(_)));
+                    if first_frame {
+                        let first: Vec<_> = commands.drain(..3).collect();
+                        assert_eq!(first, first_frame_commands());
+                        first_frame = false;
+                    }
+                    if effects.iter().any(|e| matches!(e, Effect::RaiseWindow)) {
+                        raised += 1;
+                        let raise: Vec<_> = commands.drain(..raises.len()).collect();
+                        assert_eq!(raise, raises, "{name}");
+                    }
+                    let exits = effects.iter().any(|e| matches!(e, Effect::Exit));
+                    let left = if exits {
+                        &[ViewportCommand::Close][..]
+                    } else {
+                        &[]
+                    };
+                    assert_eq!(commands, left, "{name}");
+                }
+            }
+        }
+        assert!(raised > 0, "nothing was raised");
+    }
+
+    fn other(language: Language) -> Language {
+        match language {
+            Language::En => Language::De,
+            Language::De => Language::En,
+        }
+    }
+
+    #[test]
+    fn the_session_is_in_the_title_and_the_label_is_not() {
+        for language in LANGUAGES {
+            for (name, app) in every_screen(language) {
+                let title = reach_app::title(app.screen());
+                let commands = commands_for(&[], false, Some((title, language)));
+                let [ViewportCommand::Title(said)] = &commands[..] else {
+                    panic!("{name}: {commands:?}");
+                };
+                assert_eq!(said, title.in_language(language));
+                assert!(!said.contains("anna"), "{name}: {said}");
+                let live = matches!(app.screen(), Screen::Live(_));
+                assert_eq!(title == Text::TitleSession, live, "{name}");
+            }
+        }
+        assert!(commands_for(&[], false, None).is_empty());
+    }
+
+    /// The thread that draws must not wait for another program, and an answer
+    /// comes in any case.
+    #[test]
+    fn a_folder_that_cannot_be_shown_is_told_from_another_thread() {
+        let (tell, told) = std::sync::mpsc::channel();
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        let at_once = show_folder(gone, move |report| {
+            tell.send((report, std::thread::current().id())).unwrap();
+        });
+        assert!(at_once.is_none());
+        let (report, thread) = told.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(matches!(report, Report::FolderShown(Err(_))));
+        assert_ne!(thread, std::thread::current().id());
     }
 
     #[test]
@@ -210,7 +361,6 @@ mod tests {
     /// Also in a window that the system does not draw, where only `logic` runs.
     #[test]
     fn a_live_session_asks_for_a_repaint_within_a_second() {
-        use crate::draw::{scripted::every_screen, testing::LANGUAGES};
         for (name, app) in LANGUAGES.into_iter().flat_map(every_screen) {
             let ctx = egui::Context::default();
             let asked = std::sync::Arc::new(std::sync::Mutex::new(None));

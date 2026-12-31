@@ -2,31 +2,44 @@
 //! what was drawn in it. The app is brought to its screens by the events of a host
 //! in `tests/support/scripted.rs`, since nothing here names one.
 
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use egui::accesskit::Role;
 use egui::{Color32, CursorIcon, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::AccessKitNode;
-use reach_app::{Action, App, Control, Frame, KEYS_AFTER, Language, Offer, Screen, Text, title};
+use reach_app::{
+    Action, App, Control, FRAME_ROWS, Frame, KEYS_AFTER, Language, Offer, Screen, Text, View, title,
+};
 
 use super::scripted;
 
 pub(crate) const LANGUAGES: [Language; 2] = [Language::En, Language::De];
 
-/// What the driver hands the window, made here of the model alone.
+/// What the driver hands the window, made here of the model alone, with the first
+/// rows of the live view.
 pub(crate) fn frame_of(app: &App) -> Frame {
+    frame_with(app, 0..FRAME_ROWS)
+}
+
+/// The same with these rows, or those of them that there are.
+pub(crate) fn frame_with(app: &App, rows: Range<usize>) -> Frame {
+    let view = app.view();
+    let total_rows = view.map_or(0, View::rows);
+    let first_row = rows.start.min(total_rows);
+    let end = rows.end.min(first_row + FRAME_ROWS);
     Frame {
         screen: app.screen().clone(),
         offers: app.offers(),
         language: app.language(),
         title: title(app.screen()),
         revision: app.revision(),
-        rows: Vec::new(),
-        first_row: 0,
-        total_rows: 0,
-        follows_end: true,
-        top: None,
+        rows: view.map_or_else(Vec::new, |view| view.copy_rows(first_row..end)),
+        first_row,
+        total_rows,
+        follows_end: view.is_none_or(View::follows_end),
+        top: view.and_then(View::top),
     }
 }
 
@@ -56,6 +69,10 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
     vec![text.in_language(frame.language)]
 }
 
+/// How [`Window::controls`] calls the rows of the live view, which have the focus
+/// for the keys that scroll and no words of their own.
+pub(crate) const ROWS: &str = "(the rows)";
+
 /// Something a person can press or come to with the tab key.
 #[derive(Clone, PartialEq, Debug)]
 pub(crate) struct Drawn {
@@ -71,6 +88,9 @@ pub(crate) struct Drawn {
 #[derive(Clone, Debug)]
 pub(crate) struct Painted {
     pub(crate) text: String,
+    /// Where its first line begins.
+    pub(crate) at: Pos2,
+    /// What there is to see of it, which is less than the place it has.
     pub(crate) rect: Rect,
     pub(crate) clip: Rect,
     pub(crate) color: Color32,
@@ -78,9 +98,11 @@ pub(crate) struct Painted {
 
 pub(crate) struct State {
     /// None for a frame that stays as it is.
-    app: Option<App>,
+    pub(crate) app: Option<App>,
     pub(crate) frame: Frame,
     pub(crate) actions: Vec<Action>,
+    /// The most rows that were asked for at once for the last frame.
+    pub(crate) asked: Range<usize>,
     now: Instant,
 }
 
@@ -145,6 +167,7 @@ impl Window {
             app,
             frame,
             actions: Vec::new(),
+            asked: 0..0,
             now: Instant::now() + KEYS_AFTER,
         };
         let size =
@@ -156,6 +179,16 @@ impl Window {
             .allow_missing_glyphs()
             .build_ui_state(
                 |ui, state: &mut State| {
+                    if let Some(app) = &state.app {
+                        let mut asked = 0..0;
+                        state.frame = super::rows::take(ui.ctx(), |rows| {
+                            if rows.len() > asked.len() {
+                                asked = rows.clone();
+                            }
+                            frame_with(app, rows)
+                        });
+                        state.asked = asked;
+                    }
                     let mut done = Vec::new();
                     super::frame(ui, &state.frame, &mut done);
                     if let Some(app) = &mut state.app {
@@ -222,6 +255,25 @@ impl Window {
         widest
     }
 
+    /// The filled boxes that are so, with their colour.
+    pub(crate) fn filled(&self, so: impl Fn(Rect) -> bool) -> Vec<(Rect, Color32)> {
+        let shapes = self.harness.output().shapes.iter();
+        let filled = shapes.filter_map(|shape| match &shape.shape {
+            Shape::Rect(rect) if rect.fill != Color32::TRANSPARENT && so(rect.rect) => {
+                Some((rect.rect, rect.fill))
+            }
+            _ => None,
+        });
+        filled.collect()
+    }
+
+    /// Where the handle of the bar beside the rows is, if there is a bar.
+    pub(crate) fn scroll_bar(&self) -> Option<Rect> {
+        let narrow = |rect: Rect| rect.left() > 590.0 && (5.0..15.0).contains(&rect.width());
+        // The way it goes in is painted first.
+        self.filled(narrow).get(1).map(|(rect, _)| *rect)
+    }
+
     pub(crate) fn window_rect() -> Rect {
         Rect::from_min_size(Pos2::new(AROUND, AROUND), crate::window::MIN_WINDOW.into())
     }
@@ -236,7 +288,9 @@ impl Window {
 
     /// Somebody wants to connect.
     pub(crate) fn asked_by(&mut self, label: &str) {
-        self.happens(|app, now| scripted::ask(app, label, false, now));
+        self.happens(|app, now| {
+            scripted::ask(app, label, false, now);
+        });
     }
 
     pub(crate) fn wait(&mut self, time: Duration) {
@@ -295,6 +349,14 @@ impl Window {
         controls
     }
 
+    /// How many widgets there are, in sight or not.
+    pub(crate) fn widgets(&self) -> usize {
+        fn count(node: AccessKitNode<'_>) -> usize {
+            1 + node.children().map(count).sum::<usize>()
+        }
+        count(self.harness.root().accesskit_node_ref())
+    }
+
     pub(crate) fn control(&self, name: &str) -> Drawn {
         let mut controls = self.controls();
         controls.retain(|control| control.name == name);
@@ -312,6 +374,13 @@ impl Window {
         for shape in &self.harness.output().shapes {
             texts(&shape.shape, shape.clip_rect, &mut painted);
         }
+        painted
+    }
+
+    /// What was painted of these words, on the rows that hold them alone.
+    pub(crate) fn texts(&self, words: &str) -> Vec<Painted> {
+        let mut painted = self.painted();
+        painted.retain(|painted| painted.text == words);
         painted
     }
 
@@ -359,7 +428,10 @@ fn collect(node: AccessKitNode<'_>, controls: &mut Vec<Drawn>) {
         #[expect(clippy::cast_possible_truncation, reason = "places in a window")]
         let at = |x: f64, y: f64| Pos2::new(x as f32, y as f32);
         controls.push(Drawn {
-            name: data.label().unwrap_or_default().to_owned(),
+            name: match data.role() {
+                Role::ScrollView => ROWS.to_owned(),
+                _ => data.label().unwrap_or_default().to_owned(),
+            },
             enabled: !data.is_disabled(),
             rect: Rect::from_min_max(at(bounds.x0, bounds.y0), at(bounds.x1, bounds.y1)),
             focused: node.is_focused(),
@@ -384,6 +456,7 @@ fn texts(shape: &Shape, clip: Rect, painted: &mut Vec<Painted>) {
             let color = section.map_or(Color32::PLACEHOLDER, |section| section.format.color);
             painted.push(Painted {
                 text: text.galley.job.text.to_string(),
+                at: text.pos,
                 rect: text.visual_bounding_rect(),
                 clip,
                 color: if color == Color32::PLACEHOLDER {

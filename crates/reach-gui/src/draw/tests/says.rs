@@ -184,6 +184,23 @@ fn with_more_to_say(language: Language) -> [(&'static str, Frame); 3] {
     ]
 }
 
+/// A command and a transfer. What stands before a foreign text is drawn by the
+/// program: whose row it is, and whether it goes on from the one above.
+fn rows() -> Vec<Says> {
+    let numbered = |number| ("n", Value::Number(number));
+    let shell = ("shell", Value::Shell(reach_proto::exec::Shell::Bash));
+    let mut says = vec![F(Text::CommandHead, vec![numbered(1), shell])];
+    says.extend([Is(">"), Is("ls -l\u{fffd}"), Is(">"), Is("^"), Is("x")]);
+    says.push(Is("one"));
+    says.extend([Is("!"), Is("no such file")]);
+    says.extend([Is("!"), Is("^"), Is("two")]);
+    says.push(S(Text::CommandStopped));
+    says.push(F(Text::FileFromThisComputer, vec![numbered(2)]));
+    says.extend([Is(">"), Is("/home/anna/a")]);
+    says.extend([S(Text::FileEndNotSaid), S(Text::FileMayHaveLeft)]);
+    says
+}
+
 /// The table.
 fn has_to_say(name: &str) -> Vec<Says> {
     let start = |rights| {
@@ -229,6 +246,11 @@ fn has_to_say(name: &str) -> Vec<Says> {
             approval(false, &["1", "2", "3", "4", "5", "6"])
         }
         "Live" => session(Text::Disconnect, false),
+        "Live, with rows" => {
+            let mut says = session(Text::Disconnect, false);
+            says.splice(5..5, rows());
+            says
+        }
         "Live, something new" => session(Text::Disconnect, true),
         "Live, no folder" => {
             let mut says = session(Text::Disconnect, false);
