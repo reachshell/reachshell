@@ -1,7 +1,7 @@
 //! The approval: the code boxes, and who asks.
 
 use egui::{Event, Key};
-use reach_app::{Action, Control, Language, Screen, Text};
+use reach_app::{Action, Control, KEYS_AFTER, Language, Screen, Text};
 
 use super::{are, boxes, click, key, tab_to};
 use crate::draw::scripted::{
@@ -228,5 +228,88 @@ fn elevated_is_marked_on_start_and_on_approval() {
         }
         let tag = Text::NotAnAdministrator.in_language(language);
         assert!(approval(false).has_text(tag) && !approval(true).has_text(tag));
+    }
+}
+
+/// Nobody types into boxes that do not listen: the screen says how they come to.
+/// It says so for as long as it is of use, and moves nothing by it.
+#[test]
+fn how_to_type_the_code_is_said_until_the_boxes_have_the_focus() {
+    for language in LANGUAGES {
+        let hint = Text::ClickTheBoxes.in_language(language);
+        let mut window = Window::of_app(asked_a_while_ago(language, "anna"));
+        let places = |window: &Window| {
+            let controls = window.controls().into_iter();
+            controls.map(|one| one.rect).collect::<Vec<_>>()
+        };
+        let before = places(&window);
+        let boxes = window.control(Text::AskForCode.in_language(language)).rect;
+        let said = window.text(hint);
+        assert!(
+            said.clip.contains_rect(said.rect) && boxes.y_range().contains(said.rect.center().y)
+        );
+        assert!(said.rect.left() > boxes.right() && said.rect.left() < boxes.right() + 24.0);
+
+        window.click_at(boxes.center());
+        assert!(!window.has_text(hint));
+        assert_eq!(places(&window), before);
+        window.type_text("12345");
+        assert!(!window.has_text(hint));
+        // The focus goes to another control, and the code is not whole.
+        window.press(Key::Tab);
+        assert!(window.has_text(hint));
+        assert_eq!(places(&window), before);
+    }
+    // Full, or answered: there is nothing to type.
+    for digits in [6, 5] {
+        let mut app = with_digits(asked_a_while_ago(Language::En, "anna"), digits);
+        if digits == 5 {
+            app.action(Action::Deny, std::time::Instant::now() + KEYS_AFTER);
+        }
+        let window = Window::of_app(app);
+        assert!(!window.has_text(Text::ClickTheBoxes.in_language(Language::En)));
+    }
+}
+
+/// With the longest label there is, everything that has to be read before the
+/// answer is in sight with it.
+#[test]
+fn the_hint_covers_nothing_and_pushes_nothing_out() {
+    for language in LANGUAGES {
+        for label in longest_labels() {
+            for elevated in [false, true] {
+                let mut app = invited(language);
+                let now = std::time::Instant::now();
+                ask(&mut app, &label, elevated, now);
+                app.tick(now + KEYS_AFTER);
+                let window = Window::of_app(app);
+                let rights = if elevated {
+                    Text::AdministratorRights
+                } else {
+                    Text::UserRights
+                };
+                let painted = window.painted();
+                let hint = window.text(Text::ClickTheBoxes.in_language(language));
+                for text in [
+                    Text::ApprovalHeading,
+                    Text::NotVerified,
+                    Text::DeviceFingerprint,
+                    rights,
+                    Text::AiNotice,
+                    Text::AskForCode,
+                    Text::WrongCodeNote,
+                    Text::ClickTheBoxes,
+                ] {
+                    let one = window.text(text.in_language(language));
+                    assert!(
+                        one.clip.contains_rect(one.rect),
+                        "{text:?} of {}",
+                        label.len()
+                    );
+                }
+                let over = painted.iter().filter(|one| one.rect.intersects(hint.rect));
+                assert_eq!(over.count(), 1);
+            }
+        }
     }
 }

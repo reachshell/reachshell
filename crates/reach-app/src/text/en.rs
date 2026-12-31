@@ -138,6 +138,7 @@ pub(super) fn en(text: Text) -> &'static str {
         }
         Text::AiNotice => "What this computer outputs goes to the AI service your helper uses.",
         Text::AskForCode => "Ask your helper for their six-digit code and type it here.",
+        Text::ClickTheBoxes => "Click the boxes, then type the code.",
         Text::WrongCodeNote => "A wrong code refuses the connection and uses up the invite.",
         Text::TimeToAnswer => "{time} minutes left to answer",
         Text::Deny => "Deny",

@@ -6,7 +6,9 @@
 //! changes, for as long as the window lives.
 
 use egui::accesskit::Role;
-use egui::{Align2, CursorIcon, FontId, Rect, Sense, Ui, UiBuilder, Vec2, WidgetInfo, vec2};
+use egui::{
+    Align, Align2, CursorIcon, FontId, Layout, Rect, Sense, Ui, UiBuilder, Vec2, WidgetInfo, vec2,
+};
 use reach_app::{Action, ApprovalScreen, Control, Language, Text, Value};
 
 use super::look::{self, BUTTON_HEIGHT, Tone};
@@ -125,6 +127,20 @@ fn code_boxes(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) {
     });
     draw_digits(ui, screen, rect, enabled, response.has_focus());
     look::ring(ui, &response);
+    if enabled && !response.has_focus() && screen.digits.len() < BOXES {
+        // In the room beside them, as high as they are, so that nothing moves when
+        // it comes or goes.
+        let beside = rect.with_min_x(rect.right() + 2.0 * BETWEEN);
+        let beside = beside.with_max_x(ui.max_rect().right());
+        let middle = Layout::left_to_right(Align::Center);
+        let mut beside = ui.new_child(UiBuilder::new().max_rect(beside).layout(middle));
+        say(
+            &mut beside,
+            Text::ClickTheBoxes,
+            pen.language(),
+            Tone::Plain,
+        );
+    }
 }
 
 /// Makes actions of the keys, in the order they were typed. Whether they count is

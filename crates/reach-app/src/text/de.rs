@@ -156,6 +156,7 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::AskForCode => {
             "Frage deinen Helfer nach seinem sechsstelligen Code und tippe ihn hier ein."
         }
+        Text::ClickTheBoxes => "Klicke in die Felder und tippe dann den Code ein.",
         Text::WrongCodeNote => {
             "Ein falscher Code lehnt die Verbindung ab und verbraucht die Einladung."
         }

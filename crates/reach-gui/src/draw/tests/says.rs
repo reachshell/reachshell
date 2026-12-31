@@ -73,7 +73,7 @@ fn invite(trouble: bool, copy: Text) -> Vec<Says> {
     says
 }
 
-fn approval(elevated: bool, digits: &'static [&'static str]) -> Vec<Says> {
+fn approval(elevated: bool, digits: &'static [&'static str], hint: bool) -> Vec<Says> {
     let mut says = vec![
         S(Text::ApprovalHeading),
         S(Text::CallsThemselves),
@@ -90,6 +90,9 @@ fn approval(elevated: bool, digits: &'static [&'static str]) -> Vec<Says> {
     }
     says.extend([S(Text::AiNotice), S(Text::AskForCode)]);
     says.extend(digits.iter().map(|digit| Is(digit)));
+    if hint {
+        says.push(S(Text::ClickTheBoxes));
+    }
     says.extend([
         S(Text::WrongCodeNote),
         F(Text::TimeToAnswer, time(ANSWER_LEFT)),
@@ -239,11 +242,13 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Invite, ready" => invite(false, Text::CopyInvite),
         "Invite, ready, and trouble" => invite(true, Text::CopyInvite),
         "Invite, copied" => invite(false, Text::Copied),
-        "Approval, just asked" | "Approval, no digit" => approval(false, &[]),
-        "Approval, elevated" => approval(true, &[]),
-        "Approval, five digits" => approval(false, &["1", "2", "3", "4", "5"]),
+        // They take no key yet.
+        "Approval, just asked" => approval(false, &[], false),
+        "Approval, no digit" => approval(false, &[], true),
+        "Approval, elevated" => approval(true, &[], false),
+        "Approval, five digits" => approval(false, &["1", "2", "3", "4", "5"], true),
         "Approval, six digits" | "Approval, answered" => {
-            approval(false, &["1", "2", "3", "4", "5", "6"])
+            approval(false, &["1", "2", "3", "4", "5", "6"], false)
         }
         "Live" => session(Text::Disconnect, false),
         "Live, with rows" => {

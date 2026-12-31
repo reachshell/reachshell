@@ -164,6 +164,9 @@ texts! {
     AdministratorRights,
     AiNotice,
     AskForCode,
+    /// Beside the code boxes, while they could be typed into and do not have the
+    /// focus.
+    ClickTheBoxes,
     WrongCodeNote,
     TimeToAnswer,
     Deny,
