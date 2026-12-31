@@ -29,6 +29,8 @@ is still running";
 const WILL_NOT_START: u8 = 2;
 
 pub(crate) fn run(args: HostArgs) -> ExitCode {
+    // Only what is written changes: the panic unwinds, which ends the host.
+    std::panic::set_hook(Box::new(reach_host::say_where_it_panicked));
     if !args.no_gui {
         eprint_line(NO_WINDOW);
         return ExitCode::from(WILL_NOT_START);
@@ -195,6 +197,40 @@ fn eprint_line(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set for the program that the test below starts: this test program once more.
+    const PANICS: &str = "TEST_PANICS_AS_A_HOST";
+
+    /// In a program of its own, since what is set for a panic is set for all of it.
+    #[test]
+    fn a_panic_says_where_it_was_and_not_what_it_said() {
+        if std::env::var_os(PANICS).is_some() {
+            let relay = crate::cli::RelayChoice {
+                relay: None,
+                relay_token: None,
+            };
+            // It refuses, and is what comes before every host.
+            let _ = run(HostArgs {
+                no_gui: false,
+                relay,
+                audit_dir: None,
+            });
+            panic!("a panic that quotes foreign-text-or-a-secret");
+        }
+        let test = "cmd::host::tests::a_panic_says_where_it_was_and_not_what_it_said";
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(PANICS, "1")
+            .env("RUST_BACKTRACE", "full")
+            .output()
+            .unwrap();
+        assert!(!ended.status.success(), "it did not panic");
+        let said = [ended.stdout, ended.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(said.contains("panicked at"), "{said}");
+        assert!(said.contains("host.rs:"), "{said}");
+        assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
+    }
 
     #[test]
     fn a_host_that_did_not_close_in_time_is_never_silent() {
