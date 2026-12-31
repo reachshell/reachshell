@@ -25,7 +25,12 @@ fn the_drawn_controls_are_the_offered_ones_enabled_as_said() {
                 .collect();
             if !frame.rows.is_empty() {
                 // They have the focus for the keys that scroll.
-                offered.insert(3, (ROWS.to_owned(), true));
+                // After the bar, and the folder if it is named above them.
+                let folder = frame
+                    .offers
+                    .iter()
+                    .any(|one| one.control == Control::CopyPath);
+                offered.insert(3 + usize::from(folder), (ROWS.to_owned(), true));
             }
             let window = Window::of(frame);
             let drawn: Vec<(String, bool)> = window
@@ -77,6 +82,7 @@ fn a_click_on_each_control_gives_its_action() {
         Control::Disconnect => Action::Disconnect,
         Control::NewActivity => Action::FollowEnd,
         Control::Close => Action::Close,
+        Control::CopyPath => Action::CopyPath,
         Control::ShowLogFolder => Action::ShowLogFolder,
         Control::LanguageSwitch | Control::CodeBoxes => panic!("no button"),
     };

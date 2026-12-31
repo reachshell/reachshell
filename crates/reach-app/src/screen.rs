@@ -183,6 +183,8 @@ pub struct LiveScreen {
     /// Where the folder of the audit logs is, once it could not be shown, or from
     /// the begin if the app does not open it.
     pub folder: Option<Note>,
+    /// Whether the path of the folder was copied just now.
+    pub folder_copied: bool,
 }
 
 /// The end: of a session, of an attempt that came to none, or of the wait for a
@@ -212,6 +214,8 @@ pub struct EndedScreen {
     /// Where the folder of the audit logs is, once it could not be shown, or from
     /// the begin if the app does not open it.
     pub folder: Option<Note>,
+    /// Whether the path of the folder was copied just now.
+    pub folder_copied: bool,
 }
 
 /// What there was in a session.

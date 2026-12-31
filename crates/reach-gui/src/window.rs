@@ -68,6 +68,7 @@ pub(crate) fn commands_for(
             | Effect::Decide(_)
             | Effect::Disconnect
             | Effect::CopyInvite(_)
+            | Effect::CopyPath(_)
             | Effect::ShowFolder(_)
             | Effect::StoreLanguage(_) => {}
         }

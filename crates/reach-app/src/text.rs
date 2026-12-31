@@ -322,6 +322,9 @@ texts! {
     FolderNotShown,
     /// Below a disabled "Show log folder", and followed by the folder.
     FolderNotOpenedElevated,
+    /// Beside the path of the folder. For a moment after a press it says
+    /// [`Copied`](Self::Copied).
+    CopyPath,
 
     // Set up command line.
     SetUpCommandLine,

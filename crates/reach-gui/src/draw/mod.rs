@@ -13,6 +13,7 @@ mod above;
 mod approval;
 mod closing;
 mod ended;
+mod folder;
 mod invite;
 mod live;
 mod look;
@@ -226,6 +227,15 @@ impl Pen<'_> {
                     Text::Disconnect
                 };
                 (text, Action::Disconnect)
+            }
+            Control::CopyPath => {
+                let copied = match screen {
+                    Screen::Live(live) => live.folder_copied,
+                    Screen::Ended(ended) => ended.folder_copied,
+                    _ => false,
+                };
+                let text = if copied { Text::Copied } else { Text::CopyPath };
+                (text, Action::CopyPath)
             }
             Control::NewActivity => (Text::NewActivity, Action::FollowEnd),
             Control::Close => (Text::Close, Action::Close),

@@ -49,6 +49,36 @@ fn the_language_switch_keeps_its_distance_from_what_decides() {
     assert!(seen > 20);
 }
 
+/// Whoever copies the path does not end the session, nor close the window.
+#[test]
+fn copy_path_keeps_its_distance_from_every_way_out() {
+    let ways_out = [Text::Disconnect, Text::Disconnecting, Text::Close];
+    let mut seen = 0;
+    for language in LANGUAGES {
+        let [copy, copied] = [Text::CopyPath, Text::Copied].map(|text| text.in_language(language));
+        let ways_out = ways_out.map(|text| text.in_language(language));
+        for (name, frame) in every_frame(language) {
+            let has_folder = frame
+                .offers
+                .iter()
+                .any(|one| one.control == reach_app::Control::CopyPath);
+            let controls = Window::of(frame).controls();
+            let is_copy = |one: &&Drawn| has_folder && [copy, copied].contains(&one.name.as_str());
+            for copy in controls.iter().filter(is_copy) {
+                for control in &controls {
+                    if ways_out.contains(&control.name.as_str()) {
+                        seen += 1;
+                        let far = between(copy.rect, control.rect);
+                        assert!(far >= 12.0, "{name}: {far} to {}", control.name);
+                    }
+                }
+            }
+        }
+    }
+    // The live view and the end, in both languages.
+    assert!(seen >= 4, "{seen}");
+}
+
 /// The buttons at the right end stand where the cards, the lines and the bar end.
 #[test]
 fn what_stands_at_the_right_ends_at_the_margin_of_the_page() {
@@ -60,6 +90,7 @@ fn what_stands_at_the_right_ends_at_the_margin_of_the_page() {
             Text::AllowConnection,
             Text::NewInvite,
             Text::Disconnect,
+            Text::CopyPath,
         ];
         let at_the_right = at_the_right.map(|text| text.in_language(language));
         for (name, frame) in every_frame(language) {

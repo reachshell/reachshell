@@ -11,6 +11,8 @@ use reach_app::Control;
 /// Between two things that belong to different matters.
 pub(super) const GAP: f32 = 10.0;
 /// The row of the language switch.
+/// Of a button that is not one of those at the bottom.
+pub(super) const SMALL_BUTTON_HEIGHT: f32 = 26.0;
 pub(super) const HEAD_HEIGHT: f32 = 36.0;
 /// Its buttons. What is left of the row keeps a click on them away from a button
 /// below, which can end a session or allow one.
@@ -178,6 +180,13 @@ pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) 
         Control::Disconnect => Some(DARK_RED),
         _ => None,
     };
+    let height = if control == Control::CopyPath {
+        // So little that the word has room also while the pointer is on it.
+        ui.spacing_mut().button_padding.y = 2.0;
+        SMALL_BUTTON_HEIGHT
+    } else {
+        BUTTON_HEIGHT
+    };
     let mut text = RichText::new(words);
     if fill.is_some() {
         text = text.color(Color32::WHITE).strong();
@@ -185,7 +194,7 @@ pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) 
     let mut button = Button::new(text)
         .wrap_mode(egui::TextWrapMode::Extend)
         .stroke(Stroke::new(BUTTON_LINE, palette(ui).line))
-        .min_size(vec2(button_width(ui, words), BUTTON_HEIGHT));
+        .min_size(vec2(button_width(ui, words), height));
     if let Some(fill) = fill {
         button = button.fill(fill);
     }

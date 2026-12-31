@@ -670,6 +670,29 @@ async fn an_invite_that_is_spent_is_not_copied_any_more() {
     );
 }
 
+/// Whoever comes back to another screen has something of their own on the clipboard.
+#[test]
+fn a_path_is_not_copied_once_its_screen_is_gone() {
+    let live = Screen::Live(crate::LiveScreen {
+        label: reach_text::Shown::new(),
+        since: Duration::ZERO,
+        commands: 0,
+        files: 0,
+        disconnecting: false,
+        audit_log: None,
+        folder: None,
+        folder_copied: true,
+    });
+    for (screen, is_copied) in [(live, true), (Screen::Closing, false)] {
+        let mut kept = super::for_window::ForWindow::default();
+        kept.keep(Effect::CopyPath("/logs".to_owned()));
+        kept.shows(&screen);
+        let (to_window, mut window) = mpsc::channel(1);
+        assert_eq!(kept.offer(&to_window).sent, is_copied);
+        assert_eq!(window.try_recv().is_ok(), is_copied);
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_channel_that_filled_while_away_ends_nothing_when_the_window_comes_back() {
     let mut rig = Rig::with(1, Starts::Well, || {});

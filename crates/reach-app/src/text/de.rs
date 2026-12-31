@@ -353,6 +353,7 @@ pub(super) fn de(text: Text) -> &'static str {
             "Dieses Programm läuft mit Administratorrechten und öffnet den Ordner deshalb nicht. Du \
              findest ihn hier:"
         }
+        Text::CopyPath => "Pfad kopieren",
 
         // Set up command line.
         Text::SetUpCommandLine => "Befehlszeile einrichten",

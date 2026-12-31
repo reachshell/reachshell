@@ -116,6 +116,9 @@ pub enum Control {
     NewActivity,
     /// Closes the window.
     Close,
+    /// Copies the path of the folder of the audit logs. Offered where that is on the
+    /// screen, and only if what is drawn there is the path and nothing in its place.
+    CopyPath,
     /// Shows the folder of the audit logs.
     ShowLogFolder,
     /// Changes the language.
@@ -184,6 +187,8 @@ pub enum Action {
     Window(Presence),
     /// "Close".
     Close,
+    /// "Copy path".
+    CopyPath,
     /// "Show log folder".
     ShowLogFolder,
     /// The language switch.
@@ -204,6 +209,7 @@ impl Action {
             Self::Disconnect => Control::Disconnect,
             Self::FollowEnd => Control::NewActivity,
             Self::Close => Control::Close,
+            Self::CopyPath => Control::CopyPath,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled { .. } | Self::Window(_) => {
@@ -233,6 +239,7 @@ impl std::fmt::Debug for Action {
             Self::CloseWindow => "CloseWindow",
             Self::Window(presence) => return write!(f, "Window({presence:?})"),
             Self::Close => "Close",
+            Self::CopyPath => "CopyPath",
             Self::ShowLogFolder => "ShowLogFolder",
             Self::SetLanguage(language) => return write!(f, "SetLanguage({language:?})"),
         })
@@ -257,6 +264,8 @@ pub enum Effect {
     Disconnect,
     /// Put the invite on the clipboard.
     CopyInvite(Zeroizing<String>),
+    /// Put the path of the folder of the audit logs on the clipboard, as it is.
+    CopyPath(String),
     /// Show this folder.
     ShowFolder(PathBuf),
     /// Bring the window to the front and ask for attention.
@@ -445,6 +454,7 @@ impl App {
             Control::ShowLogFolder,
             self.start.shows_folder == ShowsFolder::Yes,
         );
+        let copy_path = self.path_to_copy().map(|_| offer(Control::CopyPath, true));
         match &self.screen {
             Screen::Setup(_) | Screen::Closing => {}
             Screen::Start(_) => offers.push(offer(Control::GetHelp, can_start)),
@@ -468,16 +478,20 @@ impl App {
             }
             Screen::Live(live) => {
                 offers.push(offer(Control::Disconnect, !live.disconnecting));
+                offers.extend(copy_path);
                 if self.view().is_some_and(View::has_news) {
                     offers.push(offer(Control::NewActivity, true));
                 }
                 offers.push(log_folder);
             }
-            Screen::Ended(_) => offers.extend([
-                log_folder,
-                offer(Control::Close, true),
-                offer(Control::NewInvite, can_start),
-            ]),
+            Screen::Ended(_) => {
+                offers.extend(copy_path);
+                offers.extend([
+                    log_folder,
+                    offer(Control::Close, true),
+                    offer(Control::NewInvite, can_start),
+                ]);
+            }
             Screen::AlreadyOpen => offers = vec![offer(Control::Close, true)],
         }
         offers
@@ -725,6 +739,7 @@ impl App {
                 self.watch.window(presence, now);
                 Vec::new()
             }
+            Action::CopyPath => self.copy_path(now),
             Action::ShowLogFolder => vec![Effect::ShowFolder(self.start.log_folder.clone())],
             Action::SetLanguage(language) => {
                 if language == self.language {
@@ -1032,6 +1047,13 @@ impl App {
             Screen::Live(live) => set(&mut live.since, passed),
             _ => {}
         }
+        let copied_since = self.copied_at.map(|at| now.saturating_duration_since(at));
+        if copied_since.is_some_and(|since| since >= COPIED_FOR)
+            && let Some(copied) = self.folder_copied()
+        {
+            changed |= std::mem::take(copied);
+            self.copied_at = None;
+        }
         if changed {
             self.raise();
         }
@@ -1107,7 +1129,48 @@ impl App {
             disconnecting: self.host == HostIs::Ending,
             audit_log,
             folder: self.folder_not_opened(),
+            folder_copied: false,
         });
+    }
+
+    /// The path of the folder of the audit logs, if the screen has it, and has it as
+    /// it is: a character that is not printed is a sign there, and one that is no
+    /// text cannot be written.
+    fn path_to_copy(&self) -> Option<&str> {
+        let folder = match &self.screen {
+            Screen::Live(live) => &live.folder,
+            Screen::Ended(ended) => &ended.folder,
+            _ => return None,
+        };
+        let exact = self.start.log_folder.to_str()?;
+        let is_drawn = |row: &Shown| row.as_str() == exact;
+        folder
+            .as_ref()?
+            .rows
+            .first()
+            .is_some_and(is_drawn)
+            .then_some(exact)
+    }
+
+    fn copy_path(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(path) = self.path_to_copy() else {
+            return Vec::new();
+        };
+        let effects = vec![Effect::CopyPath(path.to_owned())];
+        if let Some(copied) = self.folder_copied() {
+            *copied = true;
+        }
+        self.copied_at = Some(now);
+        self.raise();
+        effects
+    }
+
+    fn folder_copied(&mut self) -> Option<&mut bool> {
+        match &mut self.screen {
+            Screen::Live(live) => Some(&mut live.folder_copied),
+            Screen::Ended(ended) => Some(&mut ended.folder_copied),
+            _ => None,
+        }
     }
 
     fn copy_invite(&mut self, now: Instant) -> Vec<Effect> {
@@ -2571,6 +2634,7 @@ pub(crate) mod tests {
             Action::Allow,
             Action::Deny,
             Action::Disconnect,
+            Action::CopyPath,
             Action::ShowLogFolder,
             Action::SetLanguage(Language::En),
         ] {
@@ -2687,6 +2751,118 @@ pub(crate) mod tests {
             let error = ConnectorError::Unavailable(Trouble::CertificateNotTrusted, "x".into());
             app.event(HostEvent::RelayFailed { error }, now);
             assert_eq!(folder_note(&app), expected);
+        }
+    }
+
+    /// An app with its logs there, in a session, that says where they are.
+    fn live_with(folder: impl Into<PathBuf>, shows_folder: ShowsFolder, now: Instant) -> App {
+        let start = Start {
+            shows_folder,
+            log_folder: folder.into(),
+            ..start()
+        };
+        let mut app = App::new(start, now);
+        app.action(Action::GetHelp, now);
+        app.event(HostEvent::SessionActive { audit_log: None }, now);
+        app
+    }
+
+    fn over(app: &mut App, now: Instant) {
+        let reason = SpendReason::SessionEnded;
+        app.event(HostEvent::InviteSpent { reason }, now);
+    }
+
+    fn is_copied(app: &App) -> bool {
+        match app.screen() {
+            Screen::Live(live) => live.folder_copied,
+            Screen::Ended(ended) => ended.folder_copied,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_exact_path_of_the_folder_is_copied_and_only_on_a_press() {
+        let now = Instant::now();
+        let long = format!("C:\\{}", "ein langer Name\\".repeat(300));
+        for folder in [
+            "/logs",
+            "C:\\Users\\Jörg Müßig\\AppData\\Local\\reachshell\\host",
+            "/Users/anna/Library/Application Support/a, b & %PATH%/",
+            long.as_str(),
+        ] {
+            for ended in [false, true] {
+                let mut app = live_with(folder, ShowsFolder::Elevated, now);
+                if ended {
+                    over(&mut app, now);
+                }
+                assert_eq!(offer(&app, Control::CopyPath), Some(true), "{folder}");
+                assert!(!is_copied(&app));
+                let effects = app.action(Action::CopyPath, now);
+                assert!(
+                    matches!(&effects[..], [Effect::CopyPath(path)] if path == folder),
+                    "{effects:?}"
+                );
+                // For a moment, counted from the last press.
+                assert!(is_copied(&app));
+                app.action(Action::CopyPath, now + secs(1));
+                let gone = now + secs(1) + COPIED_FOR;
+                assert!(app.tick(gone - Duration::from_millis(1)).is_empty());
+                assert!(is_copied(&app));
+                let before = app.revision();
+                assert!(app.tick(gone).is_empty());
+                assert!(!is_copied(&app) && app.revision() > before);
+            }
+        }
+    }
+
+    #[test]
+    fn the_path_can_be_copied_wherever_it_is_named_and_nowhere_else() {
+        let now = Instant::now();
+        for shows_folder in [ShowsFolder::Yes, ShowsFolder::NoProgram] {
+            let mut app = live_with("/logs", shows_folder, now);
+            assert_eq!(offer(&app, Control::CopyPath), None);
+            assert!(app.action(Action::CopyPath, now).is_empty());
+            app.report(Report::FolderShown(Err("denied".into())), now);
+            // Only one that was asked to show it can have failed to.
+            let expected = (shows_folder == ShowsFolder::Yes).then_some(true);
+            assert_eq!(offer(&app, Control::CopyPath), expected);
+            over(&mut app, now);
+            assert_eq!(offer(&app, Control::CopyPath), expected);
+        }
+        for app in on_every_screen(now) {
+            assert_eq!(offer(&app, Control::CopyPath), None);
+        }
+    }
+
+    /// Else the clipboard would hold something else than what the person sees.
+    #[test]
+    fn a_path_that_is_not_drawn_as_it_is_cannot_be_copied() {
+        let now = Instant::now();
+        let mut folders: Vec<PathBuf> = [
+            "/logs\n/rm",
+            "/logs\r",
+            "/lo\tgs",
+            "/logs\u{1b}[2J",
+            "/logs/\u{202e}gpj.exe",
+            "/lo\u{200b}gs",
+        ]
+        .map(PathBuf::from)
+        .into();
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+            let name = std::ffi::OsString::from_vec(b"/lo\xffgs".to_vec());
+            folders.push(name.into());
+        }
+        for folder in folders {
+            let mut app = live_with(&folder, ShowsFolder::Elevated, now);
+            assert!(folder_note(&app).is_some());
+            for _ in 0..2 {
+                assert_eq!(offer(&app, Control::CopyPath), None, "{folder:?}");
+                assert!(app.action(Action::CopyPath, now).is_empty());
+                assert!(!is_copied(&app));
+                over(&mut app, now);
+            }
         }
     }
 

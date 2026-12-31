@@ -64,6 +64,11 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         },
         Control::NewActivity => Text::NewActivity,
         Control::Close => Text::Close,
+        Control::CopyPath => match &frame.screen {
+            Screen::Live(live) if live.folder_copied => Text::Copied,
+            Screen::Ended(ended) if ended.folder_copied => Text::Copied,
+            _ => Text::CopyPath,
+        },
         Control::ShowLogFolder => Text::ShowLogFolder,
         Control::LanguageSwitch => return vec!["EN", "DE"],
     };

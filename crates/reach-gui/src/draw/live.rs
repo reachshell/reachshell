@@ -6,9 +6,10 @@ use std::cell::Cell;
 use egui::{Align, Layout, Rect, Ui, UiBuilder, vec2};
 use reach_app::{Control, LiveScreen, Text, Value, fill};
 
+use super::folder::folder;
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
 use super::rows::rows;
-use super::{Pen, label_not_verified, note, say, toned};
+use super::{Pen, label_not_verified, say, toned};
 
 pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
@@ -21,12 +22,8 @@ pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
         foot,
         |ui, pen| {
             // It answers a click, so it stays in sight, and leaves the rows theirs.
-            if let Some(folder) = &screen.folder {
-                egui::ScrollArea::vertical()
-                    .id_salt("folder")
-                    .max_height(ui.available_height() * 0.45)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| note(ui, folder, language));
+            if let Some(note) = &screen.folder {
+                folder(ui, note, pen, ui.available_height() * 0.45);
                 ui.add_space(GAP);
             }
             named.set(rows(ui, pen));

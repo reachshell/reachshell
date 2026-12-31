@@ -1,10 +1,11 @@
 //! Where the folder of the logs is, in an app that does not open it because it runs
 //! elevated on Windows.
 
-use reach_app::Text;
+use reach_app::{Action, App, Report, Text};
 
+use super::click;
 use super::rows::{numbers, scroll, view, write_lines};
-use crate::draw::scripted::{command, ended_elevated, live, live_elevated};
+use crate::draw::scripted::{command, ended, ended_elevated, live, live_elevated};
 use crate::draw::testing::{LANGUAGES, Window};
 
 const FOLDER: &str = "C:\\Users\\anna\\AppData\\Local\\reachshell\\host";
@@ -61,6 +62,56 @@ fn an_end_says_which_path_is_the_log_and_which_the_folder() {
         assert!((0.0..15.0).contains(&(folder.rect.top() - sentence.rect.bottom())));
         for one in [&sentence, &folder] {
             assert!(one.clip.contains_rect(one.rect), "{one:?}");
+        }
+    }
+}
+
+/// On both screens and for both reasons the button is beside the path, in sight
+/// however long that is, and copies on a press and not before.
+#[test]
+fn the_path_is_copied_on_a_press_and_nothing_moves() {
+    let long = format!("C:\\{}", "ein langer Name ü\\".repeat(300));
+    for language in LANGUAGES {
+        let [copy, copied] = [Text::CopyPath, Text::Copied].map(|text| text.in_language(language));
+        let now = std::time::Instant::now();
+        let failed = |mut app: App| {
+            app.report(Report::FolderShown(Err("a long reason ".repeat(200))), now);
+            app
+        };
+        for app in [
+            live_elevated(language, FOLDER),
+            live_elevated(language, &long),
+            ended_elevated(language, FOLDER),
+            ended_elevated(language, &long),
+            failed(live(language, "anna")),
+            failed(ended(language, "anna")),
+        ] {
+            let mut window = Window::of_app(app);
+            let places = |window: &Window| {
+                let controls = window.controls().into_iter();
+                controls.map(|one| one.rect).collect::<Vec<_>>()
+            };
+            let before = places(&window);
+            let button = window.control(copy);
+            assert!(button.enabled && !button.focused);
+            assert!(Window::window_rect().contains_rect(button.rect));
+            for text in window.painted() {
+                let over = text.rect.intersect(text.clip).intersect(button.rect);
+                assert!(!over.is_positive() || text.text == copy, "{}", text.text);
+            }
+            window.pass(3.0);
+            assert!(!window.actions().contains(&Action::CopyPath));
+            assert_eq!(window.focused(), None);
+
+            click(&mut window, copy);
+            let mut actions = window.actions();
+            actions.retain(|action| *action != Action::ClickInWindow);
+            super::are(&actions, &[Action::CopyPath]);
+            assert_eq!(window.control(copied).rect, button.rect);
+            assert_eq!(places(&window), before);
+            window.wait(std::time::Duration::from_secs(3));
+            window.pass(0.5);
+            assert!(window.has_text(copy) && !window.has_text(copied));
         }
     }
 }

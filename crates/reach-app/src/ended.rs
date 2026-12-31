@@ -358,6 +358,7 @@ impl EndedScreen {
             no_other_invite: None,
             offers_settings: false,
             folder: None,
+            folder_copied: false,
         }
     }
 

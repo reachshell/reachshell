@@ -337,6 +337,7 @@ impl Shared {
                         Told::Nobody => further.extend(closed(&mut model.app)),
                     },
                     Effect::CopyInvite(_)
+                    | Effect::CopyPath(_)
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow
                     | Effect::StoreLanguage(_)

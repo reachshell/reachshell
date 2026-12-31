@@ -305,6 +305,7 @@ pub(super) fn en(text: Text) -> &'static str {
             "This program runs with administrator rights, so it does not open the folder. You find it \
              here:"
         }
+        Text::CopyPath => "Copy path",
 
         // Set up command line.
         Text::SetUpCommandLine => "Set up command line",

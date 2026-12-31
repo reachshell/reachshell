@@ -149,12 +149,21 @@ fn end(first: Vec<Says>, commands: Says, broken_off: bool, no_other: bool) -> Ve
     says
 }
 
-fn no_folder() -> [Says; 3] {
-    [S(Text::FolderNotShown), Is("/logs"), Is("it is gone")]
+fn no_folder() -> [Says; 4] {
+    [
+        S(Text::FolderNotShown),
+        Is("/logs"),
+        Is("it is gone"),
+        S(Text::CopyPath),
+    ]
 }
 
-fn not_opened() -> [Says; 2] {
-    [S(Text::FolderNotOpenedElevated), Is("/logs")]
+fn not_opened() -> [Says; 3] {
+    [
+        S(Text::FolderNotOpenedElevated),
+        Is("/logs"),
+        S(Text::CopyPath),
+    ]
 }
 
 fn helper_ended() -> Vec<Says> {

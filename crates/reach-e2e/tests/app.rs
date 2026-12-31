@@ -291,6 +291,7 @@ fn action() -> impl Strategy<Value = Action> {
         1 => Just(Action::ShowLogFolder),
         1 => Just(Action::GetHelp),
         1 => Just(Action::CopyInvite),
+        1 => Just(Action::CopyPath),
         1 => Just(Action::FollowEnd),
         1 => Just(Action::Scrolled { at_end: true, top: None }),
         1 => Just(Action::Window(Presence::Away)),

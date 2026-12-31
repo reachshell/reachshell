@@ -267,7 +267,11 @@ The line about access stands only once the host is known to be over. If the host
 
 If "Show log folder" fails, here or in the live view, the screen says "The folder could not be shown. Here are its place and the reason:" (*Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:*), with the folder and what the system said on rows of their own.
 
-An app that runs elevated on Windows does not open the folder (decision 25). Both screens then say from the begin "This program runs with administrator rights, so it does not open the folder. You find it here:" (*Dieses Programm läuft mit Administratorrechten und öffnet den Ordner deshalb nicht. Du findest ihn hier:*), and below it the whole path of the folder. On the live view it stands above the rows and outside what scrolls, and takes at most 45 percent of the height that is there for both; a longer path scrolls in there. The end screen also names the log of the session, beside "Log" in the summary; the folder stands below with its own sentence. If the host did not start because that very folder could not be made, the screen names it with that and does not say that it is to be found. A missing file manager is another reason, and nothing is said of it.
+An app that runs elevated on Windows does not open the folder (decision 25). Both screens then say from the begin "This program runs with administrator rights, so it does not open the folder. You find it here:" (*Dieses Programm läuft mit Administratorrechten und öffnet den Ordner deshalb nicht. Du findest ihn hier:*), and below it the whole path of the folder. On the live view it stands above the rows and outside what scrolls, and takes at most 45 percent of the height that is there for both; on the end screen it stands above the buttons and is at most 100 points high. A longer path scrolls in there. The end screen also names the log of the session, beside "Log" in the summary; the folder stands below with its own sentence.
+
+Beside the path, for either reason, "Copy path" (*Pfad kopieren*) puts it on the clipboard, and says "Copied" for two seconds as the invite's button does. It copies on a press only, and the path itself: not the text as it is drawn and wrapped, and nothing before or behind it. If what is drawn is not the path, since it has a character that is not printed or that is no text, the button is not there. It has a place of its own beside the text, so it stays in sight and moves nothing.
+
+If the host did not start because that very folder could not be made, the screen names it with that and does not say that it is to be found. A missing file manager is another reason, and nothing is said of it.
 
 "Stopped" counts every command that did not end by itself, also one that still ran at the end. "Sent" and "received" count the files that went over whole. The helper chooses the numbers of its transfers, and the end of one does not say which way it went; if two under one number go both ways, a file counts as sent, and a failed one as broken off.
 
@@ -593,7 +597,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 33. Shells and the system directory are found by asking Windows, not the environment; the Windows directory is no root for `pwsh`, `bash` and `sh`; the resolved path runs; the refusal says why.
 34. Invariant 11 for an elevated Windows host.
 35. The window draws from a copy and never holds the model's lock while drawing.
-36. Four sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; and where an elevated app on Windows does not open the folder of the logs, the one in "Ended". In English as above.
+36. "Copy path" / "Pfad kopieren" beside the path of the folder, and four sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; and where an elevated app on Windows does not open the folder of the logs, the one in "Ended". In English as above.
 
 *Proposed, awaiting the user's yes:*
 
