@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use reach_app::{Frame, Language, Screen, Text, Value, fill};
+use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
 
 use crate::draw::scripted::{
     ask, connecting, ended, every_screen, files_stay, invite_ends, invited, live, longest_labels,
@@ -183,7 +183,11 @@ fn one_stopped() -> Says {
 fn with_more_to_say(language: Language) -> [(&'static str, Frame); 3] {
     let mut start = frame_of(&started(language, false));
     if let Screen::Start(screen) = &mut start.screen {
-        screen.problem = Some((Text::StartRunner, Vec::new()));
+        screen.problems.push(Problem {
+            of: None,
+            sentence: Text::StartRunner,
+            rows: Vec::new(),
+        });
     }
     let [session, mut end] = [live(language, "anna"), ended(language, "anna")].map(|mut app| {
         let said = Err("it is gone".to_owned());
@@ -230,7 +234,11 @@ fn has_to_say(name: &str) -> Vec<Says> {
     };
     match name {
         "Setup" => vec![S(Text::SetupHeading)],
-        "Setup, a problem" => vec![S(Text::SetupHeading), S(Text::SetupDamaged)],
+        "Setup, a problem" => vec![
+            S(Text::SetupHeading),
+            S(Text::BesideUnusable),
+            S(Text::SetupDamaged),
+        ],
         "Start" => start(Text::RunningAsUser),
         "Start, elevated" => start(Text::RunningAsAdministrator),
         "Start, a problem" => vec![

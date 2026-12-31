@@ -124,7 +124,7 @@ impl Driver {
             Report::LanguageStored(_)
             | Report::FolderShown(_)
             | Report::SetupStored(_)
-            | Report::SetupForgotten(_) => {
+            | Report::SetupForgotten { .. } => {
                 self.0.change(|model, now| model.app.report(report, now));
             }
         }

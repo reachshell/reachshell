@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use egui::ViewportCommand;
-use reach_app::{Action, Driver, Effect, Frame, Language, Store, Text};
+use reach_app::{Action, Driver, Effect, Frame, Language, Text};
 use tokio::sync::mpsc;
 
 use crate::draw;
@@ -38,12 +38,12 @@ impl Window {
     pub(crate) fn new(
         driver: Driver,
         effects: mpsc::Receiver<Effect>,
-        store: Store,
+        settings: Settings,
         ending: Ending,
         was_drawn: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            settings: Settings::new(store, driver.clone()),
+            settings,
             driver,
             effects,
             ending,

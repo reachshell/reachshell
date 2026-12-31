@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Effect, Events, Hosts, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source,
-    Start, Text,
+    Action, App, Effect, Events, Hosts, KEYS_AFTER, Language, Problem, Relay, SettingsFile,
+    SetupAtStart, Shown, Source, Start, Text,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -39,14 +39,16 @@ pub(crate) fn started(language: Language, elevated: bool) -> App {
     App::new(at_start(language, elevated), Instant::now())
 }
 
-/// The app without a setup text, or with one that has this problem.
+/// The app without a setup text, or with a file beside the program that has this
+/// problem.
 pub(crate) fn setting_up(language: Language, problem: Option<Text>) -> App {
     let setup = match problem {
         None => SetupAtStart::Missing,
-        Some(sentence) => SetupAtStart::Problem {
+        Some(sentence) => SetupAtStart::Problem(Problem {
+            of: Some(SettingsFile::BesideProgram),
             sentence,
             rows: Vec::new(),
-        },
+        }),
     };
     let start = Start {
         setup,
@@ -64,7 +66,7 @@ fn at_start(language: Language, elevated: bool) -> Start {
     Start {
         language,
         setup: SetupAtStart::Ready(relay),
-        beside_note: None,
+        beside: Vec::new(),
         elevated,
         can_elevate: false,
         shows_folder: reach_app::ShowsFolder::Yes,

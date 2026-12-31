@@ -122,6 +122,19 @@ mod tests {
         assert_eq!(open_to_others(anna, 0o100_600, anna), (false, false));
     }
 
+    /// The same of a file on the disk. Root, whose files these are, gives one away.
+    #[test]
+    fn the_owner_that_is_judged_is_that_of_the_file() {
+        let place = tempfile::NamedTempFile::new().unwrap();
+        let mut foreign = Path::new("/etc/hosts");
+        if rustix::process::geteuid().is_root() {
+            std::os::unix::fs::chown(place.path(), Some(12_345), None).unwrap();
+            foreign = place.path();
+        }
+        let opened = open(foreign).unwrap();
+        assert_eq!(opened.not_mine_alone(), Some(Unusable::NotYours));
+    }
+
     #[test]
     fn the_app_is_seen_in_the_folder_of_its_bundle() {
         let folder = |program| folder_of(Path::new(program));

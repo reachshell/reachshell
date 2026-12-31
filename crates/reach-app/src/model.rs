@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::ended::{Did, Heard, Session};
 use crate::screen::{
-    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SettingsScreen, SetupScreen, Source, StartScreen,
+    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem, Relay,
+    Screen, SettingsScreen, SetupScreen, Source, StartScreen,
 };
 use crate::settings::sentence;
 use crate::view::{RowId, View};
@@ -39,6 +39,11 @@ pub const COPIED_FOR: Duration = Duration::from_secs(2);
 /// the same limit.
 pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the screen waits for the disk to answer. After that a person can leave
+/// it. What the disk was asked for stays asked: no host starts, and nothing else is
+/// asked of it but the language, until it answers.
+pub const DISK_ANSWERS_WITHIN: Duration = Duration::from_secs(10);
+
 /// Digits of a verification code.
 const CODE_DIGITS: usize = 6;
 
@@ -50,12 +55,7 @@ pub enum SetupAtStart {
     /// There is none.
     Missing,
     /// There is one, and it cannot be used.
-    Problem {
-        /// Why.
-        sentence: Text,
-        /// What belongs to it, on rows of its own.
-        rows: Vec<Shown>,
-    },
+    Problem(Problem),
 }
 
 /// Whether the app can show a folder in the file manager.
@@ -77,7 +77,7 @@ pub struct Start {
     /// Its setup text.
     pub setup: SetupAtStart,
     /// What there is to say of the file beside the program.
-    pub beside_note: Option<Text>,
+    pub beside: Vec<Problem>,
     /// Whether it runs with administrator rights.
     pub elevated: bool,
     /// Whether it can be restarted with them.
@@ -356,17 +356,33 @@ pub enum Report {
     /// Whether the setup text was stored, and the relay it names. Comes once the
     /// driver has it.
     SetupStored(Result<Relay, String>),
-    /// Whether the stored setup text is gone. Comes once the driver has none.
-    SetupForgotten(Result<(), String>),
+    /// Whether the stored setup text is gone, and what is in force now: whoever
+    /// carried it out has looked again, also if it failed. Comes once the driver has
+    /// the same.
+    SetupForgotten {
+        /// Why something of it may still be there.
+        failed: Option<String>,
+        /// What was found then.
+        setup: SetupAtStart,
+        /// What there is to say of the file beside the program.
+        beside: Vec<Problem>,
+    },
 }
 
-/// What the disk was asked for and has not answered. Which relay a host would use
-/// is not known then, so none is started.
+/// What the disk was asked to do with the setup text.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Pending {
-    Nothing,
+enum Order {
     Store,
     Forget,
+}
+
+/// An order the disk has not answered. Which relay a host would use is not known
+/// then, so none is started.
+struct Asked {
+    order: Order,
+    at: Instant,
+    /// Whether the time it had is over. Then the person can go away from it.
+    is_late: bool,
 }
 
 /// What the model knows of the host outside it.
@@ -395,7 +411,7 @@ pub struct App {
     screen: Screen,
     revision: u64,
     host: HostIs,
-    pending: Pending,
+    asked: Option<Asked>,
     /// Whether whatever drives the app has failed. No host can be watched then,
     /// so none is started.
     driver_failed: bool,
@@ -439,7 +455,7 @@ impl App {
         let start = Start {
             language,
             setup: SetupAtStart::Missing,
-            beside_note: None,
+            beside: Vec::new(),
             elevated: false,
             can_elevate: false,
             shows_folder: ShowsFolder::NoProgram,
@@ -458,7 +474,7 @@ impl App {
             screen,
             revision: 0,
             host: HostIs::Absent,
-            pending: Pending::Nothing,
+            asked: None,
             driver_failed: false,
             notes: Vec::new(),
             counts_from: None,
@@ -518,8 +534,9 @@ impl App {
         // One host at a time: what the last one still says must not be taken
         // for the next one's. And its relay is the one it was started with: that
         // changes only while there is none.
-        let can_start =
-            self.host == HostIs::Absent && !self.driver_failed && self.pending == Pending::Nothing;
+        let can_change = self.host == HostIs::Absent && !self.driver_failed;
+        let can_start = can_change && self.asked.is_none();
+        let can_look = can_change && self.asked.as_ref().is_none_or(|asked| asked.is_late);
         let log_folder = offer(
             Control::ShowLogFolder,
             self.start.shows_folder == ShowsFolder::Yes,
@@ -533,7 +550,7 @@ impl App {
                     offer(Control::PasteFromClipboard, can_start),
                 ]);
                 if setup.replacing {
-                    offers.push(offer(Control::Back, can_start));
+                    offers.push(offer(Control::Back, can_look));
                 }
                 offers.push(offer(Control::Continue, can_start));
             }
@@ -548,11 +565,11 @@ impl App {
                 if self.start.shows_folder == ShowsFolder::Yes {
                     offers.push(log_folder);
                 }
-                offers.push(offer(Control::Back, can_start));
+                offers.push(offer(Control::Back, can_look));
             }
             Screen::Start(_) => offers.extend([
                 offer(Control::GetHelp, can_start),
-                offer(Control::Settings, can_start),
+                offer(Control::Settings, can_look),
             ]),
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
@@ -584,7 +601,7 @@ impl App {
                 offers.extend(copy_path);
                 offers.push(log_folder);
                 if ended.offers_settings {
-                    offers.push(offer(Control::Settings, can_start));
+                    offers.push(offer(Control::Settings, can_look));
                 }
                 offers.extend([
                     offer(Control::Close, true),
@@ -848,7 +865,7 @@ impl App {
                 self.raise();
                 vec![Effect::StoreLanguage(language)]
             }
-            Action::PasteSetup(text) => self.take_setup(&text),
+            Action::PasteSetup(text) => self.take_setup(&text, now),
             Action::OpenSettings => {
                 self.show_settings();
                 Vec::new()
@@ -863,14 +880,13 @@ impl App {
             }
             Action::ReplaceSetup => {
                 self.show(Screen::Setup(SetupScreen {
-                    problem: None,
+                    problems: Vec::new(),
                     replacing: true,
                 }));
                 Vec::new()
             }
             Action::ForgetSetup => {
-                self.pending = Pending::Forget;
-                self.has_problem(None);
+                self.asks_the_disk(Order::Forget, now);
                 vec![Effect::ForgetSetup]
             }
         }
@@ -1036,11 +1052,28 @@ impl App {
                 Vec::new()
             }
             Report::SetupStored(stored) => {
-                self.is_answered(Pending::Store, stored.map(SetupAtStart::Ready));
+                if self.is_answered(Order::Store) {
+                    match stored {
+                        Ok(relay) => {
+                            self.start.setup = SetupAtStart::Ready(relay);
+                            self.starts_over();
+                        }
+                        // The one before is as it was.
+                        Err(said) => self.says(vec![failed(Text::SetupNotStored, &said)]),
+                    }
+                }
                 Vec::new()
             }
-            Report::SetupForgotten(forgotten) => {
-                self.is_answered(Pending::Forget, forgotten.map(|()| SetupAtStart::Missing));
+            Report::SetupForgotten {
+                failed: why,
+                setup,
+                beside,
+            } => {
+                if self.is_answered(Order::Forget) {
+                    self.start.setup = setup;
+                    self.start.beside = beside;
+                    self.is_forgotten(why.as_deref());
+                }
                 Vec::new()
             }
         }
@@ -1087,50 +1120,77 @@ impl App {
     }
 
     /// Takes a pasted setup text, or says why it is none. Nothing of it is kept.
-    fn take_setup(&mut self, text: &str) -> Vec<Effect> {
+    fn take_setup(&mut self, text: &str, now: Instant) -> Vec<Effect> {
         match RelaySetup::decode(text) {
             Ok(setup) => {
-                self.pending = Pending::Store;
-                self.has_problem(None);
+                self.asks_the_disk(Order::Store, now);
                 vec![Effect::StoreSetup(setup.encode())]
             }
             Err(error) => {
-                self.has_problem(Some((sentence(&error), Vec::new())));
+                self.says(vec![Problem {
+                    of: None,
+                    sentence: sentence(&error),
+                    rows: Vec::new(),
+                }]);
                 Vec::new()
             }
         }
     }
 
-    /// The disk has answered. With another setup in force the app is where it
-    /// starts with that one.
-    fn is_answered(&mut self, asked: Pending, answer: Result<SetupAtStart, String>) {
-        if self.pending != asked {
-            // Nobody waits for it, so it is not known what it is of.
-            return;
+    fn asks_the_disk(&mut self, order: Order, now: Instant) {
+        self.asked = Some(Asked {
+            order,
+            at: now,
+            is_late: false,
+        });
+        self.says(Vec::new());
+    }
+
+    /// The disk has answered this, sooner or later. False if nobody waits for it: then
+    /// it is not known what the answer is of.
+    fn is_answered(&mut self, order: Order) -> bool {
+        self.asked.take_if(|asked| asked.order == order).is_some()
+    }
+
+    /// With another setup in force the app is where it starts with that one, wherever
+    /// the person went while the disk was late. Not if the driver has failed
+    /// meanwhile.
+    fn starts_over(&mut self) {
+        if self.problems().is_some() {
+            self.screen = first_screen(&self.start);
         }
-        self.pending = Pending::Nothing;
-        match answer {
-            Ok(setup) => {
-                self.start.setup = setup;
-                // Not if the driver has failed meanwhile.
-                if matches!(self.screen, Screen::Setup(_) | Screen::Settings(_)) {
-                    self.screen = first_screen(&self.start);
-                }
-                self.raise();
-            }
-            // No sentence of the design says that a setting could not be stored or
-            // removed. The nearest one stands in until the maintainer has chosen
-            // words (milestone 3, Task 21).
-            Err(said) => self.has_problem(Some((Text::FailedIo, vec![shown_line(&said)]))),
+        self.raise();
+    }
+
+    /// Goes on with what was found after "Forget". If something of the text may still
+    /// be there, that is said where the person asked for it, as long as those are the
+    /// settings of a relay, and else on top of what the app starts with.
+    fn is_forgotten(&mut self, why: Option<&str>) {
+        let has_relay = matches!(self.start.setup, SetupAtStart::Ready(_));
+        if why.is_some() && has_relay && matches!(self.screen, Screen::Settings(_)) {
+            self.show_settings();
+        } else {
+            self.starts_over();
+        }
+        if let (Some(why), Some(problems)) = (why, self.problems()) {
+            problems.insert(0, failed(Text::SetupNotForgotten, why));
         }
     }
 
-    /// Says this on Setup or in the settings, in place of what was said before.
-    fn has_problem(&mut self, now: Option<(Text, Vec<Shown>)>) {
+    /// What went wrong, on the screens that are there without a host.
+    fn problems(&mut self) -> Option<&mut Vec<Problem>> {
         match &mut self.screen {
-            Screen::Setup(setup) => setup.problem = now,
-            Screen::Settings(settings) => settings.problem = now,
-            _ => {}
+            Screen::Setup(setup) => Some(&mut setup.problems),
+            Screen::Settings(settings) => Some(&mut settings.problems),
+            Screen::Start(start) => Some(&mut start.problems),
+            _ => None,
+        }
+    }
+
+    /// Says this there, in place of what was said before.
+    fn says(&mut self, now: Vec<Problem>) {
+        if let Some(problems) = self.problems() {
+            *problems = now;
         }
         self.raise();
     }
@@ -1139,13 +1199,13 @@ impl App {
         self.show(Screen::Settings(SettingsScreen {
             relay: match &self.start.setup {
                 SetupAtStart::Ready(relay) => Some(relay.clone()),
-                SetupAtStart::Missing | SetupAtStart::Problem { .. } => None,
+                SetupAtStart::Missing | SetupAtStart::Problem(_) => None,
             },
-            beside: self.start.beside_note,
+            beside: self.start.beside.clone(),
             log_folder: path(&self.start.log_folder),
             version: self.start.version,
             frames_watched: self.watches_frames(),
-            problem: None,
+            problems: Vec::new(),
         }));
     }
 
@@ -1164,10 +1224,16 @@ impl App {
             Screen::Live(live) => &mut live.folder,
             Screen::Ended(ended) => &mut ended.folder,
             Screen::Settings(settings) => {
-                let was = settings.problem.as_ref().map(|problem| problem.0);
-                if note.is_some() || was == Some(Text::FolderNotShown) {
-                    self.has_problem(note.map(|note| (note.sentence, note.rows)));
-                }
+                // In place of the one before. What is said of something else stays.
+                settings
+                    .problems
+                    .retain(|problem| problem.sentence != Text::FolderNotShown);
+                settings.problems.extend(note.map(|note| Problem {
+                    of: None,
+                    sentence: note.sentence,
+                    rows: note.rows,
+                }));
+                self.raise();
                 return;
             }
             _ => return,
@@ -1219,6 +1285,13 @@ impl App {
         if let Some(view) = &mut self.view {
             view.set_time(now);
         }
+        if let Some(asked) = &mut self.asked
+            && !asked.is_late
+            && now.saturating_duration_since(asked.at) >= DISK_ANSWERS_WITHIN
+        {
+            asked.is_late = true;
+            self.raise();
+        }
         let since = |from: Option<Instant>| {
             from.map_or(Duration::ZERO, |from| now.saturating_duration_since(from))
         };
@@ -1269,7 +1342,7 @@ impl App {
             self.screen = Screen::Invite(InviteScreen {
                 relay: match &self.start.setup {
                     SetupAtStart::Ready(relay) => relay.host_and_port.clone(),
-                    SetupAtStart::Missing | SetupAtStart::Problem { .. } => Shown::new(),
+                    SetupAtStart::Missing | SetupAtStart::Problem(_) => Shown::new(),
                 },
                 state: InviteState::Connecting,
                 notes: self.notes.clone(),
@@ -1511,21 +1584,30 @@ impl App {
 /// Start; or Setup, which has no control that starts a host, as long as there is
 /// no relay to start it with.
 fn first_screen(start: &Start) -> Screen {
-    let problem = match &start.setup {
+    let problems = match &start.setup {
         SetupAtStart::Ready(relay) => {
             return Screen::Start(StartScreen {
                 relay: relay.clone(),
                 elevated: start.elevated,
-                problem: None,
+                problems: Vec::new(),
             });
         }
-        SetupAtStart::Missing => None,
-        SetupAtStart::Problem { sentence, rows } => Some((*sentence, rows.clone())),
+        SetupAtStart::Missing => Vec::new(),
+        SetupAtStart::Problem(problem) => vec![problem.clone()],
     };
     Screen::Setup(SetupScreen {
-        problem,
+        problems,
         replacing: false,
     })
+}
+
+/// What could not be done with the setup text, and what the system said.
+fn failed(sentence: Text, said: &str) -> Problem {
+    Problem {
+        of: None,
+        sentence,
+        rows: vec![shown_line(said)],
+    }
 }
 
 /// A path the host core names, whole. By the rule for names, which is stricter
@@ -1579,7 +1661,7 @@ pub(crate) mod tests {
     use reach_text::shown_label;
 
     use super::*;
-    use crate::screen::title;
+    use crate::screen::{SettingsFile, title};
 
     const INVITE: &str = "rs1.the-invite";
     const EXPIRES_IN: Duration = Duration::from_secs(600);
@@ -1596,7 +1678,7 @@ pub(crate) mod tests {
                 has_token: true,
                 source: Source::Stored,
             }),
-            beside_note: None,
+            beside: Vec::new(),
             elevated: false,
             can_elevate: false,
             shows_folder: ShowsFolder::Yes,
@@ -1998,10 +2080,11 @@ pub(crate) mod tests {
     #[test]
     fn without_a_usable_setup_text_no_host_can_be_started() {
         let now = Instant::now();
-        let problem = SetupAtStart::Problem {
+        let problem = SetupAtStart::Problem(Problem {
+            of: Some(SettingsFile::Stored(shown_line("/config/relay_setup"))),
             sentence: Text::SetupDamaged,
-            rows: vec![shown_line("/config/relay_setup")],
-        };
+            rows: Vec::new(),
+        });
         for (setup, shown) in [
             (SetupAtStart::Missing, None),
             (problem, Some(Text::SetupDamaged)),
@@ -2010,7 +2093,10 @@ pub(crate) mod tests {
             let Screen::Setup(setup) = app.screen() else {
                 panic!("{:?}", app.screen());
             };
-            assert_eq!(setup.problem.as_ref().map(|problem| problem.0), shown);
+            assert_eq!(
+                setup.problems.first().map(|problem| problem.sentence),
+                shown
+            );
             assert_eq!(offer(&app, Control::GetHelp), None);
             assert!(app.action(Action::GetHelp, now).is_empty());
         }

@@ -16,6 +16,7 @@ use std::time::Duration;
 use reach_app::{Action, CLOSE_TIMEOUT, Driver};
 
 use crate::platform;
+use crate::settings::Settings;
 
 /// The driver of this program, for the ends that nobody can hand it to.
 static DRIVER: OnceLock<Driver> = OnceLock::new();
@@ -23,6 +24,11 @@ static DRIVER: OnceLock<Driver> = OnceLock::new();
 /// How long the window has to close after a signal, once its host is closed. One
 /// that hangs must not keep the program.
 const WINDOW_CLOSES_WITHIN: Duration = Duration::from_secs(3);
+
+/// How long the end waits for what a person set a moment ago to be on the disk,
+/// once the host is disconnected. Less than [`WINDOW_CLOSES_WITHIN`], so that a signal
+/// leaves it this time.
+const SETTINGS_ARE_KEPT_WITHIN: Duration = Duration::from_secs(2);
 
 /// The exit code of a Rust program that panicked.
 const PANICKED: i32 = 101;
@@ -99,27 +105,38 @@ pub(crate) struct Ending(Arc<Wait>);
 
 struct Wait {
     driver: Driver,
+    settings: Settings,
+    /// For the host.
     limit: Duration,
+    /// Whether the host has been waited for, or need not be.
     is_done: AtomicBool,
+    settings_within: Duration,
+    settings_are_done: AtomicBool,
 }
 
 impl Ending {
     /// Waits for a host for up to `limit`.
-    pub(crate) fn new(driver: Driver, limit: Duration) -> Self {
-        let is_done = AtomicBool::new(false);
+    pub(crate) fn new(driver: Driver, settings: Settings, limit: Duration) -> Self {
         Self(Arc::new(Wait {
             driver,
+            settings,
             limit,
-            is_done,
+            is_done: AtomicBool::new(false),
+            settings_within: SETTINGS_ARE_KEPT_WITHIN,
+            settings_are_done: AtomicBool::new(false),
         }))
     }
 
-    /// Disconnects, and the first time waits until the host is closed.
+    /// Disconnects, and the first time waits until the host is closed, and then until
+    /// the settings are on the disk. Never the other way round: a disk can hang.
     pub(crate) fn end(&self) {
         self.0.driver.disconnect_now();
         if !self.0.is_done.swap(true, Ordering::SeqCst) {
             // In time or not, the program ends: nothing is left to say it on.
             let _ = self.0.driver.wait_closed(self.0.limit);
+        }
+        if !self.0.settings_are_done.swap(true, Ordering::SeqCst) {
+            let _ = self.0.settings.finish(self.0.settings_within);
         }
     }
 
@@ -167,14 +184,19 @@ fn instance(file: File, lock: impl FnOnce(&File) -> Result<(), TryLockError>) ->
 mod tests {
     use std::time::Instant;
 
-    use reach_app::Language;
+    use reach_app::{Language, Report, Store};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
     use crate::draw::scripted::{NeverStarted, scripted_host, setup, started};
+    use crate::settings::Keep;
 
     /// Longest a test waits for another thread.
     const PATIENCE: Duration = Duration::from_secs(30);
+
+    fn no_settings(driver: Driver) -> Settings {
+        Settings::new(Store::new(None, None), driver).unwrap()
+    }
 
     /// The window is gone by then: what goes on while it waits, nobody sees.
     #[tokio::test]
@@ -185,7 +207,7 @@ mod tests {
         let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
-        let ending = Ending::new(driver, PATIENCE * 4);
+        let ending = Ending::new(driver.clone(), no_settings(driver), PATIENCE * 4);
         let (tell, mut told) = oneshot::channel();
         std::thread::spawn(move || {
             ending.end();
@@ -239,12 +261,78 @@ mod tests {
             begin.elapsed()
         };
         // The person knows that it was not closed in time.
-        let told = Ending::new(driver.clone(), LIMIT);
+        let told = Ending::new(driver.clone(), no_settings(driver.clone()), LIMIT);
         told.needs_no_wait();
         assert!(takes(&told) < LIMIT);
-        let ending = Ending::new(driver, LIMIT);
+        let ending = Ending::new(driver.clone(), no_settings(driver), LIMIT);
         assert!(takes(&ending) >= LIMIT, "it did not wait");
         assert!(takes(&ending.clone()) < LIMIT, "it waited twice");
+    }
+
+    /// Settings over a disk that answers once this is dropped, and whether it was asked.
+    fn slow_settings(driver: Driver) -> (Settings, std::sync::mpsc::Sender<()>) {
+        let (answers, waits) = std::sync::mpsc::channel::<()>();
+        let settings = Settings::over(driver, move |_| {
+            let _ = waits.recv_timeout(PATIENCE * 4);
+            Report::LanguageStored(Ok(()))
+        });
+        let settings = settings.unwrap();
+        settings.keep(Keep::Language(Language::De));
+        (settings, answers)
+    }
+
+    /// A disk that hangs must not keep a session.
+    #[tokio::test]
+    async fn invariant_5_an_end_waits_for_the_settings_after_the_disconnect() {
+        let (mut script, hosts) = scripted_host();
+        let (to_window, _effects) = mpsc::channel(16);
+        let app = started(Language::En, false);
+        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        driver.act(Action::GetHelp);
+        let host = script.host().await;
+        let (settings, answers) = slow_settings(driver.clone());
+        let mut ending = Ending::new(driver, settings, PATIENCE * 4);
+        Arc::get_mut(&mut ending.0).unwrap().settings_within = PATIENCE * 4;
+        let (tell, mut told) = oneshot::channel();
+        std::thread::spawn(move || {
+            ending.end();
+            let _ = tell.send(());
+        });
+        let closed = tokio::time::timeout(PATIENCE, host.closed()).await;
+        assert!(
+            closed.is_ok(),
+            "the host goes on while the disk is waited for"
+        );
+        drop(script);
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut told).await;
+        assert!(early.is_err(), "it did not wait for the disk");
+        drop(answers);
+        let returned = tokio::time::timeout(PATIENCE, told).await;
+        assert!(returned.is_ok(), "it waits for nothing");
+    }
+
+    /// Also if the host needs no wait, and once.
+    #[tokio::test]
+    async fn an_end_does_not_wait_for_a_disk_that_hangs() {
+        let (_ends, end) = oneshot::channel();
+        let (to_window, _effects) = mpsc::channel(16);
+        let app = started(Language::En, false);
+        let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
+        let (settings, _answers) = slow_settings(driver.clone());
+        let ending = Ending::new(driver, settings, PATIENCE);
+        ending.needs_no_wait();
+        let begin = Instant::now();
+        ending.end();
+        let once = begin.elapsed();
+        assert!(once >= SETTINGS_ARE_KEPT_WITHIN, "it did not wait");
+        assert!(
+            once < SETTINGS_ARE_KEPT_WITHIN * 5,
+            "it waited for the disk"
+        );
+        ending.clone().end();
+        let twice = begin.elapsed();
+        assert!(twice < once + SETTINGS_ARE_KEPT_WITHIN, "it waited twice");
+        assert!(SETTINGS_ARE_KEPT_WITHIN < WINDOW_CLOSES_WITHIN);
     }
 
     #[test]

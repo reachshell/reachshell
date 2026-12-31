@@ -208,13 +208,13 @@ No `REACHSHELL_` variable is read. A double-clicked program has no environment a
 - **Both files hold the setup text itself**, one line. One format, one parser, one fuzz target.
 - **Stored file.** Unix: written beside its name with mode 0600 at creation and renamed; the directory made 0700 if missing. Read without following a link, only from a regular file of this user that group and others cannot open, at most 4 KiB; anything else is refused, and the first-start screen names the file and the reason. Windows: a regular file that is no link; what protects it is the access list the profile hands down, as for the device key.
 - **No silent change of relay.** "First match wins" is about files that are absent. A stored file that is there and cannot be used (wrong owner or mode, damaged, too long) stops the start at the setup screen with the file and the reason, also when a good file lies beside the program. A file beside the program that cannot be used, while a good setting is stored, is said in Settings.
-- **File beside the program.** Read once at start, at most 4 KiB, UTF-8, a regular file, no link followed. One that is there and cannot be used is said on the first-start screen, with the reason; it is never passed over in silence. On macOS a downloaded app that still has its quarantine runs from a random read-only place, where its neighbour is not; then the first-start screen comes.
+- **File beside the program.** Read at start and after "Forget", at most 4 KiB, UTF-8, a regular file, no link followed. One that is there and cannot be used is said on the first-start screen, with the reason; it is never passed over in silence. On macOS a downloaded app that still has its quarantine runs from a random read-only place, where its neighbour is not; then the first-start screen comes.
 - **Who may have written that file** is not something its owner and mode can settle: it lies in a folder of downloads or on a share, a prepared installation needs it readable by everyone who starts the program, and a shell redirect makes it so anyway. It is read whatever its rights. On Unix, Settings says when others than the user can write it or read it (it may hold a token). What a planted file gains is exactly what a relay has: the host registers at the planter's relay, the invite names that relay, and the helper dials it too. That relay sees both addresses, the times and the sizes, and can refuse service. It cannot read or change the session, which is SSH end to end to the host key in the invite, and it cannot start one, which takes the invite and the approval. The relay is untrusted by design (threat 1), so a planted file is a relay operator the two people did not choose, and no more. Two things limit even that: the file counts only while nothing is stored, and the invite screen and Settings name the relay's host and port. This goes into the threat model as it stands here.
 - **In memory** the token is in `AccessToken`, which wipes itself and prints nothing. The model holds the relay's host and port, whether there is a token, and which source it came from. It has no field that can hold the token; the driver keeps the `RelaySetup` for `Host::start`.
 - **On the screen** the pasted text is visible in the field until it is taken. Then the field is emptied together with the state the toolkit keeps for it (`egui` keeps an undo history for each text field), so that undo brings nothing back; a test types undo after acceptance. After that the app shows the relay's host and port and "with access token" or "without", never the token and never the text again.
 - **On the clipboard** the setup text stays after the paste, as an invite does after "Copy invite"; a clipboard history or one that is synchronised keeps it longer. The app does not clear what it did not put there. Threat 4 says this of the invite; the new threat for the setup text says it too. What it costs is the use of the relay.
 - **In logs.** The app installs no log subscriber, as `host` does not. There is no crash report and no diagnostic file.
-- **Settings** (reached from the start screen only, so that a relay never changes under a running host): the relay and its source; "Replace setup text"; "Forget", which removes the stored file; the log folder; the version; "Set up command line".
+- **Settings** (reached from the start screen only, so that a relay never changes under a running host): the relay and its source; "Replace setup text"; "Forget", which removes the stored file and looks again: with a usable file beside the program the app goes to Start, which names that relay and "from the file beside the program", and else to Setup, which names a file beside the program that cannot be used (*decided on 2026-12-31*); the log folder; the version; "Set up command line".
 
 ### Screens
 
@@ -598,6 +598,33 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 34. Invariant 11 for an elevated Windows host.
 35. The window draws from a copy and never holds the model's lock while drawing.
 36. "Copy path" / "Pfad kopieren" beside the path of the folder, and four sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; and where an elevated app on Windows does not open the folder of the logs, the one in "Ended". In English as above.
+37. "Forget" looks again for a setup text, and goes to Start with a usable file beside the program. After 10 seconds without an answer of the disk the person can leave the screen; no host starts before the answer.
+38. The sentences of Setup and Settings, by the maintainer on 2026-12-31, and "a step on the disk did not finish" as the detail of an error, in English only:
+
+   | English | German |
+   |---|---|
+   | This file belongs to another user of this computer and is not used. Paste your setup text again. | Diese Datei gehört einem anderen Benutzer dieses Computers und wird nicht verwendet. Füge deinen Einrichtungs-Text noch einmal ein. |
+   | Other users of this computer have access to this file, so it is not used. Paste your setup text again. | Andere Benutzer dieses Computers haben Zugriff auf diese Datei, deshalb wird sie nicht verwendet. Füge deinen Einrichtungs-Text noch einmal ein. |
+   | This file is saved as UTF-16. Save it as UTF-8, or make it with "reachshell setup-text --output". | Diese Datei ist als UTF-16 gespeichert. Speichere sie als UTF-8 oder erstelle sie mit „reachshell setup-text --output“. |
+   | This file is not a text file. | Diese Datei ist keine Textdatei. |
+   | This is a link or a folder, not a file, and is not used. | Das ist eine Verknüpfung oder ein Ordner und keine Datei. Sie wird nicht verwendet. |
+   | This file could not be read. Here is the reason: | Diese Datei konnte nicht gelesen werden. Hier ist der Grund: |
+   | The setup text could not be stored. Here is the reason: | Der Einrichtungs-Text konnte nicht gespeichert werden. Hier ist der Grund: |
+   | The setup text could not be removed completely. Here is the reason: | Der Einrichtungs-Text konnte nicht vollständig entfernt werden. Hier ist der Grund: |
+   | The settings file beside the program cannot be used: | Die Einstellungsdatei neben dem Programm kann nicht verwendet werden: |
+   | Others can read the settings file beside the program, and an access token that is in it. | Andere können die Einstellungsdatei neben dem Programm lesen, auch einen Zugangsschlüssel darin. |
+   | Others can change the settings file beside the program, and with it the relay. | Andere können die Einstellungsdatei neben dem Programm ändern und damit das Relay. |
+   | On this system the program cannot tell whether its window is still being drawn. If it hangs, a session is not ended by itself. | Auf diesem System kann das Programm nicht erkennen, ob sein Fenster noch gezeichnet wird. Wenn es hängt, wird eine Sitzung nicht von selbst beendet. |
+   | Relay | Relay |
+   | with access token | mit Zugangsschlüssel |
+   | without access token | ohne Zugangsschlüssel |
+   | from your setup text | aus deinem Einrichtungs-Text |
+   | from the file beside the program | aus der Datei neben dem Programm |
+   | Back | Zurück |
+   | Replace setup text | Einrichtungs-Text ersetzen |
+   | Forget | Vergessen |
+   | Audit logs | Protokolle |
+   | Version | Version |
 
 *Proposed, awaiting the user's yes:*
 

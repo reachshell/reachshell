@@ -99,7 +99,7 @@ impl AppWindow {
         let start = Start {
             language: Language::En,
             setup: SetupAtStart::Ready(relay_of(&setup, Source::Stored)),
-            beside_note: None,
+            beside: Vec::new(),
             elevated: false,
             can_elevate: false,
             shows_folder: reach_app::ShowsFolder::Yes,

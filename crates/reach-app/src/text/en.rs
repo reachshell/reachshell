@@ -52,6 +52,53 @@ pub(super) fn en(text: Text) -> &'static str {
              helping you for a new one."
         }
 
+        // Why a file with a setup text is not used.
+        Text::SettingNotYours => {
+            "This file belongs to another user of this computer and is not used. Paste your setup \
+             text again."
+        }
+        Text::SettingOpenToOthers => {
+            "Other users of this computer have access to this file, so it is not used. Paste your \
+             setup text again."
+        }
+        Text::SettingUtf16 => {
+            "This file is saved as UTF-16. Save it as UTF-8, or make it with \"reachshell \
+             setup-text --output\"."
+        }
+        Text::SettingNotText => "This file is not a text file.",
+        Text::SettingNotAFile => "This is a link or a folder, not a file, and is not used.",
+        Text::SettingNotRead => "This file could not be read. Here is the reason:",
+        Text::SetupNotStored => "The setup text could not be stored. Here is the reason:",
+        Text::SetupNotForgotten => {
+            "The setup text could not be removed completely. Here is the reason:"
+        }
+
+        // The settings file beside the program.
+        Text::BesideUnusable => "The settings file beside the program cannot be used:",
+        Text::BesideCanBeRead => {
+            "Others can read the settings file beside the program, and an access token that is in \
+             it."
+        }
+        Text::BesideCanBeChanged => {
+            "Others can change the settings file beside the program, and with it the relay."
+        }
+
+        // Settings, and the relay on Start.
+        Text::FramesNotWatched => {
+            "On this system the program cannot tell whether its window is still being drawn. If \
+             it hangs, a session is not ended by itself."
+        }
+        Text::Relay => "Relay",
+        Text::WithToken => "with access token",
+        Text::WithoutToken => "without access token",
+        Text::FromSetupText => "from your setup text",
+        Text::FromBesideProgram => "from the file beside the program",
+        Text::Back => "Back",
+        Text::ReplaceSetup => "Replace setup text",
+        Text::Forget => "Forget",
+        Text::AuditLogs => "Audit logs",
+        Text::Version => "Version",
+
         // Start.
         Text::StartHeading => "What would you like to do?",
         Text::GetHelp => "Get help",

@@ -714,7 +714,7 @@ fn app(now: Instant) -> App {
         Start {
             language: Language::En,
             setup: SetupAtStart::Ready(relay),
-            beside_note: None,
+            beside: Vec::new(),
             elevated: false,
             can_elevate: true,
             shows_folder: reach_app::ShowsFolder::Yes,
@@ -757,7 +757,19 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
             let relay = said(*fine).map(|()| relay_of(&setup(), Source::Stored));
             app.report(Report::SetupStored(relay), now)
         }
-        Input::SetupForgotten(fine) => app.report(Report::SetupForgotten(said(*fine)), now),
+        Input::SetupForgotten(fine) => {
+            let relay = relay_of(&setup(), Source::Stored);
+            let report = Report::SetupForgotten {
+                failed: said(*fine).err(),
+                setup: if *fine {
+                    SetupAtStart::Missing
+                } else {
+                    SetupAtStart::Ready(relay)
+                },
+                beside: Vec::new(),
+            };
+            app.report(report, now)
+        }
     }
 }
 
@@ -1286,7 +1298,7 @@ proptest! {
                     }
                     Effect::StoreSetup(text) => {
                         prop_assert!(!host && asked.is_none());
-                        prop_assert_eq!(&*text, &*setup().encode());
+                        prop_assert!(*text == *setup().encode(), "another text");
                         asked = Some("store");
                     }
                     Effect::ForgetSetup => {

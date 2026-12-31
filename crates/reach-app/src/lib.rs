@@ -21,16 +21,17 @@ mod watch;
 pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use model::{
-    Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report,
-    SetupAtStart, ShowsFolder, Start,
+    Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, KEYS_AFTER,
+    Offer, Report, SetupAtStart, ShowsFolder, Start,
 };
 pub use platform::folder_of;
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
-    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Relay, Screen,
-    SettingsScreen, SetupScreen, Source, StartScreen, Summary, relay_of, title,
+    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem, Relay,
+    Screen, SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen, Summary, relay_of,
+    title,
 };
 pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};

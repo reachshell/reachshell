@@ -1,14 +1,14 @@
 //! The setup text and the settings: what the model takes, what it keeps of it, and
 //! that a relay never changes under a host.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::setup::RelaySetup;
 
 use super::tests::{at_end, at_start, invite_ready, nothing, offer, on_every_screen, start};
 use super::*;
-use crate::screen::{SettingsScreen, Source, relay_of};
+use crate::screen::{Problem, SettingsFile, SettingsScreen, Source, relay_of};
 
 const TOKEN: &str = "a-token-of-a-test";
 
@@ -63,18 +63,60 @@ fn settings(app: &App) -> &SettingsScreen {
     }
 }
 
-/// The problem that Setup names, with its rows.
+/// A problem as it stands on a screen: the file above it, the sentence, the rows.
+type Said<'a> = (Option<&'a str>, Text, Vec<&'a str>);
+
+const BESIDE: &str = "the file beside";
+
+/// The problems that Setup, the settings or Start names.
 #[track_caller]
-fn setup_problem(app: &App) -> Option<(Text, Vec<&str>)> {
-    match app.screen() {
-        Screen::Setup(setup) => setup.problem.as_ref().map(said),
-        other => panic!("not the setup: {other:?}"),
+fn problems(app: &App) -> Vec<Said<'_>> {
+    let problems = match app.screen() {
+        Screen::Setup(setup) => &setup.problems,
+        Screen::Settings(settings) => &settings.problems,
+        Screen::Start(start) => &start.problems,
+        other => panic!("none of those: {other:?}"),
+    };
+    problems.iter().map(said).collect()
+}
+
+fn said(problem: &Problem) -> Said<'_> {
+    let file = problem.of.as_ref().map(|file| match file {
+        SettingsFile::Stored(path) => path.as_str(),
+        SettingsFile::BesideProgram => BESIDE,
+    });
+    let rows = problem.rows.iter().map(Shown::as_str).collect();
+    (file, problem.sentence, rows)
+}
+
+fn is_setup(app: &App) -> bool {
+    matches!(app.screen(), Screen::Setup(setup) if !setup.replacing)
+}
+
+/// What the disk says after "Forget", with this in force from then on.
+fn forgotten(setup: SetupAtStart) -> Report {
+    Report::SetupForgotten {
+        failed: None,
+        setup,
+        beside: Vec::new(),
     }
 }
 
-fn said(problem: &(Text, Vec<Shown>)) -> (Text, Vec<&str>) {
-    let rows = problem.1.iter().map(Shown::as_str).collect();
-    (problem.0, rows)
+fn not_forgotten(why: &str, setup: SetupAtStart) -> Report {
+    Report::SetupForgotten {
+        failed: Some(why.to_owned()),
+        setup,
+        beside: Vec::new(),
+    }
+}
+
+/// A settings file beside the program that is damaged.
+fn damaged_beside() -> Problem {
+    Problem {
+        of: Some(SettingsFile::BesideProgram),
+        sentence: Text::SetupDamaged,
+        rows: Vec::new(),
+    }
 }
 
 #[track_caller]
@@ -84,13 +126,14 @@ fn is_refused(text: &str, sentence: Text) {
         let before = app.revision();
         nothing(&app.action(pasted(text), now));
         // No row: what was pasted is never shown again.
-        assert_eq!(setup_problem(&app), Some((sentence, vec![])));
+        assert!(matches!(app.screen(), Screen::Setup(_)));
+        assert_eq!(problems(&app), [(None, sentence, vec![])]);
         assert!(app.revision() > before);
         assert_eq!(offer(&app, Control::Continue), Some(true));
         // The next one is judged by itself.
         let effects = app.action(pasted(&self::text()), now);
         assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
-        assert_eq!(setup_problem(&app), None);
+        assert_eq!(problems(&app), []);
     }
 }
 
@@ -171,17 +214,20 @@ fn after_acceptance_the_model_holds_no_text() {
     assert_eq!(format!("{paste:?}"), "PasteSetup(<redacted>)");
     let effects = app.action(paste, now);
     assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
-    let is_silent = |said: String| {
-        assert!(!said.contains(TOKEN) && !said.contains("rss1."), "{said}");
-    };
-    is_silent(format!("{effects:?}"));
-    is_silent(format!("{:?} {:?}", app.screen(), app.start.setup));
+    // Which place it was is in the message, and not what was said there.
+    #[track_caller]
+    fn is_silent(said: &str) {
+        let speaks = said.contains(TOKEN) || said.contains("rss1.");
+        assert!(!speaks, "the text or its token is said");
+    }
+    is_silent(&format!("{effects:?}"));
+    is_silent(&format!("{:?} {:?}", app.screen(), app.start.setup));
     let report = stored();
-    is_silent(format!("{report:?}"));
+    is_silent(&format!("{report:?}"));
     app.report(report, now);
-    is_silent(format!("{:?} {:?}", app.screen(), app.start.setup));
+    is_silent(&format!("{:?} {:?}", app.screen(), app.start.setup));
     app.action(Action::OpenSettings, now);
-    is_silent(format!("{:?}", app.screen()));
+    is_silent(&format!("{:?}", app.screen()));
 }
 
 #[test]
@@ -190,8 +236,8 @@ fn a_store_that_fails_says_so_and_stays_on_setup() {
     for (mut app, was_replacing) in [(without_one(now), false), (replacing(now), true)] {
         app.action(pasted(&text()), now);
         nothing(&app.report(Report::SetupStored(Err("no space\u{1b}[2J".into())), now));
-        let expected = (Text::FailedIo, vec!["no space\u{fffd}[2J"]);
-        assert_eq!(setup_problem(&app), Some(expected));
+        let expected = (None, Text::SetupNotStored, vec!["no space\u{fffd}[2J"]);
+        assert_eq!(problems(&app), [expected]);
         assert!(matches!(app.screen(), Screen::Setup(s) if s.replacing == was_replacing));
         // Nothing changed: without a relay no host, and else the one before.
         assert_eq!(offer(&app, Control::GetHelp), None);
@@ -248,8 +294,8 @@ fn an_answer_that_nobody_waits_for_changes_nothing() {
         [
             stored(),
             Report::SetupStored(Err("why".into())),
-            Report::SetupForgotten(Ok(())),
-            Report::SetupForgotten(Err("why".into())),
+            forgotten(SetupAtStart::Missing),
+            not_forgotten("why", SetupAtStart::Missing),
         ]
     };
     for at in 0..on_every_screen(now).len() {
@@ -263,7 +309,7 @@ fn an_answer_that_nobody_waits_for_changes_nothing() {
     // Nor of the other one.
     let mut app = replacing(now);
     app.action(pasted(&text()), now);
-    nothing(&app.report(Report::SetupForgotten(Ok(())), now));
+    nothing(&app.report(forgotten(SetupAtStart::Missing), now));
     assert_eq!(offer(&app, Control::Continue), Some(false));
 }
 
@@ -362,9 +408,9 @@ fn forget_returns_to_setup() {
     let effects = app.action(Action::ForgetSetup, now);
     assert!(matches!(effects[..], [Effect::ForgetSetup]), "{effects:?}");
     settings(&app);
-    nothing(&app.report(Report::SetupForgotten(Ok(())), now));
-    assert_eq!(setup_problem(&app), None);
-    assert!(matches!(app.screen(), Screen::Setup(setup) if !setup.replacing));
+    nothing(&app.report(forgotten(SetupAtStart::Missing), now));
+    assert!(is_setup(&app));
+    assert_eq!(problems(&app), []);
     assert_eq!(offer(&app, Control::GetHelp), None);
     // The next one is taken as the first was.
     app.action(pasted(&text()), now);
@@ -377,14 +423,192 @@ fn a_setup_that_could_not_be_forgotten_stays_and_is_said() {
     let now = Instant::now();
     let mut app = at_settings(now);
     app.action(Action::ForgetSetup, now);
-    nothing(&app.report(Report::SetupForgotten(Err("denied".into())), now));
-    let problem = settings(&app).problem.as_ref().map(said);
-    assert_eq!(problem, Some((Text::FailedIo, vec!["denied"])));
+    nothing(&app.report(not_forgotten("denied", relay_from(Source::Stored)), now));
     assert!(settings(&app).relay.is_some());
+    let expected = (None, Text::SetupNotForgotten, vec!["denied"]);
+    assert_eq!(problems(&app), [expected]);
     assert_eq!(offer(&app, Control::ForgetSetup), Some(true));
     // The second time says nothing of the first.
     app.action(Action::ForgetSetup, now);
-    assert!(settings(&app).problem.is_none());
+    settings(&app);
+    assert_eq!(problems(&app), []);
+}
+
+/// The file beside the program names the next relay, and Start says so before a host
+/// is started with it.
+#[test]
+fn forget_goes_on_with_the_file_beside_and_names_it() {
+    let now = Instant::now();
+    let mut app = at_settings(now);
+    app.action(Action::ForgetSetup, now);
+    let beside = relay_of(&setup("beside.example"), Source::BesideProgram);
+    let open = Problem {
+        of: None,
+        sentence: Text::BesideCanBeChanged,
+        rows: Vec::new(),
+    };
+    let report = Report::SetupForgotten {
+        failed: None,
+        setup: SetupAtStart::Ready(beside),
+        beside: vec![open],
+    };
+    nothing(&app.report(report, now));
+    let Screen::Start(start) = app.screen() else {
+        panic!("{:?}", app.screen());
+    };
+    assert_eq!(start.relay.host_and_port.as_str(), "beside.example");
+    assert_eq!(start.relay.source.text(), Text::FromBesideProgram);
+    assert_eq!(problems(&app), []);
+    app.action(Action::OpenSettings, now);
+    assert_eq!(offer(&app, Control::ForgetSetup), None);
+    // What there is to say of the file is of the new look as well.
+    let beside: Vec<_> = settings(&app).beside.iter().map(said).collect();
+    assert_eq!(beside, [(None, Text::BesideCanBeChanged, vec![])]);
+}
+
+#[test]
+fn forget_names_a_file_beside_that_cannot_be_used() {
+    let now = Instant::now();
+    let mut app = at_settings(now);
+    app.action(Action::ForgetSetup, now);
+    let setup = SetupAtStart::Problem(damaged_beside());
+    nothing(&app.report(forgotten(setup), now));
+    assert!(is_setup(&app));
+    assert_eq!(problems(&app), [(Some(BESIDE), Text::SetupDamaged, vec![])]);
+}
+
+/// What failed is said, and what is in force is what the disk said and not what was
+/// there before.
+#[test]
+fn a_forget_that_fails_says_what_is_so_now() {
+    let now = Instant::now();
+    let failed = || (None, Text::SetupNotForgotten, vec!["denied"]);
+    let after = |setup: SetupAtStart| {
+        let mut app = at_settings(now);
+        app.action(Action::ForgetSetup, now);
+        nothing(&app.report(not_forgotten("denied", setup), now));
+        app
+    };
+    let app = after(SetupAtStart::Missing);
+    assert!(is_setup(&app));
+    assert_eq!(problems(&app), [failed()]);
+    let app = after(SetupAtStart::Problem(damaged_beside()));
+    assert!(is_setup(&app));
+    let beside = (Some(BESIDE), Text::SetupDamaged, vec![]);
+    assert_eq!(problems(&app), [failed(), beside]);
+    let app = after(relay_from(Source::BesideProgram));
+    let relay = settings(&app).relay.as_ref().unwrap();
+    assert_eq!(relay.source, Source::BesideProgram);
+    assert_eq!(problems(&app), [failed()]);
+    assert_eq!(offer(&app, Control::ForgetSetup), None);
+}
+
+/// The disk has these ten seconds to answer. Then a person can go away from what
+/// waits for it, and can start nothing that needs the answer.
+#[test]
+fn a_disk_that_does_not_answer_holds_nobody() {
+    let begin = Instant::now();
+    let mut storing = replacing(begin);
+    storing.action(pasted(&text()), begin);
+    let mut forgetting = at_settings(begin);
+    forgetting.action(Action::ForgetSetup, begin);
+    for mut app in [storing, forgetting] {
+        nothing(&app.tick(begin + DISK_ANSWERS_WITHIN - Duration::from_millis(1)));
+        assert_eq!(offer(&app, Control::Back), Some(false));
+        let now = begin + DISK_ANSWERS_WITHIN;
+        let before = app.revision();
+        nothing(&app.tick(now));
+        assert!(app.revision() > before, "the window would not know");
+        let given = [
+            pasted(&text()),
+            Action::ReplaceSetup,
+            Action::ForgetSetup,
+            Action::GetHelp,
+        ];
+        let gives_none = |app: &mut App| {
+            for action in given.clone() {
+                nothing(&app.action(action, now));
+            }
+        };
+        gives_none(&mut app);
+        while !matches!(app.screen(), Screen::Start(_)) {
+            assert_eq!(offer(&app, Control::Back), Some(true));
+            nothing(&app.action(Action::LeaveSettings, now));
+            gives_none(&mut app);
+        }
+        assert_eq!(offer(&app, Control::GetHelp), Some(false));
+        assert_eq!(offer(&app, Control::Settings), Some(true));
+        nothing(&app.action(Action::OpenSettings, now));
+        settings(&app);
+        gives_none(&mut app);
+        let effects = app.action(Action::SetLanguage(Language::De), now);
+        assert!(matches!(effects[..], [Effect::StoreLanguage(_)]));
+        let effects = app.action(Action::CloseWindow, now);
+        assert!(matches!(effects[..], [Effect::Exit]));
+    }
+}
+
+/// Wherever the person is by then.
+#[test]
+fn an_answer_that_comes_late_counts() {
+    let begin = Instant::now();
+    let now = begin + DISK_ANSWERS_WITHIN;
+    // How often "Back" was pressed: on Setup or the settings, and at last on Start.
+    let gone_back = |mut app: App, times: usize| {
+        for _ in 0..times {
+            nothing(&app.action(Action::LeaveSettings, now));
+        }
+        app
+    };
+    for times in 0..=2 {
+        let storing = || {
+            let mut app = replacing(begin);
+            app.action(pasted(&text()), begin);
+            gone_back(app, times)
+        };
+        let mut app = storing();
+        nothing(&app.report(stored(), now));
+        assert!(matches!(app.screen(), Screen::Start(start)
+            if start.relay.host_and_port.as_str() == "new.example"));
+        assert_eq!(offer(&app, Control::GetHelp), Some(true));
+        let mut app = storing();
+        nothing(&app.report(Report::SetupStored(Err("denied".into())), now));
+        let expected = (None, Text::SetupNotStored, vec!["denied"]);
+        assert_eq!(problems(&app), [expected], "{times}");
+        let can = [Control::Continue, Control::ReplaceSetup, Control::GetHelp][times];
+        assert_eq!(offer(&app, can), Some(true));
+    }
+    for times in 0..=1 {
+        let forgetting = || {
+            let mut app = at_settings(begin);
+            app.action(Action::ForgetSetup, begin);
+            gone_back(app, times)
+        };
+        let mut app = forgetting();
+        nothing(&app.report(forgotten(SetupAtStart::Missing), now));
+        assert!(is_setup(&app));
+        let mut app = forgetting();
+        nothing(&app.report(not_forgotten("denied", relay_from(Source::Stored)), now));
+        let expected = (None, Text::SetupNotForgotten, vec!["denied"]);
+        assert_eq!(problems(&app), [expected], "{times}");
+        let can = [Control::ForgetSetup, Control::GetHelp][times];
+        assert_eq!(offer(&app, can), Some(true));
+    }
+}
+
+#[test]
+fn a_relay_has_words_for_its_token_and_its_source() {
+    let now = Instant::now();
+    let without = RelaySetup {
+        access_token: None,
+        ..setup("relay.example")
+    };
+    let relay = relay_of(&without, Source::Stored);
+    assert_eq!(relay.access(), Text::WithoutToken);
+    assert_eq!(relay.source.text(), Text::FromSetupText);
+    let app = at_settings(now);
+    let relay = settings(&app).relay.as_ref().unwrap();
+    assert_eq!(relay.access(), Text::WithToken);
 }
 
 /// The file beside the program is not the app's to remove.
@@ -409,16 +633,16 @@ fn a_stored_problem_names_file_and_reason_on_rows_of_their_own() {
         why: crate::Unusable::Io(std::io::ErrorKind::PermissionDenied),
     };
     let app = app_with(found.at_start().0, now);
-    let rows = vec!["/config/reachshell/relay_setup", "permission denied"];
-    assert_eq!(setup_problem(&app), Some((Text::FailedIo, rows)));
+    let file = Some("/config/reachshell/relay_setup");
+    let expected = (file, Text::SettingNotRead, vec!["permission denied"]);
+    assert_eq!(problems(&app), [expected]);
 }
 
 #[test]
 fn the_settings_name_the_relay_the_folder_and_the_version() {
     let now = Instant::now();
-    let beside_note = Some(Text::SetupDamaged);
     let start = Start {
-        beside_note,
+        beside: vec![damaged_beside()],
         log_folder: "/lo\u{202e}gs ".into(),
         version: "1.2.3",
         ..start()
@@ -429,7 +653,8 @@ fn the_settings_name_the_relay_the_folder_and_the_version() {
     let relay = shown.relay.as_ref().unwrap();
     assert_eq!(relay.host_and_port.as_str(), "relay.example:443");
     assert!(relay.has_token && relay.source == Source::Stored);
-    assert_eq!(shown.beside, beside_note);
+    let beside: Vec<_> = shown.beside.iter().map(said).collect();
+    assert_eq!(beside, [(Some(BESIDE), Text::SetupDamaged, vec![])]);
     // By the rule for names. The folder that is shown is the real one.
     assert_eq!(shown.log_folder.as_str(), "/lo\u{fffd}gs\u{fffd}");
     let effects = app.action(Action::ShowLogFolder, now);
@@ -437,7 +662,7 @@ fn the_settings_name_the_relay_the_folder_and_the_version() {
         matches!(&effects[..], [Effect::ShowFolder(path)] if path.as_os_str() == "/lo\u{202e}gs ")
     );
     assert_eq!(settings(&app).version, "1.2.3");
-    assert!(settings(&app).problem.is_none());
+    assert_eq!(problems(&app), []);
 }
 
 #[test]
@@ -459,18 +684,20 @@ fn a_folder_that_could_not_be_shown_is_said_in_the_settings() {
     let now = Instant::now();
     let mut app = at_settings(now);
     app.report(Report::FolderShown(Err("denied".into())), now);
-    let problem = settings(&app).problem.as_ref().map(said);
-    assert_eq!(
-        problem,
-        Some((Text::FolderNotShown, vec!["/logs", "denied"]))
-    );
+    let not_shown = || (None, Text::FolderNotShown, vec!["/logs", "denied"]);
+    assert_eq!(problems(&app), [not_shown()]);
     app.report(Report::FolderShown(Ok(())), now);
-    assert!(settings(&app).problem.is_none());
+    assert_eq!(problems(&app), []);
     // What is said of something else stays.
     app.action(Action::ForgetSetup, now);
-    app.report(Report::SetupForgotten(Err("denied".into())), now);
+    app.report(not_forgotten("denied", relay_from(Source::Stored)), now);
+    let not_forgotten = || (None, Text::SetupNotForgotten, vec!["denied"]);
+    for _ in 0..2 {
+        app.report(Report::FolderShown(Err("denied".into())), now);
+        assert_eq!(problems(&app), [not_forgotten(), not_shown()]);
+    }
     app.report(Report::FolderShown(Ok(())), now);
-    assert!(settings(&app).problem.is_some());
+    assert_eq!(problems(&app), [not_forgotten()]);
     // Where no folder can be shown there is no button that would have to say why.
     for shows_folder in [ShowsFolder::NoProgram, ShowsFolder::Elevated] {
         let start = Start {
@@ -494,7 +721,7 @@ fn an_answer_after_the_driver_failed_leaves_the_end_screen() {
     forgetting.action(Action::ForgetSetup, now);
     for (mut app, answer) in [
         (storing, stored()),
-        (forgetting, Report::SetupForgotten(Ok(()))),
+        (forgetting, forgotten(SetupAtStart::Missing)),
     ] {
         app.driver_has_failed(now);
         nothing(&app.report(answer, now));

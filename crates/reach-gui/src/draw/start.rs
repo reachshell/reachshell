@@ -2,19 +2,33 @@
 //! gets its field later in milestone 3.
 
 use egui::Ui;
-use reach_app::{Control, SettingsScreen, SetupScreen, StartScreen, Text};
+use reach_app::{
+    Control, Language, Problem, SettingsFile, SettingsScreen, SetupScreen, StartScreen, Text,
+};
 
 use super::look::{self, GAP, Tone};
-use super::{Pen, said_with_rows, say};
+use super::{Pen, foreign, said_with_rows, say};
+
+/// The file on top, then why, then what the system said.
+fn said(ui: &mut Ui, problems: &[Problem], language: Language) {
+    for problem in problems {
+        match &problem.of {
+            None => {}
+            Some(SettingsFile::Stored(path)) => foreign(ui, path),
+            Some(SettingsFile::BesideProgram) => {
+                say(ui, Text::BesideUnusable, language, Tone::Plain);
+            }
+        }
+        said_with_rows(ui, problem.sentence, &problem.rows, language);
+    }
+}
 
 /// So far only what is wrong with the setup text that is there.
 pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
     pen.page_with_buttons(ui, &[], &[], |ui, _| {
         say(ui, Text::SetupHeading, language, Tone::Heading);
-        if let Some((sentence, rows)) = &screen.problem {
-            said_with_rows(ui, *sentence, rows, language);
-        }
+        said(ui, &screen.problems, language);
     });
 }
 
@@ -24,9 +38,7 @@ pub(super) fn settings(ui: &mut Ui, screen: &SettingsScreen, pen: &mut Pen<'_>) 
     let language = pen.language();
     pen.page_with_buttons(ui, &[], &[], |ui, _| {
         say(ui, Text::Settings, language, Tone::Heading);
-        if let Some((sentence, rows)) = &screen.problem {
-            said_with_rows(ui, *sentence, rows, language);
-        }
+        said(ui, &screen.problems, language);
     });
 }
 
@@ -43,9 +55,7 @@ pub(super) fn start(ui: &mut Ui, screen: &StartScreen, pen: &mut Pen<'_>) {
         0.0,
         |ui, pen| {
             say(ui, Text::StartHeading, language, Tone::Heading);
-            if let Some((sentence, rows)) = &screen.problem {
-                said_with_rows(ui, *sentence, rows, language);
-            }
+            said(ui, &screen.problems, language);
             ui.add_space(GAP);
             look::field(ui, |ui| {
                 say(ui, Text::GetHelp, language, Tone::Strong);

@@ -13,8 +13,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use reach_app::{
-    Beside, Found, Language, MAX_SETTING_FILE_LEN, SetupAtStart, Shown, Source, Store, Text,
-    Unusable,
+    Beside, Found, Language, MAX_SETTING_FILE_LEN, Problem, SettingsFile, SetupAtStart, Shown,
+    Source, Store, Text, Unusable,
 };
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::setup::{RelaySetup, SetupError};
@@ -118,6 +118,18 @@ fn link(to: &Path, at: &Path) -> bool {
     made.is_ok()
 }
 
+/// A problem as it stands on a screen: whether it is of the file beside the
+/// program, the path of any other, the sentence, and the rows below it.
+fn said(problem: &Problem) -> (bool, String, Text, Vec<String>) {
+    let (is_beside, path) = match &problem.of {
+        Some(SettingsFile::Stored(path)) => (false, path.as_str().to_owned()),
+        Some(SettingsFile::BesideProgram) => (true, String::new()),
+        None => (false, String::new()),
+    };
+    let rows = problem.rows.iter().map(Shown::as_str).map(str::to_owned);
+    (is_beside, path, problem.sentence, rows.collect())
+}
+
 /// The relay that was found, and where.
 #[track_caller]
 fn relay(found: Found) -> (String, Source, Beside) {
@@ -164,7 +176,7 @@ fn without_a_file_there_is_nothing_and_no_problem() {
     ));
     let (setup, note) = found.at_start();
     assert!(matches!(setup, SetupAtStart::Missing));
-    assert_eq!(note, None);
+    assert!(note.is_empty());
     assert!(found.into_setup().is_none());
     assert!(!places.folder().exists(), "a look makes nothing");
 }
@@ -176,10 +188,8 @@ fn a_text_that_is_stored_is_found_again() {
     let pasted = format!(" \u{201c}{}\u{201d}\r\n", text(STORED));
     let setup = places.store().store(&pasted).unwrap();
     assert_eq!(setup.relay.authority(), STORED);
-    assert_eq!(
-        fs::read_to_string(places.stored()).unwrap(),
-        format!("{}\n", text(STORED))
-    );
+    let written = fs::read_to_string(places.stored()).unwrap();
+    assert!(written == format!("{}\n", text(STORED)), "something else");
     let found = places.store().find();
     let (setup, note) = found.at_start();
     let SetupAtStart::Ready(relay) = setup else {
@@ -188,7 +198,7 @@ fn a_text_that_is_stored_is_found_again() {
     assert_eq!(relay.host_and_port.as_str(), STORED);
     assert!(relay.has_token);
     assert_eq!(relay.source, Source::Stored);
-    assert_eq!(note, None);
+    assert!(note.is_empty());
     let setup = found.into_setup().unwrap();
     assert!(setup.access_token.unwrap().expose() == TOKEN);
     // Another one takes its place.
@@ -236,7 +246,8 @@ fn the_stored_text_wins_over_the_file_beside() {
     // One that could not be used is said all the same.
     places.put_beside("hello");
     let found = places.store().find();
-    assert_eq!(found.at_start().1, Some(Text::SetupNotOne));
+    let beside: Vec<_> = found.at_start().1.iter().map(said).collect();
+    assert_eq!(beside, [(true, String::new(), Text::SetupNotOne, vec![])]);
     let why = Unusable::Setup(SetupError::NotASetupText);
     assert_eq!(relay(found).2, Beside::Unusable(why));
 }
@@ -554,7 +565,10 @@ fn a_text_that_cannot_be_written_leaves_the_one_that_is_there() {
     allow(&places.folder(), 0o700);
     for error in [refused, kept] {
         assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(!format!("{error:?}").contains("rss1."), "{error:?}");
+        assert!(
+            !format!("{error:?}").contains("rss1."),
+            "it quotes the text"
+        );
     }
     assert_eq!(relay_name(&places), STORED);
     // A directory with its name cannot be replaced, and nothing is left beside it.
@@ -632,25 +646,25 @@ fn nothing_that_was_found_shows_the_token_or_the_text() {
     let found = places.store().find();
     let said = format!("{found:?} {:?}", found.at_start());
     assert!(said.contains(STORED));
-    assert!(!said.contains(TOKEN) && !said.contains("rss1."), "{said}");
+    let speaks = said.contains(TOKEN) || said.contains("rss1.");
+    assert!(!speaks, "the text or its token is said");
 }
 
-/// The file on rows of its own, and why in a sentence of the program.
+/// The file above, why in a sentence of the program, and what the system said below
+/// it: there only where the sentence announces it.
 #[test]
 fn an_unusable_file_is_named_with_its_reason() {
-    let file = PathBuf::from("/config/a\nb/relay_setup");
-    let shown = "/config/a\u{fffd}b/relay_setup";
-    let beside = "reachshell-setup.txt";
-    let denied = || Unusable::Io(io::ErrorKind::PermissionDenied);
+    let shown = "/config/a\u{fffd}b/relay_setup".to_owned();
+    let denied = Unusable::Io(io::ErrorKind::PermissionDenied);
     let setup = Unusable::Setup;
     for (why, sentence, words) in [
-        (Unusable::NotYours, Text::FailedIo, None),
-        (Unusable::OpenToOthers, Text::FailedIo, None),
-        (Unusable::NotAFile, Text::FailedNotAFile, None),
+        (Unusable::NotYours, Text::SettingNotYours, None),
+        (Unusable::OpenToOthers, Text::SettingOpenToOthers, None),
+        (Unusable::NotAFile, Text::SettingNotAFile, None),
         (Unusable::TooLong, Text::SetupTooLong, None),
-        (Unusable::Utf16, Text::SetupNotOne, None),
-        (Unusable::NotText, Text::SetupNotOne, None),
-        (denied(), Text::FailedIo, Some("permission denied")),
+        (Unusable::Utf16, Text::SettingUtf16, None),
+        (Unusable::NotText, Text::SettingNotText, None),
+        (denied, Text::SettingNotRead, Some("permission denied")),
         (setup(SetupError::AnInvite), Text::SetupAnInvite, None),
         (setup(SetupError::NotASetupText), Text::SetupNotOne, None),
         (setup(SetupError::Damaged), Text::SetupDamaged, None),
@@ -661,40 +675,77 @@ fn an_unusable_file_is_named_with_its_reason() {
         ),
         (setup(SetupError::TooLong), Text::SetupTooLong, None),
     ] {
-        let problem = |found: &Found| match found.at_start() {
-            (
-                SetupAtStart::Problem {
-                    sentence: said,
-                    rows,
-                },
-                note,
-            ) => {
-                assert_eq!(said, sentence, "{found:?}");
-                let rows = rows.iter().map(Shown::as_str).map(str::to_owned);
-                (rows.collect::<Vec<_>>(), note)
-            }
-            (other, _) => panic!("no problem: {other:?}"),
+        let words: Vec<_> = words.into_iter().map(str::to_owned).collect();
+        let announces = sentence.in_language(Language::En).ends_with("reason:");
+        assert_eq!(announces, !words.is_empty(), "{sentence:?}");
+        let found = Found::StoredUnusable {
+            file: PathBuf::from("/config/a\nb/relay_setup"),
+            why,
         };
-        let rows = |name: &str| {
-            let words = words.map(str::to_owned);
-            std::iter::once(name.to_owned())
-                .chain(words)
-                .collect::<Vec<_>>()
+        let (SetupAtStart::Problem(problem), beside) = found.at_start() else {
+            panic!("no problem: {found:?}");
+        };
+        let expected = (false, shown.clone(), sentence, words.clone());
+        assert_eq!(said(&problem), expected);
+        assert!(beside.is_empty(), "nobody looked there");
+        let Found::StoredUnusable { why, .. } = found else {
+            unreachable!();
         };
         let found = Found::Nothing {
             beside: Beside::Unusable(why),
         };
-        assert_eq!(problem(&found), (rows(beside), Some(sentence)));
-        let Found::Nothing {
-            beside: Beside::Unusable(why),
-        } = found
-        else {
-            unreachable!();
+        let (SetupAtStart::Problem(problem), beside) = found.at_start() else {
+            panic!("no problem: {found:?}");
         };
-        let found = Found::StoredUnusable {
-            file: file.clone(),
-            why,
+        let expected = (true, String::new(), sentence, words);
+        assert_eq!(said(&problem), expected);
+        assert_eq!(beside.iter().map(said).collect::<Vec<_>>(), [expected]);
+    }
+}
+
+#[test]
+fn what_others_can_do_with_the_file_beside_is_said() {
+    for (read, write, expected) in [
+        (true, false, &[Text::BesideCanBeRead][..]),
+        (false, true, &[Text::BesideCanBeChanged]),
+        (
+            true,
+            true,
+            &[Text::BesideCanBeRead, Text::BesideCanBeChanged],
+        ),
+    ] {
+        let places = Places::new();
+        places.put_stored(text(STORED));
+        let Found::Setup { setup, source, .. } = places.store().find() else {
+            panic!("no setup");
         };
-        assert_eq!(problem(&found), (rows(shown), None));
+        let found = Found::Setup {
+            setup,
+            source,
+            beside: Beside::OpenToOthers { read, write },
+        };
+        let sentences: Vec<_> = found.at_start().1.iter().map(said).collect();
+        let of_none = |text: &Text| (false, String::new(), *text, vec![]);
+        let expected: Vec<_> = expected.iter().map(of_none).collect();
+        assert_eq!(sentences, expected);
+    }
+}
+
+/// What is left of a text that could not be removed keeps the stored one with it:
+/// that is what offers "Forget" again.
+#[cfg(unix)]
+#[test]
+fn forget_takes_the_leftovers_first() {
+    let places = Places::new();
+    places.store().store(&text(STORED)).unwrap();
+    // The directory can be written, but not listed: a leftover cannot be found.
+    allow(&places.folder(), 0o300);
+    let failed = places.store().forget();
+    allow(&places.folder(), 0o700);
+    // Root can list any.
+    if failed.is_err() {
+        assert_eq!(relay_name(&places), STORED);
+    } else {
+        assert!(rustix::process::geteuid().is_root(), "it said nothing");
     }
 }

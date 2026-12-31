@@ -7,7 +7,7 @@ use std::time::Duration;
 use egui::{OutputCommand, ViewportEvent, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use reach_app::{App, CLOSE_TIMEOUT, Hosts, InviteState, Screen};
+use reach_app::{App, CLOSE_TIMEOUT, Hosts, InviteState, Screen, Store};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -36,8 +36,9 @@ fn over_store(app: App, hosts: impl Hosts, limit: Duration, store: Store) -> Win
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
     let driver = Driver::spawn(app, hosts, setup, to_window, || {});
-    let ending = Ending::new(driver.clone(), limit);
-    Window::new(driver, effects, store, ending, Arc::default())
+    let settings = Settings::new(store, driver.clone()).unwrap();
+    let ending = Ending::new(driver.clone(), settings.clone(), limit);
+    Window::new(driver, effects, settings, ending, Arc::default())
 }
 
 struct Rig {

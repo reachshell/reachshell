@@ -12,12 +12,12 @@ use std::io::{self, Read, Write as _};
 use std::path::{Path, PathBuf};
 
 use reach_proto::setup::{RelaySetup, SetupError};
-use reach_text::{Shown, shown_line, shown_name};
+use reach_text::shown_line;
 use zeroize::Zeroizing;
 
 use crate::model::path;
 use crate::platform::{self, Opened};
-use crate::{Language, SetupAtStart, Source, Text, relay_of};
+use crate::{Language, Problem, SettingsFile, SetupAtStart, Source, Text, relay_of};
 
 /// The most that is read of a file, in bytes.
 pub const MAX_SETTING_FILE_LEN: u64 = 4096;
@@ -117,28 +117,27 @@ impl From<io::Error> for Unusable {
 }
 
 impl Unusable {
-    /// The sentence for it, and what the system said, for a row of its own.
-    fn said(&self) -> (Text, Option<Shown>) {
+    /// Of this file. What the system said is there where the sentence announces it.
+    fn problem(&self, of: SettingsFile) -> Problem {
         let sentence = match self {
-            Self::Setup(error) => sentence(error),
+            Self::NotYours => Text::SettingNotYours,
+            Self::OpenToOthers => Text::SettingOpenToOthers,
+            Self::NotAFile => Text::SettingNotAFile,
             Self::TooLong => Text::SetupTooLong,
-            Self::NotAFile => Text::FailedNotAFile,
-            // No sentence of the design says these. The nearest ones stand in until the
-            // maintainer has chosen words (milestone 3, Task 21).
-            Self::Utf16 | Self::NotText => Text::SetupNotOne,
-            Self::NotYours | Self::OpenToOthers | Self::Io(_) => Text::FailedIo,
+            Self::Utf16 => Text::SettingUtf16,
+            Self::NotText => Text::SettingNotText,
+            Self::Setup(error) => sentence(error),
+            Self::Io(_) => Text::SettingNotRead,
         };
-        let words = match self {
-            Self::Io(kind) => Some(shown_line(&kind.to_string())),
-            _ => None,
+        let rows = match self {
+            Self::Io(kind) => vec![shown_line(&kind.to_string())],
+            _ => Vec::new(),
         };
-        (sentence, words)
-    }
-
-    fn problem(&self, file: Shown) -> SetupAtStart {
-        let (sentence, words) = self.said();
-        let rows = std::iter::once(file).chain(words).collect();
-        SetupAtStart::Problem { sentence, rows }
+        Problem {
+            of: Some(of),
+            sentence,
+            rows,
+        }
     }
 }
 
@@ -155,10 +154,10 @@ pub(crate) fn sentence(error: &SetupError) -> Text {
 }
 
 impl Found {
-    /// What the app is started with: its setup, and what the settings say of the
-    /// file beside the program.
+    /// What the app goes on with: its setup, and what the settings say of the file
+    /// beside the program.
     #[must_use]
-    pub fn at_start(&self) -> (SetupAtStart, Option<Text>) {
+    pub fn at_start(&self) -> (SetupAtStart, Vec<Problem>) {
         match self {
             Self::Setup {
                 setup,
@@ -166,16 +165,21 @@ impl Found {
                 beside,
             } => {
                 let relay = relay_of(setup, *source);
-                (SetupAtStart::Ready(relay), beside.note())
+                (SetupAtStart::Ready(relay), beside.problems())
             }
             Self::Nothing { beside } => {
                 let setup = match beside {
-                    Beside::Unusable(why) => why.problem(shown_name(BESIDE_PROGRAM)),
+                    Beside::Unusable(why) => {
+                        SetupAtStart::Problem(why.problem(SettingsFile::BesideProgram))
+                    }
                     _ => SetupAtStart::Missing,
                 };
-                (setup, beside.note())
+                (setup, beside.problems())
             }
-            Self::StoredUnusable { file, why } => (why.problem(path(file)), None),
+            Self::StoredUnusable { file, why } => {
+                let problem = why.problem(SettingsFile::Stored(path(file)));
+                (SetupAtStart::Problem(problem), Vec::new())
+            }
         }
     }
 
@@ -190,13 +194,22 @@ impl Found {
 }
 
 impl Beside {
-    fn note(&self) -> Option<Text> {
+    fn problems(&self) -> Vec<Problem> {
         match self {
-            Self::Unusable(why) => Some(why.said().0),
-            // The settings are to say this one, and there is no sentence for it nor one
-            // that is near. It waits for the maintainer (milestone 3, Task 21).
-            Self::OpenToOthers { .. } => None,
-            Self::Absent | Self::Used | Self::NotUsed => None,
+            Self::Unusable(why) => vec![why.problem(SettingsFile::BesideProgram)],
+            Self::OpenToOthers { read, write } => {
+                let sentences = [
+                    read.then_some(Text::BesideCanBeRead),
+                    write.then_some(Text::BesideCanBeChanged),
+                ];
+                let problem = |sentence| Problem {
+                    of: None,
+                    sentence,
+                    rows: Vec::new(),
+                };
+                sentences.into_iter().flatten().map(problem).collect()
+            }
+            Self::Absent | Self::Used | Self::NotUsed => Vec::new(),
         }
     }
 }
@@ -273,14 +286,15 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// Something of it is still there.
+    /// Something of it can still be there: [`find`](Self::find) says whether it is the
+    /// stored text itself.
     pub fn forget(&self) -> io::Result<()> {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let stored = remove(&directory.join(RELAY_SETUP));
-        // Both, whatever came of the first.
-        remove_leftovers(directory, RELAY_SETUP).and(stored)
+        // The stored one last: as long as it is there the app offers this again.
+        remove_leftovers(directory, RELAY_SETUP)?;
+        remove(&directory.join(RELAY_SETUP))
     }
 
     /// The language that was stored. None also if the file cannot be used: then the

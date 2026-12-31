@@ -1,16 +1,13 @@
 //! Carries out what the app keeps on the disk, on a thread of its own: a disk can
-//! take its time, and "Disconnect" cannot. One thread and not one for each, so that
-//! what was asked for last is what stays.
+//! take its time, and "Disconnect" cannot. One thread and not one for each order,
+//! so that of two the later one stays.
 
 use std::io;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use reach_app::{Driver, Language, Report, Source, Store, relay_of};
 use zeroize::Zeroizing;
-
-/// What waits while the disk is busy. Of a setup text there is one at a time, so
-/// this is how often the language can be switched meanwhile.
-const WAITING: usize = 8;
 
 /// What is to be kept, or not any more.
 pub(crate) enum Keep {
@@ -19,71 +16,157 @@ pub(crate) enum Keep {
     NoSetup,
 }
 
-/// The hand to the disk. The thread ends with it, once it has done what waits.
-pub(crate) struct Settings {
-    orders: SyncSender<Keep>,
-    driver: Driver,
+impl Keep {
+    fn is_language(&self) -> bool {
+        matches!(self, Self::Language(_))
+    }
+}
+
+/// The hand to the disk. The thread goes on until it has done what waits: with the
+/// last clone of this it ends, and the end of the program cuts it off, so whoever
+/// ends that [waits for it](Self::finish) first.
+#[derive(Clone)]
+pub(crate) struct Settings(Arc<Hand>);
+
+struct Hand(Arc<Desk>);
+
+/// Where the orders lie until the thread takes them.
+#[derive(Default)]
+struct Desk {
+    waiting: Mutex<Waiting>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Waiting {
+    /// At most one for the language and one for the setup text, the newest of each.
+    /// Of a setup text the app gives no second one before the answer to the first.
+    orders: Vec<Keep>,
+    /// Whether the thread is at one that it took.
+    is_busy: bool,
+    /// Whether no other comes.
+    is_last: bool,
+}
+
+impl Desk {
+    fn waiting(&self) -> MutexGuard<'_, Waiting> {
+        self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next order, once there is one. None if no other comes.
+    fn next(&self) -> Option<Keep> {
+        let mut waiting = self
+            .changed
+            .wait_while(self.waiting(), |waiting| {
+                waiting.orders.is_empty() && !waiting.is_last
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        waiting.is_busy = !waiting.orders.is_empty();
+        waiting.is_busy.then(|| waiting.orders.remove(0))
+    }
+
+    fn is_done(&self) {
+        self.waiting().is_busy = false;
+        self.changed.notify_all();
+    }
+}
+
+impl Drop for Hand {
+    fn drop(&mut self) {
+        self.0.waiting().is_last = true;
+        self.0.changed.notify_all();
+    }
 }
 
 impl Settings {
     /// Every answer goes to `driver`, and so does the setup text.
-    pub(crate) fn new(store: Store, driver: Driver) -> Self {
-        let (orders, waiting) = sync_channel(WAITING);
-        let settings = Self {
-            orders,
-            driver: driver.clone(),
-        };
-        // Without the thread nobody takes an order, and each is told so.
-        let _ = std::thread::Builder::new()
-            .name("keep the settings".to_owned())
-            .spawn(move || carry_out(&store, &driver, &waiting));
-        settings
+    ///
+    /// # Errors
+    ///
+    /// The system gives no thread. Nobody would answer the app then.
+    pub(crate) fn new(store: Store, driver: Driver) -> io::Result<Self> {
+        let drives = driver.clone();
+        Self::over(driver, move |what| carry_out(&store, &drives, what))
     }
 
-    /// Has this kept, without waiting. The driver gets the answer in any case: the
-    /// app starts no host before it.
+    /// Over whatever carries out an order and gives the answer to it.
+    pub(crate) fn over(
+        driver: Driver,
+        mut carry_out: impl FnMut(Keep) -> Report + Send + 'static,
+    ) -> io::Result<Self> {
+        let desk = Arc::<Desk>::default();
+        let takes = desk.clone();
+        std::thread::Builder::new()
+            .name("keep the settings".to_owned())
+            .spawn(move || {
+                while let Some(what) = takes.next() {
+                    driver.report(carry_out(what));
+                    takes.is_done();
+                }
+            })?;
+        Ok(Self(Arc::new(Hand(desk))))
+    }
+
+    /// Has this kept, without waiting for it. It takes the place of one of its kind
+    /// that still waits: only a language can, and nobody waits for its answer.
     pub(crate) fn keep(&self, what: Keep) {
-        if let Err(not_taken) = self.orders.try_send(what) {
-            let (std::sync::mpsc::TrySendError::Full(what)
-            | std::sync::mpsc::TrySendError::Disconnected(what)) = not_taken;
-            let error = || io::Error::from(io::ErrorKind::ResourceBusy).to_string();
-            self.driver.report(match what {
-                Keep::Language(_) => Report::LanguageStored(Err(error())),
-                Keep::Setup(_) => Report::SetupStored(Err(error())),
-                Keep::NoSetup => Report::SetupForgotten(Err(error())),
-            });
-        }
+        let mut waiting = self.0.0.waiting();
+        waiting
+            .orders
+            .retain(|one| one.is_language() != what.is_language());
+        waiting.orders.push(what);
+        drop(waiting);
+        self.0.0.changed.notify_all();
+    }
+
+    /// Blocks until all that was to be kept is, for at most `limit`. Whether that is
+    /// so.
+    pub(crate) fn finish(&self, limit: Duration) -> bool {
+        let has_work = |waiting: &mut Waiting| waiting.is_busy || !waiting.orders.is_empty();
+        let desk = &self.0.0;
+        let (waiting, waited) = desk
+            .changed
+            .wait_timeout_while(desk.waiting(), limit, has_work)
+            .unwrap_or_else(PoisonError::into_inner);
+        drop(waiting);
+        !waited.timed_out()
     }
 }
 
-fn carry_out(store: &Store, driver: &Driver, waiting: &Receiver<Keep>) {
+fn carry_out(store: &Store, driver: &Driver, what: Keep) -> Report {
     let words = |error: io::Error| error.to_string();
-    for what in waiting {
-        let report = match what {
-            Keep::Language(language) => {
-                Report::LanguageStored(store.set_language(language).map_err(words))
+    match what {
+        Keep::Language(language) => {
+            Report::LanguageStored(store.set_language(language).map_err(words))
+        }
+        Keep::Setup(text) => {
+            let stored = store.store(&text).map(|setup| {
+                let relay = relay_of(&setup, Source::Stored);
+                // Before the report, after which a host can start.
+                driver.set_setup(Some(setup));
+                relay
+            });
+            Report::SetupStored(stored.map_err(words))
+        }
+        Keep::NoSetup => {
+            let failed = store.forget().err().map(words);
+            // What is in force now is what lies there, whatever was removed.
+            let found = store.find();
+            let (setup, beside) = found.at_start();
+            driver.set_setup(found.into_setup());
+            Report::SetupForgotten {
+                failed,
+                setup,
+                beside,
             }
-            Keep::Setup(text) => {
-                let stored = store.store(&text).map(|setup| {
-                    let relay = relay_of(&setup, Source::Stored);
-                    // Before the report, after which a host can start.
-                    driver.set_setup(Some(setup));
-                    relay
-                });
-                Report::SetupStored(stored.map_err(words))
-            }
-            Keep::NoSetup => {
-                let forgotten = store.forget().map(|()| driver.set_setup(None));
-                Report::SetupForgotten(forgotten.map_err(words))
-            }
-        };
-        driver.report(report);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::mpsc::channel;
     use std::time::Duration;
 
     use reach_app::{Action, Found, Frame, Screen, Text};
@@ -101,6 +184,7 @@ mod tests {
     /// An app at Setup, over a disk that is asked as the window asks it.
     struct Rig {
         settings: Settings,
+        driver: Driver,
         effects: mpsc::Receiver<reach_app::Effect>,
         _ends: oneshot::Sender<()>,
     }
@@ -112,14 +196,15 @@ mod tests {
             let app = setting_up(Language::En, None);
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
             Self {
-                settings: Settings::new(store, driver),
+                settings: Settings::new(store, driver.clone()).unwrap(),
+                driver,
                 effects,
                 _ends: ends,
             }
         }
 
         fn does(&mut self, action: Action) {
-            self.settings.driver.act(action);
+            self.driver.act(action);
             while let Ok(effect) = self.effects.try_recv() {
                 crate::app::keeps(effect, &self.settings);
             }
@@ -128,7 +213,7 @@ mod tests {
         /// Tells the app that a setup is there, which nobody gave the driver, and
         /// asks for help.
         fn starts_a_host_if_it_is_let(&self) -> bool {
-            let driver = &self.settings.driver;
+            let driver = &self.driver;
             driver.act(Action::PasteSetup(setup().encode()));
             let relay = relay_of(&setup(), Source::Stored);
             driver.report(Report::SetupStored(Ok(relay)));
@@ -141,7 +226,7 @@ mod tests {
         async fn until(&self, what: &str, is_so: impl Fn(&Screen) -> bool) -> Frame {
             let looks = async {
                 loop {
-                    let frame = self.settings.driver.frame(0..0);
+                    let frame = self.driver.frame(0..0);
                     if is_so(&frame.screen) {
                         return frame;
                     }
@@ -164,7 +249,7 @@ mod tests {
         let found = store(place.path()).find();
         assert!(matches!(&found, Found::Setup { setup: found, .. } if *found == setup()));
         rig.does(Action::GetHelp);
-        assert!(rig.settings.driver.has_host(), "the driver has no setup");
+        assert!(rig.driver.has_host(), "the driver has no setup");
     }
 
     #[tokio::test]
@@ -189,29 +274,116 @@ mod tests {
         rig.does(Action::PasteSetup(setup().encode()));
         let frame = rig.until(
             "problem",
-            |screen| matches!(screen, Screen::Setup(setup) if setup.problem.is_some()),
+            |screen| matches!(screen, Screen::Setup(setup) if !setup.problems.is_empty()),
         );
         let Screen::Setup(shown) = frame.await.screen else {
             unreachable!();
         };
-        assert_eq!(shown.problem.unwrap().0, Text::FailedIo);
+        assert_eq!(shown.problems[0].sentence, Text::SetupNotStored);
         assert!(!rig.starts_a_host_if_it_is_let());
     }
 
-    /// The app would wait for the answer for ever, and start no host.
+    /// The file beside the program is looked for again, and not only at the start.
     #[tokio::test]
-    async fn an_order_that_nobody_takes_is_answered() {
-        let mut rig = Rig::new(Store::new(None, None));
-        let (orders, waiting) = sync_channel(1);
-        rig.settings.orders = orders;
-        rig.settings.keep(Keep::Language(Language::De));
+    async fn after_forget_the_file_beside_is_with_the_driver() {
+        let (place, program) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let store = Store::new(Some(place.path().into()), Some(program.path().into()));
+        let mut rig = Rig::new(store);
         rig.does(Action::PasteSetup(setup().encode()));
-        let has_problem =
-            |screen: &Screen| matches!(screen, Screen::Setup(setup) if setup.problem.is_some());
-        rig.until("problem while it is busy", has_problem).await;
-        drop(waiting);
+        rig.until("Start", |screen| matches!(screen, Screen::Start(_)))
+            .await;
+        let beside = setup().encode();
+        std::fs::write(program.path().join("reachshell-setup.txt"), &*beside).unwrap();
+        rig.does(Action::OpenSettings);
+        rig.does(Action::ForgetSetup);
+        rig.until(
+            "Start with the file beside",
+            |screen| matches!(screen, Screen::Start(start) if start.relay.source == Source::BesideProgram),
+        )
+        .await;
+        rig.does(Action::GetHelp);
+        assert!(rig.driver.has_host(), "the driver has no setup");
+    }
+
+    /// Something is left of the text, and what the app goes on with is what is there.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_forget_that_fails_leaves_the_app_with_what_is_there() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let place = tempfile::tempdir().unwrap();
+        let mut rig = Rig::new(store(place.path()));
         rig.does(Action::PasteSetup(setup().encode()));
-        rig.until("problem without a thread", has_problem).await;
+        rig.until("Start", |screen| matches!(screen, Screen::Start(_)))
+            .await;
+        rig.does(Action::OpenSettings);
+        // Nothing can be removed from it. Root can all the same.
+        let folder = place.path().join("reachshell");
+        let allow = |mode| {
+            std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o500);
+        let is_root = std::fs::write(folder.join("x"), "").is_ok();
+        rig.does(Action::ForgetSetup);
+        assert!(rig.settings.finish(PATIENCE));
+        allow(0o700);
+        if is_root {
+            return;
+        }
+        let Screen::Settings(shown) = rig.driver.frame(0..0).screen else {
+            panic!("not the settings");
+        };
+        assert_eq!(shown.problems[0].sentence, Text::SetupNotForgotten);
+        assert_eq!(shown.relay.unwrap().source, Source::Stored);
+        rig.does(Action::LeaveSettings);
+        rig.does(Action::GetHelp);
+        assert!(rig.driver.has_host(), "the driver has no setup");
+    }
+
+    /// However often it is switched while the disk is busy with something else.
+    #[tokio::test]
+    async fn the_language_that_was_chosen_last_wins_on_a_slow_disk() {
+        let rig = Rig::new(Store::new(None, None));
+        let (goes_on, waits) = channel::<()>();
+        let (tell, told) = channel();
+        let settings = Settings::over(rig.driver.clone(), move |what| {
+            if let Keep::Language(language) = what {
+                tell.send(language).unwrap();
+            }
+            let _ = waits.recv_timeout(PATIENCE);
+            Report::LanguageStored(Ok(()))
+        })
+        .unwrap();
+        settings.keep(Keep::Language(Language::En));
+        assert_eq!(told.recv_timeout(PATIENCE), Ok(Language::En));
+        for _ in 0..50 {
+            settings.keep(Keep::Language(Language::En));
+            settings.keep(Keep::Language(Language::De));
+        }
+        assert!(!settings.finish(Duration::from_millis(1)), "it is busy");
+        drop(goes_on);
+        assert!(settings.finish(PATIENCE));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [Language::De]);
+    }
+
+    /// A switch of the language does not cost what was pasted.
+    #[tokio::test]
+    async fn a_language_does_not_take_the_place_of_a_setup_text() {
+        let rig = Rig::new(Store::new(None, None));
+        let (goes_on, waits) = channel::<()>();
+        let (tell, told) = channel();
+        let settings = Settings::over(rig.driver.clone(), move |what| {
+            tell.send(what.is_language()).unwrap();
+            let _ = waits.recv_timeout(PATIENCE);
+            Report::LanguageStored(Ok(()))
+        })
+        .unwrap();
+        settings.keep(Keep::Language(Language::En));
+        assert_eq!(told.recv_timeout(PATIENCE), Ok(true));
+        settings.keep(Keep::Setup(setup().encode()));
+        settings.keep(Keep::Language(Language::De));
+        drop(goes_on);
+        assert!(settings.finish(PATIENCE));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [false, true]);
     }
 
     #[tokio::test]

@@ -97,6 +97,39 @@ texts! {
     SetupTooLong,
     SetupBadRelay,
 
+    // Why a file with a setup text is not used. Above it stands which file it is.
+    SettingNotYours,
+    SettingOpenToOthers,
+    SettingUtf16,
+    SettingNotText,
+    SettingNotAFile,
+    /// What the system said is on a row of its own, as after the next two.
+    SettingNotRead,
+    SetupNotStored,
+    SetupNotForgotten,
+
+    // The settings file beside the program.
+    /// Above the sentence that says why.
+    BesideUnusable,
+    BesideCanBeRead,
+    BesideCanBeChanged,
+
+    // Settings, and the relay on Start.
+    /// Where [`App::watches_frames`](crate::App::watches_frames) is false.
+    FramesNotWatched,
+    /// The relay's host and port stand beside it, and then the next ones.
+    Relay,
+    WithToken,
+    WithoutToken,
+    FromSetupText,
+    FromBesideProgram,
+    Back,
+    ReplaceSetup,
+    Forget,
+    /// The path of their folder stands beside it.
+    AuditLogs,
+    Version,
+
     // Start.
     StartHeading,
     /// The heading of the card and its button.
@@ -420,7 +453,15 @@ mod tests {
     #[test]
     fn few_sentences_are_the_same_in_both() {
         // The last one is the head of a command: a number and a shell.
-        const SAME: &[&str] = &["Relay", "OK", "EN", "DE", "reachshell", "#{n} · {shell}"];
+        const SAME: &[&str] = &[
+            "Relay",
+            "OK",
+            "EN",
+            "DE",
+            "Version",
+            "reachshell",
+            "#{n} · {shell}",
+        ];
         for text in Text::ALL {
             let english = text.in_language(Language::En);
             if english == text.in_language(Language::De) {

@@ -60,6 +60,59 @@ pub(super) fn de(text: Text) -> &'static str {
              Frage die Person, die dir hilft, nach einem neuen."
         }
 
+        // Why a file with a setup text is not used.
+        Text::SettingNotYours => {
+            "Diese Datei gehört einem anderen Benutzer dieses Computers und wird nicht verwendet. \
+             Füge deinen Einrichtungs-Text noch einmal ein."
+        }
+        Text::SettingOpenToOthers => {
+            "Andere Benutzer dieses Computers haben Zugriff auf diese Datei, deshalb wird sie \
+             nicht verwendet. Füge deinen Einrichtungs-Text noch einmal ein."
+        }
+        Text::SettingUtf16 => {
+            "Diese Datei ist als UTF-16 gespeichert. Speichere sie als UTF-8 oder erstelle sie \
+             mit „reachshell setup-text --output“."
+        }
+        Text::SettingNotText => "Diese Datei ist keine Textdatei.",
+        Text::SettingNotAFile => {
+            "Das ist eine Verknüpfung oder ein Ordner und keine Datei. Sie wird nicht verwendet."
+        }
+        Text::SettingNotRead => "Diese Datei konnte nicht gelesen werden. Hier ist der Grund:",
+        Text::SetupNotStored => {
+            "Der Einrichtungs-Text konnte nicht gespeichert werden. Hier ist der Grund:"
+        }
+        Text::SetupNotForgotten => {
+            "Der Einrichtungs-Text konnte nicht vollständig entfernt werden. Hier ist der Grund:"
+        }
+
+        // The settings file beside the program.
+        Text::BesideUnusable => {
+            "Die Einstellungsdatei neben dem Programm kann nicht verwendet werden:"
+        }
+        Text::BesideCanBeRead => {
+            "Andere können die Einstellungsdatei neben dem Programm lesen, auch einen \
+             Zugangsschlüssel darin."
+        }
+        Text::BesideCanBeChanged => {
+            "Andere können die Einstellungsdatei neben dem Programm ändern und damit das Relay."
+        }
+
+        // Settings, and the relay on Start.
+        Text::FramesNotWatched => {
+            "Auf diesem System kann das Programm nicht erkennen, ob sein Fenster noch gezeichnet \
+             wird. Wenn es hängt, wird eine Sitzung nicht von selbst beendet."
+        }
+        Text::Relay => "Relay",
+        Text::WithToken => "mit Zugangsschlüssel",
+        Text::WithoutToken => "ohne Zugangsschlüssel",
+        Text::FromSetupText => "aus deinem Einrichtungs-Text",
+        Text::FromBesideProgram => "aus der Datei neben dem Programm",
+        Text::Back => "Zurück",
+        Text::ReplaceSetup => "Einrichtungs-Text ersetzen",
+        Text::Forget => "Vergessen",
+        Text::AuditLogs => "Protokolle",
+        Text::Version => "Version",
+
         // Start.
         Text::StartHeading => "Was möchtest du tun?",
         Text::GetHelp => "Hilfe bekommen",

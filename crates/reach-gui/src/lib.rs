@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 
 use app::Window;
 use life::{Ending, Instance};
+use settings::Settings;
 
 const NO_ARGUMENT: &str = "reachshell-app takes no argument except --version.";
 const NOT_AS_ROOT: &str = "reachshell-app does not run as root. In a terminal, use: \
@@ -129,7 +130,11 @@ fn open() -> Over {
     let Ok((driver, effects)) = drive(app, hosts, setup, wake) else {
         return Over::NeverOpened;
     };
-    let over = run_window(driver, effects, store, CLOSE_TIMEOUT, |drawn| {
+    // Before the window: no host can have been started.
+    let Ok(settings) = Settings::new(store, driver.clone()) else {
+        return Over::NeverOpened;
+    };
+    let over = run_window(driver, effects, settings, CLOSE_TIMEOUT, |drawn| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
@@ -156,10 +161,10 @@ fn first(store: &Store, instance: &Instance, log_folder: PathBuf) -> (App, Optio
         return (App::already_open(language), None);
     }
     let found = store.find();
-    let (setup, beside_note) = found.at_start();
+    let (setup, beside) = found.at_start();
     let start = Start {
         language,
-        beside_note,
+        beside,
         ..start(setup, log_folder)
     };
     (App::new(start, Instant::now()), found.into_setup())
@@ -188,17 +193,18 @@ impl Over {
 }
 
 /// Runs the window over this driver with `toolkit`, and disconnects and waits for
-/// up to `limit` for the host, for whatever reason that returned.
+/// up to `limit` for the host, and then for the settings, for whatever reason that
+/// returned.
 fn run_window(
     driver: Driver,
     effects: mpsc::Receiver<reach_app::Effect>,
-    store: Store,
+    settings: Settings,
     limit: Duration,
     toolkit: impl FnOnce(Window) -> eframe::Result,
 ) -> Over {
-    let ending = Ending::new(driver.clone(), limit);
+    let ending = Ending::new(driver.clone(), settings.clone(), limit);
     let was_drawn = Arc::<AtomicBool>::default();
-    let window = Window::new(driver, effects, store, ending.clone(), was_drawn.clone());
+    let window = Window::new(driver, effects, settings, ending.clone(), was_drawn.clone());
     let ran = toolkit(window);
     ending.end();
     match ran {
@@ -214,7 +220,7 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
     Start {
         language: Language::En,
         setup,
-        beside_note: None,
+        beside: Vec::new(),
         elevated: reach_host::is_elevated(),
         can_elevate: false,
         shows_folder: platform::shows_folder(),
@@ -303,7 +309,7 @@ mod tests {
     use reach_app::{Action, Screen, Text};
 
     use super::*;
-    use crate::draw::scripted::{Script, scripted_host, setup, started};
+    use crate::draw::scripted::{NeverStarted, Script, scripted_host, setup, started};
 
     const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -347,8 +353,8 @@ mod tests {
         let _until_the_end = before(script);
         #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
         let runs = tokio::task::spawn_blocking(move || {
-            let store = Store::new(None, None);
-            let over = run_window(driver.clone(), effects, store, limit, toolkit);
+            let settings = Settings::new(Store::new(None, None), driver.clone()).unwrap();
+            let over = run_window(driver.clone(), effects, settings, limit, toolkit);
             let has_had_its_time = limit < PATIENCE;
             assert_eq!(driver.has_host(), has_had_its_time, "the host");
             over
@@ -401,6 +407,30 @@ mod tests {
         assert_eq!(over.sentence(), Some(sentence), "the driver failed");
     }
 
+    /// The program ends when this returns, and with it the thread that writes.
+    #[tokio::test]
+    async fn what_a_person_set_just_before_closing_is_kept() {
+        let place = tempfile::tempdir().unwrap();
+        let store = || Store::new(Some(place.path().to_owned()), None);
+        for language in [Language::De, Language::En].repeat(10) {
+            let (to_window, effects) = mpsc::channel(EFFECTS);
+            let (_ends, end) = tokio::sync::oneshot::channel();
+            let before = match language {
+                Language::De => Language::En,
+                Language::En => Language::De,
+            };
+            let app = started(before, false);
+            let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
+            let settings = Settings::new(store(), driver.clone()).unwrap();
+            run_window(driver.clone(), effects, settings, PATIENCE, |mut window| {
+                driver.act(Action::SetLanguage(language));
+                draw(&mut window);
+                Ok(())
+            });
+            assert_eq!(store().language(), Some(language));
+        }
+    }
+
     #[test]
     fn a_refused_argument_is_said_without_the_argument() {
         let asks = |arguments: &[&str]| asked(arguments.iter().map(OsString::from));
@@ -430,7 +460,7 @@ mod tests {
         let begins = |store: &Store, instance| first(store, &instance, PathBuf::from("/logs"));
 
         let (app, found) = begins(&store, Instance::CannotLock);
-        assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problem.is_none()));
+        assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problems.is_empty()));
         assert_eq!(app.language(), Language::En);
         assert!(found.is_none());
 
@@ -445,7 +475,7 @@ mod tests {
         let Screen::Settings(settings) = app.screen() else {
             panic!("{:?}", app.screen());
         };
-        assert_eq!(settings.beside, Some(Text::SetupNotOne));
+        assert_eq!(settings.beside[0].sentence, Text::SetupNotOne);
 
         // A second one speaks the same language, and gets nothing to start with.
         let (app, found) = begins(&store, Instance::AlreadyOpen);

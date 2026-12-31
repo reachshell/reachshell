@@ -33,6 +33,18 @@ pub fn relay_of(setup: &RelaySetup, source: Source) -> Relay {
     }
 }
 
+impl Relay {
+    /// What stands beside it: whether there is an access token.
+    #[must_use]
+    pub fn access(&self) -> Text {
+        if self.has_token {
+            Text::WithToken
+        } else {
+            Text::WithoutToken
+        }
+    }
+}
+
 /// Where the setup text in force came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Source {
@@ -40,6 +52,37 @@ pub enum Source {
     Stored,
     /// It is in the file beside the program.
     BesideProgram,
+}
+
+impl Source {
+    /// What stands beside the relay.
+    #[must_use]
+    pub fn text(self) -> Text {
+        match self {
+            Self::Stored => Text::FromSetupText,
+            Self::BesideProgram => Text::FromBesideProgram,
+        }
+    }
+}
+
+/// The file with a setup text that a [`Problem`] is of.
+#[derive(Clone, Debug)]
+pub enum SettingsFile {
+    /// The one the app stored, with its path.
+    Stored(Shown),
+    /// The one beside the program. Drawn as [`Text::BesideUnusable`].
+    BesideProgram,
+}
+
+/// What went wrong with the settings, drawn from top to bottom.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    /// The file that cannot be used. None if it is of none, or the sentence names it.
+    pub of: Option<SettingsFile>,
+    /// What there is to say.
+    pub sentence: Text,
+    /// What belongs to it, on rows of its own: what the system said, as a rule.
+    pub rows: Vec<Shown>,
 }
 
 /// The one screen the window shows.
@@ -74,8 +117,8 @@ pub enum Screen {
 #[derive(Clone, Debug)]
 pub struct SetupScreen {
     /// Why the setup text that is there, or the one that was pasted last, cannot be
-    /// used, and what belongs to it on rows of its own.
-    pub problem: Option<(Text, Vec<Shown>)>,
+    /// used, or what could not be done with it.
+    pub problems: Vec<Problem>,
     /// Whether another one is in force, which this one is to replace. Then there is
     /// a way back.
     pub replacing: bool,
@@ -88,7 +131,7 @@ pub struct SettingsScreen {
     pub relay: Option<Relay>,
     /// What there is to say of the file beside the program, whether or not it is
     /// the one in force.
-    pub beside: Option<Text>,
+    pub beside: Vec<Problem>,
     /// Where the audit logs are, on a row of its own.
     pub log_folder: Shown,
     /// The version of the app.
@@ -96,8 +139,8 @@ pub struct SettingsScreen {
     /// Whether a session ends if the window should draw and does not. The settings
     /// have to say it if not.
     pub frames_watched: bool,
-    /// What went wrong, and what belongs to it on rows of its own.
-    pub problem: Option<(Text, Vec<Shown>)>,
+    /// What went wrong.
+    pub problems: Vec<Problem>,
 }
 
 /// Start.
@@ -107,9 +150,9 @@ pub struct StartScreen {
     pub relay: Relay,
     /// Whether the app, and so every command, has administrator rights.
     pub elevated: bool,
-    /// What went wrong, and what belongs to it on rows of its own. Nothing sets
-    /// it yet: it is for a restart as administrator that failed.
-    pub problem: Option<(Text, Vec<Shown>)>,
+    /// What went wrong: with a setup text whose disk answered only when the person had
+    /// come here, and later with a restart as administrator.
+    pub problems: Vec<Problem>,
 }
 
 /// The time before a helper connects.
