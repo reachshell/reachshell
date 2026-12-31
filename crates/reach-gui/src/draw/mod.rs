@@ -25,11 +25,11 @@ pub(crate) mod testing;
 mod tests;
 mod turn;
 
-use egui::{Id, Label, Rect, Ui, UiBuilder};
+use egui::{Id, Label, PointerButton, Rect, Ui, UiBuilder};
 use reach_app::{Action, Control, Filled, Frame, Language, Note, Offer, Screen, Shown, Text, fill};
 
 use look::{BUTTON_HEIGHT, GAP, Tone};
-use turn::{Turn, drop_keys};
+use turn::{By, Turn, drop_keys};
 
 /// Draws the screen, with one control for each offer and no other, and adds what
 /// the person did to `out`, in the order it was done.
@@ -171,9 +171,14 @@ impl Pen<'_> {
         };
         let words = text.in_language(self.language());
         let at = UiBuilder::new().scope_id(Self::id(control));
-        let clicked =
-            ui.scope_builder(at, |ui| look::button(ui, words, control, enabled).clicked());
-        if clicked.inner && self.turn.counts(ui, control) {
+        let button = ui.scope_builder(at, |ui| look::button(ui, words, control, enabled));
+        let button = button.inner;
+        let by = if button.clicked_by(PointerButton::Primary) {
+            By::Pointer
+        } else {
+            By::Key
+        };
+        if button.clicked() && self.turn.counts(ui, control, by) {
             self.out.push(action);
             if matches!(control, Control::GetHelp | Control::NewInvite) {
                 self.turn.has_started(ui);

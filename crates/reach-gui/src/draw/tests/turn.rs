@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 use egui::{Event, Key, Modifiers};
-use reach_app::{Action, KEYS_AFTER, Language, Screen, Text};
+use reach_app::{Action, App, KEYS_AFTER, Language, Screen, Text};
 
-use super::{are, boxes, click, key, tab_to};
+use super::{are, boxes, click, key, let_go, tab_to};
 use crate::draw::scripted::{
     asked, asked_a_while_ago, connecting, ended, invite_ends, invited, live, relay_is_called,
     started, starting, with_digits,
@@ -317,9 +317,141 @@ fn a_press_that_begins_in_the_first_second_starts_nothing() {
     window.frame_with(vec![key(Key::Enter)]);
     window.frame_with(vec![key(Key::Space)]);
     are(&window.actions(), &[]);
+    window.frame_with(vec![let_go(Key::Enter), let_go(Key::Space)]);
     window.pass(1.0);
     window.frame_with(vec![key(Key::Enter)]);
     are(&window.actions(), &[Action::NewInvite]);
+}
+
+/// A slow frame can have the release of one click and the press of the next. Each
+/// click goes by its own press, whichever of the two the toolkit reports.
+#[test]
+fn a_click_is_dated_by_its_own_press_also_with_the_next_one_in_its_frame() {
+    let new = Text::NewInvite.in_language(Language::En);
+    for whole_second_click in [false, true] {
+        let mut app = invited(Language::En);
+        invite_ends(&mut app, std::time::Instant::now());
+        let mut window = Window::quick_and_still(&invited(Language::En));
+        window.harness.state_mut().frame = frame_of(&app);
+        window.harness.step();
+        let at = window.control(new).rect.center();
+        window.frame_with(vec![Event::PointerMoved(at)]);
+        window.pass(0.8);
+        window.frame_with(vec![button(at, true)]);
+        window.pass(0.3);
+        let mut events = vec![button(at, false), button(at, true)];
+        if whole_second_click {
+            events.push(button(at, false));
+        }
+        window.frame_with(events);
+        are(&window.actions(), &[]);
+        if !whole_second_click {
+            // The second click is as good as any.
+            window.frame_with(vec![button(at, false)]);
+            are(&window.actions(), &[Action::NewInvite]);
+        }
+    }
+}
+
+/// A key that is held repeats. It was pressed once, and that is when it counts.
+#[test]
+fn a_held_enter_starts_and_allows_nothing_once_the_second_is_over() {
+    let start = || started(Language::En, false);
+    let six = || with_digits(asked_a_while_ago(Language::En, "anna"), 6);
+    let end = || {
+        let mut app = invited(Language::En);
+        invite_ends(&mut app, std::time::Instant::now());
+        app
+    };
+    let words = |text: Text| text.in_language(Language::En);
+    let allow = words(Text::AllowConnection);
+    let screens: [(&dyn Fn() -> App, _, _); 4] = [
+        (&start, words(Text::GetHelp), Action::GetHelp),
+        (&end, words(Text::NewInvite), Action::NewInvite),
+        (&six, allow, Action::Allow),
+        (&six, boxes(Language::En), Action::Allow),
+    ];
+    for (next, name, action) in screens {
+        for held in [Key::Enter, Key::Space] {
+            if held == Key::Space && name == boxes(Language::En) {
+                continue;
+            }
+            let mut window = Window::quick(invited(Language::En));
+            window.turn_to(next());
+            for _ in 0..8 {
+                if window.focused().as_deref() != Some(name) {
+                    window.frame_with(vec![key(Key::Tab)]);
+                    window.frame_with(vec![let_go(Key::Tab)]);
+                }
+            }
+            assert_eq!(window.focused().as_deref(), Some(name));
+            // As a system sends it: the press again and again.
+            for _ in 0..80 {
+                window.frame_with(vec![key(held)]);
+            }
+            are(&window.actions(), &[]);
+            window.frame_with(vec![let_go(held)]);
+            window.frame_with(vec![key(held)]);
+            are(&window.actions(), std::slice::from_ref(&action));
+        }
+    }
+}
+
+/// A click that is good by itself does not make the held key good that is in its
+/// frame.
+#[test]
+fn a_held_enter_is_not_helped_by_a_click_in_its_frame() {
+    let six = || with_digits(asked_a_while_ago(Language::En, "anna"), 6);
+    let words = |text: Text| text.in_language(Language::En);
+    for name in [boxes(Language::En), words(Text::AllowConnection)] {
+        let mut window = Window::quick(invited(Language::En));
+        window.turn_to(six());
+        for _ in 0..8 {
+            if window.focused().as_deref() != Some(name) {
+                window.frame_with(vec![key(Key::Tab)]);
+                window.frame_with(vec![let_go(Key::Tab)]);
+            }
+        }
+        let mut held = || window.frame_with(vec![key(Key::Enter)]);
+        (0..70).for_each(|_| held());
+        // On the control itself, so that it keeps the focus, but no click: the
+        // pointer has moved too far for one.
+        let rect = window.control(name).rect;
+        let [from, to] = [rect.left_center(), rect.right_center()];
+        let [from, to] = [from + egui::vec2(3.0, 0.0), to - egui::vec2(3.0, 0.0)];
+        window.frame_with(vec![Event::PointerMoved(from), button(from, true)]);
+        window.frame_with(vec![Event::PointerMoved(to), key(Key::Enter)]);
+        window.frame_with(vec![button(to, false), key(Key::Enter)]);
+        assert_eq!(window.focused().as_deref(), Some(name));
+        are(&window.actions(), &[]);
+    }
+}
+
+/// Not even a key that repeats is held back from a way out.
+#[test]
+fn a_held_enter_never_holds_back_a_way_out() {
+    for (next, text, action) in [
+        (
+            asked_a_while_ago(Language::En, "anna"),
+            Text::Deny,
+            Action::Deny,
+        ),
+        (
+            live(Language::En, "anna"),
+            Text::Disconnect,
+            Action::Disconnect,
+        ),
+        (ended(Language::En, "anna"), Text::Close, Action::Close),
+    ] {
+        let name = text.in_language(Language::En);
+        let mut window = Window::quick_and_still(&next);
+        // Held since before the focus came to the button.
+        window.frame_with(vec![key(Key::Enter)]);
+        tab_to(&mut window, name);
+        window.actions();
+        window.frame_with(vec![key(Key::Enter)]);
+        are(&window.actions(), &[action]);
+    }
 }
 
 /// "Get help" and "Allow connection" are held back as "New invite" is.
@@ -346,7 +478,7 @@ fn nothing_is_started_or_allowed_in_the_first_second() {
     window.tap(at);
     window.frame_with(vec![]);
     assert!(window.focused().is_some());
-    window.frame_with(vec![key(Key::Enter)]);
+    window.frame_with(vec![key(Key::Enter), let_go(Key::Enter)]);
     are(&window.actions(), &[]);
     window.pass(1.0);
     window.frame_with(vec![key(Key::Enter)]);

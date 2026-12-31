@@ -24,10 +24,19 @@ fn are(actions: &[Action], expected: &[Action]) {
 }
 
 fn key(key: Key) -> Event {
+    key_event(key, true)
+}
+
+/// The end of [`key`].
+fn let_go(key: Key) -> Event {
+    key_event(key, false)
+}
+
+fn key_event(key: Key, pressed: bool) -> Event {
     Event::Key {
         key,
         physical_key: None,
-        pressed: true,
+        pressed,
         repeat: false,
         modifiers: Modifiers::NONE,
     }

@@ -10,6 +10,7 @@ use egui::{Align2, CursorIcon, FontId, Rect, Sense, Ui, UiBuilder, Vec2, WidgetI
 use reach_app::{Action, ApprovalScreen, Control, Language, Text, Value};
 
 use super::look::{self, BUTTON_HEIGHT, Tone};
+use super::turn::By;
 use super::{Pen, label_not_verified, named, say, toned};
 
 const BOXES: usize = 6;
@@ -129,7 +130,8 @@ fn code_boxes(ui: &mut Ui, screen: &ApprovalScreen, pen: &mut Pen<'_>) {
 /// Makes actions of the keys, in the order they were typed. Whether they count is
 /// the model's to say.
 fn take_keys(ui: &Ui, pen: &mut Pen<'_>) {
-    let allow = pen.offered(Control::Allow) == Some(true) && pen.turn.counts(ui, Control::Allow);
+    let allow =
+        pen.offered(Control::Allow) == Some(true) && pen.turn.counts(ui, Control::Allow, By::Key);
     ui.input(|input| {
         for event in &input.events {
             match event {

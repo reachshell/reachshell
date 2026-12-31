@@ -275,6 +275,38 @@ fn has_to_say(name: &str) -> Vec<Says> {
     }
 }
 
+/// What a failure says of two lists that differ: neither an invite nor a digit of
+/// the code, though here they are nobody's.
+fn masked(said: &[String], expected: &[String]) -> String {
+    let mask = |texts: &[String]| -> Vec<String> {
+        let texts = texts.iter().map(|text| match text.as_bytes() {
+            [b'0'..=b'9'] => "a digit",
+            [b'r', b's', b'1', b'.', ..] => "the invite",
+            _ => text,
+        });
+        texts.map(ToOwned::to_owned).collect()
+    };
+    format!("{:?} and not {:?}", mask(said), mask(expected))
+}
+
+#[test]
+fn a_failure_of_the_table_shows_neither_an_invite_nor_a_digit() {
+    let list = |texts: &[&str]| {
+        texts
+            .iter()
+            .map(|&text| text.to_owned())
+            .collect::<Vec<_>>()
+    };
+    let shown = masked(
+        &list(&["rs1.abc", "4", "7", "Deny"]),
+        &list(&["8", "6 commands"]),
+    );
+    assert_eq!(
+        shown,
+        r#"["the invite", "a digit", "a digit", "Deny"] and not ["a digit", "6 commands"]"#
+    );
+}
+
 #[test]
 fn every_screen_says_what_it_has_to_and_nothing_else() {
     let now = Instant::now();
@@ -312,15 +344,14 @@ fn every_screen_says_what_it_has_to_and_nothing_else() {
                 Is(what) => what.to_owned(),
             }));
             let window = Window::tall(frame);
-            let said = window.painted().into_iter().map(|painted| {
-                // Not in a failure, though it is nobody's.
-                if painted.text.starts_with("rs1.") {
-                    "the invite".to_owned()
-                } else {
-                    painted.text
-                }
+            let said = window.painted().into_iter().map(|painted| painted.text);
+            // The invite is as long as one is, and compared by its beginning.
+            let said = said.map(|text| match text.strip_prefix("rs1.") {
+                Some(_) => "the invite".to_owned(),
+                None => text,
             });
-            assert_eq!(said.collect::<Vec<_>>(), expected, "{name}, {language:?}");
+            let said: Vec<_> = said.collect();
+            assert!(said == expected, "{name}: {}", masked(&said, &expected));
         }
     }
 }

@@ -6,13 +6,21 @@
 
 use std::time::Duration;
 
-use egui::{Event, Id, PointerButton, Pos2, Ui};
+use egui::{Event, Id, Key, PointerButton, Pos2, Ui};
 use reach_app::{Control, Frame, KEYS_AFTER, Screen};
 
 use super::name;
 
 /// A press of the pointer: when and where.
 type Press = (f64, Pos2);
+
+/// What pressed a control.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum By {
+    Pointer,
+    /// Enter or Space.
+    Key,
+}
 
 /// What the toolkit remembers from frame to frame.
 #[derive(Clone, Copy)]
@@ -24,8 +32,11 @@ pub(super) struct Turn {
     pub(super) fresh: bool,
     /// Since when nothing may be started for a moment.
     since: f64,
-    /// The last press.
+    /// The press of a button that is still held.
     press: Option<Press>,
+    /// The presses that ended in this frame: the first and the last of them. A slow
+    /// frame can have the end of one click and the whole of the next.
+    ended: Option<(Press, Press)>,
     /// The last click of the person's that started a host.
     started: Option<Press>,
 }
@@ -42,17 +53,25 @@ impl Turn {
         let now = ui.input(|input| input.time);
         let last = ui.data(|data| data.get_temp::<Self>(Self::place()));
         let same = last.filter(|last| last.screen == screen && last.left >= left);
-        let press = ui.input(|input| {
-            let pressed = input.events.iter().rev().find_map(|event| match event {
-                Event::PointerButton {
+        let mut press = last.and_then(|last| last.press);
+        let mut ended = None;
+        ui.input(|input| {
+            for event in &input.events {
+                let &Event::PointerButton {
                     pos,
                     button: PointerButton::Primary,
-                    pressed: true,
+                    pressed,
                     ..
-                } => Some((now, *pos)),
-                _ => None,
-            });
-            pressed.or(last.and_then(|last| last.press))
+                } = event
+                else {
+                    continue;
+                };
+                if pressed {
+                    press = Some((now, pos));
+                } else if let Some(press) = press.take() {
+                    ended = Some((ended.map_or(press, |(first, _)| first), press));
+                }
+            }
         });
         let turn = Self {
             screen,
@@ -60,6 +79,7 @@ impl Turn {
             fresh: same.is_none(),
             since: same.map_or(now, |same| same.since),
             press,
+            ended,
             started: last.and_then(|last| last.started),
         };
         turn.keep(ui);
@@ -76,24 +96,31 @@ impl Turn {
 
     /// Whether a click on this control, or a key that does the same, counts now. It
     /// goes by when the press began, not by when it ended.
-    pub(super) fn counts(&self, ui: &Ui, control: Control) -> bool {
-        let (now, released) = ui.input(|input| (input.time, input.pointer.primary_released()));
-        let (double, near) = ui.ctx().options(|options| {
-            let clicks = &options.input_options;
-            (clicks.max_double_click_delay, clicks.max_click_dist)
-        });
-        let press = self.press.filter(|_| released);
+    pub(super) fn counts(&self, ui: &Ui, control: Control, by: By) -> bool {
+        let ended = self.ended.filter(|_| by == By::Pointer);
         match control {
             // What starts or allows something waits as long as the code boxes do.
             Control::GetHelp | Control::NewInvite | Control::Allow => {
-                let began = press.map_or(now, |(at, _)| at);
+                // The toolkit reports one click for a frame, and not which.
+                let began = match ended {
+                    Some((first, _)) => first.0,
+                    None if only_repeats(ui) => return false,
+                    None => ui.input(|input| input.time),
+                };
                 began - self.since >= KEYS_AFTER.as_secs_f64()
             }
             // The second press of the double click that started this host. It is
             // nothing else that a way out waits for.
-            Control::Cancel => !press.zip(self.started).is_some_and(|(second, first)| {
-                second.0 - first.0 < double && second.1.distance(first.1) < near
-            }),
+            Control::Cancel => {
+                let (double, near) = ui.ctx().options(|options| {
+                    let clicks = &options.input_options;
+                    (clicks.max_double_click_delay, clicks.max_click_dist)
+                });
+                let press = ended.map(|(_, last)| last);
+                !press.zip(self.started).is_some_and(|(second, first)| {
+                    second.0 - first.0 < double && second.1.distance(first.1) < near
+                })
+            }
             _ => true,
         }
     }
@@ -101,11 +128,30 @@ impl Turn {
     /// The person started a host. If it is over at once, the button is there again,
     /// and is held back as on a new screen.
     pub(super) fn has_started(&mut self, ui: &Ui) {
-        let (now, released) = ui.input(|input| (input.time, input.pointer.primary_released()));
+        let now = ui.input(|input| input.time);
         self.since = now;
-        self.started = self.press.filter(|_| released).map(|(_, at)| (now, at));
+        self.started = self.ended.map(|(_, (_, at))| (now, at));
         self.keep(ui);
     }
+}
+
+/// Whether the keys that press a button are only held in this frame. They were
+/// pressed before it, and counted then or not.
+fn only_repeats(ui: &Ui) -> bool {
+    ui.input(|input| {
+        let mut presses = input.events.iter().filter_map(|event| match event {
+            Event::Key {
+                key: Key::Enter | Key::Space,
+                pressed: true,
+                repeat,
+                ..
+            } => Some(*repeat),
+            _ => None,
+        });
+        presses
+            .next()
+            .is_some_and(|first| first && presses.all(|repeat| repeat))
+    })
 }
 
 /// Takes what was typed or pasted out of the input of this frame, in both places
