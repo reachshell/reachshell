@@ -242,7 +242,6 @@ fn input() -> impl Strategy<Value = Input> {
         1 => Just(Input::WindowIsFull),
         1 => Just(Input::StartFailed),
         2 => any::<bool>().prop_map(Input::HostClosed),
-        1 => Just(Input::DriverFailed),
         1 => any::<bool>().prop_map(Input::LanguageStored),
         1 => any::<bool>().prop_map(Input::FolderShown),
     ]
@@ -270,16 +269,25 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
             (Input::Act(Act::ClickInWindow), 0),
         ]),
     ];
-    (begin, prop::collection::vec(steps, 0..60)).prop_map(|(mut begin, rest)| {
-        begin.extend(rest.into_iter().flatten());
-        // Once the driver has failed nobody brings an event, a tick or the end of a
-        // start any more; only that the host is closed.
-        let mut failed = false;
-        begin.retain(|(input, _)| {
-            failed |= matches!(input, Input::DriverFailed);
-            !(failed && matches!(input, Input::Event(..) | Input::Tick | Input::StartFailed))
-        });
-        begin
+    // Only in a third of the cases, since little can come after it.
+    let failure = prop_oneof![
+        2 => Just(None),
+        1 => any::<prop::sample::Index>().prop_map(Some),
+    ];
+    let rest = prop::collection::vec(steps, 0..60);
+    (begin, rest, failure).prop_map(|(mut inputs, rest, failure)| {
+        inputs.extend(rest.into_iter().flatten());
+        if let Some(at) = failure {
+            // Once the driver has failed nobody brings an event, a tick or the end
+            // of a start any more; only that the host is closed.
+            let mut after = inputs.split_off(at.index(inputs.len() + 1));
+            after.retain(|(input, _)| {
+                !matches!(input, Input::Event(..) | Input::Tick | Input::StartFailed)
+            });
+            inputs.push((Input::DriverFailed, 0));
+            inputs.extend(after);
+        }
+        inputs
     })
 }
 
@@ -359,6 +367,33 @@ fn speaks_of_a_session(sentence: Text) -> Option<bool> {
     }
 }
 
+/// What this side did first to end a host, as far as it can be the cause.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cause {
+    Refused,
+    Person,
+    Window,
+}
+
+/// Whether there is time left to answer, if there is a request. After it the host
+/// core has refused by itself, and what is done then is not the cause.
+fn in_time(app: &App) -> bool {
+    !matches!(app.screen(), Screen::Approval(approval) if approval.left.is_zero())
+}
+
+/// The sentence for a host whose end nobody heard of: what was done here, or an
+/// error.
+fn sentence_unheard(cause: Option<Cause>, session: bool) -> Text {
+    match (cause, session) {
+        (Some(Cause::Person), true) => Text::EndYouDisconnected,
+        (Some(Cause::Person), false) => Text::SpentYouDisconnected,
+        (Some(Cause::Window), true) => Text::EndWindowCouldNotShow,
+        (Some(Cause::Window), false) => Text::SpentWindowCouldNotShow,
+        (Some(Cause::Refused), false) => Text::SpentYouRefused,
+        (Some(Cause::Refused) | None, _) => Text::EndProgramError,
+    }
+}
+
 /// Everything a window draws, with what `Debug` leaves out.
 fn look(app: &App) -> String {
     let left_out = match app.screen() {
@@ -395,7 +430,7 @@ fn the_numbers_name_every_event_once() {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(1024))]
+    #![proptest_config(ProptestConfig::with_cases(1536))]
 
     #[test]
     fn invariant_5_a_host_starts_only_from_a_drawn_screen(inputs in inputs()) {
@@ -468,6 +503,11 @@ proptest! {
     /// "Nobody has access" is on the screen only once the host is over, a session
     /// is spoken of only if there was one, and the person and the window are named
     /// as the cause only if they can be.
+    ///
+    /// After a failure of the driver it says only what was heard: a cause that was
+    /// known stays, and there is a summary only if the end was heard. One thing
+    /// nobody can know then, whether a session came of a code that was sent; the
+    /// screen does not say that there was none.
     #[test]
     fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
         let mut now = Instant::now();
@@ -480,10 +520,12 @@ proptest! {
         // Who ended the host: the person, or a window that did not show it, by the
         // watch here or by what the host core says.
         let (mut person, mut window) = (false, false);
+        let mut cause = None;
         // After a failure of the driver: whether something can be missing of what
-        // the host said, and whether the code was sent, of which a session can have
-        // come that nobody heard of.
-        let (mut failed, mut lost, mut sent) = (false, false, false);
+        // the host said.
+        let (mut failed, mut lost) = (false, false);
+        // Whether the code was sent, of which a session can come.
+        let mut sent = false;
         // The end of the connection, before which everything else was said.
         let mut end_said = false;
         // A start that was cancelled and then failed: there is no host either.
@@ -506,12 +548,12 @@ proptest! {
                 (Input::Event(INVITE_SPENT, _), _)
                 | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
                 (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
-                (Input::DriverFailed, screen) if !failed => {
-                    // An end that is known and shown stays. It has told the host to
-                    // disconnect, if there is one.
-                    let known = over || closed || late || end_said;
-                    lost = !(known && matches!(screen, Screen::Ended(_)));
-                    (failed, over, told) = (true, over || closed, true);
+                (Input::DriverFailed, _) => {
+                    // It has told the host to disconnect, if there is one.
+                    let gone = closed || never_was;
+                    lost = !(gone || over || end_said);
+                    (failed, told, over, closed) = (true, true, over || gone, gone);
+                    late &= !never_was;
                 }
                 (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
                 (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
@@ -525,8 +567,14 @@ proptest! {
             for effect in feed(&mut app, input, now) {
                 match effect {
                     Effect::Decide(Decision::Code(_)) => sent = true,
+                    // Another request, which has its own answer.
+                    Effect::RaiseWindow => cause = None,
+                    Effect::Decide(Decision::Deny) if in_time(&app) => {
+                        cause = cause.or(Some(Cause::Refused));
+                    }
                     Effect::StartHost => {
                         (sent, end_said, never_was) = (false, false, false);
+                        cause = None;
                         (told, over, closed, late) = (false, false, false, false);
                         (session, taken_back) = (false, false);
                         (person, window) = (false, false);
@@ -540,6 +588,16 @@ proptest! {
                             }
                             _ => {}
                         }
+                        // Of a request only the first counts, and only in time.
+                        let done = match input {
+                            Input::Act(_) => Some(Cause::Person),
+                            Input::Tick | Input::WindowIsFull => Some(Cause::Window),
+                            _ => None,
+                        };
+                        cause = match &before {
+                            Screen::Approval(_) if cause.is_some() || !in_time(&app) => cause,
+                            _ => done.or(cause),
+                        };
                         told = true;
                     }
                     _ => {}
@@ -549,72 +607,49 @@ proptest! {
                 prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));
                 prop_assert!(!enabled(&app.offers(), Control::NewInvite));
             }
-            // What was known stays, but for a session that can go on unheard.
-            if let (Input::DriverFailed, Screen::Ended(before), Screen::Ended(after)) =
-                (input, &before, app.screen())
-                && !lost
-            {
-                prop_assert_eq!(format!("{before:?}"), format!("{after:?}"));
-            }
-            if lost && let Screen::Ended(ended) = app.screen() {
-                // Said by nobody, so it has to be right whichever it was.
-                let can_have_been = session || sent;
-                if late && !never_was {
-                    prop_assert_eq!(ended.heading, Text::NotClosedHeading);
-                    prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
-                    prop_assert_eq!(ended.access, None);
-                } else {
-                    let (heading, nobody) = if can_have_been {
-                        (Text::EndedHeading, Text::NobodyHasAccess)
-                    } else {
-                        (Text::NoSessionHeading, Text::NobodyHadAccess)
-                    };
-                    prop_assert!(ended.summary.is_none(), "counts that can be too low");
-                    prop_assert_eq!(ended.heading, heading);
-                    if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
-                        prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);
-                    }
-                    let access = (closed || never_was).then_some(nobody);
-                    prop_assert_eq!(ended.access, access);
+            if let Screen::Ended(ended) = app.screen() {
+                if matches!(input, Input::DriverFailed)
+                    && !lost
+                    && let Screen::Ended(before) = &before
+                {
+                    prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
+                }
+                // Without a failure exactly if there was one.
+                let spoken_of = session || (lost && sent);
+                prop_assert_eq!(ended.summary.is_some(), session && !lost);
+                if let Some(speaks) = speaks_of_a_session(ended.sentence) {
+                    prop_assert_eq!(speaks, spoken_of, "{:?}", ended.sentence);
                 }
                 match ended.sentence {
-                    Text::EndYouDisconnected | Text::SpentYouDisconnected => prop_assert!(person),
+                    Text::EndYouDisconnected | Text::SpentYouDisconnected => {
+                        prop_assert!(person);
+                    }
                     Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
                         prop_assert!(window);
                     }
                     _ => {}
                 }
-            } else if let Screen::Ended(ended) = app.screen() {
-                    prop_assert_eq!(ended.summary.is_some(), session);
-                    if let Some(spoken_of) = speaks_of_a_session(ended.sentence) {
-                        prop_assert_eq!(spoken_of, session, "{:?}", ended.sentence);
+                let (heading, nobody) = if spoken_of {
+                    (Text::EndedHeading, Text::NobodyHasAccess)
+                } else {
+                    (Text::NoSessionHeading, Text::NobodyHadAccess)
+                };
+                if late {
+                    prop_assert_eq!(ended.heading, Text::NotClosedHeading);
+                    prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
+                    prop_assert_eq!(ended.access, None);
+                } else {
+                    prop_assert_eq!(ended.heading, heading);
+                    if let Some(access) = ended.access {
+                        prop_assert_eq!(access, nobody);
+                        prop_assert!(over, "a host that may still be there");
                     }
-                    match ended.sentence {
-                        Text::EndYouDisconnected | Text::SpentYouDisconnected => {
-                            prop_assert!(person);
-                        }
-                        Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
-                            prop_assert!(window);
-                        }
-                        _ => {}
+                    prop_assert!(ended.access.is_some() || !closed || taken_back);
+                    if lost {
+                        prop_assert_eq!(ended.access, closed.then_some(nobody));
+                        prop_assert_eq!(ended.sentence, sentence_unheard(cause, spoken_of));
                     }
-                    let (heading, nobody) = if session {
-                        (Text::EndedHeading, Text::NobodyHasAccess)
-                    } else {
-                        (Text::NoSessionHeading, Text::NobodyHadAccess)
-                    };
-                    if late {
-                        prop_assert_eq!(ended.heading, Text::NotClosedHeading);
-                        prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
-                        prop_assert_eq!(ended.access, None);
-                    } else {
-                        prop_assert_eq!(ended.heading, heading);
-                        if let Some(access) = ended.access {
-                            prop_assert_eq!(access, nobody);
-                            prop_assert!(over, "a host that may still be there");
-                        }
-                        prop_assert!(ended.access.is_some() || !closed || taken_back);
-                    }
+                }
             }
         }
     }

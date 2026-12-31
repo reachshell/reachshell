@@ -38,6 +38,9 @@ pub(crate) struct Heard {
     pub(crate) spent: Option<SpendReason>,
     /// Whether the relay did not take the host, before there was a helper.
     pub(crate) relay_failed: bool,
+    /// Whether no more is heard although the host did not say how it ended: some
+    /// events may be lost.
+    pub(crate) cut_off: bool,
     /// Why there is no audit log.
     pub(crate) no_log: Option<Shown>,
     pub(crate) did: Did,
@@ -82,33 +85,15 @@ impl Heard {
         self.end.is_some() || self.spent.is_some() || self.relay_failed
     }
 
-    /// The end of a host of which some events are lost. What was counted would be
-    /// too little, so nothing of it is shown; and if there can have been a session,
-    /// the screen does not say that there was none.
-    pub(crate) fn cut_off(&self, ended: EndedScreen) -> EndedScreen {
-        let sentence = if self.session.is_some() || !self.code_sent {
-            ended.sentence
-        } else {
-            Text::EndProgramError
-        };
-        let heading = if self.session.is_some() || self.code_sent {
-            Text::EndedHeading
-        } else {
-            Text::NoSessionHeading
-        };
-        EndedScreen {
-            heading,
-            sentence,
-            summary: None,
-            ..ended
-        }
-    }
-
     /// The end of a host that did start. `time_over` is whether the time to
     /// answer had run out.
     pub(crate) fn ended(&self, time_over: bool, now: Instant) -> EndedScreen {
-        let summary = self.summary(now);
-        let sentence = if summary.is_some() {
+        // One that lacks something would say too little of what was sent.
+        let summary = self.summary(now).filter(|_| !self.cut_off);
+        // If the event is lost that says so, nobody knows whether a session came of
+        // the code. Then the screen does not say that there was none.
+        let session = self.session.is_some() || (self.cut_off && self.code_sent);
+        let sentence = if session {
             self.why_the_session_ended()
         } else {
             self.why_there_was_none(time_over)
@@ -119,7 +104,7 @@ impl Heard {
         };
         EndedScreen {
             detail,
-            ..EndedScreen::new(sentence, summary)
+            ..EndedScreen::after(session, sentence, summary)
         }
     }
 
@@ -269,8 +254,13 @@ impl Counts {
 impl EndedScreen {
     /// The end of a host that is over.
     fn new(sentence: Text, summary: Option<Summary>) -> Self {
+        Self::after(summary.is_some(), sentence, summary)
+    }
+
+    /// The same, where a session can be spoken of without a summary.
+    fn after(session: bool, sentence: Text, summary: Option<Summary>) -> Self {
         Self {
-            heading: if summary.is_some() {
+            heading: if session {
                 Text::EndedHeading
             } else {
                 Text::NoSessionHeading
@@ -278,7 +268,7 @@ impl EndedScreen {
             sentence,
             reason: None,
             detail: Vec::new(),
-            access: Some(nobody(summary.as_ref())),
+            access: Some(nobody(session)),
             summary,
             offers_settings: false,
             folder: None,
@@ -330,11 +320,6 @@ impl EndedScreen {
         }
     }
 
-    /// Nothing can be started any more, and there was no host.
-    pub(crate) fn program_error() -> Self {
-        Self::new(Text::EndProgramError, None)
-    }
-
     /// The host was waited for and is not closed. Whatever was said before, it
     /// is not known now that nobody has access.
     pub(crate) fn not_closed(self) -> Self {
@@ -375,19 +360,15 @@ impl EndedScreen {
             return self;
         }
         Self {
-            access: Some(if self.heading == Text::EndedHeading {
-                Text::NobodyHasAccess
-            } else {
-                Text::NobodyHadAccess
-            }),
+            access: Some(nobody(self.heading == Text::EndedHeading)),
             ..self
         }
     }
 }
 
 /// The line about access once the host is over.
-fn nobody(session: Option<&Summary>) -> Text {
-    if session.is_some() {
+fn nobody(session: bool) -> Text {
+    if session {
         Text::NobodyHasAccess
     } else {
         Text::NobodyHadAccess

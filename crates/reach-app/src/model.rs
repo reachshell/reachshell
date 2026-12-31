@@ -652,6 +652,7 @@ impl App {
             }
             Action::Cancel => {
                 self.host = HostIs::Ending;
+                self.has_done(Did::Disconnected);
                 self.show(first_screen(&self.start));
                 vec![Effect::Disconnect]
             }
@@ -854,6 +855,10 @@ impl App {
     /// lost, and no time passes, so nobody would see that the window hangs. From
     /// now on nothing can be started, and closing is what is left. The host has
     /// been told to disconnect; [`Report::HostClosed`] is still to come.
+    ///
+    /// The end screen says only what was heard: an end that was heard stays as it
+    /// is. Of any other host it says what is known to have been done here, and
+    /// nothing that a lost event could make untrue.
     pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
@@ -861,24 +866,21 @@ impl App {
         self.refresh(now);
         self.driver_failed = true;
         self.raise();
-        let none = self.host == HostIs::Absent;
+        // Of a host that is closed all events came.
+        self.heard.cut_off = self.host != HostIs::Absent && !self.heard.has_ended();
         if matches!(self.host, HostIs::Running | HostIs::Over) {
             self.host = HostIs::Ending;
         }
-        let ended = match &self.screen {
-            // They say nothing of a host that could be wrong now.
+        match self.screen {
             Screen::Closing | Screen::AlreadyOpen => return,
-            Screen::Ended(_) if none || self.host == HostIs::Overdue || self.heard.has_ended() => {
-                return;
-            }
-            // Behind them a session can have begun in a host that was cancelled.
-            Screen::Start(_) | Screen::Setup(_) => self.heard.cut_off(EndedScreen::program_error()),
-            _ => self.heard.cut_off(self.end(now)),
-        };
-        self.screen = Screen::Ended(if none {
-            ended.closed()
-        } else {
-            ended.not_known_closed()
+            Screen::Ended(_) if !self.heard.cut_off => return,
+            _ => {}
+        }
+        let ended = self.end(now);
+        self.screen = Screen::Ended(match self.host {
+            HostIs::Absent => ended.closed(),
+            HostIs::Overdue => ended.not_closed(),
+            HostIs::Running | HostIs::Over | HostIs::Ending => ended.not_known_closed(),
         });
     }
 
@@ -1453,38 +1455,88 @@ pub(crate) mod tests {
         assert_eq!(format!("{:?}", app.screen()), said);
     }
 
-    /// The sentence asks the person to look for themselves, whatever comes later.
-    #[test]
-    fn a_failed_driver_takes_back_no_warning_that_the_host_is_not_closed() {
-        let now = Instant::now();
-        let mut app = at_live(now);
-        app.action(Action::Disconnect, now);
-        app.report(Report::HostClosed { in_time: false }, now);
-        let warning = format!("{:?}", app.screen());
-        app.driver_has_failed(now);
-        assert_eq!(format!("{:?}", app.screen()), warning);
-        app.report(Report::HostClosed { in_time: true }, now);
-        assert_eq!(format!("{:?}", app.screen()), warning);
-        assert!(warning.contains("NotClosedInTime"));
+    fn the_end(app: &App) -> &EndedScreen {
+        match app.screen() {
+            Screen::Ended(ended) => ended,
+            other => panic!("not the end: {other:?}"),
+        }
     }
 
-    /// A helper that got in while the person cancelled is on no screen.
+    /// The sentence asks the person to look for themselves, whatever comes later.
+    /// But the counts can be too low, so they go.
     #[test]
-    fn a_failed_driver_does_not_deny_a_session_behind_the_start_screen() {
+    fn a_failed_driver_leaves_the_warning_that_the_host_is_not_closed_without_counts() {
         let now = Instant::now();
-        let mut app = at_invite(now);
-        app.action(Action::Cancel, now);
-        app.event(request("anna"), now);
-        app.event(active(), now);
-        assert!(matches!(app.screen(), Screen::Start(_)));
-        app.driver_has_failed(now);
-        app.report(Report::HostClosed { in_time: true }, now);
-        let Screen::Ended(ended) = app.screen() else {
-            panic!("no end: {:?}", app.screen());
-        };
-        assert_eq!(ended.sentence, Text::EndProgramError);
-        assert_eq!(ended.heading, Text::EndedHeading);
-        assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+        let late = |app: &mut App| nothing(&app.report(Report::HostClosed { in_time: false }, now));
+        let ways: [fn(&mut App, Instant); 3] = [
+            |app, now| {
+                app.action(Action::Disconnect, now);
+                app.report(Report::HostClosed { in_time: false }, now);
+                app.driver_has_failed(now);
+            },
+            |app, now| {
+                app.action(Action::CloseWindow, now);
+                app.driver_has_failed(now);
+            },
+            |app, now| {
+                app.driver_has_failed(now);
+                app.action(Action::CloseWindow, now);
+            },
+        ];
+        for (at, way) in ways.iter().enumerate() {
+            let mut app = at_live(now);
+            way(&mut app, now);
+            late(&mut app);
+            for _ in 0..2 {
+                assert_eq!(the_end(&app).sentence, Text::NotClosedInTime, "{at}");
+                assert_eq!(the_end(&app).access, None, "{at}");
+                assert!(the_end(&app).summary.is_none(), "{at}: counts");
+                app.report(Report::HostClosed { in_time: true }, now);
+            }
+        }
+    }
+
+    /// Whatever ended the host is known here, whether a session came of it or not.
+    #[test]
+    fn a_failed_driver_takes_back_nothing_the_person_did() {
+        let now = Instant::now();
+        // Cancelled, and behind the start screen a helper got in.
+        let mut cancelled = at_invite(now);
+        cancelled.action(Action::Cancel, now);
+        cancelled.event(request("anna"), now);
+        cancelled.event(active(), now);
+        assert!(matches!(cancelled.screen(), Screen::Start(_)));
+        // Allowed, and disconnected before the session was heard of.
+        let mut allowed = at_approval(now);
+        allowed.action(Action::ClickInWindow, now);
+        type_digits(&mut allowed, "483921", now);
+        allowed.action(Action::Allow, now);
+        only_disconnects(&allowed.action(Action::Deny, now));
+        for mut app in [cancelled, allowed] {
+            app.driver_has_failed(now);
+            app.report(Report::HostClosed { in_time: true }, now);
+            assert_eq!(the_end(&app).sentence, Text::EndYouDisconnected);
+            assert_eq!(the_end(&app).heading, Text::EndedHeading);
+            assert_eq!(the_end(&app).access, Some(Text::NobodyHasAccess));
+        }
+    }
+
+    /// The host core says that a session is active before it says that it ended.
+    #[test]
+    fn a_failed_driver_claims_no_session_if_the_end_was_heard_without_one() {
+        let now = Instant::now();
+        for reason in [EndReason::HostDisconnected, EndReason::HelperDisconnected] {
+            let mut app = at_approval(now);
+            app.action(Action::ClickInWindow, now);
+            type_digits(&mut app, "483921", now);
+            app.action(Action::Allow, now);
+            app.event(HostEvent::SessionEnded { reason }, now);
+            app.driver_has_failed(now);
+            app.report(Report::HostClosed { in_time: true }, now);
+            assert_eq!(the_end(&app).heading, Text::NoSessionHeading);
+            assert_eq!(the_end(&app).access, Some(Text::NobodyHadAccess));
+            assert_ne!(the_end(&app).sentence, Text::EndProgramError);
+        }
     }
 
     #[test]
@@ -1495,9 +1547,7 @@ pub(crate) mod tests {
         app.event(HostEvent::RelayFailed { error }, now);
         app.driver_has_failed(now);
         app.report(Report::HostClosed { in_time: true }, now);
-        let Screen::Ended(ended) = app.screen() else {
-            panic!("no end: {:?}", app.screen());
-        };
+        let ended = the_end(&app);
         assert_eq!(ended.sentence, Text::RelayRefusedAccess);
         assert!(ended.offers_settings, "the way out of it is gone");
         assert_eq!(ended.access, Some(Text::NobodyHadAccess));
