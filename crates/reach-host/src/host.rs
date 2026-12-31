@@ -214,7 +214,7 @@ pub(crate) async fn launch<C: Connector>(
     let directory = audit_dir.clone();
     tokio::task::spawn_blocking(move || prepare_audit_dir(&directory))
         .await
-        .map_err(std::io::Error::other)
+        .map_err(reach_transfer::unfinished)
         .and_then(|created| created)
         .map_err(|error| {
             let named = format!("{}: {error}", audit_dir.display());
@@ -226,7 +226,7 @@ pub(crate) async fn launch<C: Connector>(
         None => Runner::new(),
     })
     .await
-    .map_err(|error| HostError::Runner(RunError::Io(std::io::Error::other(error))))?
+    .map_err(|error| HostError::Runner(RunError::Io(reach_transfer::unfinished(error))))?
     .map_err(HostError::Runner)?;
     let runner = Arc::new(runner);
 

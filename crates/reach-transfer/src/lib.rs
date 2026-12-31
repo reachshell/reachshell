@@ -11,8 +11,8 @@
 //! [`Failure`](reach_proto::transfer::Failure): neither a path nor a text of the
 //! operating system is in it.
 //!
-//! [`windows`] has no part in that: it is the code for Windows that the host and
-//! the helper core share.
+//! [`windows`] and [`unfinished`] have no part in that: they are what the host and
+//! the helper core share besides.
 //!
 //! This crate logs nothing.
 // Not `forbid`: the Windows platform module has to allow it for itself.
@@ -42,6 +42,14 @@ pub use stream::Credit;
 /// [`Outgoing::open`] refuse it.
 pub fn resolve(base: &Path, named: &str) -> PathBuf {
     base.join(named)
+}
+
+/// What a step on the disk comes to that a caller gave to `spawn_blocking` and that
+/// did not end by itself: it panicked, or the runtime was over. The runtime's own
+/// error is taken only to be dropped, since it quotes what the panic said, and that
+/// can be anything, a helper's text or a secret among it.
+pub fn unfinished<E>(_: E) -> io::Error {
+    io::Error::other("a step on the disk did not finish")
 }
 
 /// What an error of the operating system is to the other side.

@@ -303,7 +303,7 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
         probe.close()
     })
     .await
-    .map_err(std::io::Error::other)
+    .map_err(reach_transfer::unfinished)
     .and_then(|made| made)
     .map_err(|error| format!("{}: {error}", directory.display()))
 }

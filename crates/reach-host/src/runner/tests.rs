@@ -270,6 +270,27 @@ fn before_hold(before: impl Fn(&Path) + Send + Sync + 'static) {
     BEFORE_HOLD.set(Some(Arc::new(before)));
 }
 
+/// The words of the error are shown to the host person, and sent to the helper.
+#[tokio::test]
+async fn an_error_does_not_quote_a_panic() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Runner::in_directory(&dir.path().join("command_files")).unwrap();
+    before_hold(|_| panic!("a panic that quotes foreign-text-or-a-secret"));
+    let spec = CommandSpec {
+        seq: 1,
+        shell: None,
+        text: "exit 0".to_owned(),
+        timeout: Duration::from_secs(60),
+    };
+    let (out, _chunks) = mpsc::channel(64);
+    let ended = runner.run(spec, out).await;
+    BEFORE_HOLD.set(None);
+    let Err(RunError::Io(error)) = ended else {
+        panic!("{ended:?}");
+    };
+    assert_eq!(error.to_string(), "a step on the disk did not finish");
+}
+
 /// Where the file of the latest command of this test is.
 fn latest_file() -> impl Fn() -> std::path::PathBuf {
     let latest = Arc::new(Mutex::new(None));

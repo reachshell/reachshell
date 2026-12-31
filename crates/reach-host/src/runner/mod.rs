@@ -512,7 +512,7 @@ impl Runner {
         };
         let script = tokio::task::spawn_blocking(create)
             .await
-            .map_err(io::Error::other)
+            .map_err(reach_transfer::unfinished)
             .and_then(|script| script)
             .map_err(RunError::Io)?;
         let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);

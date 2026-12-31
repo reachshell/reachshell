@@ -542,7 +542,7 @@ impl PendingSession {
         let directory = audit_dir.to_owned();
         tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
             .await
-            .map_err(std::io::Error::other)
+            .map_err(reach_transfer::unfinished)
             .and_then(|prepared| prepared)
             .map_err(ConnectError::AuditLog)?;
 

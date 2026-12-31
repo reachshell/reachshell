@@ -26,7 +26,7 @@ impl AuditLog {
         ));
         let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
             .await
-            .map_err(io::Error::other)??;
+            .map_err(reach_transfer::unfinished)??;
         Ok(Self(Arc::new(Mutex::new(Some(writer)))))
     }
 

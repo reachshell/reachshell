@@ -40,7 +40,7 @@ impl AuditLog {
         let file = path.clone();
         let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&file))
             .await
-            .map_err(io::Error::other)??;
+            .map_err(reach_transfer::unfinished)??;
         Ok(Arc::new(Self {
             writer: Mutex::new(Some(writer)),
             path,
