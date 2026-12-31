@@ -47,7 +47,7 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 
 - `tokio` is the only runtime.
 - Every network read, write and connect has a timeout. Every channel and buffer is bounded.
-- Blocking work (process waits, file hashing) goes through `reach_transfer::blocking` or a dedicated thread. `spawn_blocking` itself is refused by clippy: its error quotes what a panic said, and an error of ours can reach a screen, a log or the helper. The same is true of the error of any other task, which no lint finds: drop it.
+- Blocking work (process waits, file hashing) goes through `reach_transfer::blocking` or a dedicated thread. `spawn_blocking` itself, in each of the forms that tokio has in our build, is refused by clippy: its error quotes what a panic said, and an error of ours can reach a screen, a log or the helper. The same is true of the error of any other task, which no lint finds: drop it.
 - `reach-proto` has no async, no I/O and no clock, so its logic is tested as plain functions.
 - Time is injected (`tokio::time`, paused in tests), so expiry and timeout tests run instantly and deterministically.
 

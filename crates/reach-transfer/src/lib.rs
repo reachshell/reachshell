@@ -48,7 +48,8 @@ pub fn resolve(base: &Path, named: &str) -> PathBuf {
 /// only when the result is waited for. Needs a tokio runtime.
 ///
 /// It is the one place that calls `spawn_blocking` for such a step: `clippy.toml`
-/// refuses that everywhere else.
+/// refuses every way of tokio to it in the product, unless an `expect` there says why
+/// nothing takes the error.
 ///
 /// # Errors
 ///
