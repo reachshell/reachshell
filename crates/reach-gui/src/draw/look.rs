@@ -176,7 +176,11 @@ pub(super) fn page(ui: &Ui) -> Rect {
 /// A button of the program. One that has the focus has a ring around it.
 pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) -> Response {
     let fill = match control {
-        Control::GetHelp | Control::CopyInvite | Control::Allow | Control::NewInvite => Some(BLUE),
+        Control::GetHelp
+        | Control::CopyInvite
+        | Control::Allow
+        | Control::NewInvite
+        | Control::Continue => Some(BLUE),
         Control::Disconnect => Some(DARK_RED),
         _ => None,
     };
@@ -274,6 +278,51 @@ pub(super) fn notice(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
             ui.visuals_mut().override_text_color = Some(palette.notice_ink);
             add(ui);
         });
+}
+
+/// What [`field`] adds to the height of what is in it, and the width it leaves that.
+pub(super) const AROUND_FIELD: f32 = 2.0 * (10.0 + 1.0);
+
+pub(super) fn within_field(width: f32) -> f32 {
+    width - 2.0 * (12.0 + 1.0)
+}
+
+/// How high [`text_field`] is.
+pub(super) const TEXT_FIELD_HEIGHT: f32 = 40.0;
+
+/// A field of one line for a secret, over a text that has only dots. For the toolkit
+/// it is one for a password: it copies nothing out of it and tells an input method not
+/// to learn from it. `hint` stands in it as long as it is empty and is its name.
+pub(super) fn text_field(
+    ui: &mut Ui,
+    id: egui::Id,
+    text: &mut dyn egui::TextBuffer,
+    hint: &'static str,
+    enabled: bool,
+) {
+    let palette = palette(ui);
+    // Of the hint, whatever colour that has itself.
+    ui.visuals_mut().weak_text_color = Some(palette.quiet);
+    let frame = Frame::new()
+        .fill(if enabled { palette.field } else { palette.chip })
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(6.0)
+        .inner_margin(Margin::symmetric(12, 0));
+    let field = egui::TextEdit::singleline(text)
+        .id(id)
+        .password(true)
+        // A person would not expect it to press "Continue", nor to leave the field.
+        .return_key(None)
+        .hint_text(hint)
+        .text_color(palette.text)
+        .frame(frame)
+        .align(Align2::LEFT_CENTER)
+        .min_size(vec2(0.0, TEXT_FIELD_HEIGHT))
+        .desired_width(f32::INFINITY);
+    let response = ui.add_enabled(enabled, field);
+    ui.ctx()
+        .accesskit_node_builder(id, |node| node.set_label(hint));
+    ring(ui, &response);
 }
 
 /// A box around something to hand on, or around a choice.

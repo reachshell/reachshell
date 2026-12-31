@@ -193,7 +193,7 @@ mod tests {
         fn new(store: Store) -> Self {
             let (to_window, effects) = mpsc::channel(16);
             let (ends, end) = oneshot::channel();
-            let app = setting_up(Language::En, None);
+            let app = setting_up(Language::En);
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
             Self {
                 settings: Settings::new(store, driver.clone()).unwrap(),

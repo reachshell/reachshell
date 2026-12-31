@@ -406,6 +406,123 @@ async fn the_language_a_person_chose_is_kept_for_the_next_start() {
     assert!(kept.is_ok(), "it is on no disk");
 }
 
+/// The window over this store, and frames until the disk has answered.
+struct FirstStart {
+    rig: Rig,
+    place: tempfile::TempDir,
+}
+
+impl FirstStart {
+    /// `spoils` makes the directory of the settings one that takes none.
+    fn new(spoils: bool) -> Self {
+        let place = tempfile::tempdir().unwrap();
+        if spoils {
+            std::fs::write(place.path().join("config"), "no directory").unwrap();
+        }
+        let store = Self::store(&place);
+        let (ends, end) = oneshot::channel();
+        let app = scripted::setting_up(EN);
+        let window = over_store(app, NeverStarted(end), Duration::ZERO, store);
+        let rig = Rig::of(window, ends);
+        Self { rig, place }
+    }
+
+    fn store(place: &tempfile::TempDir) -> Store {
+        Store::new(Some(place.path().join("config")), None)
+    }
+
+    fn pastes(&mut self, text: &str) {
+        let paste = egui::Event::Paste(text.to_owned());
+        self.rig.harness.input_mut().events.push(paste);
+        self.rig.frame();
+        self.rig.press(Text::Continue);
+    }
+
+    /// Frames until this is so.
+    async fn until(&mut self, what: &str, is_so: impl Fn(&Rig) -> bool) {
+        let end = std::time::Instant::now() + PATIENCE;
+        while !is_so(&self.rig) {
+            assert!(std::time::Instant::now() < end, "{what}");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.rig.frame();
+        }
+        self.rig.frame();
+    }
+}
+
+/// The way of a person who has never used the app.
+#[tokio::test]
+async fn a_pasted_setup_text_is_stored_and_start_names_its_relay() {
+    let setup = scripted::setup_for("relay.example.org:8443", true);
+    let mut first = FirstStart::new(false);
+    first.pastes(&setup.encode());
+    let is_start = |rig: &Rig| matches!(rig.screen(), Screen::Start(_));
+    first.until("it is not taken", is_start).await;
+    let Screen::Start(start) = first.rig.screen() else {
+        panic!("not Start");
+    };
+    assert_eq!(start.relay.host_and_port.as_str(), "relay.example.org:8443");
+    let names_it = |node: &egui_kittest::Node<'_>| {
+        use egui_kittest::kittest::NodeT as _;
+        node.accesskit_node().value().as_deref() == Some("relay.example.org:8443")
+    };
+    let nodes = first
+        .rig
+        .harness
+        .query_all(egui_kittest::kittest::By::new());
+    assert!(nodes.filter(names_it).count() > 0, "Start does not name it");
+    let found = FirstStart::store(&first.place).find();
+    assert!(found.into_setup() == Some(setup), "another text is stored");
+}
+
+#[tokio::test]
+async fn a_failed_store_is_reported_back_and_shown() {
+    let mut first = FirstStart::new(true);
+    first.pastes(&scripted::setup().encode());
+    let is_said = |rig: &Rig| rig.has(Text::SetupNotStored);
+    first.until("nothing is said", is_said).await;
+    let Screen::Setup(setup) = first.rig.screen() else {
+        panic!("not Setup");
+    };
+    // And what the system said of it.
+    let reason = setup.problems[0].rows[0].as_str().to_owned();
+    assert!(!reason.is_empty());
+    // It can be tried again at once.
+    assert!(first.rig.has(Text::SetupFieldHint) && first.rig.has(Text::Continue));
+}
+
+/// The other half, that every sentence changes with it on every screen, is in
+/// `draw/tests/setup.rs`.
+#[tokio::test]
+async fn the_language_switch_changes_every_sentence_at_once_and_is_stored() {
+    let mut first = FirstStart::new(false);
+    first.rig.harness.get_by_label("DE").click();
+    first.rig.harness.step();
+    first.rig.frame();
+    let says = |text: Text| {
+        let words = text.in_language(Language::De);
+        first.rig.harness.query_by_label(words).is_some()
+    };
+    for text in [
+        Text::SetupHeading,
+        Text::SetupIntro,
+        Text::SetupFieldHint,
+        Text::PasteFromClipboard,
+        Text::SetupNote,
+        Text::Continue,
+    ] {
+        assert!(says(text), "{text:?}");
+    }
+    let place = &first.place;
+    let is_kept = async {
+        while FirstStart::store(place).language() != Some(Language::De) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let kept = tokio::time::timeout(PATIENCE, is_kept).await;
+    assert!(kept.is_ok(), "it is on no disk");
+}
+
 #[tokio::test(start_paused = true)]
 async fn the_title_follows_the_screen_and_is_not_said_again() {
     let titles = |commands: Vec<ViewportCommand>| -> Vec<String> {

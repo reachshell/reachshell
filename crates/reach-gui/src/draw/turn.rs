@@ -6,8 +6,9 @@
 
 use std::time::Duration;
 
-use egui::{Event, Id, Key, PointerButton, Pos2, Ui};
+use egui::{Event, Id, ImeEvent, Key, PointerButton, Pos2, Ui};
 use reach_app::{Control, Frame, KEYS_AFTER, Screen};
+use zeroize::Zeroize as _;
 
 use super::name;
 
@@ -155,17 +156,21 @@ fn only_repeats(ui: &Ui) -> bool {
 }
 
 /// Takes what was typed or pasted out of the input of this frame, in both places
-/// the toolkit has it.
+/// the toolkit has it, and wipes it.
 pub(super) fn drop_keys(ui: &Ui) {
-    use Event::{Ime, Key, MiddleClickPaste, Paste, Text};
-    let stays = |event: &Event| {
-        !matches!(
-            event,
-            Key { .. } | Text(_) | Paste(_) | MiddleClickPaste { .. } | Ime(_)
-        )
+    let stays = |event: &mut Event| {
+        match event {
+            Event::Text(text)
+            | Event::Paste(text)
+            | Event::MiddleClickPaste { text, .. }
+            | Event::Ime(ImeEvent::Commit(text) | ImeEvent::Preedit { text, .. }) => text.zeroize(),
+            Event::Key { .. } | Event::Ime(_) => {}
+            _ => return true,
+        }
+        false
     };
     ui.input_mut(|input| {
-        input.events.retain(stays);
-        input.raw.events.retain(stays);
+        input.events.retain_mut(stays);
+        input.raw.events.retain_mut(stays);
     });
 }

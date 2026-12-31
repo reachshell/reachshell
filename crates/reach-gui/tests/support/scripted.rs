@@ -6,16 +6,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Effect, Events, Hosts, KEYS_AFTER, Language, Problem, Relay, SettingsFile,
-    SetupAtStart, Shown, Source, Start, Text,
+    Action, App, Beside, DISK_ANSWERS_WITHIN, Effect, Events, Found, Hosts, KEYS_AFTER, Language,
+    Report, SetupAtStart, Source, Start, Unusable, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
     HostHandle, SpendReason, Trouble,
 };
 use reach_proto::exec::Shell;
-use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
-use reach_proto::setup::RelaySetup;
+use reach_proto::ids::{AccessToken, DeviceKeyFingerprint, RelayUrl};
+use reach_proto::setup::{RelaySetup, SetupError};
 use reach_proto::transfer::Direction;
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
@@ -39,33 +39,224 @@ pub(crate) fn started(language: Language, elevated: bool) -> App {
     App::new(at_start(language, elevated), Instant::now())
 }
 
-/// The app without a setup text, or with a file beside the program that has this
-/// problem.
-pub(crate) fn setting_up(language: Language, problem: Option<Text>) -> App {
-    let setup = match problem {
-        None => SetupAtStart::Missing,
-        Some(sentence) => SetupAtStart::Problem(Problem {
-            of: Some(SettingsFile::BesideProgram),
-            sentence,
-            rows: Vec::new(),
-        }),
-    };
+/// Without a setup text.
+pub(crate) fn setting_up(language: Language) -> App {
+    let beside = Beside::Absent;
+    with_found(language, &Found::Nothing { beside })
+}
+
+/// The app that found this.
+fn with_found(language: Language, found: &Found) -> App {
+    let (setup, beside) = found.at_start();
     let start = Start {
         setup,
+        beside,
         ..at_start(language, false)
     };
     App::new(start, Instant::now())
 }
 
-fn at_start(language: Language, elevated: bool) -> Start {
-    let relay = Relay {
-        host_and_port: Shown::new(),
-        has_token: false,
-        source: Source::Stored,
+/// Of nobody's.
+pub(crate) const TOKEN: &str = "a-token-that-nobody-has";
+
+/// For a relay that nobody has, with [`TOKEN`] or without one.
+pub(crate) fn setup_for(relay: &str, has_token: bool) -> RelaySetup {
+    let token = has_token.then(|| AccessToken::parse(TOKEN).unwrap());
+    RelaySetup {
+        relay: RelayUrl::parse(&format!("wss://{relay}")).unwrap(),
+        access_token: token,
+    }
+}
+
+/// The app at Start with this relay from there.
+pub(crate) fn started_with(
+    language: Language,
+    elevated: bool,
+    setup: &RelaySetup,
+    source: Source,
+) -> App {
+    let start = Start {
+        setup: SetupAtStart::Ready(relay_of(setup, source)),
+        ..at_start(language, elevated)
     };
+    App::new(start, Instant::now())
+}
+
+/// The answer of a disk that has this setup text now.
+pub(crate) fn is_stored(app: &mut App, setup: &RelaySetup, now: Instant) {
+    let relay = relay_of(setup, Source::Stored);
+    app.report(Report::SetupStored(Ok(relay)), now);
+}
+
+/// The settings of this app.
+pub(crate) fn at_settings(mut app: App) -> App {
+    app.action(Action::OpenSettings, Instant::now());
+    app
+}
+
+/// Setup with a way back.
+pub(crate) fn replacing(language: Language) -> App {
+    let mut app = at_settings(started(language, false));
+    app.action(Action::ReplaceSetup, Instant::now());
+    app
+}
+
+/// What each refused text says when it is pasted. The codec makes no text with a
+/// relay that is not allowed.
+pub(crate) fn refused() -> [(String, SetupError); 5] {
+    [
+        ("rs1.AAAA".to_owned(), SetupError::AnInvite),
+        ("hello".to_owned(), SetupError::NotASetupText),
+        ("rss1.AAAA".to_owned(), SetupError::Damaged),
+        ("rss9.AAAA".to_owned(), SetupError::UnsupportedVersion(9)),
+        ("a".repeat(2000), SetupError::TooLong),
+    ]
+}
+
+/// What a system said of a failure.
+pub(crate) const DENIED: &str = "Permission denied (os error 13)";
+
+/// Setup with each problem it can have: of a text that was pasted, of the disk, and
+/// of a file in this place.
+pub(crate) fn setup_with_each_problem(language: Language, file: &str) -> Vec<App> {
+    let now = Instant::now();
+    let mut apps = Vec::new();
+    for (text, _) in refused() {
+        let mut app = setting_up(language);
+        app.action(Action::PasteSetup(text.into()), now);
+        apps.push(app);
+    }
+    let mut not_stored = replacing(language);
+    not_stored.action(Action::PasteSetup(setup().encode()), now);
+    not_stored.report(Report::SetupStored(Err(DENIED.to_owned())), now);
+    apps.push(not_stored);
+    let whys = || {
+        let bad_relay = RelayUrl::parse("ws://relay.example").unwrap_err();
+        [
+            Unusable::NotYours,
+            Unusable::OpenToOthers,
+            Unusable::NotAFile,
+            Unusable::TooLong,
+            Unusable::Utf16,
+            Unusable::NotText,
+            Unusable::Setup(SetupError::BadRelay(bad_relay)),
+            Unusable::Io(std::io::ErrorKind::PermissionDenied),
+        ]
+    };
+    for why in whys() {
+        let file = file.into();
+        apps.push(with_found(language, &Found::StoredUnusable { file, why }));
+    }
+    for why in whys() {
+        let beside = Beside::Unusable(why);
+        apps.push(with_found(language, &Found::Nothing { beside }));
+    }
+    apps
+}
+
+/// The settings with each problem they can have, and with all at once.
+pub(crate) fn settings_with_each_problem(language: Language) -> Vec<App> {
+    let now = Instant::now();
+    let used = |source, beside| Found::Setup {
+        setup: setup_for("relay.example.org", true),
+        source,
+        beside,
+    };
+    let open = || Beside::OpenToOthers {
+        read: true,
+        write: true,
+    };
+    let damaged = || Beside::Unusable(Unusable::Setup(SetupError::Damaged));
+    let mut apps: Vec<App> = [
+        used(Source::Stored, open()),
+        used(Source::BesideProgram, open()),
+        used(Source::Stored, damaged()),
+    ]
+    .iter()
+    .map(|found| at_settings(with_found(language, found)))
+    .collect();
+    let mut no_folder = at_settings(started(language, false));
+    folder_not_shown(&mut no_folder, now);
+    apps.push(no_folder);
+    let mut all = App::new(
+        Start {
+            watch_frames: false,
+            ..at_start(language, false)
+        },
+        now,
+    );
+    all.action(Action::OpenSettings, now);
+    all.action(Action::ForgetSetup, now);
+    let (setup, beside) = used(Source::Stored, damaged()).at_start();
+    let failed = Some(DENIED.to_owned());
+    let report = Report::SetupForgotten {
+        failed,
+        setup,
+        beside,
+    };
+    all.report(report, now);
+    folder_not_shown(&mut all, now);
+    apps.push(all);
+    apps
+}
+
+fn folder_not_shown(app: &mut App, now: Instant) {
+    app.report(Report::FolderShown(Err(DENIED.to_owned())), now);
+}
+
+/// The longest name a relay can have, with a port.
+pub(crate) fn longest_relay() -> String {
+    let label = "w".repeat(63);
+    format!("{label}.{label}.{label}.{}:65535", "w".repeat(61))
+}
+
+/// Start, the settings and Setup with the longest relay, with this for the folder of
+/// the logs, and with this as what the system said.
+pub(crate) fn without_a_host_and_long(language: Language, long: &str) -> [App; 3] {
+    let now = Instant::now();
+    let relay = setup_for(&longest_relay(), true);
+    let fails_to_forget = || {
+        let start = Start {
+            setup: SetupAtStart::Ready(relay_of(&relay, Source::Stored)),
+            log_folder: long.into(),
+            ..at_start(language, false)
+        };
+        let mut app = at_settings(App::new(start, now));
+        app.action(Action::ForgetSetup, now);
+        let report = Report::SetupForgotten {
+            failed: Some(long.to_owned()),
+            setup: SetupAtStart::Ready(relay_of(&relay, Source::Stored)),
+            beside: Vec::new(),
+        };
+        (app, report)
+    };
+    let (mut start, report) = fails_to_forget();
+    start.tick(now + DISK_ANSWERS_WITHIN);
+    start.action(Action::LeaveSettings, now + DISK_ANSWERS_WITHIN);
+    start.report(report, now + DISK_ANSWERS_WITHIN);
+    let (mut settings, report) = fails_to_forget();
+    settings.report(report, now);
+    let mut setup = replacing(language);
+    setup.action(Action::PasteSetup(relay.encode()), now);
+    setup.report(Report::SetupStored(Err(long.to_owned())), now);
+    [start, settings, setup]
+}
+
+/// The host ended because the relay refused its token, and is closed.
+pub(crate) fn refused_by_the_relay(language: Language) -> App {
+    let now = Instant::now();
+    let mut app = connecting(language);
+    let error = ConnectorError::Unauthorized;
+    app.event(HostEvent::RelayFailed { error }, now);
+    app.report(Report::HostClosed { in_time: true }, now);
+    app
+}
+
+fn at_start(language: Language, elevated: bool) -> Start {
+    let setup = setup_for("relay.example.org", true);
     Start {
         language,
-        setup: SetupAtStart::Ready(relay),
+        setup: SetupAtStart::Ready(relay_of(&setup, Source::Stored)),
         beside: Vec::new(),
         elevated,
         can_elevate: false,
@@ -318,13 +509,38 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
     let mut overdue = closing(language);
     overdue.report(reach_app::Report::HostClosed { in_time: false }, now);
     let asked_before = || asked_a_while_ago(language, "anna");
+    let mut storing = replacing(language);
+    storing.action(Action::PasteSetup(setup().encode()), now);
+    let mut forgetting = at_settings(started(language, false));
+    forgetting.action(Action::ForgetSetup, now);
+    let late = || {
+        let mut late = at_settings(started(language, false));
+        late.action(Action::ForgetSetup, now);
+        late.tick(now + DISK_ANSWERS_WITHIN);
+        late
+    };
+    let mut late_at_start = late();
+    late_at_start.action(Action::LeaveSettings, now);
+    let relay = setup_for("relay.example.org:8443", false);
+    let beside = started_with(language, false, &relay, Source::BesideProgram);
+    let not_watched = Start {
+        watch_frames: false,
+        ..at_start(language, false)
+    };
     vec![
-        ("Setup", setting_up(language, None)),
+        ("Setup", setting_up(language)),
+        ("Setup, replacing", replacing(language)),
+        ("Setup, the disk is asked", storing),
+        ("Settings", at_settings(started(language, false))),
+        ("Settings, beside", at_settings(beside)),
+        ("Settings, the disk is asked", forgetting),
+        ("Settings, the disk is late", late()),
         (
-            "Setup, a problem",
-            setting_up(language, Some(Text::SetupDamaged)),
+            "Settings, frames not watched",
+            at_settings(App::new(not_watched, now)),
         ),
         ("Start", started(language, false)),
+        ("Start, the disk is late", late_at_start),
         ("Start, elevated", started(language, true)),
         ("Starting", starting(language)),
         ("Invite, connecting", connecting(language)),
@@ -348,6 +564,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Ended, elevated", ended_elevated(language, "/logs")),
         ("Ended, the driver failed", failed),
         ("Ended, not closed in time", overdue),
+        ("Ended, the relay refused", refused_by_the_relay(language)),
         ("Already open", App::already_open(language)),
     ]
 }

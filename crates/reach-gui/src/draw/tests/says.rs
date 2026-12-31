@@ -17,7 +17,7 @@ use crate::draw::testing::{LANGUAGES, Window, frame_of};
 enum Says {
     S(Text),
     F(Text, Vec<(&'static str, Value)>),
-    /// The time and the counts of the bar, which stand in one line.
+    /// Several in one line, as the time and the counts of the bar.
     Bar(Vec<(Text, Vec<(&'static str, Value)>)>),
     Is(&'static str),
 }
@@ -222,33 +222,85 @@ fn rows() -> Vec<Says> {
 }
 
 /// The table.
+/// Which relay a host would use, and how.
+fn relay(host_and_port: &'static str, access: Text, source: Text) -> [Says; 3] {
+    let how = vec![(access, vec![]), (source, vec![])];
+    [S(Text::Relay), Is(host_and_port), Bar(how)]
+}
+
+fn usual_relay() -> [Says; 3] {
+    let source = Text::FromSetupText;
+    relay("relay.example.org", Text::WithToken, source)
+}
+
+fn start(rights: Text) -> Vec<Says> {
+    let mut says = vec![
+        S(Text::StartHeading),
+        S(Text::GetHelp),
+        S(Text::GetHelpAbout),
+    ];
+    says.extend(usual_relay());
+    says.extend([S(Text::GetHelp), S(rights), S(Text::Settings)]);
+    says
+}
+
+fn setup(replaces: bool) -> Vec<Says> {
+    let mut says = vec![
+        S(Text::SetupHeading),
+        S(Text::SetupIntro),
+        S(Text::SetupFieldHint),
+        S(Text::PasteFromClipboard),
+        S(Text::SetupNote),
+    ];
+    if replaces {
+        says.push(S(Text::Back));
+    }
+    says.push(S(Text::Continue));
+    says
+}
+
+fn settings(relay: [Says; 3], stored: bool) -> Vec<Says> {
+    let mut says = vec![S(Text::Settings)];
+    says.extend(relay);
+    says.push(S(Text::ReplaceSetup));
+    if stored {
+        says.push(S(Text::Forget));
+    }
+    says.extend([
+        S(Text::AuditLogs),
+        Is("/logs"),
+        S(Text::CopyPath),
+        S(Text::ShowLogFolder),
+        S(Text::Back),
+        Is("Version 0.1.0"),
+    ]);
+    says
+}
+
 fn has_to_say(name: &str) -> Vec<Says> {
-    let start = |rights| {
-        vec![
-            S(Text::StartHeading),
-            S(Text::GetHelp),
-            S(Text::GetHelpAbout),
-            S(Text::GetHelp),
-            S(rights),
-        ]
-    };
     match name {
-        "Setup" => vec![S(Text::SetupHeading)],
-        "Setup, a problem" => vec![
-            S(Text::SetupHeading),
-            S(Text::BesideUnusable),
-            S(Text::SetupDamaged),
-        ],
-        "Start" => start(Text::RunningAsUser),
+        "Setup" => setup(false),
+        "Setup, replacing" | "Setup, the disk is asked" => setup(true),
+        "Settings" | "Settings, the disk is asked" | "Settings, the disk is late" => {
+            settings(usual_relay(), true)
+        }
+        "Settings, beside" => {
+            let source = Text::FromBesideProgram;
+            let relay = relay("relay.example.org:8443", Text::WithoutToken, source);
+            settings(relay, false)
+        }
+        "Settings, frames not watched" => {
+            let mut says = settings(usual_relay(), true);
+            says.insert(1, S(Text::FramesNotWatched));
+            says
+        }
+        "Start" | "Start, the disk is late" => start(Text::RunningAsUser),
         "Start, elevated" => start(Text::RunningAsAdministrator),
-        "Start, a problem" => vec![
-            S(Text::StartHeading),
-            S(Text::StartRunner),
-            S(Text::GetHelp),
-            S(Text::GetHelpAbout),
-            S(Text::GetHelp),
-            S(Text::RunningAsUser),
-        ],
+        "Start, a problem" => {
+            let mut says = start(Text::RunningAsUser);
+            says.insert(1, S(Text::StartRunner));
+            says
+        }
         "Starting" => vec![S(Text::Starting), S(Text::Cancel)],
         "Invite, connecting" => vec![
             S(Text::ConnectingToRelay),
@@ -324,6 +376,15 @@ fn has_to_say(name: &str) -> Vec<Says> {
             S(Text::SpentExpired),
             S(Text::NobodyHadAccess),
             S(Text::ShowLogFolder),
+            S(Text::Close),
+            S(Text::NewInvite),
+        ],
+        "Ended, the relay refused" => vec![
+            S(Text::NoSessionHeading),
+            S(Text::RelayRefusedAccess),
+            S(Text::NobodyHadAccess),
+            S(Text::ShowLogFolder),
+            S(Text::Settings),
             S(Text::Close),
             S(Text::NewInvite),
         ],

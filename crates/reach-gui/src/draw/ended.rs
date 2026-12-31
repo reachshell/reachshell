@@ -59,7 +59,7 @@ pub(super) fn ended(ui: &mut Ui, screen: &EndedScreen, pen: &mut Pen<'_>) {
         },
         |ui, pen| {
             let right = [Control::Close, Control::NewInvite];
-            pen.buttons(ui, &[Control::ShowLogFolder], &right);
+            pen.buttons(ui, &[Control::ShowLogFolder, Control::Settings], &right);
         },
     );
 }

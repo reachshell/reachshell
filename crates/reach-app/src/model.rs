@@ -381,7 +381,9 @@ enum Order {
 struct Asked {
     order: Order,
     at: Instant,
-    /// Whether the time it had is over. Then the person can go away from it.
+    /// Whether the time it had is over. Then the person can go away from it. A
+    /// sentence that says so has its place at the top of the problems of Setup, the
+    /// settings and Start, for as long as this is so.
     is_late: bool,
 }
 

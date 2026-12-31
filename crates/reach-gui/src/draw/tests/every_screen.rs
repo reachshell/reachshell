@@ -7,7 +7,7 @@ use reach_app::{Action, Control, Frame, KEYS_AFTER, Language, Offer, Screen, Tex
 use super::{are, click, every_frame};
 use crate::draw::scripted::{
     ask, asked_a_while_ago, connecting, ended, every_screen, files_stay, invited, live,
-    longest_labels, relay_fails, relay_is_called, started, with_digits,
+    longest_labels, relay_fails, relay_is_called, started, with_digits, without_a_host_and_long,
 };
 use crate::draw::testing::{LANGUAGES, ROWS, Window, frame_of, names};
 
@@ -84,14 +84,25 @@ fn a_click_on_each_control_gives_its_action() {
         Control::Close => Action::Close,
         Control::CopyPath => Action::CopyPath,
         Control::ShowLogFolder => Action::ShowLogFolder,
-        Control::LanguageSwitch | Control::CodeBoxes => panic!("no button"),
-        other => panic!("not drawn yet: {other:?}"),
+        Control::Settings => Action::OpenSettings,
+        Control::Back => Action::LeaveSettings,
+        Control::ReplaceSetup => Action::ReplaceSetup,
+        Control::ForgetSetup => Action::ForgetSetup,
+        // Of a field with nothing in it.
+        Control::Continue => Action::PasteSetup(String::new().into()),
+        Control::LanguageSwitch
+        | Control::CodeBoxes
+        | Control::SetupField
+        | Control::PasteFromClipboard => panic!("no action"),
     };
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
             for offer in frame.offers.clone() {
-                let is_drawn = !names(offer, &frame).is_empty();
-                if !offer.enabled || offer.control == Control::CodeBoxes || !is_drawn {
+                let gives_none = matches!(
+                    offer.control,
+                    Control::CodeBoxes | Control::SetupField | Control::PasteFromClipboard
+                );
+                if !offer.enabled || gives_none {
                     continue;
                 }
                 let mut window = Window::of(frame.clone());
@@ -244,6 +255,9 @@ fn no_foreign_text_pushes_a_control_out_of_the_window() {
                 frames.push(("with long text", frame_of(&app)));
             }
         }
+        for app in without_a_host_and_long(language, &long) {
+            frames.push(("with long text", frame_of(&app)));
+        }
         for (name, frame) in frames {
             for offer in frame.offers.clone() {
                 is_in_sight(name, &frame, offer);
@@ -256,13 +270,14 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
     for words in names(offer, frame) {
         let mut window = Window::of(frame.clone());
         let control = window.control(words);
+        let is_field = matches!(offer.control, Control::CodeBoxes | Control::SetupField);
         assert!(
             Window::window_rect().contains_rect(control.rect),
             "{name}: {words} at {:?}",
             control.rect
         );
         // Not cut off where the part of the page ends that it is in.
-        if offer.control != Control::CodeBoxes {
+        if !is_field {
             let painted = window.painted().into_iter();
             let mut own = painted.filter(|own| own.text == words);
             let own = own.find(|own| control.rect.contains_rect(own.rect));
@@ -286,13 +301,35 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
             window.click_at(at);
             let mut actions = window.actions();
             actions.retain(|action| *action != Action::ClickInWindow);
-            if offer.control == Control::CodeBoxes {
+            if is_field {
                 assert_eq!(window.focused().is_some(), offer.enabled, "{name}");
+            } else if offer.control == Control::PasteFromClipboard {
+                are(&actions, &[]);
             } else {
                 assert_eq!(actions.len(), usize::from(offer.enabled), "{name}: {words}");
             }
         }
     }
+}
+
+/// The toolkit has no notion of a script that is read from the right. So a name in
+/// Hebrew letters does not turn round what stands beside it, and its own letters
+/// stand in the order in which they were sent.
+#[test]
+fn foreign_text_is_laid_out_from_left_to_right_as_it_was_sent() {
+    let label = "a \u{5d0}\u{5d1}\u{5d2} 1 b";
+    let window = Window::of_app(asked_a_while_ago(Language::En, label));
+    let shapes = window.harness.output().shapes.iter();
+    let mut drawn = shapes.filter_map(|shape| match &shape.shape {
+        egui::Shape::Text(text) if text.galley.job.text == label => Some(&text.galley),
+        _ => None,
+    });
+    let galley = drawn.next().expect("the label is not drawn");
+    assert_eq!(galley.rows.len(), 1);
+    let glyphs = &galley.rows[0].glyphs;
+    let order: String = glyphs.iter().map(|glyph| glyph.chr).collect();
+    assert_eq!(order, label);
+    assert!(glyphs.is_sorted_by(|one, next| one.pos.x < next.pos.x));
 }
 
 /// What the threat model says of text from outside: what the fonts have can stand

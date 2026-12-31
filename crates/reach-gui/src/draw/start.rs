@@ -1,16 +1,14 @@
-//! Before there is a host: Start, and the moment in which one is started. Setup
-//! gets its field later in milestone 3.
+//! Before there is a host: Start, and the moment in which one is started. What it
+//! says of the relay and of problems is on Setup and in the settings too.
 
-use egui::Ui;
-use reach_app::{
-    Control, Language, Problem, SettingsFile, SettingsScreen, SetupScreen, StartScreen, Text,
-};
+use egui::{Align, Layout, Ui, vec2};
+use reach_app::{Control, Language, Problem, Relay, SettingsFile, StartScreen, Text};
 
-use super::look::{self, GAP, Tone};
-use super::{Pen, foreign, said_with_rows, say};
+use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
+use super::{NAMES, Pen, foreign, foreign_lines, named, said_with_rows, say, top};
 
 /// The file on top, then why, then what the system said.
-fn said(ui: &mut Ui, problems: &[Problem], language: Language) {
+pub(super) fn said(ui: &mut Ui, problems: &[Problem], language: Language) {
     for problem in problems {
         match &problem.of {
             None => {}
@@ -23,54 +21,91 @@ fn said(ui: &mut Ui, problems: &[Problem], language: Language) {
     }
 }
 
-/// So far only what is wrong with the setup text that is there.
-pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
-    let language = pen.language();
-    pen.page_with_buttons(ui, &[], &[], |ui, _| {
-        say(ui, Text::SetupHeading, language, Tone::Heading);
-        said(ui, &screen.problems, language);
+/// With a token or without, and where the setup text is.
+fn how(relay: &Relay, language: Language) -> String {
+    let [access, source] =
+        [relay.access(), relay.source.text()].map(|text| text.in_language(language));
+    format!("{access} \u{b7} {source}")
+}
+
+/// Which relay a host would use, whether with a token, and where that came from. The
+/// name can be long, and all of it is there.
+pub(super) fn relay(ui: &mut Ui, relay: &Relay, language: Language) {
+    named(ui, Text::Relay, language, |ui| {
+        foreign(ui, &relay.host_and_port);
+        let how = Tone::Quiet.of(ui, how(relay, language));
+        ui.add(egui::Label::new(how).wrap().selectable(false));
     });
 }
 
-/// Nobody comes here yet: the button for it is not drawn, nor are those of this
-/// screen (milestone 3, Task 21).
-pub(super) fn settings(ui: &mut Ui, screen: &SettingsScreen, pen: &mut Pen<'_>) {
-    let language = pen.language();
-    pen.page_with_buttons(ui, &[], &[], |ui, _| {
-        say(ui, Text::Settings, language, Tone::Heading);
-        said(ui, &screen.problems, language);
-    });
+/// How high [`relay`] is in this width.
+pub(super) fn relay_height(ui: &Ui, relay: &Relay, language: Language, width: f32) -> f32 {
+    let width = width - NAMES - GAP;
+    let name = foreign_lines(ui, &relay.host_and_port, width).size().y;
+    let how = Tone::Quiet.height(ui, &how(relay, language), width);
+    name + ui.spacing().item_spacing.y + how
 }
 
 /// "What would you like to do?", with one card.
+///
+/// The relay stands in it above "Get help": from the moment that is pressed the relay
+/// has the address of this computer (threat 27). Only what is above the card scrolls,
+/// and in a window too low for both the card is cut off from below, the button first.
 pub(super) fn start(ui: &mut Ui, screen: &StartScreen, pen: &mut Pen<'_>) {
+    let language = pen.language();
+    let about = Text::GetHelpAbout.in_language(language);
+    let within = look::within_field(look::page(ui).width());
+    let spacing = ui.spacing().item_spacing.y;
+    let title = Text::GetHelp.in_language(language);
+    let card = look::AROUND_FIELD
+        + Tone::Strong.height(ui, title, within)
+        + spacing
+        + Tone::Plain.height(ui, about, within)
+        + spacing
+        + relay_height(ui, &screen.relay, language, within)
+        + spacing
+        + GAP
+        + BUTTON_HEIGHT;
+    pen.page_with_bar(
+        ui,
+        |ui, pen| {
+            top(ui, pen, card + 2.0 * GAP, |ui| {
+                say(ui, Text::StartHeading, language, Tone::Heading);
+                said(ui, &screen.problems, language);
+            });
+        },
+        0.0,
+        |ui, pen| {
+            ui.add_space(GAP);
+            look::field(ui, |ui| {
+                say(ui, Text::GetHelp, language, Tone::Strong);
+                say(ui, Text::GetHelpAbout, language, Tone::Plain);
+                relay(ui, &screen.relay, language);
+                ui.add_space(GAP);
+                pen.button(ui, Control::GetHelp);
+            });
+        },
+        |_, _| {},
+        |ui, pen| rights_and_settings(ui, screen, pen),
+    );
+}
+
+fn rights_and_settings(ui: &mut Ui, screen: &StartScreen, pen: &mut Pen<'_>) {
     let language = pen.language();
     let (rights, tone) = if screen.elevated {
         (Text::RunningAsAdministrator, Tone::Red)
     } else {
         (Text::RunningAsUser, Tone::Quiet)
     };
-    pen.page(
-        ui,
-        0.0,
-        |ui, pen| {
-            say(ui, Text::StartHeading, language, Tone::Heading);
-            said(ui, &screen.problems, language);
-            ui.add_space(GAP);
-            look::field(ui, |ui| {
-                say(ui, Text::GetHelp, language, Tone::Strong);
-                say(ui, Text::GetHelpAbout, language, Tone::Plain);
-                ui.add_space(GAP);
-                pen.button(ui, Control::GetHelp);
-            });
-        },
-        |_, _| {},
-        |ui, _| {
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Max), |ui| {
-                say(ui, rights, language, tone);
-            });
-        },
-    );
+    ui.horizontal(|ui| {
+        let button = pen.width_of(ui, Control::Settings) + GAP;
+        let room = vec2((ui.available_width() - button).max(0.0), BUTTON_HEIGHT);
+        ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Max), |ui| {
+            ui.set_min_size(room);
+            say(ui, rights, language, tone);
+        });
+        pen.button(ui, Control::Settings);
+    });
 }
 
 /// Between "Get help" and the first word of the host.

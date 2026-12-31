@@ -1184,6 +1184,15 @@ Facts:
 - **`--version` of the packed Windows app reaches a pipe** (observed, `windows-latest`), though the program has no console. `dumpbin` shows `2 subsystem (Windows GUI)` and `0800 Dependent Load Flag`.
 - **A run by dispatch uploads** (observed). The workflow holds back only the uploads of pull requests from forks. So a dispatch on this branch offers its half-built app for download, to whoever is logged in to GitHub, for 30 days; "Delivery" at the top says what it is for.
 
+**Task 21** (2026-12-31; `egui`, `eframe`, `egui-winit` 0.38.1, `sys-locale` 0.3.2). *Read* in the source of the pinned version unless a test is named.
+
+- **State and history of a `TextEdit`.** Both are in `TextEditState`, kept in `ctx.data` under the id of the widget. `ctx.data_mut(|data| data.remove::<TextEditState>(id))` removes it whole, `state.clear_undoer()` with `store` only the history. The history has up to 100 copies of the text as `String`, taken twice in each frame while the field has the focus, and none is wiped. So clearing it does not wipe it. Besides it `show` copies the text into the layout, the layout cache, the value for a screen reader and the events it filters; `password(true)` masks what is drawn, told and copied, and not the history.
+- **What is built instead.** The buffer of the field (`TextBuffer`) gives the toolkit dots, and takes what is typed. Nothing the toolkit derives from the field has a letter then, and "undo" has nothing to put back (`the_toolkit_gets_dots_for_what_is_in_the_field`).
+- **Where a paste is.** `Event::Paste` stands in `input.events` and in `input.raw.events` until the next frame. `ViewportCommand::RequestPaste` has `eframe` read the clipboard once, after the frame, and gives the text as `Event::Paste` in the next; nothing comes if there is no text. `egui-winit` and `eframe` replace `\r\n` in it, which makes one more copy.
+- **Persistence.** `egui` writes `ctx.data` to a disk only with `eframe`'s feature `persistence`, in RON. It is off, and `deny.toml` bans `ron`.
+- **Order of letters.** *Observed* in the drawn window: a `Shown` with Hebrew letters between Latin ones is laid out left to right in the order of its characters (`foreign_text_is_laid_out_from_left_to_right_as_it_was_sent`). The fonts have no Hebrew, so each is a box.
+- **`sys-locale`** asks `CFLocaleCopyPreferredLanguages` on macOS and `GetUserPreferredUILanguages` on Windows, with `unsafe`; on Linux it reads `LANGUAGE`, `LC_ALL`, `LC_MESSAGES` and `LANG`, without.
+
 **Task 23** (2026-12-30; VM 116, Windows 11 build 26100, NTFS, `tester` over SSH, elevated). All observed, once or twice each, with scripts that hold a file as the runner does (read access, `FILE_SHARE_READ`) while other processes of the same user act on it. `pwsh` 7.7.1 and Git for Windows 2.56.1.2 are not installed there; their official portable archives were unpacked for the time of the test.
 
 - **Every shell runs a held script** (observed). Windows PowerShell 5.1, `pwsh`, `cmd`, Git's `bash` and its `sh`, started with the runner's arguments: whole output, exit code 7 as written. The stop of Step 0 did not apply.
@@ -1255,6 +1264,7 @@ Facts:
 - *Windows, done on VM 116 in Task 2:* a planted library with a `reachshell-app.exe.local` directory. Repeat with the release archive's program, and on the oldest Windows 10 at hand.
 - *Once there is an archive:* a double-click on the downloaded program, on each system.
 - *macOS, once there is a bundle (Task 3):* download it, so that it is quarantined, allow it, and start it by double-click, on the oldest macOS at hand. Does the window open? Old systems passed an argument `-psn_…` at such a start, which the app would refuse with exit code 2. If one still does, `ps -o args= -p <pid>` of any other quarantined app at its first start shows it.
+- *Each system, `reachshell-app` (Task 21), with a setup text of a relay of your own:* copy it, press "Paste from clipboard", then "Continue": does Start name that relay? The same with Ctrl+V or Cmd+V, and with an image on the clipboard: nothing may happen then. The first start on a German system is German. On Linux, a paste with the middle button into the field.
 - *Not reachable with `probe`:* a lost graphics device.
 - *Windows and Linux test machines, without `probe` (Task 9):* connect to a relay address whose certificate has expired, and to one whose certificate names another host. Which kind does the system's verifier give it? Expected: `CertificateNotTrusted` for both.
 - *Windows, without `probe` (Task 7):* is `setup-text --output <path>` refused where the path is a symlink? Which access list does the file get inside the user profile, and outside it?

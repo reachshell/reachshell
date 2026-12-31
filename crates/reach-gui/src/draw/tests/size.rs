@@ -58,10 +58,7 @@ fn the_foot_of_every_screen_ends_at_the_same_height() {
     let edge = Window::window_rect().bottom() - BELOW;
     for language in LANGUAGES {
         for (name, frame) in every_frame_and_folder(language) {
-            let has_buttons = !matches!(
-                frame.screen,
-                Screen::Setup(_) | Screen::Settings(_) | Screen::Start(_) | Screen::Closing
-            );
+            let has_buttons = !matches!(frame.screen, Screen::Closing);
             let window = Window::of(frame);
             let bottoms = window.controls().into_iter().map(|one| one.rect.bottom());
             let last = bottoms.fold(f32::MIN, f32::max);
@@ -134,7 +131,7 @@ fn a_note_about_the_folder_moves_no_button_of_the_end() {
 }
 
 /// The part of the harness that a window has, resized.
-fn resize(window: &mut Window, size: Vec2) {
+pub(super) fn resize(window: &mut Window, size: Vec2) {
     // The harness keeps 8 points free on each side.
     window.harness.set_size(size + vec2(16.0, 16.0));
     window.harness.step();

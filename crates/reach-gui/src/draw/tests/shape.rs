@@ -91,6 +91,8 @@ fn what_stands_at_the_right_ends_at_the_margin_of_the_page() {
             Text::NewInvite,
             Text::Disconnect,
             Text::CopyPath,
+            Text::Continue,
+            Text::Settings,
         ];
         let at_the_right = at_the_right.map(|text| text.in_language(language));
         for (name, frame) in every_frame(language) {
@@ -115,7 +117,9 @@ fn the_words_of_a_button_are_in_its_middle() {
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
             let window = Window::of(frame);
-            for control in window.controls() {
+            let hint = Text::SetupFieldHint.in_language(language);
+            let controls = window.controls().into_iter();
+            for control in controls.filter(|control| control.name != hint) {
                 let inside = |text: &crate::draw::testing::Painted| {
                     text.text == control.name && control.rect.contains_rect(text.place)
                 };
@@ -164,6 +168,8 @@ fn everything_can_be_read_in_both_themes() {
                 } else {
                     7.0
                 };
+                // What is on the screen is this colour and not a part of it.
+                assert_eq!(text.color.a(), 255, "{name}: {:?}", text.text);
                 let has = contrast(text.color, text.ground);
                 assert!(has >= least, "{name}: {has} for {:?}", text.text);
             }

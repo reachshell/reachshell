@@ -341,6 +341,50 @@ fn settings_are_offered_on_start_only() {
     assert_eq!(offer(&app, Control::Settings), None);
 }
 
+/// "New invite" does not name the relay. It is the one that Start named last, whatever
+/// was done in between.
+#[test]
+fn no_host_starts_with_a_relay_that_start_has_not_named() {
+    let now = Instant::now();
+    let refused = |app: &mut App| {
+        let error = ConnectorError::Unauthorized;
+        app.event(HostEvent::RelayFailed { error }, now);
+        app.report(Report::HostClosed { in_time: true }, now);
+        assert_eq!(offer(app, Control::NewInvite), Some(true));
+    };
+    let mut app = at_start(now);
+    app.action(Action::GetHelp, now);
+    refused(&mut app);
+    // Another text, or none and what lies beside the program then.
+    let stores: [(Action, Report); 2] = [
+        (pasted(&text()), stored()),
+        (
+            Action::ForgetSetup,
+            forgotten(relay_from(Source::BesideProgram)),
+        ),
+    ];
+    for (asks, answer) in stores {
+        app.action(Action::OpenSettings, now);
+        if matches!(asks, Action::PasteSetup(_)) {
+            app.action(Action::ReplaceSetup, now);
+        }
+        app.action(asks, now);
+        app.report(answer, now);
+        // Only here a host can be started, and the name is that of the new one.
+        let SetupAtStart::Ready(relay) = &app.start.setup else {
+            panic!("no relay");
+        };
+        let Screen::Start(start) = app.screen() else {
+            panic!("{:?}", app.screen());
+        };
+        assert_eq!(start.relay.host_and_port, relay.host_and_port);
+        assert_eq!(start.relay.source, relay.source);
+        let effects = app.action(Action::GetHelp, now);
+        assert!(matches!(effects[..], [Effect::StartHost]));
+        refused(&mut app);
+    }
+}
+
 #[test]
 fn a_relay_never_changes_under_a_host() {
     let now = Instant::now();

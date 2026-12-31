@@ -21,6 +21,8 @@ pub(crate) mod rows;
 #[cfg(test)]
 #[path = "../../tests/support/scripted.rs"]
 pub(crate) mod scripted;
+mod settings;
+mod setup;
 mod start;
 #[cfg(test)]
 pub(crate) mod testing;
@@ -53,10 +55,14 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
         out.push(Action::ClickInWindow);
     }
     look::apply(ui);
+    let is_setup = matches!(frame.screen, Screen::Setup(_));
+    if !is_setup {
+        setup::forget(ui);
+    }
     let mut pen = Pen { frame, turn, out };
     match &frame.screen {
-        Screen::Setup(screen) => start::setup(ui, screen, &mut pen),
-        Screen::Settings(screen) => start::settings(ui, screen, &mut pen),
+        Screen::Setup(screen) => setup::setup(ui, screen, &mut pen),
+        Screen::Settings(screen) => settings::settings(ui, screen, &mut pen),
         Screen::Start(screen) => start::start(ui, screen, &mut pen),
         Screen::Starting => start::starting(ui, &mut pen),
         Screen::Invite(screen) => invite::invite(ui, screen, &mut pen),
@@ -71,9 +77,9 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
         // this one just gave it to.
         ui.memory_mut(egui::Memory::stop_text_input);
     }
-    if matches!(frame.screen, Screen::Approval(_)) {
+    if is_setup || matches!(frame.screen, Screen::Approval(_)) {
         // The toolkit keeps the input of a frame until the next one, and that can
-        // be long after the code was used.
+        // be long after the code or the setup text was used.
         drop_keys(ui);
     }
 }
@@ -125,9 +131,11 @@ fn said_with_rows(ui: &mut Ui, sentence: Text, rows: &[Shown], language: Languag
     }
 }
 
+/// The width of the names in [`named`].
+const NAMES: f32 = 170.0;
+
 /// A name on the left and what it is on the right.
 fn named(ui: &mut Ui, name: Text, language: Language, value: impl FnOnce(&mut Ui)) {
-    const NAMES: f32 = 170.0;
     ui.horizontal_top(|ui| {
         ui.vertical(|ui| {
             ui.set_width(NAMES);
@@ -135,6 +143,20 @@ fn named(ui: &mut Ui, name: Text, language: Language, value: impl FnOnce(&mut Ui
         });
         ui.vertical(value);
     });
+}
+
+/// What stands above the controls of a page and can be longer than the window: as high
+/// as it is, and scrolls where it would leave them less than `below`.
+fn top(ui: &mut Ui, pen: &Pen<'_>, below: f32, add: impl FnOnce(&mut Ui)) {
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt("scroll")
+        .max_height((ui.available_height() - below).max(0.0))
+        .min_scrolled_height(0.0)
+        .auto_shrink([false, true]);
+    if pen.turn.fresh {
+        area = area.vertical_scroll_offset(0.0);
+    }
+    area.show(ui, add);
 }
 
 /// What the helper calls itself, and beside it that nobody checked that. The
@@ -182,7 +204,7 @@ impl Pen<'_> {
         let Some(enabled) = self.offered(control) else {
             return;
         };
-        let Some((text, action)) = self.words_of(control) else {
+        let Some(text) = self.words_of(control) else {
             return;
         };
         let words = text.in_language(self.language());
@@ -195,70 +217,56 @@ impl Pen<'_> {
             By::Key
         };
         if button.clicked() && self.turn.counts(ui, control, by) {
-            self.out.push(action);
+            self.out.extend(does(ui, control));
             if matches!(control, Control::GetHelp | Control::NewInvite) {
                 self.turn.has_started(ui);
             }
         }
     }
 
-    /// What a button says and does. None for the two controls that are no button,
-    /// and for those that are not drawn yet.
-    fn words_of(&self, control: Control) -> Option<(Text, Action)> {
+    /// What a button says. None for the controls that are no button.
+    fn words_of(&self, control: Control) -> Option<Text> {
         let screen = &self.frame.screen;
         Some(match control {
-            Control::GetHelp => (Text::GetHelp, Action::GetHelp),
-            Control::NewInvite => (Text::NewInvite, Action::NewInvite),
-            Control::Cancel => (Text::Cancel, Action::Cancel),
-            Control::CopyInvite => {
-                let copied = matches!(screen, Screen::Invite(invite) if invite.copied);
-                let text = if copied {
-                    Text::Copied
-                } else {
-                    Text::CopyInvite
-                };
-                (text, Action::CopyInvite)
-            }
-            Control::Allow => (Text::AllowConnection, Action::Allow),
-            Control::Deny => (Text::Deny, Action::Deny),
-            Control::Disconnect => {
-                let told = matches!(screen, Screen::Live(live) if live.disconnecting);
-                let text = if told {
-                    Text::Disconnecting
-                } else {
-                    Text::Disconnect
-                };
-                (text, Action::Disconnect)
-            }
+            Control::GetHelp => Text::GetHelp,
+            Control::NewInvite => Text::NewInvite,
+            Control::Cancel => Text::Cancel,
+            Control::CopyInvite => match screen {
+                Screen::Invite(invite) if invite.copied => Text::Copied,
+                _ => Text::CopyInvite,
+            },
+            Control::Allow => Text::AllowConnection,
+            Control::Deny => Text::Deny,
+            Control::Disconnect => match screen {
+                Screen::Live(live) if live.disconnecting => Text::Disconnecting,
+                _ => Text::Disconnect,
+            },
             Control::CopyPath => {
                 let copied = match screen {
                     Screen::Live(live) => live.folder_copied,
                     Screen::Ended(ended) => ended.folder_copied,
+                    Screen::Settings(settings) => settings.folder_copied,
                     _ => false,
                 };
-                let text = if copied { Text::Copied } else { Text::CopyPath };
-                (text, Action::CopyPath)
+                if copied { Text::Copied } else { Text::CopyPath }
             }
-            Control::NewActivity => (Text::NewActivity, Action::FollowEnd),
-            Control::Close => (Text::Close, Action::Close),
-            Control::ShowLogFolder => (Text::ShowLogFolder, Action::ShowLogFolder),
-            Control::CodeBoxes | Control::LanguageSwitch => return None,
-            // Not drawn yet: Setup and the settings get theirs in Task 21 of
-            // milestone 3, and with them come the words that are missing.
-            Control::SetupField
-            | Control::PasteFromClipboard
-            | Control::Continue
-            | Control::Settings
-            | Control::Back
-            | Control::ReplaceSetup
-            | Control::ForgetSetup => return None,
+            Control::NewActivity => Text::NewActivity,
+            Control::Close => Text::Close,
+            Control::ShowLogFolder => Text::ShowLogFolder,
+            Control::PasteFromClipboard => Text::PasteFromClipboard,
+            Control::Continue => Text::Continue,
+            Control::Settings => Text::Settings,
+            Control::Back => Text::Back,
+            Control::ReplaceSetup => Text::ReplaceSetup,
+            Control::ForgetSetup => Text::Forget,
+            Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
         })
     }
 
     /// How wide the button is; 0 if it is not offered.
     fn width_of(&self, ui: &Ui, control: Control) -> f32 {
         let words = self.offered(control).and(self.words_of(control));
-        words.map_or(0.0, |(text, _)| {
+        words.map_or(0.0, |text| {
             look::button_width(ui, text.in_language(self.language()))
         })
     }
@@ -391,6 +399,34 @@ impl Pen<'_> {
             |ui, pen| pen.buttons(ui, left, right),
         );
     }
+}
+
+/// What a press of this button does. None for the controls that are no button, and for
+/// the one of which the model hears only what comes of it.
+fn does(ui: &Ui, control: Control) -> Option<Action> {
+    Some(match control {
+        Control::GetHelp => Action::GetHelp,
+        Control::NewInvite => Action::NewInvite,
+        Control::Cancel => Action::Cancel,
+        Control::CopyInvite => Action::CopyInvite,
+        Control::Allow => Action::Allow,
+        Control::Deny => Action::Deny,
+        Control::Disconnect => Action::Disconnect,
+        Control::CopyPath => Action::CopyPath,
+        Control::NewActivity => Action::FollowEnd,
+        Control::Close => Action::Close,
+        Control::ShowLogFolder => Action::ShowLogFolder,
+        Control::Continue => Action::PasteSetup(setup::hand_on(ui)),
+        Control::Settings => Action::OpenSettings,
+        Control::Back => Action::LeaveSettings,
+        Control::ReplaceSetup => Action::ReplaceSetup,
+        Control::ForgetSetup => Action::ForgetSetup,
+        Control::PasteFromClipboard => {
+            setup::ask_for_the_clipboard(ui);
+            return None;
+        }
+        Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
+    })
 }
 
 /// Draws a part of the page at this place, and of it only what is within `seen`:

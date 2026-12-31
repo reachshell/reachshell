@@ -9,6 +9,7 @@ mod folder;
 mod invite;
 mod rows;
 mod says;
+mod setup;
 mod shape;
 mod size;
 mod turn;
@@ -16,7 +17,9 @@ mod turn;
 use egui::{Event, Key, Modifiers};
 use reach_app::{Action, Frame, Language, Screen, Text};
 
-use crate::draw::scripted::{ended, every_screen};
+use crate::draw::scripted::{
+    ended, every_screen, settings_with_each_problem, setup_with_each_problem,
+};
 use crate::draw::testing::{Window, frame_of};
 
 /// Whether these are exactly the actions, without saying which digits.
@@ -116,6 +119,11 @@ fn every_end(language: Language) -> Vec<(&'static str, Frame)> {
 fn every_frame(language: Language) -> Vec<(&'static str, Frame)> {
     let screens = every_screen(language).into_iter();
     let mut frames: Vec<_> = screens.map(|(name, app)| (name, frame_of(&app))).collect();
+    let setups = setup_with_each_problem(language, "/config/reachshell/relay_setup");
+    let setups = setups.into_iter().map(|app| ("Setup, each problem", app));
+    let settings = settings_with_each_problem(language).into_iter();
+    let problems = setups.chain(settings.map(|app| ("Settings, each problem", app)));
+    frames.extend(problems.map(|(name, app)| (name, frame_of(&app))));
     frames.extend(every_end(language));
     frames
 }

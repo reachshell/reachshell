@@ -46,7 +46,6 @@ pub(crate) fn frame_with(app: &App, rows: Range<usize>) -> Frame {
 
 /// The words of a control on this screen. A list of its own, so that it does not
 /// agree with the drawing by itself. The language switch is two buttons.
-/// None for a control that is not drawn yet.
 pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
     let text = match offer.control {
         Control::GetHelp => Text::GetHelp,
@@ -68,19 +67,18 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::CopyPath => match &frame.screen {
             Screen::Live(live) if live.folder_copied => Text::Copied,
             Screen::Ended(ended) if ended.folder_copied => Text::Copied,
+            Screen::Settings(settings) if settings.folder_copied => Text::Copied,
             _ => Text::CopyPath,
         },
         Control::ShowLogFolder => Text::ShowLogFolder,
         Control::LanguageSwitch => return vec!["EN", "DE"],
-        // They are not drawn before Task 21 of milestone 3, which takes them out of
-        // here one by one.
-        Control::SetupField
-        | Control::PasteFromClipboard
-        | Control::Continue
-        | Control::Settings
-        | Control::Back
-        | Control::ReplaceSetup
-        | Control::ForgetSetup => return Vec::new(),
+        Control::SetupField => Text::SetupFieldHint,
+        Control::PasteFromClipboard => Text::PasteFromClipboard,
+        Control::Continue => Text::Continue,
+        Control::Settings => Text::Settings,
+        Control::Back => Text::Back,
+        Control::ReplaceSetup => Text::ReplaceSetup,
+        Control::ForgetSetup => Text::Forget,
     };
     vec![text.in_language(frame.language)]
 }
@@ -374,6 +372,27 @@ impl Window {
         self.harness.step();
     }
 
+    /// What the system was told of the window in the last frame.
+    pub(crate) fn commands(&self) -> &[egui::ViewportCommand] {
+        let viewports = &self.harness.output().viewport_output;
+        &viewports[&egui::ViewportId::ROOT].commands
+    }
+
+    /// Every name and value a screen reader could get.
+    pub(crate) fn told(&self) -> Vec<String> {
+        fn collect(node: AccessKitNode<'_>, told: &mut Vec<String>) {
+            let data = node.data();
+            let texts = [data.label(), data.value(), data.placeholder()];
+            told.extend(texts.into_iter().flatten().map(ToOwned::to_owned));
+            for child in node.children() {
+                collect(child, told);
+            }
+        }
+        let mut told = Vec::new();
+        collect(self.harness.root().accesskit_node_ref(), &mut told);
+        told
+    }
+
     /// Everything that can be pressed or have the focus, in the order it was
     /// drawn. A text that can only be selected is none of it.
     pub(crate) fn controls(&self) -> Vec<Drawn> {
@@ -512,6 +531,8 @@ fn texts(shape: &Shape, clip: Rect, painted: &mut Vec<Painted>) {
                 texts(shape, clip, painted);
             }
         }
+        // What the toolkit lays out of a field with nothing in it.
+        Shape::Text(text) if text.galley.job.text.is_empty() => {}
         Shape::Text(text) => {
             assert!(!text.galley.elided, "a text is cut short");
             let section = text.galley.job.sections.first();
