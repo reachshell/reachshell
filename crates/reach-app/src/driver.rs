@@ -154,6 +154,20 @@ impl Driver {
         matches!(place.slot, Slot::Empty)
     }
 
+    /// Whether it is certain that no process of a command is left on this computer
+    /// from this app: there is no host, and none it had was asked for a command. A
+    /// process can leave the group it was started in, and nobody can tell then, so
+    /// after a command the answer stays no. It also is if events can be lost, and
+    /// for a second app, beside which the first can have a session.
+    #[must_use]
+    pub fn left_no_process(&self) -> bool {
+        let (model, _) = self.0.model();
+        // The place is empty only once the last event of its host is in the model,
+        // and the host core sends that of a command before it starts it.
+        let is_empty = matches!(lock(&self.0.place).slot, Slot::Empty);
+        is_empty && model.app.heard_every_event_and_no_command()
+    }
+
     /// Whether there is a host, or one that is starting or ending.
     #[must_use]
     pub fn has_host(&self) -> bool {
