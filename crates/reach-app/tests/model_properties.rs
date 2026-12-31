@@ -25,6 +25,9 @@ use reach_proto::transfer::Direction;
 use reach_text::{Begin, Kind, LineStep, Piece};
 
 const EVENTS: usize = 18;
+const INVITE_READY: usize = 5;
+const REQUEST: usize = 6;
+const NO_LOG: usize = 15;
 const RELAY_FAILED: usize = 14;
 const INVITE_SPENT: usize = 17;
 const SESSION_ACTIVE: usize = 7;
@@ -68,11 +71,11 @@ fn event(kind: usize, pick: usize) -> HostEvent {
         },
         3 => HostEvent::RelayUnreachable { error },
         4 => HostEvent::RelayRestored,
-        5 => HostEvent::InviteReady {
+        INVITE_READY => HostEvent::InviteReady {
             invite: "rs1.invite".to_owned().into(),
             expires_in: Duration::from_secs(600),
         },
-        6 => HostEvent::ApprovalRequested {
+        REQUEST => HostEvent::ApprovalRequested {
             label: "anna".into(),
             device: DeviceKeyFingerprint([7; 32]),
             elevated: true,
@@ -108,7 +111,7 @@ fn event(kind: usize, pick: usize) -> HostEvent {
         },
         13 => HostEvent::InfoSent { seq: 3 },
         RELAY_FAILED => HostEvent::RelayFailed { error },
-        15 => HostEvent::AuditLogUnavailable {
+        NO_LOG => HostEvent::AuditLogUnavailable {
             reason: "why".into(),
         },
         SESSION_ENDED => HostEvent::SessionEnded {
@@ -291,6 +294,175 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
     })
 }
 
+fn ended_by(reason: EndReason) -> Input {
+    let pick = ENDS.iter().position(|end| *end == reason);
+    Input::Event(SESSION_ENDED, pick.unwrap())
+}
+
+fn spent_as(reason: SpendReason) -> Input {
+    let pick = SPENT.iter().position(|spent| *spent == reason);
+    Input::Event(INVITE_SPENT, pick.unwrap())
+}
+
+/// Every kind of end the host core and the app know, each as the driver brings
+/// it: what is heard and done, in the order of the host core.
+fn kinds_of_end() -> Vec<Vec<Input>> {
+    use Input::{Act as Does, Event, HostClosed, WindowIsFull};
+    let help = || vec![Does(Act::GetHelp)];
+    let invited = || vec![Does(Act::GetHelp), Event(INVITE_READY, 0)];
+    let asked = || {
+        let mut inputs = invited();
+        inputs.extend([Event(REQUEST, 0), Does(Act::ClickInWindow)]);
+        inputs
+    };
+    let allowed = || {
+        let mut inputs = asked();
+        inputs.extend([Does(Act::PasteCode("123456".to_owned())), Does(Act::Allow)]);
+        inputs
+    };
+    let live = || {
+        let mut inputs = allowed();
+        // A command, and a file that came.
+        inputs.extend([SESSION_ACTIVE, 8, 10, 11, 12].map(|kind| Event(kind, 0)));
+        inputs
+    };
+    let then = |mut inputs: Vec<Input>, more: Vec<Input>| {
+        inputs.extend(more);
+        inputs
+    };
+    let over = spent_as(SpendReason::SessionEnded);
+    let by_host = ended_by(EndReason::HostDisconnected);
+    let helper_left = ended_by(EndReason::HelperDisconnected);
+    let no_word = spent_as(SpendReason::HostClosed);
+    let refused = spent_as(SpendReason::Denied);
+    let (cancel, deny) = (Does(Act::Cancel), Does(Act::Deny));
+    let mut kinds = vec![
+        // Nothing of an end.
+        help(),
+        invited(),
+        asked(),
+        allowed(),
+        live(),
+        // The relay, the invite, the helper.
+        then(help(), vec![Event(RELAY_FAILED, 0), no_word.clone()]),
+        then(invited(), vec![spent_as(SpendReason::Expired)]),
+        then(invited(), vec![spent_as(SpendReason::TooManyFailures)]),
+        then(asked(), vec![helper_left.clone(), over.clone()]),
+        then(allowed(), vec![helper_left.clone(), over.clone()]),
+        then(
+            allowed(),
+            vec![ended_by(EndReason::ConnectionLost), over.clone()],
+        ),
+        // The answer.
+        then(
+            allowed(),
+            vec![by_host.clone(), spent_as(SpendReason::WrongCode)],
+        ),
+        then(asked(), vec![by_host.clone(), refused.clone()]),
+        then(
+            asked(),
+            vec![deny.clone(), by_host.clone(), refused.clone()],
+        ),
+        then(
+            asked(),
+            vec![deny.clone(), deny.clone(), by_host.clone(), refused.clone()],
+        ),
+        // The person.
+        then(help(), vec![cancel.clone(), HostClosed(true)]),
+        then(
+            invited(),
+            vec![cancel.clone(), no_word.clone(), HostClosed(true)],
+        ),
+        then(
+            invited(),
+            vec![
+                cancel,
+                Event(REQUEST, 0),
+                Event(SESSION_ACTIVE, 0),
+                by_host.clone(),
+                over.clone(),
+                HostClosed(true),
+            ],
+        ),
+        then(
+            allowed(),
+            vec![deny.clone(), by_host.clone(), refused.clone()],
+        ),
+        then(allowed(), vec![deny.clone(), by_host.clone(), over.clone()]),
+        then(
+            allowed(),
+            vec![deny, by_host.clone(), spent_as(SpendReason::WrongCode)],
+        ),
+        then(
+            live(),
+            vec![Does(Act::Disconnect), by_host.clone(), over.clone()],
+        ),
+        // A window that could not show what happens.
+        then(invited(), vec![WindowIsFull, no_word.clone()]),
+        then(asked(), vec![WindowIsFull, by_host.clone(), refused]),
+        then(allowed(), vec![WindowIsFull, by_host.clone(), over.clone()]),
+        then(live(), vec![WindowIsFull, by_host.clone(), over.clone()]),
+        then(invited(), vec![no_word.clone()]),
+        then(
+            asked(),
+            vec![ended_by(EndReason::HostClosed), no_word.clone()],
+        ),
+        then(live(), vec![ended_by(EndReason::HostClosed), no_word]),
+        // The audit log.
+        then(
+            allowed(),
+            vec![
+                Event(NO_LOG, 0),
+                ended_by(EndReason::AuditFailed),
+                over.clone(),
+            ],
+        ),
+        then(
+            asked(),
+            vec![ended_by(EndReason::AuditFailed), over.clone()],
+        ),
+        then(live(), vec![ended_by(EndReason::AuditFailed), over.clone()]),
+        // The host by itself.
+        then(live(), vec![helper_left, over.clone()]),
+        then(live(), vec![by_host, over]),
+        then(invited(), vec![HostClosed(true), HostClosed(true)]),
+        then(live(), vec![HostClosed(true), HostClosed(true)]),
+    ];
+    kinds.dedup_by(|one, other| format!("{one:?}") == format!("{other:?}"));
+    kinds
+}
+
+/// One kind of end with a failure of the driver somewhere in it: before, between
+/// or after what is heard of it. Then what can still come: that the host is
+/// closed or is not, and what a person presses. Half of them have one input more,
+/// anywhere, which the host core would not send there.
+fn ends() -> impl Strategy<Value = Vec<(Input, u64)>> {
+    let stray = prop::option::of((input(), any::<prop::sample::Index>()));
+    let last = prop_oneof![
+        4 => any::<bool>().prop_map(Input::HostClosed),
+        1 => Just(Input::Act(Act::CloseWindow)),
+        1 => act().prop_map(Input::Act),
+    ];
+    (
+        prop::sample::select(kinds_of_end()),
+        any::<prop::sample::Index>(),
+        stray,
+        prop::collection::vec(last, 0..4),
+    )
+        .prop_map(|(mut inputs, failure, stray, last)| {
+            if let Some((input, at)) = stray {
+                inputs.insert(at.index(inputs.len() + 1), input);
+            }
+            // As in `inputs`: after it only reports and actions come.
+            let mut after = inputs.split_off(failure.index(inputs.len() + 1));
+            after.retain(|input| matches!(input, Input::Act(_) | Input::HostClosed(_)));
+            inputs.push(Input::DriverFailed);
+            inputs.extend(after);
+            inputs.extend(last);
+            inputs.into_iter().map(|input| (input, 0)).collect()
+        })
+}
+
 fn app(now: Instant) -> App {
     let relay = Relay {
         host_and_port: Shown::new(),
@@ -381,17 +553,94 @@ fn in_time(app: &App) -> bool {
     !matches!(app.screen(), Screen::Approval(approval) if approval.left.is_zero())
 }
 
-/// The sentence for a host whose end nobody heard of: what was done here, or an
-/// error.
-fn sentence_unheard(cause: Option<Cause>, session: bool) -> Text {
-    match (cause, session) {
-        (Some(Cause::Person), true) => Text::EndYouDisconnected,
-        (Some(Cause::Person), false) => Text::SpentYouDisconnected,
-        (Some(Cause::Window), true) => Text::EndWindowCouldNotShow,
-        (Some(Cause::Window), false) => Text::SpentWindowCouldNotShow,
-        (Some(Cause::Refused), false) => Text::SpentYouRefused,
-        (Some(Cause::Refused) | None, _) => Text::EndProgramError,
+/// What was heard of a host that says how it ended, or why there was no session.
+#[derive(Clone, Copy, Default, Debug)]
+struct Said {
+    /// The last end of a connection.
+    end: Option<EndReason>,
+    spent: Option<SpendReason>,
+    /// That the session has no audit log, and so does not become active.
+    no_log: bool,
+    /// Whether an invite was on the screen, or a request that came of one.
+    invite: bool,
+}
+
+/// The reasons an end screen may give for what was heard and done, if it is made
+/// of that alone. The first that applies:
+///
+/// 1. without a session, a spend reason that names the cause;
+/// 2. an end reason that names the cause;
+/// 3. without a session, a log that could not be made;
+/// 4. what was done here to end the host;
+/// 5. what is left of the host core's words;
+/// 6. an error of the program.
+///
+/// Two only where the time decides, which this test does not keep.
+fn reasons(said: Said, cause: Option<Cause>, session: bool) -> Vec<Text> {
+    use EndReason as End;
+    let named = match (said.end, session) {
+        (Some(End::HelperDisconnected), true) => Some(Text::EndHelperEnded),
+        (Some(End::HelperDisconnected), false) => Some(Text::SpentHelperLeft),
+        (Some(End::ConnectionLost), true) => Some(Text::EndConnectionLost),
+        (Some(End::ConnectionLost), false) => Some(Text::SpentConnectionLost),
+        (Some(End::HostClosed), true) => Some(Text::EndWindowCouldNotShow),
+        (Some(End::HostClosed), false) => Some(Text::SpentWindowCouldNotShow),
+        (Some(End::AuditFailed), true) => Some(Text::EndLogFailed),
+        (Some(End::AuditFailed), false) if said.no_log => Some(Text::EndNoLog),
+        (Some(End::AuditFailed), false) => Some(Text::SpentLogFailed),
+        (Some(End::TooManyRefusals), true) => Some(Text::EndTooManyRefusals),
+        (Some(End::HelperStalled), true) => Some(Text::EndHelperStalled),
+        (Some(End::TooManyRefusals | End::HelperStalled), false) => Some(Text::EndProgramError),
+        (Some(End::HostDisconnected) | None, _) => None,
+    };
+    if session {
+        return vec![named.unwrap_or(match (cause, said.end) {
+            (Some(Cause::Person), _) => Text::EndYouDisconnected,
+            (Some(Cause::Window), _) => Text::EndWindowCouldNotShow,
+            (_, Some(_)) => Text::EndDisconnectedHere,
+            (_, None) => Text::EndProgramError,
+        })];
     }
+    // An invite nobody saw is not spoken of.
+    let yours = if said.invite {
+        Text::SpentYouDisconnected
+    } else {
+        Text::EndYouDisconnected
+    };
+    let done = match cause {
+        Some(Cause::Person) => Some(yours),
+        Some(Cause::Window) => Some(Text::SpentWindowCouldNotShow),
+        Some(Cause::Refused) | None => None,
+    };
+    let refused = cause == Some(Cause::Refused);
+    match said.spent {
+        Some(SpendReason::WrongCode) => return vec![Text::SpentWrongCode],
+        Some(SpendReason::TooManyFailures) => return vec![Text::SpentTooManyFailures],
+        Some(SpendReason::Expired) => return vec![Text::SpentExpired],
+        Some(SpendReason::Denied) if refused => return vec![Text::SpentYouRefused],
+        Some(SpendReason::Denied) => {
+            return done.map_or(vec![Text::SpentNotAnswered, Text::SpentRefused], |done| {
+                vec![done]
+            });
+        }
+        Some(SpendReason::SessionEnded | SpendReason::HostClosed) | None => {}
+    }
+    if let Some(named) = named {
+        return vec![named];
+    }
+    if said.no_log && said.end.is_none() {
+        return vec![Text::EndNoLog];
+    }
+    if let Some(done) = done {
+        return vec![done];
+    }
+    vec![match (said.end, said.spent) {
+        (_, None) if refused => Text::SpentYouRefused,
+        (Some(_), None) => Text::SpentRefused,
+        // A host nobody told to end closes if nobody takes its events.
+        (None, Some(SpendReason::HostClosed)) => Text::SpentWindowCouldNotShow,
+        _ => Text::EndProgramError,
+    }]
 }
 
 /// Everything a window draws, with what `Debug` leaves out.
@@ -417,6 +666,206 @@ fn look(app: &App) -> String {
         app.offers(),
         app.language()
     )
+}
+
+/// "Nobody has access" is on the screen only once the host is over, a session
+/// is spoken of only if there was one, and the person and the window are named
+/// as the cause only if they can be.
+///
+/// After a failure of the driver it says only what was heard: a cause that was
+/// known stays, and there is a summary only if the end was heard. One thing
+/// nobody can know then, whether a session came of a code that was sent; the
+/// screen does not say that there was none.
+fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseError> {
+    let mut now = Instant::now();
+    let mut app = app(now);
+    // Judged by what went in, as above.
+    let (mut told, mut over, mut closed, mut late) = (false, false, true, false);
+    let mut session = false;
+    // A session began although the host was said to be closed.
+    let mut taken_back = false;
+    // Who ended the host: the person, or a window that did not show it, by the
+    // watch here or by what the host core says.
+    let (mut person, mut window) = (false, false);
+    let mut cause = None;
+    // After a failure of the driver: whether something can be missing of what
+    // the host said.
+    let (mut failed, mut lost) = (false, false);
+    // Whether the code was sent, of which a session can come.
+    let mut sent = false;
+    // The end of the connection, before which everything else was said.
+    let mut end_said = false;
+    // A start that was cancelled and then failed: there is no host either.
+    let mut never_was = false;
+    // What the host said of its end, and the reasons a screen may give that the
+    // failure of the driver made of it.
+    let mut said = Said::default();
+    let mut known = None;
+    for (input, wait) in inputs {
+        now += Duration::from_millis(*wait);
+        match (input, app.screen()) {
+            (Input::Event(SESSION_ENDED, pick), _) => {
+                let reason = ENDS[pick % ENDS.len()];
+                said.end = Some(reason);
+                window |= reason == EndReason::HostClosed;
+            }
+            (Input::Event(INVITE_SPENT, pick), _) => {
+                let reason = SPENT[pick % SPENT.len()];
+                said.spent = Some(reason);
+                // A host the person told to end says the same, and that is no
+                // word of the window.
+                window |= reason == SpendReason::HostClosed && cause != Some(Cause::Person);
+            }
+            (Input::Event(NO_LOG, _), _) => said.no_log = true,
+            (Input::Event(INVITE_READY, _), Screen::Starting | Screen::Invite(_))
+            | (
+                Input::Event(REQUEST, _),
+                Screen::Starting | Screen::Invite(_) | Screen::Approval(_),
+            ) => said.invite = true,
+            _ => {}
+        }
+        end_said |= matches!(input, Input::Event(SESSION_ENDED, _));
+        never_was |= matches!(
+            (input, app.screen()),
+            (Input::StartFailed, Screen::Start(_) | Screen::Closing)
+        );
+        match (input, app.screen()) {
+            (Input::Event(INVITE_SPENT, _), _)
+            | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
+            (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
+            (Input::DriverFailed, _) => {
+                // It has told the host to disconnect, if there is one.
+                let gone = closed || never_was;
+                lost = !(gone || over || end_said);
+                (failed, told, over, closed) = (true, true, over || gone, gone);
+                late &= !never_was;
+            }
+            (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
+            (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
+            (Input::Event(SESSION_ACTIVE, _), screen) if !session => {
+                session = true;
+                taken_back = matches!(screen, Screen::Ended(_));
+            }
+            _ => {}
+        }
+        let before = app.screen().clone();
+        for effect in feed(&mut app, input, now) {
+            match effect {
+                Effect::Decide(Decision::Code(_)) => sent = true,
+                // Another request, which has its own answer.
+                Effect::RaiseWindow => cause = None,
+                // What is done once the connection is over did not end it.
+                Effect::Decide(Decision::Deny) if in_time(&app) && !end_said => {
+                    cause = cause.or(Some(Cause::Refused));
+                }
+                Effect::StartHost => {
+                    (sent, end_said, never_was) = (false, false, false);
+                    (said, cause) = (Said::default(), None);
+                    (told, over, closed, late) = (false, false, false, false);
+                    (session, taken_back) = (false, false);
+                    (person, window) = (false, false);
+                }
+                Effect::Disconnect => {
+                    match input {
+                        Input::Act(_) => person = true,
+                        Input::Tick | Input::WindowIsFull => {
+                            prop_assert!(!told, "told twice by the watch");
+                            window = true;
+                        }
+                        _ => {}
+                    }
+                    // Closing the window ends the host too, and is no reason any
+                    // screen gives.
+                    let done = match input {
+                        Input::Act(Act::Cancel | Act::Deny | Act::Disconnect) => {
+                            Some(Cause::Person)
+                        }
+                        Input::Tick | Input::WindowIsFull => Some(Cause::Window),
+                        _ => None,
+                    };
+                    cause = match &before {
+                        // The end has its reason already.
+                        _ if end_said => cause,
+                        Screen::Ended(_) => cause,
+                        // Of a request only the first counts, and only in time.
+                        Screen::Approval(_) if cause.is_some() || !in_time(&app) => cause,
+                        _ => done.or(cause),
+                    };
+                    told = true;
+                }
+                _ => {}
+            }
+        }
+        if failed {
+            prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));
+            prop_assert!(!enabled(&app.offers(), Control::NewInvite));
+        }
+        // Without a failure exactly if there was one. After one that lost
+        // something also if one can have come of the code: with a log that could
+        // not be made none did.
+        let spoken_of = session || (lost && sent && !said.no_log);
+        if matches!(input, Input::DriverFailed) {
+            // An end screen that knew everything stays as it is. Any other is made
+            // of what was heard, and of that alone.
+            let kept = !lost && matches!(before, Screen::Ended(_) | Screen::Closing);
+            known = (!kept).then(|| reasons(said, cause, spoken_of));
+        }
+        if let Screen::Ended(ended) = app.screen() {
+            if matches!(input, Input::DriverFailed)
+                && !lost
+                && let Screen::Ended(before) = &before
+            {
+                prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
+            }
+            prop_assert_eq!(ended.summary.is_some(), session && !lost);
+            // After a failure "You disconnected." stands also where there was no
+            // session, if no invite was on the screen that could be spoken of.
+            let bare = failed && !said.invite && ended.sentence == Text::EndYouDisconnected;
+            if let Some(speaks) = speaks_of_a_session(ended.sentence)
+                && !bare
+            {
+                prop_assert_eq!(speaks, spoken_of, "{:?}", ended.sentence);
+            }
+            match ended.sentence {
+                Text::EndYouDisconnected | Text::SpentYouDisconnected => {
+                    prop_assert!(person);
+                }
+                Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
+                    prop_assert!(window);
+                }
+                _ => {}
+            }
+            let (heading, nobody) = if spoken_of {
+                (Text::EndedHeading, Text::NobodyHasAccess)
+            } else {
+                (Text::NoSessionHeading, Text::NobodyHadAccess)
+            };
+            if late {
+                prop_assert_eq!(ended.heading, Text::NotClosedHeading);
+                prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
+                prop_assert_eq!(ended.access, None);
+            } else {
+                prop_assert_eq!(ended.heading, heading);
+                if let Some(access) = ended.access {
+                    prop_assert_eq!(access, nobody);
+                    prop_assert!(over, "a host that may still be there");
+                }
+                prop_assert!(ended.access.is_some() || !closed || taken_back);
+                if let Some(known) = &known {
+                    prop_assert_eq!(ended.access, closed.then_some(nobody));
+                    prop_assert!(
+                        known.contains(&ended.sentence),
+                        "{:?} for {:?}, {:?}: {:?}",
+                        ended.sentence,
+                        said,
+                        cause,
+                        known
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -500,158 +949,9 @@ proptest! {
         }
     }
 
-    /// "Nobody has access" is on the screen only once the host is over, a session
-    /// is spoken of only if there was one, and the person and the window are named
-    /// as the cause only if they can be.
-    ///
-    /// After a failure of the driver it says only what was heard: a cause that was
-    /// known stays, and there is a summary only if the end was heard. One thing
-    /// nobody can know then, whether a session came of a code that was sent; the
-    /// screen does not say that there was none.
     #[test]
     fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
-        let mut now = Instant::now();
-        let mut app = app(now);
-        // Judged by what went in, as above.
-        let (mut told, mut over, mut closed, mut late) = (false, false, true, false);
-        let mut session = false;
-        // A session began although the host was said to be closed.
-        let mut taken_back = false;
-        // Who ended the host: the person, or a window that did not show it, by the
-        // watch here or by what the host core says.
-        let (mut person, mut window) = (false, false);
-        let mut cause = None;
-        // After a failure of the driver: whether something can be missing of what
-        // the host said.
-        let (mut failed, mut lost) = (false, false);
-        // Whether the code was sent, of which a session can come.
-        let mut sent = false;
-        // The end of the connection, before which everything else was said.
-        let mut end_said = false;
-        // A start that was cancelled and then failed: there is no host either.
-        let mut never_was = false;
-        for (input, wait) in &inputs {
-            now += Duration::from_millis(*wait);
-            if let Input::Event(kind @ (SESSION_ENDED | INVITE_SPENT), pick) = input {
-                window |= match event(*kind, *pick) {
-                    HostEvent::SessionEnded { reason } => reason == EndReason::HostClosed,
-                    HostEvent::InviteSpent { reason } => reason == SpendReason::HostClosed,
-                    _ => false,
-                };
-            }
-            end_said |= matches!(input, Input::Event(SESSION_ENDED, _));
-            never_was |= matches!(
-                (input, app.screen()),
-                (Input::StartFailed, Screen::Start(_) | Screen::Closing)
-            );
-            match (input, app.screen()) {
-                (Input::Event(INVITE_SPENT, _), _)
-                | (Input::Event(RELAY_FAILED, _), Screen::Starting | Screen::Invite(_)) => over = true,
-                (Input::StartFailed, Screen::Starting) => (over, closed) = (true, true),
-                (Input::DriverFailed, _) => {
-                    // It has told the host to disconnect, if there is one.
-                    let gone = closed || never_was;
-                    lost = !(gone || over || end_said);
-                    (failed, told, over, closed) = (true, true, over || gone, gone);
-                    late &= !never_was;
-                }
-                (Input::HostClosed(true), _) if told || over => (over, closed) = (true, true),
-                (Input::HostClosed(false), _) if (told || over) && !closed => late = true,
-                (Input::Event(SESSION_ACTIVE, _), screen) if !session => {
-                    session = true;
-                    taken_back = matches!(screen, Screen::Ended(_));
-                }
-                _ => {}
-            }
-            let before = app.screen().clone();
-            for effect in feed(&mut app, input, now) {
-                match effect {
-                    Effect::Decide(Decision::Code(_)) => sent = true,
-                    // Another request, which has its own answer.
-                    Effect::RaiseWindow => cause = None,
-                    Effect::Decide(Decision::Deny) if in_time(&app) => {
-                        cause = cause.or(Some(Cause::Refused));
-                    }
-                    Effect::StartHost => {
-                        (sent, end_said, never_was) = (false, false, false);
-                        cause = None;
-                        (told, over, closed, late) = (false, false, false, false);
-                        (session, taken_back) = (false, false);
-                        (person, window) = (false, false);
-                    }
-                    Effect::Disconnect => {
-                        match input {
-                            Input::Act(_) => person = true,
-                            Input::Tick | Input::WindowIsFull => {
-                                prop_assert!(!told, "told twice by the watch");
-                                window = true;
-                            }
-                            _ => {}
-                        }
-                        // Of a request only the first counts, and only in time.
-                        let done = match input {
-                            Input::Act(_) => Some(Cause::Person),
-                            Input::Tick | Input::WindowIsFull => Some(Cause::Window),
-                            _ => None,
-                        };
-                        cause = match &before {
-                            Screen::Approval(_) if cause.is_some() || !in_time(&app) => cause,
-                            _ => done.or(cause),
-                        };
-                        told = true;
-                    }
-                    _ => {}
-                }
-            }
-            if failed {
-                prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));
-                prop_assert!(!enabled(&app.offers(), Control::NewInvite));
-            }
-            if let Screen::Ended(ended) = app.screen() {
-                if matches!(input, Input::DriverFailed)
-                    && !lost
-                    && let Screen::Ended(before) = &before
-                {
-                    prop_assert_eq!(format!("{before:?}"), format!("{ended:?}"));
-                }
-                // Without a failure exactly if there was one.
-                let spoken_of = session || (lost && sent);
-                prop_assert_eq!(ended.summary.is_some(), session && !lost);
-                if let Some(speaks) = speaks_of_a_session(ended.sentence) {
-                    prop_assert_eq!(speaks, spoken_of, "{:?}", ended.sentence);
-                }
-                match ended.sentence {
-                    Text::EndYouDisconnected | Text::SpentYouDisconnected => {
-                        prop_assert!(person);
-                    }
-                    Text::EndWindowCouldNotShow | Text::SpentWindowCouldNotShow => {
-                        prop_assert!(window);
-                    }
-                    _ => {}
-                }
-                let (heading, nobody) = if spoken_of {
-                    (Text::EndedHeading, Text::NobodyHasAccess)
-                } else {
-                    (Text::NoSessionHeading, Text::NobodyHadAccess)
-                };
-                if late {
-                    prop_assert_eq!(ended.heading, Text::NotClosedHeading);
-                    prop_assert_eq!(ended.sentence, Text::NotClosedInTime);
-                    prop_assert_eq!(ended.access, None);
-                } else {
-                    prop_assert_eq!(ended.heading, heading);
-                    if let Some(access) = ended.access {
-                        prop_assert_eq!(access, nobody);
-                        prop_assert!(over, "a host that may still be there");
-                    }
-                    prop_assert!(ended.access.is_some() || !closed || taken_back);
-                    if lost {
-                        prop_assert_eq!(ended.access, closed.then_some(nobody));
-                        prop_assert_eq!(ended.sentence, sentence_unheard(cause, spoken_of));
-                    }
-                }
-            }
-        }
+        claims_only_what_is_known(&inputs)?;
     }
 
     #[test]
@@ -750,6 +1050,17 @@ proptest! {
             prop_assert!(matches!(app.screen(), Screen::AlreadyOpen));
             prop_assert_eq!(app.offers(), offers.clone());
         }
+    }
+}
+
+proptest! {
+    // Many, since each is short and a cell of the table is one in some hundreds.
+    #![proptest_config(ProptestConfig::with_cases(4096))]
+
+    /// The same, where the driver fails in the middle of each kind of end.
+    #[test]
+    fn an_end_screen_claims_only_what_is_known_wherever_the_driver_fails(inputs in ends()) {
+        claims_only_what_is_known(&inputs)?;
     }
 }
 
