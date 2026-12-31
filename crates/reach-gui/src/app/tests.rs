@@ -1,0 +1,407 @@
+//! The window over a real driver, drawn without a window.
+
+use std::sync::mpsc::channel;
+use std::time::Duration;
+
+use egui::{OutputCommand, ViewportEvent, ViewportId};
+use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable as _;
+use reach_app::{App, InviteState, Screen};
+use tokio::sync::oneshot;
+
+use super::*;
+use crate::draw::scripted::{self, NeverStarted};
+use crate::window::{MIN_WINDOW, first_frame_commands};
+
+const EN: Language = Language::En;
+
+/// Longest a test waits in real time for another thread.
+const PATIENCE: Duration = Duration::from_secs(60);
+
+/// What a window needs, and the end of the start of its host. The runtime of the
+/// test is the driver's.
+fn parts(app: App) -> (Window, oneshot::Sender<()>) {
+    let (ends, end) = oneshot::channel();
+    let (to_window, effects) = mpsc::channel(16);
+    let setup = Some(scripted::setup());
+    let driver = Driver::spawn(app, NeverStarted(end), setup, to_window, || {});
+    let ending = Ending::new(driver.clone(), Duration::ZERO);
+    (Window::new(driver, effects, ending), ends)
+}
+
+struct Rig {
+    harness: Harness<'static, Window>,
+    driver: Driver,
+    /// Ends the start of the host, which comes to nothing.
+    ends: Option<oneshot::Sender<()>>,
+}
+
+impl Rig {
+    /// The window as the toolkit runs it, one second after its first frame.
+    fn new(app: App) -> Self {
+        let (window, ends) = parts(app);
+        let driver = window.driver.clone();
+        let harness = Harness::builder()
+            .with_size(egui::Vec2::from(MIN_WINDOW) + egui::vec2(16.0, 16.0))
+            .with_step_dt(0.25)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, window: &mut Window| {
+                    let mut frame = eframe::Frame::_new_kittest();
+                    eframe::App::logic(window, ui.ctx(), &mut frame);
+                    eframe::App::ui(window, ui, &mut frame);
+                },
+                window,
+            );
+        let mut rig = Self {
+            harness,
+            driver,
+            ends: Some(ends),
+        };
+        for _ in 0..5 {
+            rig.frame();
+        }
+        rig
+    }
+
+    /// One frame, and what the window was told in it.
+    fn frame(&mut self) -> Vec<ViewportCommand> {
+        self.harness.step();
+        let output = &self.harness.output().viewport_output;
+        output[&ViewportId::ROOT].commands.clone()
+    }
+
+    /// One frame in which the system asks the window to close.
+    fn frame_with_close_request(&mut self) -> Vec<ViewportCommand> {
+        let viewports = &mut self.harness.input_mut().viewports;
+        let window = viewports.entry(ViewportId::ROOT).or_default();
+        window.events.push(ViewportEvent::Close);
+        self.frame()
+    }
+
+    /// Lets the driver come to what waits for it.
+    async fn the_driver_runs(&self) {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    fn screen(&self) -> Screen {
+        self.driver.frame(0..0).screen
+    }
+
+    /// What was put on the clipboard in the last frame. Not to be printed: it can
+    /// be an invite.
+    fn copied(&self) -> Vec<String> {
+        let commands = self.harness.output().platform_output.commands.iter();
+        commands
+            .filter_map(|command| match command {
+                OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Presses the button with these words. The last frame is that of the press.
+    fn press(&mut self, text: Text) {
+        self.harness.get_by_label(text.in_language(EN)).click();
+        self.harness.step();
+    }
+
+    fn has(&self, text: Text) -> bool {
+        self.harness.query_by_label(text.in_language(EN)).is_some()
+    }
+}
+
+fn closes(commands: &[ViewportCommand]) -> bool {
+    commands.contains(&ViewportCommand::Close)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_close_request_is_cancelled_and_becomes_close_window() {
+    let mut rig = Rig::new(scripted::started(EN, false));
+    rig.driver.act(Action::GetHelp);
+    assert!(matches!(rig.screen(), Screen::Starting));
+    let commands = rig.frame_with_close_request();
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(!closes(&commands));
+    assert!(matches!(rig.screen(), Screen::Closing));
+    // However often it is asked.
+    let commands = rig.frame_with_close_request();
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(!closes(&commands));
+}
+
+/// A minimised window can be closed from the task bar. The toolkit then runs
+/// `logic` alone, and closes the window by itself unless it is told not to.
+#[tokio::test(start_paused = true)]
+async fn a_close_request_counts_also_in_a_window_that_is_not_drawn() {
+    let (mut window, _ends) = parts(scripted::live(EN, "anna"));
+    let driver = window.driver.clone();
+    let mut input = egui::RawInput::default();
+    let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+    viewport.events.push(ViewportEvent::Close);
+    let output = egui::Context::default().run_logic(&input, |ctx| {
+        eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+    });
+    let commands = &output.viewport_commands[&ViewportId::ROOT];
+    assert!(commands.contains(&ViewportCommand::CancelClose));
+    assert!(matches!(driver.frame(0..0).screen, Screen::Closing));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_window_closes_on_exit_and_not_before() {
+    let mut rig = Rig::new(scripted::started(EN, false));
+    rig.driver.act(Action::GetHelp);
+    rig.frame_with_close_request();
+    for _ in 0..5 {
+        rig.the_driver_runs().await;
+        assert!(!closes(&rig.frame()), "the host is still there");
+    }
+    rig.ends.take().unwrap().send(()).unwrap();
+    rig.the_driver_runs().await;
+    assert!(!rig.driver.has_host());
+    assert!(closes(&rig.frame()));
+    // The toolkit asks once more, for that command, and this time it may close.
+    let commands = rig.frame_with_close_request();
+    assert!(!commands.contains(&ViewportCommand::CancelClose));
+}
+
+/// Without a host there is nothing to wait for.
+#[tokio::test(start_paused = true)]
+async fn a_window_without_a_host_closes_at_once() {
+    for app in [scripted::started(EN, false), App::already_open(EN)] {
+        let mut rig = Rig::new(app);
+        assert!(!closes(&rig.frame()));
+        assert!(closes(&rig.frame_with_close_request()));
+    }
+}
+
+/// The driver ends a session of which no frame comes, or none that shows it.
+#[tokio::test(start_paused = true)]
+async fn every_frame_reports_the_revision_it_drew() {
+    let mut rig = Rig::new(scripted::live(EN, "anna"));
+    for second in 0..60 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        rig.frame();
+        assert!(matches!(rig.screen(), Screen::Live(_)), "{second} s");
+    }
+    // The same session without the reports.
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(!matches!(rig.screen(), Screen::Live(_)));
+}
+
+/// A frame that `logic` alone ran for was not drawn.
+#[tokio::test(start_paused = true)]
+async fn a_window_that_only_ticks_reports_no_frame() {
+    let (mut window, _ends) = parts(scripted::live(EN, "anna"));
+    let driver = window.driver.clone();
+    let ctx = egui::Context::default();
+    let mut logic = || {
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+        });
+    };
+    // One `logic` in 12 seconds is a frame that is late, not a window that is away.
+    logic();
+    tokio::time::sleep(Duration::from_secs(12)).await;
+    logic();
+    assert!(!matches!(driver.frame(0..0).screen, Screen::Live(_)));
+
+    // A window that is away owes none.
+    let (mut window, _ends) = parts(scripted::live(EN, "anna"));
+    let driver = window.driver.clone();
+    for _ in 0..60 {
+        let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(matches!(driver.frame(0..0).screen, Screen::Live(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_lock_is_not_held_while_drawing() {
+    let (mut window, _ends) = parts(scripted::live(EN, "anna"));
+    let driver = window.driver.clone();
+    let mut drawn = false;
+    let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+        window.show(ui, |_, frame, _| {
+            assert!(matches!(frame.screen, Screen::Live(_)));
+            let (tell, told) = channel();
+            let driver = driver.clone();
+            std::thread::spawn(move || {
+                let _ = driver.frame(0..1);
+                driver.act(Action::ClickInWindow);
+                let _ = tell.send(());
+            });
+            told.recv_timeout(PATIENCE).expect("the driver is locked");
+            drawn = true;
+        });
+    });
+    output.textures_delta.clear();
+    assert!(drawn);
+}
+
+/// "Copied" is on the screen from the next frame, so the invite has to be on the
+/// clipboard in that of the press.
+#[tokio::test(start_paused = true)]
+async fn the_invite_is_copied_in_the_frame_of_the_press_and_only_then() {
+    let app = scripted::invited(EN);
+    let Screen::Invite(screen) = app.screen() else {
+        panic!("another screen");
+    };
+    let InviteState::Ready { invite, .. } = &screen.state else {
+        panic!("no invite");
+    };
+    let invite = invite.to_string();
+    let mut rig = Rig::new(app);
+    assert!(rig.copied().is_empty(), "copied without a press");
+    rig.press(Text::CopyInvite);
+    assert!(rig.copied() == [invite], "not in this frame");
+    rig.frame();
+    assert!(rig.has(Text::Copied));
+    assert!(rig.copied().is_empty(), "copied twice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_path_is_copied_as_it_is_in_the_frame_of_the_press_and_only_then() {
+    let folder = if cfg!(windows) {
+        r"C:\a b\logs"
+    } else {
+        "/a b/logs"
+    };
+    let app = scripted::live_elevated(EN, folder);
+    let mut rig = Rig::new(app);
+    assert!(rig.copied().is_empty());
+    rig.press(Text::CopyPath);
+    assert_eq!(rig.copied(), [folder]);
+    rig.frame();
+    assert!(rig.has(Text::Copied));
+    assert!(rig.copied().is_empty());
+}
+
+/// No file manager opens here: the folder is not there.
+#[tokio::test(start_paused = true)]
+async fn a_folder_that_was_not_shown_is_said() {
+    let gone = tempfile::tempdir().unwrap().path().join("gone");
+    let mut rig = Rig::new(scripted::live_with_logs_in(EN, gone));
+    rig.press(Text::ShowLogFolder);
+    let end = std::time::Instant::now() + PATIENCE;
+    loop {
+        if matches!(rig.screen(), Screen::Live(live) if live.folder.is_some()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < end, "nothing was reported");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    rig.frame();
+    assert!(rig.has(Text::FolderNotShown));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_title_follows_the_screen_and_is_not_said_again() {
+    let titles = |commands: Vec<ViewportCommand>| -> Vec<String> {
+        let title = |command| match command {
+            ViewportCommand::Title(title) => Some(title),
+            _ => None,
+        };
+        commands.into_iter().filter_map(title).collect()
+    };
+    let (mut window, _ends) = parts(scripted::live(EN, "anna"));
+    let driver = window.driver.clone();
+    let ctx = egui::Context::default();
+    let mut frame = || {
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        let commands = output.viewport_commands.get(&ViewportId::ROOT);
+        titles(commands.cloned().unwrap_or_default())
+    };
+    assert_eq!(frame(), [Text::TitleSession.in_language(EN)]);
+    assert!(frame().is_empty());
+    driver.act(Action::SetLanguage(Language::De));
+    assert_eq!(frame(), [Text::TitleSession.in_language(Language::De)]);
+    driver.act(Action::Disconnect);
+    assert_eq!(frame(), [Text::Title.in_language(Language::De)]);
+    assert!(frame().is_empty());
+}
+
+#[tokio::test]
+async fn invariant_5_the_first_frame_shows_the_window_and_later_ones_leave_it_alone() {
+    let ctx = egui::Context::default();
+    let (mut window, _ends) = parts(scripted::started(EN, false));
+    // `logic` alone, as in a window that the system does not draw.
+    let mut frame = || {
+        let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+            eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+        });
+        output
+            .viewport_commands
+            .get(&egui::ViewportId::ROOT)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let first = frame();
+    let second = frame();
+    for command in first_frame_commands() {
+        assert!(first.contains(&command), "{first:?}");
+        assert!(!second.contains(&command), "{second:?}");
+    }
+}
+
+/// Every pass over the window is one frame that is drawn, reported once. The
+/// toolkit takes its number of passes before the first frame could say so.
+#[tokio::test]
+async fn a_frame_is_never_drawn_twice() {
+    let (mut window, _ends) = parts(scripted::started(EN, false));
+    let ctx = egui::Context::default();
+    for frame in 0..3 {
+        let mut passes = 0;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            eframe::App::logic(&mut window, ui.ctx(), &mut eframe::Frame::_new_kittest());
+            passes += 1;
+            ui.ctx().request_discard("the test");
+        });
+        output.textures_delta.clear();
+        assert!(passes == 1 || frame == 0, "{passes}");
+    }
+}
+
+/// It would push "Disconnect" out of a small window. The scaling of the system
+/// is another thing and stays.
+#[tokio::test]
+async fn no_key_makes_what_is_drawn_larger_or_smaller() {
+    use egui::{Event, Key, Modifiers};
+    for modifiers in [
+        Modifiers::CTRL,
+        Modifiers::COMMAND,
+        Modifiers::MAC_CMD | Modifiers::COMMAND,
+        Modifiers::CTRL | Modifiers::COMMAND,
+    ] {
+        for key in [Key::Plus, Key::Equals, Key::Minus] {
+            let ctx = egui::Context::default();
+            let (mut window, _ends) = parts(scripted::started(EN, false));
+            // In the first frame as in every other.
+            for _ in 0..3 {
+                let press = Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                };
+                let input = egui::RawInput {
+                    events: vec![press],
+                    ..Default::default()
+                };
+                let mut output = ctx.run_ui(input, |ui| {
+                    let mut frame = eframe::Frame::_new_kittest();
+                    eframe::App::logic(&mut window, ui.ctx(), &mut frame);
+                });
+                output.textures_delta.clear();
+            }
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+            assert_eq!(ctx.zoom_factor(), 1.0, "{modifiers:?} {key:?}");
+        }
+    }
+}

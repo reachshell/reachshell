@@ -26,6 +26,14 @@ path = "src/main.rs"
 
 # Programs the tests start. `cargo test` builds them, no release build does.
 [[example]]
+name = "ends_by_exit"
+test = false
+
+[[example]]
+name = "ends_by_panic"
+test = false
+
+[[example]]
 name = "loads_by_name"
 test = false
 
@@ -33,24 +41,43 @@ test = false
 name = "renderer_setup"
 test = false
 
+[[example]]
+name = "without_standard_handles"
+test = false
+
 [dependencies]
 eframe = { workspace = true }
 egui = { workspace = true }
 reach-app = { workspace = true }
+# Where a person's files are, and whether the app runs elevated or as root, asked
+# as the host core asks it. Its events are for `reach-app` alone (tests/manifest.rs).
+reach-host = { workspace = true }
+# The setup text, which the app reads and hands to the driver.
+reach-proto = { workspace = true }
+# The runtime that the driver and its host run on.
+tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
+zeroize = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { workspace = true, features = ["glow", "wayland", "x11"] }
+
+[target.'cfg(unix)'.dependencies]
+# `atexit`, which has no safe form, the flags to open a file that is no link, and
+# the number of the stop signal.
+libc = { workspace = true }
+# The signals that end the app.
+tokio = { workspace = true, features = ["signal"] }
 
 # Direct3D 12, which draws in software where there is no graphics driver. There
 # OpenGL is older than the 2.0 that `glow` needs.
 [target.'cfg(windows)'.dependencies]
 eframe = { workspace = true, features = ["wgpu_no_default_features"] }
-# Whether the app runs elevated, asked as the host core asks it.
-reach-host = { workspace = true }
 wgpu = { workspace = true }
 windows-sys = { workspace = true, features = [
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [target.'cfg(windows)'.build-dependencies]
@@ -58,9 +85,15 @@ winresource = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true }
-# The tests bring the app to each of its screens with the events of a host.
-reach-host = { workspace = true }
-reach-proto = { workspace = true }
 # `atexit`, for the example that records how a window ends.
 libc = { workspace = true }
+# A relay, a helper and a look at which processes still run, for the tests of how
+# the app ends. Test-only packages; nothing of the app depends on them.
+reach-client = { workspace = true }
+reach-e2e = { path = "../reach-e2e" }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["io-util", "macros", "process", "test-util"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# For the example that takes its own standard handles away.
+windows-sys = { workspace = true, features = ["Win32_System_Console"] }

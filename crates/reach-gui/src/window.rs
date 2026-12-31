@@ -1,4 +1,4 @@
-//! The one window: how it is built, and what it draws.
+//! The one window: how it is built, and all it is ever told.
 
 use std::io;
 use std::path::PathBuf;
@@ -83,7 +83,6 @@ pub(crate) fn commands_for(
 /// Shows a folder in the file manager, on a thread of its own: the other program
 /// can take its time, and "Disconnect" cannot. That thread gives the answer to
 /// `report`. Without a thread the answer is returned.
-#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
 #[must_use]
 pub(crate) fn show_folder(
     folder: PathBuf,
@@ -102,7 +101,6 @@ const NEXT_FRAME: Duration = Duration::from_secs(1);
 /// Asks for the next frame of a live session, also if nothing changes: a frame
 /// that does not come is how the driver learns that nobody can see the session.
 /// For every `logic` and every `ui`.
-#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
 pub(crate) fn ask_for_the_next_frame(ctx: &egui::Context, screen: &Screen) {
     if matches!(screen, Screen::Live(_)) {
         ctx.request_repaint_after(NEXT_FRAME);
@@ -112,7 +110,6 @@ pub(crate) fn ask_for_the_next_frame(ctx: &egui::Context, screen: &Screen) {
 /// Learns from the toolkit whether the system asks the window to draw. The
 /// toolkit runs `logic` without `ui` for a window that is minimised or covered,
 /// but also once for a frame that is late, so one alone says nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
 #[derive(Default)]
 pub(crate) struct Signal {
     /// How many times `logic` ran since the last `ui`.
@@ -120,7 +117,6 @@ pub(crate) struct Signal {
     away: bool,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
 impl Signal {
     /// For every `logic`, before anything else. An action only if the presence
     /// changes.
@@ -146,33 +142,6 @@ impl Signal {
         } else {
             Presence::Asked
         }
-    }
-}
-
-/// The window's own state.
-#[derive(Default)]
-pub(crate) struct Window {
-    /// Whether the first frame's commands have been sent. Later the place of the
-    /// window is the person's business.
-    shown: bool,
-}
-
-impl eframe::App for Window {
-    /// Runs before `ui`, and also where `ui` does not: in a window that counts as
-    /// minimised or covered, which is the one that has to be shown.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.shown {
-            self.shown = true;
-            // It could push "Disconnect" out of the window.
-            ctx.options_mut(|options| options.zoom_with_keyboard = false);
-            for command in commands_for(&[], true, None) {
-                ctx.send_viewport_cmd(command);
-            }
-        }
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        ui.heading("What would you like to do?");
     }
 }
 
@@ -336,29 +305,6 @@ mod tests {
         assert!(options.event_loop_builder.is_none());
     }
 
-    #[test]
-    fn invariant_5_the_first_frame_shows_the_window_and_later_ones_leave_it_alone() {
-        let ctx = egui::Context::default();
-        let mut window = Window::default();
-        // `logic` alone, as in a window that the system does not draw.
-        let mut frame = || {
-            let output = ctx.run_logic(&egui::RawInput::default(), |ctx| {
-                eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
-            });
-            output
-                .viewport_commands
-                .get(&egui::ViewportId::ROOT)
-                .cloned()
-                .unwrap_or_default()
-        };
-        let first = frame();
-        let second = frame();
-        for command in first_frame_commands() {
-            assert!(first.contains(&command), "{first:?}");
-            assert!(!second.contains(&command), "{second:?}");
-        }
-    }
-
     /// Also in a window that the system does not draw, where only `logic` runs.
     #[test]
     fn a_live_session_asks_for_a_repaint_within_a_second() {
@@ -408,46 +354,6 @@ mod tests {
             let back = signal.ui();
             assert!(matches!(back, Some(Action::Window(Presence::Asked))));
             assert_eq!(signal.presence(), Presence::Asked);
-        }
-    }
-
-    /// It would push "Disconnect" out of a small window. The scaling of the system
-    /// is another thing and stays.
-    #[test]
-    fn no_key_makes_what_is_drawn_larger_or_smaller() {
-        use egui::{Event, Key, Modifiers};
-        for modifiers in [
-            Modifiers::CTRL,
-            Modifiers::COMMAND,
-            Modifiers::MAC_CMD | Modifiers::COMMAND,
-            Modifiers::CTRL | Modifiers::COMMAND,
-        ] {
-            for key in [Key::Plus, Key::Equals, Key::Minus] {
-                let ctx = egui::Context::default();
-                let mut window = Window::default();
-                // In the first frame as in every other.
-                for _ in 0..3 {
-                    let press = Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed: true,
-                        repeat: false,
-                        modifiers,
-                    };
-                    let input = egui::RawInput {
-                        events: vec![press],
-                        ..Default::default()
-                    };
-                    let mut output = ctx.run_ui(input, |ui| {
-                        let mut frame = eframe::Frame::_new_kittest();
-                        eframe::App::logic(&mut window, ui.ctx(), &mut frame);
-                    });
-                    output.textures_delta.clear();
-                }
-                let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
-                output.textures_delta.clear();
-                assert_eq!(ctx.zoom_factor(), 1.0, "{modifiers:?} {key:?}");
-            }
         }
     }
 

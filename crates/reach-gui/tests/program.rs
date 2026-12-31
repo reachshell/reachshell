@@ -7,10 +7,13 @@
     clippy::indexing_slicing
 )]
 
+#[cfg_attr(not(windows), allow(dead_code))] // The helper programs.
+mod common;
+
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-const PROGRAM: &str = env!("CARGO_BIN_EXE_reachshell-app");
+use common::PROGRAM;
 
 /// Runs a program to its end. One that opened a window instead would never get
 /// there, so it is killed after a while.
@@ -93,50 +96,43 @@ fn without_a_display_it_names_terminal_mode_and_exits_2() {
     assert!(refusal(&output(&mut command)).contains("reachshell host --no-gui"));
 }
 
+/// Like the root test of `reachshell` (`tests/terminal.rs` there): only where it is
+/// asked for, in the step of the workflow that has root.
+#[cfg(unix)]
+#[test]
+fn as_root_the_app_refuses_and_names_terminal_mode() {
+    use std::io::Write as _;
+
+    let home = tempfile::tempdir().unwrap();
+    let mut command = Command::new(PROGRAM);
+    // `sudo` can leave the home of the person who called it.
+    command
+        .env("HOME", home.path())
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_STATE_HOME");
+    let is_root = reach_host::system_directories().is_some();
+    let asked = std::env::var_os("REQUIRE_ROOT_TESTS").is_some();
+    assert!(
+        is_root || !asked,
+        "REQUIRE_ROOT_TESTS is set, and this is not root"
+    );
+    if !asked {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: not asked for as root");
+        return;
+    }
+    let line = refusal(&output(&mut command));
+    assert!(line.contains("sudo reachshell host --no-gui"), "{line}");
+    let left = std::fs::read_dir(home.path()).unwrap().count();
+    assert_eq!(left, 0, "something was written in the home");
+    let _ = writeln!(std::io::stderr(), "as root: checked");
+}
+
 #[cfg(windows)]
 mod on_windows {
-    use std::path::{Path, PathBuf};
+    use std::path::PathBuf;
 
+    use super::common::example;
     use super::*;
-
-    /// A helper program of these tests, beside the app. Only a `cargo test` of
-    /// the whole package builds them: with `--test program` it is the one of the
-    /// last such run, which says nothing about a change made since. So one that is
-    /// older than what it is made of is refused.
-    fn example(name: &str) -> PathBuf {
-        let path = Path::new(PROGRAM)
-            .with_file_name("examples")
-            .join(name)
-            .with_extension("exe");
-        assert!(path.exists(), "{} is not built", path.display());
-        let modified = |path: &Path| path.metadata().unwrap().modified().unwrap();
-        let built = modified(&path);
-        let package = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let source = package.join("examples").join(name).with_extension("rs");
-        assert!(
-            modified(&source) <= built,
-            "{name} is old: test the package"
-        );
-        let mut directories = vec![package.join("src")];
-        while let Some(directory) = directories.pop() {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    directories.push(path);
-                } else if !path.ends_with("src/main.rs") && !path.ends_with("src/platform/unix.rs")
-                {
-                    // The executable's own file is in no helper program, and the
-                    // other systems' file is in no program for Windows.
-                    let file = path.display();
-                    assert!(
-                        modified(&path) <= built,
-                        "{name} is older than {file}: test the whole package"
-                    );
-                }
-            }
-        }
-        path
-    }
 
     #[test]
     fn a_library_beside_the_program_is_not_loaded_by_name() {
@@ -158,6 +154,30 @@ mod on_windows {
         // Windows does load it, unless told not to: else this would show nothing.
         assert_eq!(run(&["unguarded"]).trim(), "loaded");
         assert_eq!(run(&[]).trim(), "not loaded");
+    }
+
+    /// What a double-click brings about: no console and nowhere to write.
+    fn started_by_a_double_click(argument: &str) -> String {
+        let mut command = Command::new(example("without_standard_handles"));
+        let output = output(command.arg(PROGRAM).arg(argument));
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_refused_argument_shows_a_box_with_the_fixed_text() {
+        // As a file that was dropped on the icon arrives.
+        let said = started_by_a_double_click(r"C:\Users\anna\dropped.txt");
+        assert!(said.contains("box: reachshell\n"), "{said}");
+        let text = "box: reachshell-app takes no argument except --version.\n";
+        assert!(said.contains(text), "{said}");
+        assert!(!said.contains("dropped"), "{said}");
+        assert!(said.ends_with("exit: Some(2)\n"), "{said}");
+    }
+
+    #[test]
+    fn version_shows_no_box() {
+        assert_eq!(started_by_a_double_click("--version"), "exit: Some(0)\n");
     }
 
     #[test]

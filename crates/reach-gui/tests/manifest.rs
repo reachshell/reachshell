@@ -6,7 +6,7 @@
     clippy::indexing_slicing
 )]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Untrusted text reaches the window only as `reach-app` hands it over.
 #[test]
@@ -18,11 +18,10 @@ fn the_window_has_no_edge_to_the_text_rules_or_the_terminal() {
     }
 }
 
-/// Events of the host core go to the model in `reach-app`, never to the window.
-#[test]
-fn the_window_names_no_host_event() {
+/// Every file below `src`, with its place.
+fn sources() -> Vec<(PathBuf, String)> {
     let mut directories = vec![Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
-    let mut files = 0;
+    let mut sources = Vec::new();
     while let Some(directory) = directories.pop() {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
@@ -30,12 +29,30 @@ fn the_window_names_no_host_event() {
                 directories.push(path);
                 continue;
             }
-            files += 1;
             let source = std::fs::read_to_string(&path).unwrap();
-            assert!(!source.contains("HostEvent"), "{}", path.display());
+            sources.push((path, source));
         }
     }
-    assert!(files > 1, "the source was not found");
+    assert!(sources.len() > 1, "the source was not found");
+    sources
+}
+
+/// Events of the host core go to the model in `reach-app`, never to the window.
+#[test]
+fn the_window_names_no_host_event() {
+    for (path, source) in sources() {
+        assert!(!source.contains("HostEvent"), "{}", path.display());
+    }
+}
+
+/// The entry point of the helper programs is there, and nothing of the app has it.
+#[test]
+fn the_app_runs_only_behind_its_window() {
+    let named = sources()
+        .iter()
+        .map(|(_, source)| source.matches("run_without_a_window").count())
+        .sum::<usize>();
+    assert_eq!(named, 1);
 }
 
 /// Nothing runs before `run`, whose first statement counts (below).

@@ -1,8 +1,11 @@
 //! Windows.
 
 use std::ffi::OsString;
-use std::io;
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::windows::fs::OpenOptionsExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,10 +14,16 @@ use std::sync::Arc;
 use eframe::egui_wgpu::WgpuSetupCreateNew;
 use reach_app::ShowsFolder;
 use reach_host::is_elevated;
+use windows_sys::Win32::Storage::FileSystem::{
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+};
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+};
 
 /// From here on a library that is asked for by its bare name comes from the
 /// system directory or not at all. Without it Windows looks first in the
@@ -32,6 +41,90 @@ pub(crate) fn search_system_libraries_only() {
         // program all the same, for going on would be the open door.
         std::process::exit(2);
     }
+}
+
+/// Says why there is no window: in a box of the system's, since the program has no
+/// console and whoever started it by a double-click would see nothing at all. Only
+/// where standard error is a file or a pipe, for a script or a test to read, the
+/// line goes there, and no box waits for somebody to close it. In a console or in
+/// the null device nobody may be reading.
+///
+/// The text is one of the program's own, by its type: no argument, no path and no
+/// error can be in it.
+pub(crate) fn say_no_window(reason: &'static str) {
+    if somebody_reads_errors() {
+        let _ = writeln!(io::stderr(), "{reason}");
+    } else {
+        show_box(reason);
+    }
+}
+
+/// Whether standard error is a file on a disk or a pipe.
+#[allow(unsafe_code)]
+fn somebody_reads_errors() -> bool {
+    let errors = io::stderr().as_raw_handle();
+    // SAFETY: the call reads the kind of what a handle names and takes any value: of
+    // one that names nothing, null among them, it says that it does not know.
+    let kind = unsafe { GetFileType(errors) };
+    matches!(kind, FILE_TYPE_DISK | FILE_TYPE_PIPE)
+}
+
+#[allow(unsafe_code)]
+fn show_box(reason: &'static str) {
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain([0]).collect() };
+    let (reason, title) = (wide(reason), wide(crate::window::TITLE));
+    let looks = MB_OK | MB_ICONERROR | MB_SETFOREGROUND;
+    // SAFETY: both texts end with a zero and live until the call returns, which is
+    // when the box is closed; no window owns the box, for which null stands.
+    unsafe { MessageBoxW(std::ptr::null_mut(), reason.as_ptr(), title.as_ptr(), looks) };
+}
+
+/// Root is of the other systems. An app that runs elevated says so on its screens.
+pub(crate) fn is_root() -> bool {
+    false
+}
+
+/// Nothing to do: every command is in a job that closes with the program, however
+/// it ends.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn at_exit(_run: fn()) -> io::Result<()> {
+    Ok(())
+}
+
+/// None comes: a window has no console, whose events these would be.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn end_signals() -> io::Result<impl Future<Output = ()> + Send> {
+    Ok(std::future::pending())
+}
+
+/// Creates the directory, and any parent that is missing. The access list it
+/// inherits is what protects it.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)
+}
+
+/// Opens a regular file to read, and no link to one.
+pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// The folder in which a person sees the app.
+pub(crate) fn folder_of(program: &Path) -> Option<&Path> {
+    program.parent()
 }
 
 /// Windows always has something to open a window on.
@@ -90,6 +183,17 @@ pub(crate) fn renderer_setup() -> WgpuSetupCreateNew {
     }
 }
 
+/// `eframe::App::on_exit`, which has another signature with each renderer: calls a
+/// method of the app.
+macro_rules! on_exit {
+    ($method:path) => {
+        fn on_exit(&mut self) {
+            $method(self);
+        }
+    };
+}
+pub(crate) use on_exit;
+
 /// For the tests: as the window gets it, not only as it is written above.
 pub(crate) fn renderer_setup_printed() -> String {
     let options = native_options(egui::ViewportBuilder::default());
@@ -117,7 +221,6 @@ fn windows_directory() -> io::Result<PathBuf> {
 /// Explorer takes its variables from the app, and a program without elevation can
 /// set them for one that has it, and so decide what runs elevated. That is asked
 /// as the host core asks it, which counts as elevated if the system does not say.
-#[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
 pub(crate) fn shows_folder() -> ShowsFolder {
     shows(is_elevated())
 }

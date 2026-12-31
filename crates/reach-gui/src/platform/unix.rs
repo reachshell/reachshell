@@ -1,15 +1,127 @@
 //! macOS and Linux.
 
-use std::io;
+use std::fs::{DirBuilder, File, OpenOptions};
+use std::future::poll_fn;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use reach_app::ShowsFolder;
+use tokio::signal::unix::{Signal, SignalKind, signal};
 
 /// Nothing to do: neither system looks beside the program for a library that is
 /// asked for by its bare name.
 pub(crate) fn search_system_libraries_only() {}
+
+/// Says on standard error why there is no window. Whoever starts the app without a
+/// terminal finds nothing there, but sees that no window came.
+pub(crate) fn say_no_window(reason: &'static str) {
+    let _ = writeln!(io::stderr(), "{reason}");
+}
+
+/// Whether the program runs as root, as the host core sees it.
+pub(crate) fn is_root() -> bool {
+    reach_host::system_directories().is_some()
+}
+
+/// What [`at_exit`] was given.
+static AT_EXIT: OnceLock<fn()> = OnceLock::new();
+
+extern "C" fn runs_at_exit() {
+    if let Some(run) = AT_EXIT.get() {
+        run();
+    }
+}
+
+/// Has this run when the process calls `exit`, from wherever that is, without a
+/// return to `main`: "Quit" of macOS and a lost connection to an X server do so.
+/// Not for a signal that nobody handles, nor for an abort. Once in a program.
+///
+/// # Errors
+///
+/// It will not run.
+#[allow(unsafe_code)]
+pub(crate) fn at_exit(run: fn()) -> io::Result<()> {
+    if AT_EXIT.set(run).is_err() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    // SAFETY: `runs_at_exit` has the signature that `atexit` asks for, is in the
+    // program for as long as it runs, and does not unwind into its caller: a panic
+    // that reaches the end of an `extern "C"` function aborts the process.
+    if unsafe { libc::atexit(runs_at_exit) } == 0 {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::OutOfMemory.into())
+    }
+}
+
+/// Takes the signals that end `reachshell host` too, so that none of them ends the
+/// process by itself any more, which would leave the commands running. The stop
+/// signal is among them: a program that stands still shows nothing. What is
+/// returned waits for the first one.
+///
+/// # Errors
+///
+/// They could not be taken.
+pub(crate) fn end_signals() -> io::Result<impl Future<Output = ()> + Send> {
+    let kinds = [
+        SignalKind::interrupt(),
+        SignalKind::terminate(),
+        SignalKind::hangup(),
+        SignalKind::quit(),
+        SignalKind::from_raw(libc::SIGTSTP),
+    ];
+    let signals: io::Result<Vec<Signal>> = kinds.into_iter().map(signal).collect();
+    let mut signals = signals?;
+    Ok(async move {
+        poll_fn(|context| {
+            let came = |signal: &mut Signal| signal.poll_recv(context).is_ready();
+            if signals.iter_mut().any(came) {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        })
+        .await;
+    })
+}
+
+/// Creates the directory, and any parent that is missing, for its owner only.
+pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
+    DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Opens a regular file to read, and no link to one. It never waits for the other
+/// end of a pipe that has the name.
+pub(crate) fn open_no_link(path: &Path) -> io::Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if file.metadata()?.is_file() {
+        Ok(file)
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    }
+}
+
+/// The folder in which a person sees the app: that of the program, on macOS that of
+/// the bundle it is in.
+pub(crate) fn folder_of(program: &Path) -> Option<&Path> {
+    let folder = program.parent()?;
+    let contents = folder
+        .parent()
+        .filter(|_| folder.ends_with("Contents/MacOS"));
+    let bundle = contents.and_then(Path::parent);
+    match bundle.filter(|bundle| bundle.extension().is_some_and(|name| name == "app")) {
+        Some(bundle) if cfg!(target_os = "macos") => bundle.parent(),
+        _ => Some(folder),
+    }
+}
 
 /// Whether there is something to open a window on. Only Linux can lack it in a
 /// way that shows beforehand: neither X11 nor Wayland is named. A connection that
@@ -30,6 +142,17 @@ pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeO
     }
 }
 
+/// `eframe::App::on_exit`, which has another signature with each renderer: calls a
+/// method of the app.
+macro_rules! on_exit {
+    ($method:path) => {
+        fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+            $method(self);
+        }
+    };
+}
+pub(crate) use on_exit;
+
 /// For the tests: here the renderer is not set up in code.
 pub(crate) fn renderer_setup_printed() -> String {
     String::from("the toolkit's own")
@@ -47,7 +170,6 @@ const OPENER: &str = if cfg!(target_os = "macos") {
 const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Whether [`show_folder`] has a program to do it with.
-#[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
 pub(crate) fn shows_folder() -> ShowsFolder {
     if Path::new(OPENER).is_file() {
         ShowsFolder::Yes
@@ -133,6 +255,44 @@ mod tests {
             assert!(command(path).is_err(), "{}", path.display());
             assert!(show_folder(path).is_err(), "{}", path.display());
         }
+    }
+
+    /// A pipe that nobody writes to would hold the start up for ever.
+    #[test]
+    fn a_pipe_in_the_place_of_a_file_is_refused_at_once() {
+        let place = tempfile::tempdir().unwrap();
+        let pipe = place.path().join("pipe");
+        let made = Command::new("mkfifo").arg(&pipe).status().unwrap();
+        assert!(made.success());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tell.send(open_no_link(&pipe).is_err()));
+        assert!(told.recv_timeout(Duration::from_secs(60)).unwrap());
+    }
+
+    #[test]
+    fn a_folder_that_is_made_is_its_owners_alone() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let place = tempfile::tempdir().unwrap();
+        let made = place.path().join("a/b");
+        create_private_dir(&made).unwrap();
+        let mode = made.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
+    }
+
+    #[test]
+    fn the_app_is_seen_in_the_folder_of_its_bundle() {
+        let folder = |program| folder_of(Path::new(program));
+        let inside = "/a/reachshell.app/Contents/MacOS/reachshell-app";
+        let seen_in = if cfg!(target_os = "macos") {
+            "/a"
+        } else {
+            "/a/reachshell.app/Contents/MacOS"
+        };
+        assert_eq!(folder(inside), Some(Path::new(seen_in)));
+        assert_eq!(folder("/a/reachshell-app"), Some(Path::new("/a")));
+        // Looks alike and is no bundle.
+        let other = "/a/b/Contents/MacOS/reachshell-app";
+        assert_eq!(folder(other), Path::new(other).parent());
     }
 
     #[test]

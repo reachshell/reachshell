@@ -2939,12 +2939,16 @@ dependencies = [
  "egui_kittest",
  "libc",
  "reach-app",
+ "reach-client",
+ "reach-e2e",
  "reach-host",
  "reach-proto",
  "tempfile",
+ "tokio",
  "wgpu",
  "windows-sys 0.101.0",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

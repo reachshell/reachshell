@@ -40,7 +40,8 @@ pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
 pub use rig::{
     Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
-    native, only_log, skipped_in_part, start_relay, start_relay_at, start_relay_to_kill, within,
+    native, only_log, skipped_in_part, start_relay, start_relay_at, start_relay_to_kill, tunnel,
+    within,
 };
 pub use secrets::{Secret, read_all, spellings};
 pub use terminal::Terminal;

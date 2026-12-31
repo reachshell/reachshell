@@ -6,12 +6,17 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Effect, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source, Start, Text,
+    Action, App, Effect, Events, Hosts, KEYS_AFTER, Language, Relay, SetupAtStart, Shown, Source,
+    Start, Text,
 };
-use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason, Trouble};
+use reach_host::{
+    ConnectorError, EndReason, HostError, HostEvent, HostHandle, SpendReason, Trouble,
+};
 use reach_proto::exec::Shell;
-use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
+use tokio::sync::oneshot;
 
 /// As many characters as the model lets through, and as wide.
 pub(crate) fn longest_labels() -> [String; 5] {
@@ -238,15 +243,27 @@ fn host_is_over(app: &mut App, now: Instant) {
 
 /// A session of an app that runs elevated on Windows, with its logs in this folder.
 pub(crate) fn live_elevated(language: Language, log_folder: &str) -> App {
-    let now = Instant::now();
-    let start = Start {
+    live_from(Start {
         shows_folder: reach_app::ShowsFolder::Elevated,
         log_folder: PathBuf::from(log_folder),
         ..at_start(language, true)
-    };
+    })
+}
+
+/// A session with its logs in this folder, which the app can show.
+pub(crate) fn live_with_logs_in(language: Language, log_folder: PathBuf) -> App {
+    live_from(Start {
+        log_folder,
+        ..at_start(language, false)
+    })
+}
+
+fn live_from(start: Start) -> App {
+    let now = Instant::now();
+    let elevated = start.elevated;
     let mut app = App::new(start, now);
     app.action(Action::GetHelp, now);
-    ask(&mut app, "anna", true, now);
+    ask(&mut app, "anna", elevated, now);
     app.tick(now + KEYS_AFTER);
     let mut app = with_digits(app, 6);
     app.action(Action::Allow, now + KEYS_AFTER);
@@ -328,4 +345,33 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Ended, not closed in time", overdue),
         ("Already open", App::already_open(language)),
     ]
+}
+
+/// For a relay that nobody calls.
+pub(crate) fn setup() -> RelaySetup {
+    RelaySetup {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: None,
+    }
+}
+
+/// Hosts whose start goes on until the test ends it, and that never come to be.
+pub(crate) struct NeverStarted(pub(crate) oneshot::Receiver<()>);
+
+/// What such a host would say.
+pub(crate) struct Silence;
+
+impl Events for Silence {
+    async fn next_event(&mut self) -> Option<HostEvent> {
+        None
+    }
+}
+
+impl Hosts for NeverStarted {
+    type Events = Silence;
+
+    async fn start(&mut self, _: &RelaySetup) -> Result<(HostHandle, Silence), HostError> {
+        let _ = (&mut self.0).await;
+        Err(HostError::Randomness)
+    }
 }

@@ -61,8 +61,10 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env REQUIRE_ROOT_TESTS=1
         run: |
           trap 'rm -f as-root.log' EXIT
-          cargo test -p reachshell --locked --test terminal as_root_ 2>&1 | tee as-root.log
-          grep -q 'as root: checked' as-root.log
+          for tests in 'reachshell --test terminal' 'reach-gui --test program'; do
+            cargo test --locked -p $tests as_root_ 2>&1 | tee as-root.log
+            grep -q 'as root: checked' as-root.log
+          done
       - name: Test elevated
         # The named tests only. GitHub's Windows runner is elevated; where it is
         # not, they fail here instead of skipping themselves. The same build as

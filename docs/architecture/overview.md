@@ -4,7 +4,7 @@ Living document. It describes the intended shape; update it in the same change t
 
 ## The three roles
 
-One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and `reachshell-app`, the app: the same host core behind a window ([ADR 0012](../adr/0012-one-app-beside-the-command-line-program.md); milestone 3). The app's screens are drawn and tested, but the program does not run them yet: it opens a window that starts no host.
+One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and `reachshell-app`, the app: the same host core behind a window ([ADR 0012](../adr/0012-one-app-beside-the-command-line-program.md); milestone 3). The app gives help from its window; its settings and its first-start screen are not built yet.
 
 ```
    HELPER'S COMPUTER                 RELAY                    HOST'S COMPUTER
@@ -27,7 +27,7 @@ Both endpoints dial out to the relay over WebSocket on TLS (port 443); they refu
 
 ## Connection sequence
 
-1. **Host starts.** `reachshell host` takes the relay address from `--relay` or `REACHSHELL_RELAY`. The app takes it from the setup text that this person stored, else from the one in the file beside the program ([ADR 0013](../adr/0013-relay-set-up-by-one-pasted-text.md); designed, neither is read yet). There is no built-in default. Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret. Registers the session ID at the relay, and shows the invite only once that has worked: until then it says which relay it is connecting to, and why it cannot (see "Host core and front end").
+1. **Host starts.** `reachshell host` takes the relay address from `--relay` or `REACHSHELL_RELAY`. The app takes it from the setup text that this person stored, else from the one in the file beside the program ([ADR 0013](../adr/0013-relay-set-up-by-one-pasted-text.md); so far only that file is read). There is no built-in default. Generates, in memory only: a one-time Ed25519 SSH host key, a random session ID, a random one-time secret. Builds the invite from relay address, optional relay access token, session ID, host-key fingerprint, one-time secret. Registers the session ID at the relay, and shows the invite only once that has worked: until then it says which relay it is connecting to, and why it cannot (see "Host core and front end").
 2. **Invite travels** from host person to helper over a channel they already use (chat, mail).
 3. **Helper connects.** `reachshell connect` starts the session process, which joins the session ID at the relay. The relay now copies bytes between the two.
 4. **SSH handshake.** Key exchange is `mlkem768x25519-sha256` and nothing else; either side aborts on any other offer. The helper checks the host key against the fingerprint in the invite and aborts on mismatch.
@@ -107,7 +107,9 @@ While a request is open, six digits are the answer, `deny` refuses, and any othe
 
 **The frame watch.** Every frame that was drawn is reported with its revision. What happens has to be drawn within 10 seconds, and while a session is active some frame every 10 seconds; if not, and the system did ask the window to draw, the driver disconnects. A window that is minimised, covered or on another desktop owes none, where the system says so ([ADR 0015](../adr/0015-live-view-in-a-window.md); how time is counted is in the [threat model](threat-model.md), threat 28).
 
-**Closing** disconnects. The window stays, says that the session is being ended, and closes when the host core has; after 30 seconds it says that this took too long, and the next close ends the program. The model does this; the window is not connected to it yet.
+**Closing** disconnects. The window stays, says that the session is being ended, and closes when the host core has; after 30 seconds it says that this took too long, and the next close ends the program. Every other way the program can end, a signal, a panic or a call of `exit`, disconnects first too (the table in the [threat model](threat-model.md#how-the-app-ends)).
+
+**One app for each user.** It holds a lock on `reachshell/app.lock` in the configuration directory. A second one shows that reachshell is open already, and nothing else; where the file system cannot lock, it starts all the same. As root (Unix) the app refuses and names terminal mode.
 
 ### Helper core
 
@@ -327,15 +329,14 @@ crates/
                no I/O and no clock. Around it the driver: the one task that takes
                the events of a host, lets the time pass and carries out what the
                screens ask for, and what a window's thread calls for a copy to
-               draw. It never waits for the window. So far the window
-               draws its screens, but does not run it (milestone 3).
+               draw. It never waits for the window.
   reach-gui       the window of the app, drawn with egui; builds the executable
                `reachshell-app`. A library with a thin `main.rs`, so that tests
                reach it. `draw` makes of a frame of `reach-app` what is on the
                screen, one control for each that is offered, and of clicks and
                keys the actions; it decides nothing. `window` is how the window is
-               built and all it is ever told. So far only tests draw a screen, and
-               the program opens an empty window (milestone 3). Its `platform`
+               built and all it is ever told, `app` runs it over the driver, and
+               `life` sees to every way the program can end. Its `platform`
                module also shows a folder in the file manager.
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
@@ -345,7 +346,7 @@ crates/
 Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
-- `reach-gui` → `reach-app`; on Windows `reach-host`, for the one question whether the program runs elevated (elsewhere so far only its tests, later in milestone 3 the app too); never `reach-term`
+- `reach-gui` → `reach-app`, `reach-host` for where a person's files are and whether the program runs elevated or as root, and `reach-proto` for the setup text; never `reach-text` or `reach-term`
 - `reach-app` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types the events carry; no window toolkit, and never `reach-term` (its tests also drive it with `reach-client`)
 - `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
@@ -353,9 +354,11 @@ Dependency direction, top to bottom:
 - `reach-tunnel`, `reach-audit`, `reach-transfer` → `reach-proto`
 - `reach-text` → no crate
 
-This is what is built into the program. Nothing depends on `reachshell` or `reach-gui`, and only `reachshell` depends on `reach-term`. `reach-host` and `reach-client` do not depend on each other.
+**The window sees no event of a host.** Since `reach-gui` has an edge to `reach-host`, the compiler does not hold that alone. What does: the driver in `reach-app` takes the events, and nothing it offers the window (`Frame`, `Effect`) carries one; foreign text in a frame is a `Shown`, which `reach-gui` cannot make, having no edge to `reach-text`; and two tests read its files, one for the name of the event type anywhere in the source (`the_window_names_no_host_event`), one for the edges (`the_window_has_no_edge_to_the_text_rules_or_the_terminal`). The tests of the drawing, which need events, have them in a file outside the source.
 
-Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` and `reach-app` drive them with `reach-client`, those of `reach-gui` bring the app to its screens with events of `reach-host` and types of `reach-proto`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
+This is what is built into the program. Nothing depends on `reachshell` or `reach-gui`, only tests on `reach-e2e`, and only `reachshell` depends on `reach-term`. `reach-host` and `reach-client` do not depend on each other.
+
+Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` and `reach-app` drive them with `reach-client`, those of `reach-gui` bring the app to its screens with events of `reach-host` and types of `reach-proto`, and end whole programs with the relay, helper and process checks of `reach-e2e`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
 
 Platform-specific code sits in a `platform` module inside the crate that needs it, with one file per operating system; the one for the system is chosen when the crate is built, and the rest of the crate sees the same names whichever it is. In the runner of `reach-host` those names are a trait that each file implements; in `reach-transfer`, `reach-client`, `reach-audit` and the rest of `reach-host` each file has types and functions of the same names, which the module re-exports.
 

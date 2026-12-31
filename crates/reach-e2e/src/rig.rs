@@ -102,7 +102,7 @@ async fn tunnel_once(invite: &Invite) -> Result<TunnelStream, TunnelError> {
 }
 
 /// A byte stream to the host of this invite; see [`Rig::tunnel`].
-pub(crate) async fn tunnel(invite: &Invite) -> TunnelStream {
+pub async fn tunnel(invite: &Invite) -> TunnelStream {
     within("a host at the relay", async {
         loop {
             match tunnel_once(invite).await {
