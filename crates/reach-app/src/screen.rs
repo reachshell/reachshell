@@ -180,7 +180,8 @@ pub struct LiveScreen {
     pub disconnecting: bool,
     /// The path of the audit log of this session, on a row of its own.
     pub audit_log: Option<Shown>,
-    /// Where the folder of the audit logs is, once it could not be shown.
+    /// Where the folder of the audit logs is, once it could not be shown, or from
+    /// the begin if the app does not open it.
     pub folder: Option<Note>,
 }
 
@@ -208,7 +209,8 @@ pub struct EndedScreen {
     pub no_other_invite: Option<Text>,
     /// Whether another setup text would help.
     pub offers_settings: bool,
-    /// Where the folder of the audit logs is, once it could not be shown.
+    /// Where the folder of the audit logs is, once it could not be shown, or from
+    /// the begin if the app does not open it.
     pub folder: Option<Note>,
 }
 

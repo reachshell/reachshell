@@ -5,6 +5,7 @@ mod above;
 mod approval;
 mod ended;
 mod every_screen;
+mod folder;
 mod invite;
 mod rows;
 mod says;

@@ -320,6 +320,8 @@ texts! {
     // After "Show log folder".
     /// Followed by two rows: the folder and what the system said.
     FolderNotShown,
+    /// Below a disabled "Show log folder", and followed by the folder.
+    FolderNotOpenedElevated,
 
     // Set up command line.
     SetUpCommandLine,

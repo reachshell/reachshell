@@ -153,6 +153,10 @@ fn no_folder() -> [Says; 3] {
     [S(Text::FolderNotShown), Is("/logs"), Is("it is gone")]
 }
 
+fn not_opened() -> [Says; 2] {
+    [S(Text::FolderNotOpenedElevated), Is("/logs")]
+}
+
 fn helper_ended() -> Vec<Says> {
     vec![
         S(Text::EndedHeading),
@@ -269,9 +273,20 @@ fn has_to_say(name: &str) -> Vec<Says> {
             says.splice(5..5, [Is("x"), F(Text::CommandRunning, n(0))]);
             says
         }
+        "Live, elevated" => {
+            let mut says = session(Text::Disconnect, false);
+            says.splice(5..5, not_opened());
+            says
+        }
         "Live, disconnecting" => session(Text::Disconnecting, false),
         "Closing" => vec![S(Text::EndingTheSession)],
         "Ended" => end(helper_ended(), one_stopped(), true, false),
+        "Ended, elevated" => {
+            let mut says = end(helper_ended(), one_stopped(), true, false);
+            let buttons = says.len() - 3;
+            says.splice(buttons..buttons, not_opened());
+            says
+        }
         "Ended, the driver failed" => end(helper_ended(), one_stopped(), true, true),
         "Ended, a detail and no folder" => {
             let mut first = helper_ended();

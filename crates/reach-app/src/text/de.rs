@@ -349,6 +349,10 @@ pub(super) fn de(text: Text) -> &'static str {
         Text::FolderNotShown => {
             "Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:"
         }
+        Text::FolderNotOpenedElevated => {
+            "Dieses Programm läuft mit Administratorrechten und öffnet den Ordner deshalb nicht. Du \
+             findest ihn hier:"
+        }
 
         // Set up command line.
         Text::SetUpCommandLine => "Befehlszeile einrichten",

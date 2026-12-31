@@ -301,6 +301,10 @@ pub(super) fn en(text: Text) -> &'static str {
 
         // After "Show log folder".
         Text::FolderNotShown => "The folder could not be shown. Here are its place and the reason:",
+        Text::FolderNotOpenedElevated => {
+            "This program runs with administrator rights, so it does not open the folder. You find it \
+             here:"
+        }
 
         // Set up command line.
         Text::SetUpCommandLine => "Set up command line",

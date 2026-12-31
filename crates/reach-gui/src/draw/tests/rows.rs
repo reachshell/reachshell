@@ -56,7 +56,7 @@ pub(super) fn scroll(window: &mut Window, up: f32) {
 }
 
 /// The numbers of the lines that are wholly or partly in sight, and where.
-fn numbers(window: &Window) -> Vec<(usize, Rect)> {
+pub(super) fn numbers(window: &Window) -> Vec<(usize, Rect)> {
     let painted = window.painted().into_iter();
     let lines = painted.filter_map(|painted| {
         let number = painted.text.strip_prefix("line ")?.split(' ').next()?;

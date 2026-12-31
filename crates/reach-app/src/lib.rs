@@ -19,7 +19,7 @@ pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, Effect, KEYS_AFTER, Offer, Report,
-    SetupAtStart, Start,
+    SetupAtStart, ShowsFolder, Start,
 };
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.

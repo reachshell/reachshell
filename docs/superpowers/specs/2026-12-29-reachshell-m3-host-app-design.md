@@ -267,6 +267,8 @@ The line about access stands only once the host is known to be over. If the host
 
 If "Show log folder" fails, here or in the live view, the screen says "The folder could not be shown. Here are its place and the reason:" (*Der Ordner konnte nicht angezeigt werden. Hier stehen sein Ort und der Grund:*), with the folder and what the system said on rows of their own.
 
+An app that runs elevated on Windows does not open the folder (decision 25). Both screens then say from the begin "This program runs with administrator rights, so it does not open the folder. You find it here:" (*Dieses Programm läuft mit Administratorrechten und öffnet den Ordner deshalb nicht. Du findest ihn hier:*), and below it the whole path of the folder. On the live view it stands above the rows and outside what scrolls, and takes at most 45 percent of the height that is there for both; a longer path scrolls in there. The end screen also names the log of the session, beside "Log" in the summary; the folder stands below with its own sentence. If the host did not start because that very folder could not be made, the screen names it with that and does not say that it is to be found. A missing file manager is another reason, and nothing is said of it.
+
 "Stopped" counts every command that did not end by itself, also one that still ran at the end. "Sent" and "received" count the files that went over whole. The helper chooses the numbers of its transfers, and the end of one does not say which way it went; if two under one number go both ways, a file counts as sent, and a failed one as broken off.
 
 A helper can take the whole content of a file and break off before the end, so a transfer from this computer that failed is not simply left out: "Broken off while being sent: 1. Some or all of their content may have left this computer." (*Beim Senden abgebrochen: 1. Der Inhalt dieser Dateien kann diesen Computer ganz oder teilweise verlassen haben.*), on a row of its own if there are any. That counts every failed one of which bytes had been handed over, one that was cut short or stood still (also at a size of 0: the host core counts every block that leaves, and the screen rather says too much than rely on it), and one whose end was never said. So whatever may have left is in "sent" or in "broken off"; a failure that came before anything was read is in neither.
@@ -580,7 +582,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 22. One instance for each user, where the file system can lock; the app refuses root on Unix.
 23. "Restart as administrator" only on the start screen, by `ShellExecuteExW`; nothing handed to the new instance; libraries from the system directory only (`/DEPENDENTLOADFLAG`, `SetDefaultDllDirectories`), and a renderer setup that takes nothing from the environment.
 24. "Set up command line" copies a program shipped beside the app, beside-and-rename, never through a link; Windows gets the per-user `Path` entry; Unix gets the copy and a line to add, no edited shell files; "Remove" deletes only the shipped content without asking again.
-25. The audit log is shown as a path, with "Show log folder" (`explorer.exe` from the system directory, `/usr/bin/open`, `/usr/bin/xdg-open`; without the last the button is disabled and the path stays, and so on Windows for an app that runs elevated, since Explorer would take its variables from it and a program without elevation can set those); the app opens no log file.
+25. The audit log is shown as a path, with "Show log folder" (`explorer.exe` from the system directory, `/usr/bin/open`, `/usr/bin/xdg-open`; without the last the button is disabled; so it is on Windows for an app that runs elevated, since Explorer would take its variables from it and a program without elevation can set those, and there the screen says so and names the folder); the app opens no log file.
 26. Additions around the host core: kinds for relay trouble from `reach-tunnel` up, the log's path in `SessionActive`, `disconnect_now`; the user directories defined once in `reach-host`.
 27. Translations as two exhaustive `match`es; `sys-locale` for the first language.
 28. `egui_kittest` as a development dependency, without pixel comparison.
@@ -591,7 +593,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 33. Shells and the system directory are found by asking Windows, not the environment; the Windows directory is no root for `pwsh`, `bash` and `sh`; the resolved path runs; the refusal says why.
 34. Invariant 11 for an elevated Windows host.
 35. The window draws from a copy and never holds the model's lock while drawing.
-36. Three sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; in English as above.
+36. Four sentences, by the maintainer on 2026-12-31: beside the code boxes "Klicke in die Felder und tippe dann den Code ein.", below the live view "Neue Ausgabe weiter oben, von Befehl #{n}", and for the name of the rows "Was in dieser Sitzung passiert"; and where an elevated app on Windows does not open the folder of the logs, the one in "Ended". In English as above.
 
 *Proposed, awaiting the user's yes:*
 

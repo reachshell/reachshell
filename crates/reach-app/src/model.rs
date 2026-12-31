@@ -56,6 +56,18 @@ pub enum SetupAtStart {
     },
 }
 
+/// Whether the app can show a folder in the file manager.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ShowsFolder {
+    /// It can.
+    Yes,
+    /// There is no program for it.
+    NoProgram,
+    /// It runs elevated on Windows and starts no file manager. The screens with the
+    /// button say so, and where the folder is.
+    Elevated,
+}
+
 /// What the app is started with.
 pub struct Start {
     /// The language of its sentences.
@@ -68,8 +80,8 @@ pub struct Start {
     pub elevated: bool,
     /// Whether it can be restarted with them.
     pub can_elevate: bool,
-    /// Whether there is a program that shows a folder.
-    pub can_show_folder: bool,
+    /// Whether it can show the folder of the audit logs.
+    pub shows_folder: ShowsFolder,
     /// Where the audit logs are.
     pub log_folder: PathBuf,
     /// Its version.
@@ -354,7 +366,7 @@ impl App {
             beside_note: None,
             elevated: false,
             can_elevate: false,
-            can_show_folder: false,
+            shows_folder: ShowsFolder::NoProgram,
             log_folder: PathBuf::new(),
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
@@ -429,7 +441,10 @@ impl App {
         // One host at a time: what the last one still says must not be taken
         // for the next one's.
         let can_start = self.host == HostIs::Absent && !self.driver_failed;
-        let log_folder = offer(Control::ShowLogFolder, self.start.can_show_folder);
+        let log_folder = offer(
+            Control::ShowLogFolder,
+            self.start.shows_folder == ShowsFolder::Yes,
+        );
         match &self.screen {
             Screen::Setup(_) | Screen::Closing => {}
             Screen::Start(_) => offers.push(offer(Control::GetHelp, can_start)),
@@ -598,7 +613,10 @@ impl App {
                 // there, this must not take the way out from the screen.
                 if matches!(self.screen, Screen::Starting | Screen::Invite(_)) {
                     self.heard.relay_failed = true;
-                    self.screen = Screen::Ended(EndedScreen::relay_failed(why(&error)));
+                    self.screen = Screen::Ended(EndedScreen {
+                        folder: self.folder_not_opened(),
+                        ..EndedScreen::relay_failed(why(&error))
+                    });
                 }
             }
             HostEvent::InviteSpent { reason } => {
@@ -842,7 +860,11 @@ impl App {
         match report {
             Report::StartFailed(error) => match self.screen {
                 Screen::Starting => {
-                    let ended = EndedScreen::start_failed(&error, &self.start.log_folder);
+                    let mut ended = EndedScreen::start_failed(&error, &self.start.log_folder);
+                    // Not if that very folder is what there is to complain of.
+                    if !ended.detail.contains(&path(&self.start.log_folder)) {
+                        ended.folder = self.folder_not_opened();
+                    }
                     self.host = HostIs::Absent;
                     self.show(Screen::Ended(ended));
                     Vec::new()
@@ -920,6 +942,10 @@ impl App {
     /// Says where the folder is if it could not be shown, on the two screens that
     /// have the button.
     fn folder_shown(&mut self, shown: Result<(), String>) {
+        if self.start.shows_folder != ShowsFolder::Yes {
+            // Nobody was asked to.
+            return;
+        }
         let place = match &mut self.screen {
             Screen::Live(live) => &mut live.folder,
             Screen::Ended(ended) => &mut ended.folder,
@@ -1080,7 +1106,7 @@ impl App {
             files: 0,
             disconnecting: self.host == HostIs::Ending,
             audit_log,
-            folder: None,
+            folder: self.folder_not_opened(),
         });
     }
 
@@ -1186,6 +1212,14 @@ impl App {
         Vec::new()
     }
 
+    /// Where the folder of the audit logs is, in an app that does not open it.
+    fn folder_not_opened(&self) -> Option<Note> {
+        (self.start.shows_folder == ShowsFolder::Elevated).then(|| Note {
+            sentence: Text::FolderNotOpenedElevated,
+            rows: vec![path(&self.start.log_folder)],
+        })
+    }
+
     /// The end screen, from the screen that is shown and what was heard.
     fn end(&self, now: Instant) -> EndedScreen {
         let until = self.heard.end.map_or(now, |(_, at)| at);
@@ -1199,7 +1233,7 @@ impl App {
             folder: match &self.screen {
                 Screen::Live(live) => live.folder.clone(),
                 Screen::Ended(ended) => ended.folder.clone(),
-                _ => None,
+                _ => self.folder_not_opened(),
             },
             no_other_invite: self.driver_failed.then_some(Text::NoOtherInvite),
             ..self.heard.ended(time_over, now)
@@ -1292,7 +1326,7 @@ pub(crate) mod tests {
             beside_note: None,
             elevated: false,
             can_elevate: false,
-            can_show_folder: true,
+            shows_folder: ShowsFolder::Yes,
             log_folder: PathBuf::from("/logs"),
             version: "0.1.0",
             watch_frames: true,
@@ -2567,9 +2601,14 @@ pub(crate) mod tests {
     #[test]
     fn show_log_folder_is_offered_disabled_without_a_file_manager() {
         let now = Instant::now();
-        for can_show_folder in [true, false] {
+        for shows_folder in [
+            ShowsFolder::Yes,
+            ShowsFolder::NoProgram,
+            ShowsFolder::Elevated,
+        ] {
             let mut app = at_live(now);
-            app.start.can_show_folder = can_show_folder;
+            app.start.shows_folder = shows_folder;
+            let can_show_folder = shows_folder == ShowsFolder::Yes;
             assert_eq!(offer(&app, Control::ShowLogFolder), Some(can_show_folder));
             let effects = app.action(Action::ShowLogFolder, now);
             if can_show_folder {
@@ -2581,6 +2620,86 @@ pub(crate) mod tests {
                 assert!(effects.is_empty(), "{effects:?}");
             }
         }
+    }
+
+    /// Where the folder is, on the screens with the button, if it was said why.
+    fn folder_note(app: &App) -> Option<(Text, Vec<&str>)> {
+        let note = match app.screen() {
+            Screen::Live(live) => live.folder.as_ref(),
+            Screen::Ended(ended) => ended.folder.as_ref(),
+            other => panic!("{other:?}"),
+        };
+        note.map(|note| (note.sentence, note.rows.iter().map(Shown::as_str).collect()))
+    }
+
+    fn app_that(shows_folder: ShowsFolder, now: Instant) -> App {
+        let start = Start {
+            shows_folder,
+            ..start()
+        };
+        let mut app = App::new(start, now);
+        app.action(Action::GetHelp, now);
+        app
+    }
+
+    #[test]
+    fn an_elevated_app_says_where_the_folder_is_and_why_it_does_not_open_it() {
+        let now = Instant::now();
+        for (shows_folder, expected) in [
+            (ShowsFolder::Yes, None),
+            (ShowsFolder::NoProgram, None),
+            (
+                ShowsFolder::Elevated,
+                Some((Text::FolderNotOpenedElevated, vec!["/logs"])),
+            ),
+        ] {
+            let mut app = app_that(shows_folder, now);
+            app.event(HostEvent::SessionActive { audit_log: None }, now);
+            assert!(matches!(app.screen(), Screen::Live(_)));
+            assert_eq!(folder_note(&app), expected);
+            // Nobody was asked to show it, so no answer changes what is said.
+            if shows_folder == ShowsFolder::Elevated {
+                for said in [Ok(()), Err("denied".to_owned())] {
+                    app.report(Report::FolderShown(said), now);
+                    assert_eq!(folder_note(&app), expected);
+                }
+            }
+            let reason = EndReason::HelperDisconnected;
+            app.event(HostEvent::SessionEnded { reason }, now);
+            let reason = SpendReason::SessionEnded;
+            app.event(HostEvent::InviteSpent { reason }, now);
+            assert!(matches!(app.screen(), Screen::Ended(_)));
+            assert_eq!(folder_note(&app), expected);
+            app.report(Report::HostClosed { in_time: false }, now);
+            assert_eq!(folder_note(&app), expected);
+
+            // Ends without a session, each made in a place of its own.
+            let mut app = app_that(shows_folder, now);
+            let reason = SpendReason::Expired;
+            app.event(HostEvent::InviteSpent { reason }, now);
+            app.report(Report::HostClosed { in_time: false }, now);
+            assert_eq!(folder_note(&app), expected);
+            let mut app = app_that(shows_folder, now);
+            let error = HostError::Randomness;
+            app.report(Report::StartFailed(error), now);
+            assert_eq!(folder_note(&app), expected);
+            let mut app = app_that(shows_folder, now);
+            let error = ConnectorError::Unavailable(Trouble::CertificateNotTrusted, "x".into());
+            app.event(HostEvent::RelayFailed { error }, now);
+            assert_eq!(folder_note(&app), expected);
+        }
+    }
+
+    /// The host did not start since that very folder could not be made: it is named
+    /// with that, and is not to be found.
+    #[test]
+    fn a_folder_that_could_not_be_made_is_not_said_to_be_found() {
+        let now = Instant::now();
+        let mut app = app_that(ShowsFolder::Elevated, now);
+        let error = std::io::Error::other("/logs: denied");
+        app.report(Report::StartFailed(HostError::AuditDir(error)), now);
+        assert_eq!(the_end(&app).detail[0].as_str(), "/logs");
+        assert_eq!(folder_note(&app), None);
     }
 
     /// But the one of a second start, which has nothing but Close.

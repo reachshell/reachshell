@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
+use reach_app::ShowsFolder;
 use reach_host::is_elevated;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
@@ -117,12 +118,20 @@ fn windows_directory() -> io::Result<PathBuf> {
 /// set them for one that has it, and so decide what runs elevated. That is asked
 /// as the host core asks it, which counts as elevated if the system does not say.
 #[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
-pub(crate) fn can_show_folder() -> bool {
-    can_show(is_elevated())
+pub(crate) fn shows_folder() -> ShowsFolder {
+    shows(is_elevated())
 }
 
-fn can_show(elevated: bool) -> bool {
-    !elevated && windows_directory().is_ok_and(|windows| windows.join("explorer.exe").is_file())
+fn shows(elevated: bool) -> ShowsFolder {
+    if elevated {
+        return ShowsFolder::Elevated;
+    }
+    let windows = windows_directory();
+    if windows.is_ok_and(|windows| windows.join("explorer.exe").is_file()) {
+        ShowsFolder::Yes
+    } else {
+        ShowsFolder::NoProgram
+    }
 }
 
 /// Shows a folder in Explorer. What comes of it nobody is told: Explorer hands the
@@ -205,10 +214,10 @@ mod tests {
     /// What the app without elevation gets, on a runner that is elevated too.
     #[test]
     fn an_app_that_is_not_elevated_can_show_a_folder() {
-        assert!(can_show(false));
+        assert_eq!(shows(false), ShowsFolder::Yes);
         let folder = tempfile::tempdir().unwrap();
         assert!(command(folder.path(), false).is_ok());
-        assert_eq!(can_show_folder(), !is_elevated());
+        assert_eq!(shows_folder() == ShowsFolder::Yes, !is_elevated());
     }
 
     /// Says that it did its checks, or that it did not, as those of `reach-host` do
@@ -227,7 +236,7 @@ mod tests {
         if !elevated {
             return;
         }
-        assert!(!can_show_folder());
+        assert_eq!(shows_folder(), ShowsFolder::Elevated);
         // One that is not there, so that nothing opens if the refusal is missing.
         let folder = tempfile::tempdir().unwrap();
         let refused = show_folder(&folder.path().join("gone")).unwrap_err();

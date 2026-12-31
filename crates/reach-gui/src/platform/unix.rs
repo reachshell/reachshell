@@ -5,6 +5,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use reach_app::ShowsFolder;
+
 /// Nothing to do: neither system looks beside the program for a library that is
 /// asked for by its bare name.
 pub(crate) fn search_system_libraries_only() {}
@@ -46,8 +48,12 @@ const ANSWERS_WITHIN: Duration = Duration::from_secs(5);
 
 /// Whether [`show_folder`] has a program to do it with.
 #[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
-pub(crate) fn can_show_folder() -> bool {
-    Path::new(OPENER).is_file()
+pub(crate) fn shows_folder() -> ShowsFolder {
+    if Path::new(OPENER).is_file() {
+        ShowsFolder::Yes
+    } else {
+        ShowsFolder::NoProgram
+    }
 }
 
 /// Shows a folder in the file manager. Takes up to [`ANSWERS_WITHIN`].
@@ -111,7 +117,8 @@ mod tests {
         assert_eq!(command.get_program(), OsStr::new(program));
         assert_eq!(command.get_args().collect::<Vec<_>>(), [folder.as_os_str()]);
         assert_eq!(command.get_current_dir(), Some(Path::new("/")));
-        assert_eq!(can_show_folder(), Path::new(program).is_file());
+        let is_there = Path::new(program).is_file();
+        assert_eq!(shows_folder() == ShowsFolder::Yes, is_there);
     }
 
     #[test]

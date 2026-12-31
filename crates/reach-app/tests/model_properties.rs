@@ -677,7 +677,7 @@ fn app(now: Instant) -> App {
             beside_note: None,
             elevated: false,
             can_elevate: true,
-            can_show_folder: true,
+            shows_folder: reach_app::ShowsFolder::Yes,
             log_folder: PathBuf::from("/logs"),
             version: "0.1.0",
             watch_frames: true,

@@ -59,7 +59,7 @@ fn at_start(language: Language, elevated: bool) -> Start {
         beside_note: None,
         elevated,
         can_elevate: false,
-        can_show_folder: true,
+        shows_folder: reach_app::ShowsFolder::Yes,
         log_folder: PathBuf::from("/logs"),
         version: "0.1.0",
         watch_frames: true,
@@ -223,11 +223,42 @@ pub(crate) fn ended(language: Language, label: &str) -> App {
     let now = Instant::now();
     let mut app = live(language, label);
     sending(&mut app, 1, "/home/anna/a");
-    command(&mut app, 2, "ls");
-    session_ends(&mut app);
+    host_is_over(&mut app, now);
+    app
+}
+
+/// A command, and after it the end of the session and of its host.
+fn host_is_over(app: &mut App, now: Instant) {
+    command(app, 2, "ls");
+    session_ends(app);
     let reason = SpendReason::SessionEnded;
     app.event(HostEvent::InviteSpent { reason }, now);
     app.report(reach_app::Report::HostClosed { in_time: true }, now);
+}
+
+/// A session of an app that runs elevated on Windows, with its logs in this folder.
+pub(crate) fn live_elevated(language: Language, log_folder: &str) -> App {
+    let now = Instant::now();
+    let start = Start {
+        shows_folder: reach_app::ShowsFolder::Elevated,
+        log_folder: PathBuf::from(log_folder),
+        ..at_start(language, true)
+    };
+    let mut app = App::new(start, now);
+    app.action(Action::GetHelp, now);
+    ask(&mut app, "anna", true, now);
+    app.tick(now + KEYS_AFTER);
+    let mut app = with_digits(app, 6);
+    app.action(Action::Allow, now + KEYS_AFTER);
+    session_begins(&mut app);
+    app
+}
+
+/// The same after its end, with what [`ended`] has.
+pub(crate) fn ended_elevated(language: Language, log_folder: &str) -> App {
+    let mut app = live_elevated(language, log_folder);
+    sending(&mut app, 1, "/home/anna/a");
+    host_is_over(&mut app, Instant::now());
     app
 }
 
@@ -289,8 +320,10 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Live, something new", news),
         ("Live, output above", output_above(language)),
         ("Live, disconnecting", disconnecting),
+        ("Live, elevated", live_elevated(language, "/logs")),
         ("Closing", closing(language)),
         ("Ended", ended(language, "anna")),
+        ("Ended, elevated", ended_elevated(language, "/logs")),
         ("Ended, the driver failed", failed),
         ("Ended, not closed in time", overdue),
         ("Already open", App::already_open(language)),

@@ -107,7 +107,7 @@ impl AppWindow {
             beside_note: None,
             elevated: false,
             can_elevate: false,
-            can_show_folder: true,
+            shows_folder: reach_app::ShowsFolder::Yes,
             log_folder: dir.path().join("host"),
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
