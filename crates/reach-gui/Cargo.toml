@@ -36,6 +36,7 @@ test = false
 [dependencies]
 eframe = { workspace = true }
 egui = { workspace = true }
+reach-app = { workspace = true }
 
 [target.'cfg(not(windows))'.dependencies]
 eframe = { workspace = true, features = ["glow", "wayland", "x11"] }
@@ -51,6 +52,10 @@ windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 winresource = { workspace = true }
 
 [dev-dependencies]
+egui_kittest = { workspace = true }
+# The tests bring the app to each of its screens with the events of a host.
+reach-host = { workspace = true }
+reach-proto = { workspace = true }
 # `atexit`, for the example that records how a window ends.
 libc = { workspace = true }
 tempfile = { workspace = true }

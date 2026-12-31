@@ -1,0 +1,60 @@
+//! The live view: so far the bar above it and the line below. Its rows follow in
+//! the next change, and no host is started by the window before that.
+
+use egui::Ui;
+use reach_app::{Control, LiveScreen, Text, Value, fill};
+
+use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
+use super::{Pen, label_not_verified, note, say};
+
+pub(super) fn live(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
+    let language = pen.language();
+    let recorded = Text::RecordedInLog.in_language(language);
+    let foot = Tone::Quiet.height(ui, recorded, look::page(ui).width()) + GAP + BUTTON_HEIGHT;
+    pen.page_with_bar(
+        ui,
+        |ui, pen| bar(ui, screen, pen),
+        foot,
+        |ui, _| {
+            if let Some(folder) = &screen.folder {
+                note(ui, folder, language);
+            }
+        },
+        |ui, pen| {
+            say(ui, Text::RecordedInLog, language, Tone::Quiet);
+            pen.buttons(ui, &[Control::NewActivity], &[Control::ShowLogFolder]);
+        },
+    );
+}
+
+/// Who is connected and since when, and "Disconnect", which stands at the right
+/// end whatever the label is.
+fn bar(ui: &mut Ui, screen: &LiveScreen, pen: &mut Pen<'_>) {
+    let language = pen.language();
+    let count = |n, one, many| match n {
+        1 => (one, Vec::new()),
+        _ => (many, vec![("n", Value::Count(n))]),
+    };
+    // All of it is the program's own.
+    let so_far = [
+        (
+            Text::ConnectedFor,
+            vec![("time", Value::Clock(screen.since))],
+        ),
+        count(screen.commands, Text::OneCommand, Text::Commands),
+        count(screen.files, Text::OneFile, Text::Files),
+    ]
+    .map(|filled| fill(&filled, language))
+    .join(" · ");
+    ui.horizontal_top(|ui| {
+        let room = ui.available_width() - pen.width_of(ui, Control::Disconnect) - GAP;
+        ui.vertical(|ui| {
+            ui.set_width(room);
+            say(ui, Text::ConnectedTo, language, Tone::Strong);
+            label_not_verified(ui, &screen.label, language);
+            ui.add(egui::Label::new(Tone::Quiet.of(ui, so_far)).selectable(false));
+        });
+        pen.button(ui, Control::Disconnect);
+    });
+    ui.separator();
+}

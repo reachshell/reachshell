@@ -1,6 +1,9 @@
 //! The one window: how it is built, and what it draws.
 
+use std::time::Duration;
+
 use egui::ViewportCommand;
+use reach_app::{Action, Presence, Screen};
 
 /// What the title bar and the task bar say.
 pub(crate) const TITLE: &str = "reachshell";
@@ -30,6 +33,59 @@ pub(crate) fn first_frame_commands() -> [ViewportCommand; 3] {
         ViewportCommand::Minimized(false),
         ViewportCommand::Focus,
     ]
+}
+
+/// How long the window of a live session goes without a frame at the most.
+const NEXT_FRAME: Duration = Duration::from_secs(1);
+
+/// Asks for the next frame of a live session, also if nothing changes: a frame
+/// that does not come is how the driver learns that nobody can see the session.
+/// For every `logic` and every `ui`.
+#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
+pub(crate) fn ask_for_the_next_frame(ctx: &egui::Context, screen: &Screen) {
+    if matches!(screen, Screen::Live(_)) {
+        ctx.request_repaint_after(NEXT_FRAME);
+    }
+}
+
+/// Learns from the toolkit whether the system asks the window to draw. The
+/// toolkit runs `logic` without `ui` for a window that is minimised or covered,
+/// but also once for a frame that is late, so one alone says nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
+#[derive(Default)]
+pub(crate) struct Signal {
+    /// How many times `logic` ran since the last `ui`.
+    undrawn: u8,
+    away: bool,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "no host is started yet"))]
+impl Signal {
+    /// For every `logic`, before anything else. An action only if the presence
+    /// changes.
+    pub(crate) fn logic(&mut self) -> Option<Action> {
+        // This one may still be followed by its `ui`; those before were not.
+        let away = self.undrawn >= 2;
+        self.undrawn = self.undrawn.saturating_add(1);
+        let changes = away && !self.away;
+        self.away |= away;
+        changes.then_some(Action::Window(Presence::Away))
+    }
+
+    /// For every `ui`, before it draws.
+    pub(crate) fn ui(&mut self) -> Option<Action> {
+        self.undrawn = 0;
+        std::mem::take(&mut self.away).then_some(Action::Window(Presence::Asked))
+    }
+
+    /// What to say with a frame that was drawn.
+    pub(crate) fn presence(&self) -> Presence {
+        if self.away {
+            Presence::Away
+        } else {
+            Presence::Asked
+        }
+    }
 }
 
 /// The window's own state.
@@ -146,6 +202,59 @@ mod tests {
         for command in first_frame_commands() {
             assert!(first.contains(&command), "{first:?}");
             assert!(!second.contains(&command), "{second:?}");
+        }
+    }
+
+    /// Also in a window that the system does not draw, where only `logic` runs.
+    #[test]
+    fn a_live_session_asks_for_a_repaint_within_a_second() {
+        use crate::draw::{scripted::every_screen, testing::LANGUAGES};
+        for (name, app) in LANGUAGES.into_iter().flat_map(every_screen) {
+            let ctx = egui::Context::default();
+            let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let asks = std::sync::Arc::clone(&asked);
+            ctx.set_request_repaint_callback(move |info| {
+                *asks.lock().unwrap() = Some(info.delay);
+            });
+            // A new context asks for frames of its own at first.
+            for _ in 0..3 {
+                let _ = ctx.run_logic(&egui::RawInput::default(), |_| {});
+            }
+            asked.lock().unwrap().take();
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| {
+                ask_for_the_next_frame(ctx, app.screen());
+            });
+            let delay = *asked.lock().unwrap();
+            let live = matches!(app.screen(), Screen::Live(_));
+            let soon = delay.is_some_and(|delay| delay <= Duration::from_secs(1));
+            assert_eq!(soon, live, "{name}: {delay:?}");
+        }
+    }
+
+    #[test]
+    fn presence_follows_the_signal_and_a_slow_frame_is_not_away() {
+        let mut signal = Signal::default();
+        for _ in 0..3 {
+            // Drawn as asked, then a frame that came late.
+            for logic_alone in [0, 1] {
+                for _ in 0..=logic_alone {
+                    assert!(signal.logic().is_none());
+                }
+                assert!(signal.ui().is_none());
+                assert_eq!(signal.presence(), Presence::Asked);
+            }
+            // Covered: said once, however long it lasts.
+            assert!(signal.logic().is_none());
+            assert!(signal.logic().is_none());
+            let away = signal.logic();
+            assert!(matches!(away, Some(Action::Window(Presence::Away))));
+            for _ in 0..300 {
+                assert!(signal.logic().is_none());
+                assert_eq!(signal.presence(), Presence::Away);
+            }
+            let back = signal.ui();
+            assert!(matches!(back, Some(Action::Window(Presence::Asked))));
+            assert_eq!(signal.presence(), Presence::Asked);
         }
     }
 

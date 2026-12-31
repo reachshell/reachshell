@@ -1,0 +1,262 @@
+//! How things look: the colours, for a light and a dark system, the sizes and the
+//! shape of a button. Nothing here says anything that words do not say too.
+
+use egui::text::LayoutJob;
+use egui::{
+    Button, Color32, FontFamily, FontId, Frame, Margin, Rect, Response, RichText, Stroke,
+    TextStyle, Ui, vec2,
+};
+use reach_app::Control;
+
+/// Between two things that belong to different matters.
+pub(super) const GAP: f32 = 10.0;
+/// The row of the language switch.
+pub(super) const HEAD_HEIGHT: f32 = 30.0;
+pub(super) const BUTTON_HEIGHT: f32 = 34.0;
+/// Both buttons of the language switch and the space between them.
+pub(super) const SWITCH_WIDTH: f32 = 2.0 * SWITCH + 4.0;
+const SWITCH: f32 = 38.0;
+/// Left and right of the words of a button.
+const BUTTON_PADDING: f32 = 14.0;
+/// Left and right of the words of a tag.
+const TAG_PADDING: i8 = 7;
+
+/// The colours of one theme.
+struct Palette {
+    quiet: Color32,
+    red: Color32,
+    accent: Color32,
+    line: Color32,
+    chip: Color32,
+    field: Color32,
+    notice: Color32,
+    notice_line: Color32,
+    notice_ink: Color32,
+}
+
+/// Behind white words, in both themes.
+const BLUE: Color32 = Color32::from_rgb(31, 111, 235);
+const RED: Color32 = Color32::from_rgb(198, 40, 40);
+
+const LIGHT: Palette = Palette {
+    quiet: Color32::from_rgb(82, 93, 107),
+    red: RED,
+    accent: BLUE,
+    line: Color32::from_rgb(150, 158, 171),
+    chip: Color32::from_rgb(230, 234, 240),
+    field: Color32::from_rgb(255, 255, 255),
+    notice: Color32::from_rgb(255, 246, 221),
+    notice_line: Color32::from_rgb(227, 197, 106),
+    notice_ink: Color32::from_rgb(92, 69, 0),
+};
+
+const DARK: Palette = Palette {
+    quiet: Color32::from_rgb(170, 179, 191),
+    red: Color32::from_rgb(255, 138, 128),
+    accent: Color32::from_rgb(110, 168, 255),
+    line: Color32::from_rgb(110, 119, 132),
+    chip: Color32::from_rgb(56, 64, 76),
+    field: Color32::from_rgb(20, 24, 30),
+    notice: Color32::from_rgb(58, 48, 22),
+    notice_line: Color32::from_rgb(138, 116, 48),
+    notice_ink: Color32::from_rgb(243, 220, 154),
+};
+
+fn palette(ui: &Ui) -> &'static Palette {
+    if ui.visuals().dark_mode {
+        &DARK
+    } else {
+        &LIGHT
+    }
+}
+
+/// How a sentence is said.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Tone {
+    Heading,
+    Plain,
+    Strong,
+    Quiet,
+    /// For administrator rights.
+    Red,
+}
+
+impl Tone {
+    pub(super) fn of(self, ui: &Ui, words: String) -> RichText {
+        let text = RichText::new(words).text_style(self.style());
+        match self {
+            Self::Heading | Self::Strong => text.strong(),
+            Self::Plain => text,
+            Self::Quiet => text.color(palette(ui).quiet),
+            Self::Red => text.color(palette(ui).red),
+        }
+    }
+
+    fn style(self) -> TextStyle {
+        match self {
+            Self::Heading => TextStyle::Heading,
+            _ => TextStyle::Body,
+        }
+    }
+
+    /// How high these words are in this width.
+    pub(super) fn height(self, ui: &Ui, words: &str, width: f32) -> f32 {
+        let font = self.style().resolve(ui.style());
+        let job = LayoutJob::simple(words.to_owned(), font, Color32::PLACEHOLDER, width);
+        ui.painter().layout_job(job).size().y
+    }
+}
+
+/// Sizes and spaces for everything drawn in `ui`.
+pub(super) fn apply(ui: &mut Ui) {
+    let style = ui.style_mut();
+    for (text, size, family) in [
+        (TextStyle::Heading, 20.0, FontFamily::Proportional),
+        (TextStyle::Body, 14.5, FontFamily::Proportional),
+        (TextStyle::Button, 14.5, FontFamily::Proportional),
+        (TextStyle::Small, 12.0, FontFamily::Proportional),
+        (TextStyle::Monospace, 13.0, FontFamily::Monospace),
+    ] {
+        style.text_styles.insert(text, FontId::new(size, family));
+    }
+    let spacing = &mut style.spacing;
+    spacing.item_spacing = vec2(GAP, 7.0);
+    spacing.button_padding = vec2(BUTTON_PADDING, 6.0);
+    // A bar that is always there where something is out of sight.
+    spacing.scroll = egui::style::ScrollStyle::solid();
+}
+
+pub(super) fn fill_window(ui: &Ui) {
+    let fill = ui.visuals().panel_fill;
+    ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+}
+
+/// The part of the window that is drawn on.
+pub(super) fn page(ui: &Ui) -> Rect {
+    ui.max_rect().shrink2(vec2(24.0, 14.0))
+}
+
+/// A button of the program. One that has the focus has a ring around it.
+pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) -> Response {
+    let fill = match control {
+        Control::GetHelp | Control::CopyInvite | Control::Allow | Control::NewInvite => Some(BLUE),
+        Control::Disconnect => Some(RED),
+        _ => None,
+    };
+    let mut text = RichText::new(words);
+    if fill.is_some() {
+        text = text.color(Color32::WHITE).strong();
+    }
+    let mut button = Button::new(text)
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .stroke(Stroke::new(1.0, palette(ui).line))
+        .min_size(vec2(0.0, BUTTON_HEIGHT));
+    if let Some(fill) = fill {
+        button = button.fill(fill);
+    }
+    let response = ui.add_enabled(enabled, button);
+    ring(ui, &response);
+    response
+}
+
+pub(super) fn button_width(ui: &Ui, words: &str) -> f32 {
+    width_of(ui, words, TextStyle::Button) + 2.0 * BUTTON_PADDING
+}
+
+fn width_of(ui: &Ui, words: &str, style: TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(words.to_owned(), font, Color32::PLACEHOLDER);
+    galley.size().x.ceil()
+}
+
+/// One of the two buttons of the language switch.
+pub(super) fn switch(ui: &mut Ui, words: &str, in_use: bool, enabled: bool) -> Response {
+    ui.spacing_mut().item_spacing.x = 4.0;
+    ui.spacing_mut().button_padding.x = 2.0;
+    let mut text = RichText::new(words);
+    if in_use {
+        text = text.strong().underline();
+    }
+    let button = Button::selectable(in_use, text).min_size(vec2(SWITCH, 24.0));
+    let response = ui.add_enabled(enabled, button);
+    ring(ui, &response);
+    response
+}
+
+/// Shows where the keyboard is.
+pub(super) fn ring(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect.expand(2.0),
+            6.0,
+            Stroke::new(2.0, palette(ui).accent),
+            egui::StrokeKind::Outside,
+        );
+    }
+}
+
+/// A few words of the program beside something else, on a ground of their own.
+pub(super) fn tag(ui: &mut Ui, words: &str) {
+    Frame::new()
+        .fill(palette(ui).chip)
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(TAG_PADDING, 1))
+        .show(ui, |ui| {
+            let text = RichText::new(words).small().color(palette(ui).quiet);
+            ui.add(
+                egui::Label::new(text)
+                    .wrap_mode(egui::TextWrapMode::Extend)
+                    .selectable(false),
+            );
+        });
+}
+
+pub(super) fn tag_width(ui: &Ui, words: &str) -> f32 {
+    width_of(ui, words, TextStyle::Small) + 2.0 * f32::from(TAG_PADDING)
+}
+
+/// A box for what the person has to have read.
+pub(super) fn notice(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let palette = palette(ui);
+    Frame::new()
+        .fill(palette.notice)
+        .stroke(Stroke::new(1.0, palette.notice_line))
+        .corner_radius(8.0)
+        .inner_margin(Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.visuals_mut().override_text_color = Some(palette.notice_ink);
+            add(ui);
+        });
+}
+
+/// A box around something to hand on, or around a choice.
+pub(super) fn field(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let palette = palette(ui);
+    Frame::new()
+        .fill(palette.field)
+        .stroke(Stroke::new(1.0, palette.line))
+        .corner_radius(6.0)
+        .inner_margin(Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add(ui);
+        });
+}
+
+/// One box for a digit of the code: its ground and its frame, which is thicker
+/// where the next digit goes.
+pub(super) fn code_box(ui: &Ui, rect: Rect, filled: bool, next: bool, enabled: bool) {
+    let palette = palette(ui);
+    let (width, color) = match (enabled, next) {
+        (true, true) => (3.0, palette.accent),
+        (true, false) if filled => (1.5, palette.accent),
+        _ => (1.5, palette.line),
+    };
+    let ground = if enabled { palette.field } else { palette.chip };
+    let stroke = Stroke::new(width, color);
+    ui.painter()
+        .rect(rect, 8.0, ground, stroke, egui::StrokeKind::Inside);
+}

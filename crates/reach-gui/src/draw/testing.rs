@@ -1,0 +1,315 @@
+//! What the tests of the drawing share: a window without a window, and a look at
+//! what was drawn in it. The app is brought to its screens by the events of a host
+//! in `tests/support/scripted.rs`, since nothing here names one.
+
+use std::time::{Duration, Instant};
+
+use egui::accesskit::Role;
+use egui::{Color32, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
+use egui_kittest::Harness;
+use egui_kittest::kittest::AccessKitNode;
+use reach_app::{Action, App, Control, Frame, KEYS_AFTER, Language, Offer, Screen, Text, title};
+
+use super::scripted;
+
+pub(crate) const LANGUAGES: [Language; 2] = [Language::En, Language::De];
+
+/// What the driver hands the window, made here of the model alone.
+pub(crate) fn frame_of(app: &App) -> Frame {
+    Frame {
+        screen: app.screen().clone(),
+        offers: app.offers(),
+        language: app.language(),
+        title: title(app.screen()),
+        revision: app.revision(),
+        rows: Vec::new(),
+        first_row: 0,
+        total_rows: 0,
+        follows_end: true,
+        top: None,
+    }
+}
+
+/// The words of a control on this screen. A list of its own, so that it does not
+/// agree with the drawing by itself. The language switch is two buttons.
+pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
+    let text = match offer.control {
+        Control::GetHelp => Text::GetHelp,
+        Control::NewInvite => Text::NewInvite,
+        Control::Cancel => Text::Cancel,
+        Control::CopyInvite => match &frame.screen {
+            Screen::Invite(invite) if invite.copied => Text::Copied,
+            _ => Text::CopyInvite,
+        },
+        Control::CodeBoxes => Text::AskForCode,
+        Control::Allow => Text::AllowConnection,
+        Control::Deny => Text::Deny,
+        Control::Disconnect => match &frame.screen {
+            Screen::Live(live) if live.disconnecting => Text::Disconnecting,
+            _ => Text::Disconnect,
+        },
+        Control::NewActivity => Text::NewActivity,
+        Control::Close => Text::Close,
+        Control::ShowLogFolder => Text::ShowLogFolder,
+        Control::LanguageSwitch => return vec!["EN", "DE"],
+    };
+    vec![text.in_language(frame.language)]
+}
+
+/// Something a person can press or come to with the tab key.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Drawn {
+    pub(crate) name: String,
+    pub(crate) enabled: bool,
+    pub(crate) rect: Rect,
+    pub(crate) focused: bool,
+    /// What it says it holds, for a screen reader.
+    pub(crate) value: Option<String>,
+}
+
+/// A piece of text that was painted, with the part of the window it may be in.
+#[derive(Clone, Debug)]
+pub(crate) struct Painted {
+    pub(crate) text: String,
+    pub(crate) rect: Rect,
+    pub(crate) clip: Rect,
+    pub(crate) color: Color32,
+}
+
+pub(crate) struct State {
+    /// None for a frame that stays as it is.
+    app: Option<App>,
+    pub(crate) frame: Frame,
+    pub(crate) actions: Vec<Action>,
+    now: Instant,
+}
+
+/// A window of the smallest size without a window: what is drawn in it, and a
+/// person at it. What they do goes to the app, if there is one.
+pub(crate) struct Window {
+    pub(crate) harness: Harness<'static, State>,
+}
+
+/// The harness keeps this free around what it draws.
+const AROUND: f32 = 8.0;
+
+impl Window {
+    pub(crate) fn of_app(app: App) -> Self {
+        let frame = frame_of(&app);
+        Self::new(Some(app), frame, egui::Theme::Light, 0.0)
+    }
+
+    pub(crate) fn of(frame: Frame) -> Self {
+        Self::new(None, frame, egui::Theme::Light, 0.0)
+    }
+
+    /// So high that nothing has to scroll.
+    pub(crate) fn tall(frame: Frame) -> Self {
+        Self::new(None, frame, egui::Theme::Light, 600.0)
+    }
+
+    pub(crate) fn dark(frame: Frame) -> Self {
+        Self::new(None, frame, egui::Theme::Dark, 0.0)
+    }
+
+    fn new(app: Option<App>, frame: Frame, theme: egui::Theme, higher: f32) -> Self {
+        let state = State {
+            app,
+            frame,
+            actions: Vec::new(),
+            now: Instant::now() + KEYS_AFTER,
+        };
+        let size =
+            egui::Vec2::from(crate::window::MIN_WINDOW) + vec2(AROUND * 2.0, AROUND * 2.0 + higher);
+        let mut harness = Harness::builder()
+            .with_size(size)
+            .with_theme(theme)
+            .allow_missing_glyphs()
+            .build_ui_state(
+                |ui, state: &mut State| {
+                    let mut done = Vec::new();
+                    super::frame(ui, &state.frame, &mut done);
+                    if let Some(app) = &mut state.app {
+                        for action in &done {
+                            app.action(action.clone(), state.now);
+                        }
+                        state.frame = frame_of(app);
+                    }
+                    state.actions.extend(done);
+                },
+                state,
+            );
+        harness.run();
+        Self { harness }
+    }
+
+    pub(crate) fn window_rect() -> Rect {
+        Rect::from_min_size(Pos2::new(AROUND, AROUND), crate::window::MIN_WINDOW.into())
+    }
+
+    /// Something happens to the app, and the next frame shows what came of it.
+    pub(crate) fn happens(&mut self, what: impl FnOnce(&mut App, Instant)) {
+        let state = self.harness.state_mut();
+        let app = state.app.as_mut().unwrap();
+        what(app, state.now);
+        state.frame = frame_of(app);
+    }
+
+    /// Somebody wants to connect.
+    pub(crate) fn asked_by(&mut self, label: &str) {
+        self.happens(|app, now| scripted::ask(app, label, false, now));
+    }
+
+    pub(crate) fn wait(&mut self, time: Duration) {
+        self.harness.state_mut().now += time;
+        self.happens(|app, now| {
+            app.tick(now);
+        });
+    }
+
+    pub(crate) fn screen(&self) -> &Screen {
+        &self.harness.state().frame.screen
+    }
+
+    /// What the person did since the last call. The actions themselves say
+    /// nothing of the digits in a failure.
+    pub(crate) fn actions(&mut self) -> Vec<Action> {
+        std::mem::take(&mut self.harness.state_mut().actions)
+    }
+
+    /// One frame with all of these in it.
+    pub(crate) fn frame_with(&mut self, events: Vec<Event>) {
+        self.harness.input_mut().events.extend(events);
+        self.harness.step();
+    }
+
+    pub(crate) fn press(&mut self, key: Key) {
+        self.harness.key_press(key);
+        self.harness.run();
+    }
+
+    /// Types, each character in a frame of its own.
+    pub(crate) fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            self.harness.event(Event::Text(c.to_string()));
+        }
+        self.harness.run();
+    }
+
+    pub(crate) fn click_at(&mut self, at: Pos2) {
+        self.pointer(at, true);
+        self.pointer(at, false);
+        self.harness.run();
+    }
+
+    pub(crate) fn pointer(&mut self, pos: Pos2, pressed: bool) {
+        self.harness.event(Event::PointerMoved(pos));
+        self.harness.event(Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        self.harness.step();
+    }
+
+    /// Everything that can be pressed or have the focus, in the order it was
+    /// drawn. A text that can only be selected is none of it.
+    pub(crate) fn controls(&self) -> Vec<Drawn> {
+        let mut controls = Vec::new();
+        collect(self.harness.root().accesskit_node_ref(), &mut controls);
+        controls
+    }
+
+    pub(crate) fn control(&self, name: &str) -> Drawn {
+        let mut controls = self.controls();
+        controls.retain(|control| control.name == name);
+        assert_eq!(controls.len(), 1, "{name}");
+        controls.remove(0)
+    }
+
+    pub(crate) fn focused(&self) -> Option<String> {
+        let controls = self.controls();
+        controls.into_iter().find(|c| c.focused).map(|c| c.name)
+    }
+
+    pub(crate) fn painted(&self) -> Vec<Painted> {
+        let mut painted = Vec::new();
+        for shape in &self.harness.output().shapes {
+            texts(&shape.shape, shape.clip_rect, &mut painted);
+        }
+        painted
+    }
+
+    /// The one painted text with exactly these words.
+    pub(crate) fn text(&self, words: &str) -> Painted {
+        let mut painted = self.painted();
+        painted.retain(|painted| painted.text == words);
+        assert_eq!(painted.len(), 1, "{words}");
+        painted.remove(0)
+    }
+
+    pub(crate) fn has_text(&self, words: &str) -> bool {
+        self.painted().iter().any(|painted| painted.text == words)
+    }
+}
+
+trait NodeRef<'a> {
+    fn accesskit_node_ref(&self) -> AccessKitNode<'a>;
+}
+
+impl<'a> NodeRef<'a> for egui_kittest::Node<'a> {
+    fn accesskit_node_ref(&self) -> AccessKitNode<'a> {
+        egui_kittest::kittest::NodeT::accesskit_node(self)
+    }
+}
+
+fn collect(node: AccessKitNode<'_>, controls: &mut Vec<Drawn>) {
+    let data = node.data();
+    let usable = data.supports_action(egui::accesskit::Action::Click)
+        || data.supports_action(egui::accesskit::Action::Focus);
+    let focusable = data.supports_action(egui::accesskit::Action::Focus);
+    let bounds = data.bounds().unwrap_or_default();
+    // The bar beside what scrolls belongs to the toolkit and moves the text only.
+    let scroll_bar = !focusable && data.label().is_none() && bounds.width() < 16.0;
+    if usable && (focusable || data.role() != Role::Label) && !scroll_bar {
+        #[expect(clippy::cast_possible_truncation, reason = "places in a window")]
+        let at = |x: f64, y: f64| Pos2::new(x as f32, y as f32);
+        controls.push(Drawn {
+            name: data.label().unwrap_or_default().to_owned(),
+            enabled: !data.is_disabled(),
+            rect: Rect::from_min_max(at(bounds.x0, bounds.y0), at(bounds.x1, bounds.y1)),
+            focused: node.is_focused(),
+            value: data.value().map(ToOwned::to_owned),
+        });
+    }
+    for child in node.children() {
+        collect(child, controls);
+    }
+}
+
+fn texts(shape: &Shape, clip: Rect, painted: &mut Vec<Painted>) {
+    match shape {
+        Shape::Vec(shapes) => {
+            for shape in shapes {
+                texts(shape, clip, painted);
+            }
+        }
+        Shape::Text(text) => {
+            assert!(!text.galley.elided, "a text is cut short");
+            let section = text.galley.job.sections.first();
+            let color = section.map_or(Color32::PLACEHOLDER, |section| section.format.color);
+            painted.push(Painted {
+                text: text.galley.job.text.to_string(),
+                rect: text.visual_bounding_rect(),
+                clip,
+                color: if color == Color32::PLACEHOLDER {
+                    text.fallback_color
+                } else {
+                    color
+                },
+            });
+        }
+        _ => {}
+    }
+}

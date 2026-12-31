@@ -1,6 +1,12 @@
 //! The window of the app: draws the state of `reach-app` with `egui`. The
 //! executable `reachshell-app` is [`run`] and nothing else.
 
+// The window is given a driver, and with it screens to draw, later in milestone 3.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the window has no driver to draw for yet")
+)]
+mod draw;
 mod platform;
 mod window;
 
