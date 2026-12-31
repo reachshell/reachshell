@@ -2,7 +2,7 @@
 
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::future::poll_fn;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -20,7 +20,7 @@ pub(crate) fn search_system_libraries_only() {}
 /// Says on standard error why there is no window. Whoever starts the app without a
 /// terminal finds nothing there, but sees that no window came.
 pub(crate) fn say_no_window(reason: &'static str) {
-    let _ = writeln!(io::stderr(), "{reason}");
+    reach_host::say_on_standard_error(reason.to_owned());
 }
 
 /// Whether the program runs as root, as the host core sees it.

@@ -56,6 +56,22 @@ fn version_is_printed_and_nothing_starts() {
     assert!(output.stderr.is_empty());
 }
 
+/// The reason is lost then, and the exit code is not.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refusal_that_nobody_reads_holds_nothing_up() {
+    let (errors, _full) = common::nobody_reads().await;
+    let mut app = tokio::process::Command::new(PROGRAM)
+        .arg("--minimized")
+        .stderr(errors)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(30), app.wait()).await;
+    let status = ended.expect("it waits for somebody to read").unwrap();
+    assert_eq!(status.code(), Some(2));
+}
+
 #[test]
 fn any_other_argument_is_refused_with_exit_2() {
     for arguments in [

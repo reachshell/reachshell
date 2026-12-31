@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Write as _};
+use std::io;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
@@ -53,7 +53,7 @@ pub(crate) fn search_system_libraries_only() {
 /// error can be in it.
 pub(crate) fn say_no_window(reason: &'static str) {
     if somebody_reads_errors() {
-        let _ = writeln!(io::stderr(), "{reason}");
+        reach_host::say_on_standard_error(reason.to_owned());
     } else {
         show_box(reason);
     }

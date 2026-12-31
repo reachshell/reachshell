@@ -1,5 +1,8 @@
-//! What a program with a host says of a panic: where it was, and not what it said.
-//! That can quote anything, a helper's text or a secret among it.
+//! What a program with a host says at its end, on a standard error that perhaps
+//! nobody reads.
+//!
+//! Of a panic that is where it was, and not what it said: that can quote anything, a
+//! helper's text or a secret among it.
 
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
@@ -7,22 +10,29 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-/// How long the line may take. Whoever panics has something to end after it.
+/// How long a line may take. Whoever says it has something to end after it.
 const SAID_WITHIN: Duration = Duration::from_secs(1);
 
 /// Writes to standard error which thread panicked and at which place of the
 /// source. For a panic hook, in the place of the one that is there from the
 /// beginning; what the panic does to the program is that hook's to say.
 ///
-/// It returns within about a second, also if standard error takes nothing: a pipe
-/// that nobody empties, or a terminal that was stopped. The line is lost then.
+/// It takes as long as [`say_on_standard_error`].
 pub fn say_where_it_panicked(panic: &PanicHookInfo<'_>) {
     let thread = thread::current();
     let name = thread.name().unwrap_or("<unnamed>");
     let line = match panic.location() {
-        Some(at) => format!("thread '{name}' panicked at {at}\n"),
-        None => format!("thread '{name}' panicked\n"),
+        Some(at) => format!("thread '{name}' panicked at {at}"),
+        None => format!("thread '{name}' panicked"),
     };
+    say_on_standard_error(line);
+}
+
+/// Writes a line to standard error, and returns within about a second also if that
+/// takes nothing: a pipe that nobody empties, or a terminal that was stopped. The
+/// line is lost then.
+pub fn say_on_standard_error(mut line: String) {
+    line.push('\n');
     write_within(SAID_WITHIN, io::stderr(), line);
 }
 

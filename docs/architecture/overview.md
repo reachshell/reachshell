@@ -315,8 +315,9 @@ crates/
   reach-relay     the relay, as a library.
   reach-host      host core: SSH server role, authentication, approval state machine,
                command runner, transfers. Emits events; knows no UI. What both
-               executables say of a panic is here too
-               (`say_where_it_panicked`): it is the one crate below both.
+               executables say on standard error at their end is here too
+               (`say_where_it_panicked`, `say_on_standard_error`): it is the
+               one crate below both.
   reach-client    helper core: SSH client role, session process, local IPC.
   reach-term      terminal front end over reach-host events (`host --no-gui`):
                the lines, markers and wrapping of the terminal over the rules of
