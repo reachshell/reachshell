@@ -3,8 +3,10 @@
 //! command writes goes unmentioned.
 //!
 //! The model says where the newest output of each command is, and the window which
-//! rows were in sight. Output that was in sight once is not named any more, nor is
-//! any that was there when the person scrolled.
+//! rows were in sight. Output that was in sight once is not named any more. Who
+//! scrolls has done with what was named, and with what came while the view followed
+//! its end. What came while the view stood still is named once it follows its end
+//! again.
 
 use std::collections::HashMap;
 
@@ -15,18 +17,30 @@ use reach_app::{Frame, NewestOutput, RowId};
 /// being true: a helper chooses when its commands write.
 const STAYS: f64 = 3.0;
 
+/// What there is to know of the newest output of a command.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// Which output it is.
+    count: u64,
+    /// Whether it was named, or came while the view followed its end: then a scroll
+    /// is the end of it.
+    told: bool,
+    /// Whether there is nothing to point to any more.
+    done: bool,
+}
+
 /// What the window keeps for it from frame to frame.
 #[derive(Clone, Default)]
 pub(super) struct Above {
-    /// For the commands the model tells of, up to which output there is nothing to
-    /// point to.
-    done: HashMap<u64, u64>,
+    /// For the commands the model tells of.
+    seen: HashMap<u64, Seen>,
     /// The command that is named, and since when.
     named: Option<(u64, f64)>,
 }
 
 impl Above {
-    /// The command to name after a frame with these rows in sight.
+    /// The command to name after a frame with these rows in sight, and whether the
+    /// person scrolled away in it from where the view was.
     pub(super) fn name(
         &mut self,
         ui: &Ui,
@@ -34,16 +48,27 @@ impl Above {
         in_sight: &[RowId],
         scrolled: bool,
     ) -> Option<u64> {
-        let newest = &frame.newest_output;
-        let is_done = |one: &NewestOutput| {
-            let before = self.done.get(&one.command);
-            let is_done = before.is_some_and(|count| *count >= one.count);
-            is_done || scrolled || frame.follows_end && in_sight.contains(&one.row)
+        let seen = frame.newest_output.iter().map(|one| {
+            let before = self.seen.get(&one.command);
+            let mut seen = before.filter(|seen| seen.count >= one.count).map_or(
+                Seen {
+                    count: one.count,
+                    told: frame.follows_end,
+                    done: false,
+                },
+                |seen| *seen,
+            );
+            seen.done |= in_sight.contains(&one.row) || scrolled && seen.told;
+            (one.command, seen)
+        });
+        self.seen = seen.collect();
+        let is_above = |one: &&NewestOutput| {
+            let seen = self.seen.get(&one.command);
+            seen.is_some_and(|seen| !seen.done)
         };
-        let (done, above): (Vec<NewestOutput>, Vec<NewestOutput>) =
-            newest.iter().copied().partition(is_done);
-        self.done = done.iter().map(|one| (one.command, one.count)).collect();
-        if !frame.follows_end {
+        let above: Vec<_> = frame.newest_output.iter().filter(is_above).collect();
+        // In the frame of the scroll too: nothing else is named on the way.
+        if !frame.follows_end || scrolled {
             self.named = None;
             return None;
         }
@@ -57,6 +82,10 @@ impl Above {
             let same = self.named.filter(|(command, _)| *command == last);
             same.or(Some((last, now)))
         });
-        self.named.map(|(command, _)| command)
+        let command = self.named.map(|(command, _)| command)?;
+        if let Some(seen) = self.seen.get_mut(&command) {
+            seen.told = true;
+        }
+        Some(command)
     }
 }

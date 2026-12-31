@@ -153,6 +153,87 @@ fn it_is_said_only_while_the_view_follows_its_end() {
     assert_eq!(said(&window), Some(1));
 }
 
+/// Brings the view back to its end with the wheel, whatever that dismisses.
+fn wheel_back(window: &mut Window) {
+    scroll(window, -9000.0);
+    assert!(window.harness.state().frame.follows_end);
+}
+
+/// A scroll says nothing about output that no line has told of: on the way back to
+/// the end the person passes nothing of it.
+#[test]
+fn what_came_while_the_view_stood_still_is_said_after_the_wheel_brought_it_back() {
+    let mut window = Window::of_app(older(2));
+    scroll(&mut window, 200.0);
+    window.happens(|app, _| output(app, 1, false, "above\n"));
+    window.pass(1.0);
+    // More ways than one that do not reach the end.
+    scroll(&mut window, 100.0);
+    scroll(&mut window, -50.0);
+    window.happens(|app, _| output(app, 2, false, "above too\n"));
+    window.pass(1.0);
+    assert_eq!(said(&window), None);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), Some(2));
+
+    // This one was named, the other never.
+    scroll(&mut window, 100.0);
+    assert_eq!(said(&window), None);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), Some(1));
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), None);
+}
+
+/// Named or not: the line was there, and the person went to look.
+#[test]
+fn a_scroll_dismisses_all_that_came_while_the_view_followed_its_end() {
+    let mut window = Window::of_app(older(2));
+    window.happens(|app, _| {
+        output(app, 1, false, "above\n");
+        output(app, 2, false, "above too\n");
+    });
+    window.pass(1.0);
+    assert_eq!(said(&window), Some(2));
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), None);
+}
+
+/// Also if the line names another command by now.
+#[test]
+fn a_scroll_dismisses_what_was_named_before() {
+    let mut window = Window::of_app(older(2));
+    scroll(&mut window, 200.0);
+    window.happens(|app, _| output(app, 1, false, "above\n"));
+    wheel_back(&mut window);
+    assert_eq!(said(&window), Some(1));
+    window.happens(|app, _| output(app, 2, false, "above too\n"));
+    window.pass(4.0);
+    assert_eq!(said(&window), Some(2));
+    scroll(&mut window, 100.0);
+    wheel_back(&mut window);
+    assert_eq!(said(&window), None);
+}
+
+#[test]
+fn output_that_was_in_sight_while_the_view_stood_still_is_not_pointed_to() {
+    let mut window = Window::of_app(older(1));
+    // To the begin, where the older command is.
+    let at = view(&window).center();
+    window.click_at(at);
+    window.frame_with(vec![super::key(egui::Key::Home)]);
+    window.pass(1.0);
+    window.happens(|app, _| output(app, 1, false, "above\n"));
+    // The next scroll takes the new rows in.
+    scroll(&mut window, -1.0);
+    assert!(window.has_text("above"));
+    wheel_back(&mut window);
+    assert!(!window.has_text("above"));
+    assert_eq!(said(&window), None);
+}
+
 #[test]
 fn the_line_goes_some_seconds_after_its_command_has_ended() {
     let mut window = Window::of_app(older(1));

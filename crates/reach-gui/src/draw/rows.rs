@@ -301,7 +301,9 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) -> Option<u64> {
         let at_end = place.at_end;
         pen.out.push(Action::Scrolled { at_end, top });
     }
-    let named = kept.output.name(ui, frame, &in_sight, scrolled);
+    // A wheel that turns on at the end goes nowhere.
+    let went = scrolled && !(frame.follows_end && place.at_end);
+    let named = kept.output.name(ui, frame, &in_sight, went);
     kept.store(&ctx);
     named
 }
