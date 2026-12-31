@@ -45,6 +45,8 @@ eframe = { workspace = true, features = ["glow", "wayland", "x11"] }
 # OpenGL is older than the 2.0 that `glow` needs.
 [target.'cfg(windows)'.dependencies]
 eframe = { workspace = true, features = ["wgpu_no_default_features"] }
+# Whether the app runs elevated, asked as the host core asks it.
+reach-host = { workspace = true }
 wgpu = { workspace = true }
 windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",

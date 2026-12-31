@@ -576,7 +576,7 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 22. One instance for each user, where the file system can lock; the app refuses root on Unix.
 23. "Restart as administrator" only on the start screen, by `ShellExecuteExW`; nothing handed to the new instance; libraries from the system directory only (`/DEPENDENTLOADFLAG`, `SetDefaultDllDirectories`), and a renderer setup that takes nothing from the environment.
 24. "Set up command line" copies a program shipped beside the app, beside-and-rename, never through a link; Windows gets the per-user `Path` entry; Unix gets the copy and a line to add, no edited shell files; "Remove" deletes only the shipped content without asking again.
-25. The audit log is shown as a path, with "Show log folder" (`explorer.exe` from the system directory, `/usr/bin/open`, `/usr/bin/xdg-open`; without the last the button is disabled and the path stays); the app opens no log file.
+25. The audit log is shown as a path, with "Show log folder" (`explorer.exe` from the system directory, `/usr/bin/open`, `/usr/bin/xdg-open`; without the last the button is disabled and the path stays, and so on Windows for an app that runs elevated, since Explorer would take its variables from it and a program without elevation can set those); the app opens no log file.
 26. Additions around the host core: kinds for relay trouble from `reach-tunnel` up, the log's path in `SessionActive`, `disconnect_now`; the user directories defined once in `reach-host`.
 27. Translations as two exhaustive `match`es; `sys-locale` for the first language.
 28. `egui_kittest` as a development dependency, without pixel comparison.

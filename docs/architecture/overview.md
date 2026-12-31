@@ -345,7 +345,7 @@ crates/
 Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
-- `reach-gui` → `reach-app`; `reach-host` later in milestone 3 (so far only its tests), never `reach-term`
+- `reach-gui` → `reach-app`; on Windows `reach-host`, for the one question whether the program runs elevated (elsewhere so far only its tests, later in milestone 3 the app too); never `reach-term`
 - `reach-app` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types the events carry; no window toolkit, and never `reach-term` (its tests also drive it with `reach-client`)
 - `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`

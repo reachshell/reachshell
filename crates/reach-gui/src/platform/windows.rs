@@ -9,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
+use reach_host::is_elevated;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
@@ -111,21 +112,30 @@ fn windows_directory() -> io::Result<PathBuf> {
     }
 }
 
-/// Whether [`show_folder`] has a program to do it with.
+/// Whether [`show_folder`] shows anything. Not for an app that runs elevated:
+/// Explorer takes its variables from the app, and a program without elevation can
+/// set them for one that has it, and so decide what runs elevated. That is asked
+/// as the host core asks it, which counts as elevated if the system does not say.
 #[cfg_attr(not(test), expect(dead_code, reason = "no model is started yet"))]
 pub(crate) fn can_show_folder() -> bool {
-    windows_directory().is_ok_and(|windows| windows.join("explorer.exe").is_file())
+    can_show(is_elevated())
+}
+
+fn can_show(elevated: bool) -> bool {
+    !elevated && windows_directory().is_ok_and(|windows| windows.join("explorer.exe").is_file())
 }
 
 /// Shows a folder in Explorer. What comes of it nobody is told: Explorer hands the
 /// folder to the one that runs already, and ends with 1 if all went well.
 pub(crate) fn show_folder(folder: &Path) -> io::Result<()> {
-    command(folder)?.spawn().map(drop)
+    command(folder, is_elevated())?.spawn().map(drop)
 }
 
-/// No shell and one argument. Neither the working directory nor `PATH` is of the
-/// person's or of a program's making, so nothing is looked for in them.
-fn command(folder: &Path) -> io::Result<Command> {
+/// No shell and one argument.
+fn command(folder: &Path, elevated: bool) -> io::Result<Command> {
+    if elevated {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     // No path has a quotation mark in it, and one would end the argument.
     let has_quote = folder
         .as_os_str()
@@ -135,8 +145,6 @@ fn command(folder: &Path) -> io::Result<Command> {
         return Err(io::ErrorKind::NotADirectory.into());
     }
     let windows = windows_directory()?;
-    let system = windows.join("System32");
-    let path = std::env::join_paths([&system, &windows]).map_err(io::Error::other)?;
     // Explorer reads its command line itself, and takes a comma that is not in
     // quotation marks for the end of the path.
     let mut quoted = OsString::from("\"");
@@ -145,8 +153,9 @@ fn command(folder: &Path) -> io::Result<Command> {
     let mut command = Command::new(windows.join("explorer.exe"));
     command
         .raw_arg(quoted)
-        .current_dir(&system)
-        .env("PATH", path)
+        // The app's own is often the folder of downloads, where a web page can put
+        // a file, and a library is looked for there too.
+        .current_dir(windows.join("System32"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -164,7 +173,7 @@ mod tests {
         let place = tempfile::tempdir().unwrap();
         let folder = place.path().join("a name, %PATH% & more");
         std::fs::create_dir(&folder).unwrap();
-        let command = command(&folder).unwrap();
+        let command = command(&folder, false).unwrap();
         let program = Path::new(command.get_program());
         assert!(program.is_absolute() && program.is_file());
         assert_eq!(program.file_name(), Some(OsStr::new("explorer.exe")));
@@ -177,11 +186,6 @@ mod tests {
         );
         let system = windows.join("System32");
         assert_eq!(command.get_current_dir(), Some(system.as_path()));
-        let path = command.get_envs().find(|(name, _)| *name == "PATH");
-        let path = path.unwrap().1.unwrap();
-        let path: Vec<PathBuf> = std::env::split_paths(path).collect();
-        assert_eq!(path, [system, windows.to_owned()]);
-        assert!(can_show_folder());
     }
 
     #[test]
@@ -192,8 +196,43 @@ mod tests {
         let gone = place.path().join("gone");
         let quoted = place.path().join("a\" /select,\"b");
         for path in [&file, &gone, &quoted, Path::new("."), Path::new("")] {
-            assert!(command(path).is_err(), "{}", path.display());
-            assert!(show_folder(path).is_err(), "{}", path.display());
+            assert!(command(path, false).is_err(), "{}", path.display());
         }
+        let refused = command(&quoted, false).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::NotADirectory);
+    }
+
+    /// What the app without elevation gets, on a runner that is elevated too.
+    #[test]
+    fn an_app_that_is_not_elevated_can_show_a_folder() {
+        assert!(can_show(false));
+        let folder = tempfile::tempdir().unwrap();
+        assert!(command(folder.path(), false).is_ok());
+        assert_eq!(can_show_folder(), !is_elevated());
+    }
+
+    /// Says that it did its checks, or that it did not, as those of `reach-host` do
+    /// (`tests/common/elevated.rs` there).
+    #[test]
+    fn as_elevated_no_folder_is_shown() {
+        let asked = std::env::var_os("REQUIRE_ELEVATED_TESTS").is_some();
+        let elevated = is_elevated();
+        assert!(elevated || !asked, "this process is not elevated");
+        let said: &[u8] = if elevated {
+            b"as elevated: checked\n"
+        } else {
+            b"SKIPPED: this process is not elevated\n"
+        };
+        io::Write::write_all(&mut io::stderr(), said).unwrap();
+        if !elevated {
+            return;
+        }
+        assert!(!can_show_folder());
+        // One that is not there, so that nothing opens if the refusal is missing.
+        let folder = tempfile::tempdir().unwrap();
+        let refused = show_folder(&folder.path().join("gone")).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        let refused = command(folder.path(), is_elevated()).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
     }
 }
