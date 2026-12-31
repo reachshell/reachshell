@@ -250,9 +250,7 @@ impl Pen<'_> {
         };
         if button.clicked() && self.turn.counts(ui, control, by) {
             self.out.extend(does(ui, control));
-            if matches!(control, Control::GetHelp | Control::NewInvite) {
-                self.turn.has_started(ui);
-            }
+            self.turn.has_done(ui, control, by);
         }
     }
 

@@ -6,7 +6,7 @@ use reach_app::{Action, App, Control, Language, Problem, Screen, Source, Text, f
 use reach_proto::limits::MAX_SETUP_TEXT_LEN;
 use reach_proto::setup::RelaySetup;
 
-use super::{are, click, every_frame, key, tab_to};
+use super::{are, click, every_frame, key, let_go, tab_to};
 use crate::draw::scripted::{
     TOKEN, at_settings, every_screen, invited, is_stored, longest_relay, refused, replacing,
     setting_up, settings_with_each_problem, setup_for, setup_with_each_problem, started,
@@ -399,6 +399,219 @@ fn is_whole(window: &Window, words: &str) {
     let text = window.text(words);
     let sight = text.clip.intersect(Window::window_rect());
     assert!(sight.contains_rect(text.rect), "{words} is cut off");
+}
+
+/// Setup with this in the field, in frames as short as those of a screen.
+fn quick_with(app: App, text: &str) -> Window {
+    let mut window = Window::quick(app);
+    paste(&mut window, text);
+    window.actions();
+    window
+}
+
+fn denied(app: &mut App, now: std::time::Instant) {
+    let denied = Err("denied".to_owned());
+    app.report(reach_app::Report::SetupStored(denied), now);
+}
+
+/// The first press empties the field. The second would hand on nothing, and "This is
+/// not a setup text" would stand where it said that this is an invite.
+#[test]
+fn a_double_click_on_continue_leaves_the_reason_there() {
+    for language in LANGUAGES {
+        for app in [setting_up(language), replacing(language)] {
+            let mut window = quick_with(app, "rs1.AAAA");
+            let at = window
+                .control(Text::Continue.in_language(language))
+                .rect
+                .center();
+            for _ in 0..3 {
+                window.tap(at);
+            }
+            is_handed_on(&mut window, "rs1.AAAA");
+            assert!(window.has_text(Text::SetupAnInvite.in_language(language)));
+            // It is only the double click that is held back.
+            window.pass(0.5);
+            window.tap(at);
+            is_handed_on(&mut window, "");
+            assert!(window.has_text(Text::SetupAnInvite.in_language(language)));
+        }
+    }
+}
+
+#[test]
+fn a_double_click_on_continue_leaves_the_reason_of_the_disk_there() {
+    let text = new_setup().encode();
+    let mut window = quick_with(replacing(EN), &text);
+    let at = window.control(Text::Continue.in_language(EN)).rect.center();
+    window.tap(at);
+    window.happens(denied);
+    window.tap(at);
+    is_handed_on(&mut window, &text);
+    assert!(window.has_text(Text::SetupNotStored.in_language(EN)));
+    assert!(window.has_text("denied"));
+}
+
+/// "Settings" lies on Start where "Continue" was, and Start is the screen that names
+/// the relay. Nor does a third press come through or any that follows as fast, also if
+/// the second met a button that was disabled.
+#[test]
+fn a_double_click_on_continue_does_not_pass_start_by() {
+    let text = new_setup().encode();
+    for language in LANGUAGES {
+        for before in 1..=2 {
+            let mut window = quick_with(setting_up(language), &text);
+            let words = Text::Continue.in_language(language);
+            let at = window.control(words).rect.center();
+            for _ in 0..before {
+                window.tap(at);
+            }
+            window.happens(|app, now| is_stored(app, &new_setup(), now));
+            window.harness.step();
+            let settings = window.control(Text::Settings.in_language(language));
+            assert!(settings.rect.contains(at) && settings.enabled);
+            // Together longer than one double click may take.
+            for _ in 0..8 {
+                window.tap(at);
+            }
+            is_handed_on(&mut window, &text);
+            assert!(matches!(window.screen(), Screen::Start(_)));
+            window.pass(0.5);
+            window.tap(at);
+            are(&window.actions(), &[Action::OpenSettings]);
+        }
+    }
+}
+
+/// The same with the keys: pressed twice, and held.
+#[test]
+fn the_keys_on_continue_take_no_reason_away_and_do_not_pass_start_by() {
+    let words = Text::Continue.in_language(EN);
+    let text = new_setup().encode();
+    for with in [Key::Enter, Key::Space] {
+        for held in [false, true] {
+            let again = |window: &mut Window| {
+                for _ in 0..40 {
+                    if !held {
+                        window.frame_with(vec![let_go(with)]);
+                    }
+                    window.frame_with(vec![key(with)]);
+                }
+            };
+            let mut window = quick_with(setting_up(EN), "rs1.AAAA");
+            tab_to(&mut window, words);
+            again(&mut window);
+            assert!(window.has_text(Text::SetupAnInvite.in_language(EN)));
+            let handed_on = window.actions().len();
+            assert_eq!(handed_on, if held { 1 } else { 40 });
+
+            for fails in [true, false] {
+                let mut window = quick_with(replacing(EN), &text);
+                tab_to(&mut window, words);
+                window.frame_with(vec![key(with)]);
+                again(&mut window);
+                if fails {
+                    window.happens(denied);
+                } else {
+                    window.happens(|app, now| is_stored(app, &new_setup(), now));
+                }
+                again(&mut window);
+                if fails {
+                    assert!(window.has_text("denied"));
+                } else {
+                    is_handed_on(&mut window, &text);
+                    assert!(matches!(window.screen(), Screen::Start(_)));
+                }
+            }
+        }
+    }
+}
+
+/// In a window of some height "Paste from clipboard" lies where "Replace setup text"
+/// was. The clipboard is read when a person asks for it and not else.
+#[test]
+fn a_double_click_on_replace_does_not_read_the_clipboard() {
+    let mut met = 0;
+    for language in LANGUAGES {
+        let paste = Text::PasteFromClipboard.in_language(language);
+        let there = Window::of_app(replacing(language)).control(paste).rect;
+        for app in std::iter::once(at_settings(started(language, false)))
+            .chain(settings_with_each_problem(language))
+        {
+            let replace = Text::ReplaceSetup.in_language(language);
+            let mut window = Window::quick(app);
+            let button = window.control(replace).rect;
+            let both = button.intersect(there);
+            if !both.is_positive() {
+                continue;
+            }
+            met += 1;
+            let at = both.center();
+            window.tap(at);
+            assert!(matches!(window.screen(), Screen::Setup(_)));
+            window.tap(at);
+            assert_eq!(is_asked_for(&window), 0);
+            window.pass(0.5);
+            window.tap(at);
+            assert_eq!(is_asked_for(&window), 1);
+        }
+    }
+    assert!(met > 0, "the two are nowhere in one place");
+}
+
+/// A late answer of the disk can give Start another relay under the eyes of the
+/// person, and enable "Get help" with it.
+#[test]
+fn get_help_waits_when_the_relay_that_start_names_changes() {
+    let get_help = Text::GetHelp.in_language(EN);
+    // Each differs in one thing from what was named before.
+    let answers = [
+        ("new.example.org", true, Source::Stored),
+        ("relay.example.org", false, Source::Stored),
+        ("relay.example.org", true, Source::BesideProgram),
+    ];
+    for (relay, has_token, source) in answers {
+        let late = every_screen(EN).into_iter();
+        let mut late = late.filter(|(name, _)| *name == "Start, the disk is late");
+        let mut window = Window::quick(late.next().unwrap().1);
+        window.pass(2.0);
+        let Screen::Start(start) = window.screen() else {
+            panic!("not Start");
+        };
+        assert_eq!(start.relay.host_and_port.as_str(), "relay.example.org");
+        assert!(start.relay.has_token && start.relay.source == Source::Stored);
+        let at = window.control(get_help).rect.center();
+        let answered = |app: &mut App, now| {
+            let setup = setup_for(relay, has_token);
+            let next = started_with(EN, false, &setup, source);
+            let Screen::Start(start) = next.screen() else {
+                panic!("not Start");
+            };
+            let setup = reach_app::SetupAtStart::Ready(start.relay.clone());
+            let report = reach_app::Report::SetupForgotten {
+                failed: None,
+                setup,
+                beside: Vec::new(),
+            };
+            app.report(report, now);
+        };
+        window.happens(answered);
+        window.harness.step();
+        // The card has moved up: the sentence above it is gone.
+        let now = window.control(get_help);
+        assert!(now.enabled);
+        assert!(window.has_text(relay));
+        let at = if now.rect.contains(at) {
+            at
+        } else {
+            now.rect.center()
+        };
+        window.tap(at);
+        are(&window.actions(), &[]);
+        window.pass(1.1);
+        window.tap(at);
+        are(&window.actions(), &[Action::GetHelp]);
+    }
 }
 
 /// Behind dots nobody sees a letter that is in the wrong place.

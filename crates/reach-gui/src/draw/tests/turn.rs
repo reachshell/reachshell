@@ -454,6 +454,128 @@ fn a_held_enter_never_holds_back_a_way_out() {
     }
 }
 
+/// They take the access away. Each press counts, and in the frame in which it ends.
+#[test]
+fn no_double_click_holds_back_disconnect_or_deny() {
+    for (app, text, action) in [
+        (
+            live(Language::En, "anna"),
+            Text::Disconnect,
+            Action::Disconnect,
+        ),
+        (
+            asked_a_while_ago(Language::En, "anna"),
+            Text::Deny,
+            Action::Deny,
+        ),
+    ] {
+        // The button stays there, as it would if the first press was lost.
+        let mut window = Window::quick_and_still(&app);
+        let at = place(&window, text, Language::En);
+        for _ in 0..4 {
+            window.tap(at);
+            are(&window.actions(), std::slice::from_ref(&action));
+        }
+    }
+}
+
+/// The helper can go in the moment in which it is let in. "Close" lies there then, on
+/// an end that nobody has read.
+#[test]
+fn a_double_click_on_allow_does_not_close_the_app() {
+    for language in LANGUAGES {
+        let six = with_digits(asked_a_while_ago(language, "anna"), 6);
+        let mut window = Window::quick(six);
+        let next = frame_of(&ended(language, "anna"));
+        let close = Text::Close.in_language(language);
+        let allow = window
+            .control(Text::AllowConnection.in_language(language))
+            .rect;
+        let both = allow.intersect(Window::of(next).control(close).rect);
+        assert!(both.is_positive(), "the two are not in one place");
+        window.tap(both.center());
+        window.turn_to(ended(language, "anna"));
+        window.tap(both.center());
+        are(&window.actions(), &[Action::Allow]);
+        window.pass(0.5);
+        window.tap(both.center());
+        are(&window.actions(), &[Action::Close]);
+    }
+}
+
+/// A way out waits for the double click that brought it and not for a person who goes
+/// on clicking.
+#[test]
+fn whoever_goes_on_clicking_gets_to_the_way_out() {
+    let mut window = at_the_end(Language::En);
+    let at = place(&window, Text::NewInvite, Language::En);
+    for _ in 0..12 {
+        window.tap(at);
+    }
+    let actions = window.actions();
+    let [Action::NewInvite, Action::Cancel, ..] = &actions[..] else {
+        panic!("{actions:?}");
+    };
+}
+
+/// "Settings" lies on Start where "Cancel" was.
+#[test]
+fn a_double_click_on_cancel_does_not_open_the_settings() {
+    for language in LANGUAGES {
+        let mut window = Window::quick(invited(language));
+        let at = place(&window, Text::Cancel, language);
+        window.tap(at);
+        window.happens(|app, now| {
+            app.report(reach_app::Report::HostClosed { in_time: true }, now);
+        });
+        window.harness.step();
+        assert!(matches!(window.screen(), Screen::Start(_)));
+        let settings = window.control(Text::Settings.in_language(language));
+        assert!(settings.rect.contains(at) && settings.enabled);
+        window.tap(at);
+        are(&window.actions(), &[Action::Cancel]);
+    }
+}
+
+/// A slow frame can have the second press of a double click and a whole click beside
+/// it. The toolkit does not say which of the two pressed the button.
+#[test]
+fn a_double_click_is_held_back_also_with_another_click_in_its_frame() {
+    for begun_before in [false, true] {
+        for beside_first in [false, true] {
+            let mut window = Window::quick(invited(Language::En));
+            let at = place(&window, Text::Cancel, Language::En);
+            window.tap(at);
+            window.happens(|app, now| {
+                app.report(reach_app::Report::HostClosed { in_time: true }, now);
+            });
+            window.harness.step();
+            window.actions();
+            let settings = window.control(Text::Settings.in_language(Language::En));
+            assert!(settings.rect.contains(at) && settings.enabled);
+            let beside = settings.rect.left_center() + egui::vec2(3.0, 0.0);
+            assert!(beside.distance(at) > 10.0);
+            let [first, second] = if beside_first {
+                [beside, at]
+            } else {
+                [at, beside]
+            };
+            let mut events = vec![Event::PointerMoved(first), button(first, true)];
+            if begun_before {
+                window.frame_with(std::mem::take(&mut events));
+            }
+            events.extend([
+                button(first, false),
+                Event::PointerMoved(second),
+                button(second, true),
+                button(second, false),
+            ]);
+            window.frame_with(events);
+            are(&window.actions(), &[]);
+        }
+    }
+}
+
 /// "Get help" and "Allow connection" are held back as "New invite" is.
 #[test]
 fn nothing_is_started_or_allowed_in_the_first_second() {

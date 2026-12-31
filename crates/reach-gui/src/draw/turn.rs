@@ -3,17 +3,40 @@
 //! for the last screen, or for another program, does nothing on this one: the
 //! focus and the keys are cleared, and nothing is started or allowed at first. A
 //! way out always works.
+//!
+//! The person's own press can bring another screen too, or change this one. Whoever
+//! clicks twice out of habit has not seen what the second press falls on, so of a
+//! double click only the first press counts, whatever lies there by then.
 
 use std::time::Duration;
 
 use egui::{Event, Id, ImeEvent, Key, PointerButton, Pos2, Ui};
-use reach_app::{Control, Frame, KEYS_AFTER, Screen};
+use reach_app::{Control, Frame, KEYS_AFTER, Screen, Source};
 use zeroize::Zeroize as _;
 
 use super::name;
 
-/// A press of the pointer: when and where.
-type Press = (f64, Pos2);
+/// When, and where.
+type Moment = (f64, Pos2);
+
+/// A press of the pointer.
+#[derive(Clone, Copy)]
+struct Press {
+    at: Moment,
+    /// Whether it is the second one of a double click, or a later one, of which the
+    /// first pressed a button.
+    again: bool,
+    /// The same for a way out, which waits for no more than the first double click.
+    soon: bool,
+}
+
+/// Clicks in one place, each right after the one before. The first of them did
+/// something.
+#[derive(Clone, Copy)]
+struct Clicks {
+    first: Moment,
+    last: Moment,
+}
 
 /// What pressed a control.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,6 +52,9 @@ pub(super) struct Turn {
     /// Which screen was drawn, and of a request how long there was to answer.
     screen: &'static str,
     left: Option<Duration>,
+    /// Which relay Start names. With another one it is another screen: a late answer of
+    /// the disk can bring it while the person looks.
+    relay: Option<Id>,
     /// Whether this frame is the first of the screen.
     pub(super) fresh: bool,
     /// Since when nothing may be started for a moment.
@@ -38,8 +64,8 @@ pub(super) struct Turn {
     /// The presses that ended in this frame: the first and the last of them. A slow
     /// frame can have the end of one click and the whole of the next.
     ended: Option<(Press, Press)>,
-    /// The last click of the person's that started a host.
-    started: Option<Press>,
+    /// What the person clicked last, if that did something.
+    clicks: Option<Clicks>,
 }
 
 impl Turn {
@@ -51,10 +77,24 @@ impl Turn {
             Screen::Approval(approval) => Some(approval.left),
             _ => None,
         };
+        let relay = match &frame.screen {
+            Screen::Start(start) => {
+                let relay = &start.relay;
+                let how = (relay.has_token, relay.source == Source::Stored);
+                Some(Id::unique((relay.host_and_port.as_str(), how)))
+            }
+            _ => None,
+        };
         let now = ui.input(|input| input.time);
+        let (delay, dist) = ui.ctx().options(|options| {
+            let clicks = &options.input_options;
+            (clicks.max_double_click_delay, clicks.max_click_dist)
+        });
         let last = ui.data(|data| data.get_temp::<Self>(Self::place()));
-        let same = last.filter(|last| last.screen == screen && last.left >= left);
+        let same =
+            last.filter(|last| last.screen == screen && last.left >= left && last.relay == relay);
         let mut press = last.and_then(|last| last.press);
+        let mut clicks = last.and_then(|last| last.clicks);
         let mut ended = None;
         ui.input(|input| {
             for event in &input.events {
@@ -68,8 +108,19 @@ impl Turn {
                     continue;
                 };
                 if pressed {
-                    press = Some((now, pos));
+                    let follows =
+                        |(time, place): Moment| now - time < delay && pos.distance(place) < dist;
+                    press = Some(Press {
+                        at: (now, pos),
+                        again: clicks.is_some_and(|clicks| follows(clicks.last)),
+                        soon: clicks.is_some_and(|clicks| follows(clicks.first)),
+                    });
                 } else if let Some(press) = press.take() {
+                    if press.again
+                        && let Some(clicks) = &mut clicks
+                    {
+                        clicks.last = (now, pos);
+                    }
                     ended = Some((ended.map_or(press, |(first, _)| first), press));
                 }
             }
@@ -77,11 +128,12 @@ impl Turn {
         let turn = Self {
             screen,
             left,
+            relay,
             fresh: same.is_none(),
             since: same.map_or(now, |same| same.since),
             press,
             ended,
-            started: last.and_then(|last| last.started),
+            clicks,
         };
         turn.keep(ui);
         turn
@@ -99,39 +151,46 @@ impl Turn {
     /// goes by when the press began, not by when it ended.
     pub(super) fn counts(&self, ui: &Ui, control: Control, by: By) -> bool {
         let ended = self.ended.filter(|_| by == By::Pointer);
+        // The toolkit reports one click for a frame, and not which.
+        let once = match ended {
+            Some((first, last)) => !first.again && !last.again,
+            None => !only_repeats(ui),
+        };
         match control {
+            // They take the access away, and wait for nothing.
+            Control::Disconnect | Control::Deny => true,
+            // The other ways out: not by the double click that brought them, and by
+            // any press after it, however fast a person goes on clicking.
+            Control::Cancel | Control::Close => !ended.is_some_and(|(_, last)| last.soon),
             // What starts or allows something waits as long as the code boxes do.
             Control::GetHelp | Control::NewInvite | Control::Allow => {
-                // The toolkit reports one click for a frame, and not which.
                 let began = match ended {
-                    Some((first, _)) => first.0,
-                    None if only_repeats(ui) => return false,
+                    Some((first, _)) => first.at.0,
                     None => ui.input(|input| input.time),
                 };
-                began - self.since >= KEYS_AFTER.as_secs_f64()
+                once && began - self.since >= KEYS_AFTER.as_secs_f64()
             }
-            // The second press of the double click that started this host. It is
-            // nothing else that a way out waits for.
-            Control::Cancel => {
-                let (double, near) = ui.ctx().options(|options| {
-                    let clicks = &options.input_options;
-                    (clicks.max_double_click_delay, clicks.max_click_dist)
-                });
-                let press = ended.map(|(_, last)| last);
-                !press.zip(self.started).is_some_and(|(second, first)| {
-                    second.0 - first.0 < double && second.1.distance(first.1) < near
-                })
-            }
-            _ => true,
+            _ => once,
         }
     }
 
-    /// The person started a host. If it is over at once, the button is there again,
-    /// and is held back as on a new screen.
-    pub(super) fn has_started(&mut self, ui: &Ui) {
+    /// A press of this control counted.
+    pub(super) fn has_done(&mut self, ui: &Ui, control: Control, by: By) {
         let now = ui.input(|input| input.time);
-        self.since = now;
-        self.started = self.ended.map(|(_, (_, at))| (now, at));
+        if by == By::Pointer {
+            self.clicks = self.ended.map(|(_, press)| {
+                let at = (now, press.at.1);
+                Clicks {
+                    first: at,
+                    last: at,
+                }
+            });
+        }
+        if matches!(control, Control::GetHelp | Control::NewInvite) {
+            // If the host is over at once, the button is there again, and is held back
+            // as on a new screen.
+            self.since = now;
+        }
         self.keep(ui);
     }
 }
