@@ -366,6 +366,23 @@ impl Window {
         controls
     }
 
+    /// What the things of this kind that can have the focus are called for a screen
+    /// reader. Nothing, if it has no name.
+    pub(crate) fn names_of(&self, role: Role) -> Vec<String> {
+        fn collect(node: AccessKitNode<'_>, role: Role, names: &mut Vec<String>) {
+            let data = node.data();
+            if data.role() == role && data.supports_action(egui::accesskit::Action::Focus) {
+                names.push(data.label().unwrap_or_default().to_owned());
+            }
+            for child in node.children() {
+                collect(child, role, names);
+            }
+        }
+        let mut names = Vec::new();
+        collect(self.harness.root().accesskit_node_ref(), role, &mut names);
+        names
+    }
+
     /// How many widgets there are, in sight or not.
     pub(crate) fn widgets(&self) -> usize {
         fn count(node: AccessKitNode<'_>) -> usize {

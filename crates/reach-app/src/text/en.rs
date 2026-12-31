@@ -158,6 +158,7 @@ pub(super) fn en(text: Text) -> &'static str {
         }
         Text::ShowLogFolder => "Show log folder",
         Text::NewActivity => "New activity below",
+        Text::RowsOfSession => "What happens in this session",
 
         // Rows of the live view: commands.
         Text::CommandHead => "#{n} · {shell}",

@@ -919,3 +919,14 @@ fn a_new_session_begins_at_its_end() {
     assert_eq!(numbers(&window).last().unwrap().0, 399);
     are(&window.actions(), &[]);
 }
+
+/// Whoever has the screen read out hears what they came to. Nobody sees it.
+#[test]
+fn the_rows_have_a_name_that_is_not_drawn() {
+    for language in LANGUAGES {
+        let window = Window::of_app(with_rows(language));
+        let name = Text::RowsOfSession.in_language(language);
+        assert_eq!(window.names_of(egui::accesskit::Role::ScrollView), [name]);
+        assert!(!window.has_text(name));
+    }
+}

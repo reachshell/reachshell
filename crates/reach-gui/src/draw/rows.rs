@@ -19,7 +19,9 @@ use std::sync::Arc;
 
 use egui::accesskit::Role;
 use egui::{Context, Event, EventFilter, Galley, Id, Key, Rect, Sense, Ui, UiBuilder, WidgetInfo};
-use reach_app::{Action, FRAME_ROWS, Frame, Row, RowId, RowText, Screen, Shown, Text, fill};
+use reach_app::{
+    Action, FRAME_ROWS, Frame, Language, Row, RowId, RowText, Screen, Shown, Text, fill,
+};
 
 use super::look::{self, GAP, Tone};
 use super::{Pen, foreign, foreign_lines, toned};
@@ -268,7 +270,7 @@ pub(super) fn rows(ui: &mut Ui, pen: &mut Pen<'_>) {
     };
     ui.set_clip_rect(view.intersect(ui.clip_rect()));
 
-    let go = scrolled_by(ui, view, &mut kept);
+    let go = scrolled_by(ui, view, &mut kept, frame.language);
     let (place, scrolled) = go_to(ui, &sheet, &mut kept, go);
     let mut y = view.top() - place.above;
     for at in place.row..sheet.has.end {
@@ -355,11 +357,11 @@ fn end_at_most(ui: &Ui, sheet: &Sheet<'_>, place: Place) -> Place {
 }
 
 /// What the person did in this frame to scroll, put together.
-fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept) -> Option<Go> {
+fn scrolled_by(ui: &Ui, view: Rect, kept: &mut Kept, language: Language) -> Option<Go> {
     let id = Id::unique("reachshell rows");
     let rows = ui.interact(view, id, Sense::click());
-    // Without words: there is no sentence for it.
-    rows.widget_info(|| WidgetInfo::new(Role::ScrollView));
+    let name = Text::RowsOfSession.in_language(language);
+    rows.widget_info(|| WidgetInfo::labeled(Role::ScrollView, true, name));
     let bar = view.with_min_x(view.right() - BAR);
     let bar = ui.interact(bar, id.with("bar"), Sense::CLICK | Sense::DRAG);
 

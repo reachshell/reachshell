@@ -186,6 +186,9 @@ texts! {
     ShowLogFolder,
     NewActivity,
 
+    /// The name of the rows for whoever has the screen read out. Not drawn.
+    RowsOfSession,
+
     // Rows of the live view: commands.
     CommandHead,
     LongCommandAhead,
