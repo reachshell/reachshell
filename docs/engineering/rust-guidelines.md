@@ -17,13 +17,13 @@ Rules for this codebase where they differ from, or go beyond, ordinary good Rust
 
 ## Errors
 
-- Library crates define error enums with `thiserror`. Variants say what failed in domain terms (`InviteExpired`, `HostKeyMismatch`), not which library complained.
-- `anyhow` appears only in the `reachshell` executable crate.
+- Library crates define error enums with `thiserror`. Variants say what failed in domain terms (`HostKeyMismatch`, `KeyExchangeRefused`), not which library complained.
+- No crate uses `anyhow`. What fails in the `reachshell` executable crate ends as the sentence it prints, a `String`, and an exit code.
 - Error messages shown to the host person are written for a non-technical reader. Error text sent across the connection reveals nothing about why authentication failed.
 
 ## Secrets
 
-- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
+- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
 - Secrets are compared with `subtle::ConstantTimeEq`.
 - Randomness comes from the operating system (`getrandom`). There is one function for it per crate, so tests can see every use.
 - Key files are created with owner-only permissions at creation, not fixed up afterwards.
@@ -54,7 +54,7 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 ## Structure
 
 - Dependency direction between crates is fixed in the [architecture overview](../architecture/overview.md). A new edge between crates is an architecture change.
-- Operating-system differences sit behind a trait in a `platform` module with one file per OS. `cfg` attributes appear there and nowhere else.
+- Operating-system differences sit in a `platform` module. Where whole functions differ it has one file per OS, each with types and functions of the same names, and the module re-exports those of the system it is built for. Only the command runner of `reach-host` has traits for them; a new difference needs none. A `cfg` for an operating system appears there, in build scripts, and in tests and examples, and nowhere else.
 - `reach-host` knows no UI. It emits events; the app and terminal mode are two consumers of the same events.
 - Untrusted text reaches a screen only as `reach_text::Shown`, which only the rules of `reach-text` can make; terminal mode also puts it into sentences of its own with `in_line`, which is the same rule. A front end that filtered for itself would sooner or later let something through that the other does not.
 - The window draws only what `reach-app` hands it. It cannot make a `Shown`, so it has nothing else of foreign origin to draw.
