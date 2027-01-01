@@ -80,7 +80,9 @@ impl Places {
         let folder = folder_of(target)?;
         platform::can_add_to_search_path(self.key, folder)?;
         let done = set_up(shipped, target, self.is_known)?;
-        platform::add_to_search_path(self.key, folder)?;
+        if done == SetUp::Done {
+            platform::add_to_search_path(self.key, folder)?;
+        }
         Ok(done)
     }
 

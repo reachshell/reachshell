@@ -32,7 +32,7 @@ use windows_sys::Win32::System::LibraryLoader::{
 };
 use windows_sys::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegGetValueW, RegSetKeyValueW,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::UI::Shell::{
@@ -263,8 +263,7 @@ pub(crate) fn add_to_search_path(key: UserKey, folder: &Path) -> io::Result<()> 
 
 /// Whether that would work, as far as it can be told without writing.
 pub(crate) fn can_add_to_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
-    let _ = (key, folder);
-    Ok(())
+    added(key, folder).map(drop)
 }
 
 /// Takes it out again, if it is there as it was added.
@@ -274,8 +273,7 @@ pub(crate) fn take_from_search_path(key: UserKey, folder: &Path) -> io::Result<(
 
 /// Whether that would work, as far as it can be told without writing.
 pub(crate) fn can_take_from_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
-    let _ = (key, folder);
-    Ok(())
+    taken_out(key, folder).map(drop)
 }
 
 /// What is to be written, and as which type. None if there is nothing to do.
@@ -293,7 +291,9 @@ fn added(key: UserKey, folder: &Path) -> io::Result<Changed> {
 
 /// A folder that cannot be an entry is none there.
 fn taken_out(key: UserKey, folder: &Path) -> io::Result<Changed> {
-    let entry = entry(folder)?;
+    let Ok(entry) = entry(folder) else {
+        return Ok(None);
+    };
     let (path, kind) = user_path(key)?;
     Ok(without_entry(&path, entry).map(|path| (path, kind)))
 }
@@ -306,6 +306,7 @@ fn taken_out(key: UserKey, folder: &Path) -> io::Result<Changed> {
 /// folders.
 fn write(key: UserKey, changed: Changed) -> io::Result<()> {
     match changed {
+        Some((path, _)) if path.is_empty() => delete_user_path(key),
         Some((path, kind)) => set_user_path(key, &path, kind),
         None => Ok(()),
     }
@@ -397,6 +398,22 @@ pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<
     }
     let value = with_zero(OsStr::new(value))?;
     write_path(key, &value, kind)?;
+    tell_if_it_counts(key);
+    Ok(())
+}
+
+/// Deletes the value, and tells the programs that run as well.
+#[allow(unsafe_code)]
+fn delete_user_path(key: UserKey) -> io::Result<()> {
+    let (subkey, name) = (
+        with_zero(OsStr::new(key.0))?,
+        with_zero(OsStr::new("Path"))?,
+    );
+    // SAFETY: both names end with a zero and live past the call, which keeps neither.
+    let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, subkey.as_ptr(), name.as_ptr()) };
+    if result != ERROR_SUCCESS {
+        return Err(error(result));
+    }
     tell_if_it_counts(key);
     Ok(())
 }
