@@ -406,17 +406,19 @@ Pure functions and one file. No screen yet.
 ### Task 8: The view takes records as well as host events, with a bound for what runs
 
 **Files:**
-- Modify: `crates/reach-app/src/view.rs` (if it passes 3,500 lines, its input type and the bound go to `crates/reach-app/src/view/input.rs`), `crates/reach-app/src/model.rs` (the one call site), `crates/reach-app/src/lib.rs` (the entry point for tests), `fuzz/fuzz_targets/audit_log.rs`, `fuzz/Cargo.toml` (the edge to `reach-app`), `fuzz/Cargo.lock`, `docs/architecture/threat-model.md` (row 16: the bound on running entries, and the two lengths at which a log stops), `docs/engineering/testing.md` (the entry point)
+- Modify: `crates/reach-app/src/view.rs` (if it passes 3,500 lines, its input type and the bound go to `crates/reach-app/src/view/input.rs`), `crates/reach-app/src/model.rs` (the one call site), `crates/reach-app/src/lib.rs` (the entry point for tests), `crates/reach-audit/src/{record.rs,lib.rs}` (`kept_output`), `fuzz/fuzz_targets/audit_log.rs`, `fuzz/Cargo.toml` (the edge to `reach-app`), `fuzz/Cargo.lock`, `docs/architecture/threat-model.md` (row 16: the bound on running entries, and the lengths at which a log stops), `docs/engineering/testing.md` (the entry point)
 - Test: `crates/reach-app/src/view.rs`, `crates/reach-app/tests/model_properties.rs`
 
 **Interfaces:**
 - Consumes: Task 6 (the rows' sentences).
 - Produces:
   ```rust
+  // reach-audit, which has the decoder; reach-app gets no dependency for it (C36)
+  pub fn kept_output(kept: &str) -> Option<Vec<u8>>;     // the bytes of a record's `stdout` or `stderr`; None if it is not base64 or is more than AUDIT_OUTPUT_CAP
   #[derive(Clone, Copy, PartialEq, Eq, Debug)] pub(crate) enum Side { Host, Helper }
   pub(crate) enum ViewInput<'a> {                                   // private to reach-app; not a HostEvent, which the frame watch goes by
       CommandStarted { seq: u64, shell: Shell, text: &'a str, at: Instant },    // reach_proto::exec::Shell, a closed set (C5)
-      Output { seq: u64, stderr: bool, bytes: &'a [u8] },           // host: as it comes; helper: both streams at the end, stdout first
+      Output { seq: u64, stderr: bool, bytes: Cow<'a, [u8]> },      // host: as it comes; helper: both streams at the end, stdout first
       CommandFinished { seq: u64, exit: Exit, cut: bool, at: Instant },        // cut: the log's mark that it does not have all the output
       TransferStarted { seq: u64, to_host: bool, path: &'a str, at: Instant },
       TransferFinished { seq: u64, result: &'a TransferResult, size: u64, at: Instant },
@@ -430,7 +432,8 @@ Pure functions and one file. No screen yet.
   pub(crate) fn inputs_of<'a>(record: &'a Record, age: impl Fn(u64) -> Instant, out: &mut Vec<ViewInput<'a>>)
       -> Result<(), NotOfASession>;
       // one log record → inputs. NotOfASession, and nothing in `out`, for a record that no session process writes:
-      // a command text over MAX_COMMAND_LEN, a path over MAX_TRANSFER_PATH_LEN, a shell that `Shell::from_str` does not know.
+      // a command text over MAX_COMMAND_LEN, a path over MAX_TRANSFER_PATH_LEN, a shell that `Shell::from_str` does not know,
+      // output for which `reach_audit::kept_output` gives None (C36).
       // The log stops there for good, as where a line does not verify (Tasks 12 and 13)
   #[doc(hidden)] pub fn work_view_keeps(records: &[(u64, Record)]) -> usize;
       // the one entry point for tests/model_properties.rs and the fuzz target (C3): takes the records into a View of
@@ -449,6 +452,9 @@ Pure functions and one file. No screen yet.
   #[test] fn error_output_stands_under_its_heading_after_standard_output()
   #[test] fn everything_out_of_a_log_is_shown_text()                // command text with U+202E and an escape sequence: the row has neither
   #[test] fn a_record_no_session_process_writes_gives_no_input()    // a text of MAX_COMMAND_LEN + 1 bytes, a path of MAX_TRANSFER_PATH_LEN + 1, the shell "fish2": NotOfASession, `out` empty; at exactly the two lengths: Ok
+  #[test] fn output_that_does_not_decode_or_is_too_long_gives_no_input()     // "%%%", and AUDIT_OUTPUT_CAP + 1 bytes, in either stream: NotOfASession, `out` empty; at exactly the cap: Ok
+  // reach-audit/src/record.rs
+  #[test] fn kept_output_gives_what_the_digest_kept()               // OutputDigest::finish and back: empty, some bytes, more than the cap; not base64: None
   // tests/model_properties.rs, through work_view_keeps — S2
   proptest! { fn the_work_view_stays_within_its_bound_for_any_records(records in any_records())
       // starts without ends, ends without starts, repeated numbers, texts and paths up to MAX_LINE_LEN,

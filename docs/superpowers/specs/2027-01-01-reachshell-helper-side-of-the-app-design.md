@@ -289,9 +289,9 @@ One new edge: **`reach-app` → `reach-client`**. Today it exists for the tests 
 - what `connect` does around it: choosing the default name, clearing old notes, looking whether a directory stands in the place of a note, handing over the invite on standard input, reading the one line of answer with its bounds (4096 bytes, 60 seconds), ending the child if that fails;
 - the words of that line (`code`, `error`, and the new `other-version` and `name-in-use`), which `session-daemon` uses too.
 
-`reachshell connect` keeps reading its arguments, printing and its exit codes. For a person it says what it says today, also when the name is in use; new is only a sentence for `other-version`, which one program alone cannot meet. Its tests stay as they are.
+`reachshell connect` keeps reading its arguments, printing and its exit codes. For a person it says what it says today, also when the name is in use; new is only a sentence for `other-version`, which one program alone cannot meet. Its tests stay as they are. Ruled at the pre-flight of the plan, 2027-01-01: the complaint that a directory stands in the place of a note is printed only when the start succeeded, since without a session no note is needed. `invariant_7_no_role_writes_a_library_log`, which starts `session-daemon` itself, passes the number too; no assertion changes.
 
-**Usual places.** Where device key, audit logs, sockets and, on Windows, notes are is today put together in `reachshell/src/paths.rs`. The part without variables becomes a plain function in `reach-client` that takes the configuration and the state directory and returns the places, with the rule where notes are on Windows (`keep_notes`), without which the app would find none there. `paths.rs` and `reach-app` both call it with what `reach-host` says those directories are, so `reach-host` and `reach-client` still know nothing of each other. The rules about variables and root stay in `reachshell`.
+**Usual places.** Where device key, audit logs, sockets and, on Windows, notes are is today put together in `reachshell/src/paths.rs`. The part without variables becomes a plain function in `reach-client` that takes the configuration and the state directory and returns the places, with the rule where notes are on Windows (`keep_notes`), without which the app would find none there. `paths.rs` and `reach-app` both call it with what `reach-host` says those directories are, so `reach-host` and `reach-client` still know nothing of each other. The rules about variables and root stay in `reachshell`. Ruled at the pre-flight of the plan, 2027-01-01: there is a function for each of device key, audit logs and sockets with notes; `paths.rs` calls these one by one, so that a host's audit logs do not depend on sockets, and the app calls one that puts the three together.
 
 ### Starting the program
 
@@ -348,7 +348,7 @@ No check of the app can close this, since such a program can do everything the a
 - **Nothing is shown before it is verified.** Each record is checked against the chain from the first line on, and only then becomes rows.
 - It is read once a second, at most 16 MiB each time, on a thread of its own. While it catches up with a long log the view says so.
 - **A last line without its end is no error.** It is being written; the reader waits.
-- **Where verification fails, reading ends for good:** a line that does not verify, a file that became shorter, a second `SessionOpened`, or a `SessionClosed` when the session process, asked after that line was read, still says that the session is active (it says that a session has ended before it closes the log). The rows before that stay, since they did verify; below them stands that the rest cannot be shown, with the path. If the first line fails, there are no rows and only that sentence. State and `Disconnect` do not depend on the log and stay.
+- **Where verification fails, reading ends for good:** a line that does not verify, a file that became shorter, a second `SessionOpened`, or a `SessionClosed` when the session process, asked after that line was read, still says that the session is active (it says that a session has ended before it closes the log). The rows before that stay, since they did verify; below them stands that the rest cannot be shown, with the path. If the first line fails, there are no rows and only that sentence. State and `Disconnect` do not depend on the log and stay. Ruled at the pre-flight of the plan, 2027-01-01: reading ends in the same way at a record that no session process writes, which is a command text over `MAX_COMMAND_LEN`, a path over `MAX_TRANSFER_PATH_LEN`, a shell with an unknown name, or output that does not decode or is over `AUDIT_OUTPUT_CAP`; the bound on what the view keeps rests on these lengths.
 - The app never writes, renames or removes a log.
 - Times in the log are Unix milliseconds, and the model takes `Instant`. The helper's task turns them into ages as it reads; an age below zero counts as zero.
 
@@ -702,7 +702,7 @@ None. The sentences new in revision 2 and the design as a whole were approved on
 
 ## Order of work
 
-Each step leaves `main` working.
+Each step leaves `main` working. Ruled at the pre-flight of the plan, 2027-01-01: the plan has its own order, with the entry on Start before the drawing of the helper's screens, which until then are a title and their controls; the branch reaches `main` only as a whole.
 
 No step needs a change to the relay or a new version of the one that runs.
 
