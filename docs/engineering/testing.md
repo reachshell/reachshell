@@ -46,6 +46,8 @@ The app for Linux is built on GitHub's `ubuntu-22.04` runner, for a glibc that i
 
 `reach-gui` is not among the crates that the nightly mutation run changes: it has about 950 places to change, and its tests take about a minute for each, which is more than the 350 minutes that a job may take. It needs its own split before it can join.
 
+The check of a push may take 30 minutes on Linux and macOS and 45 on Windows, where it usually takes 16 to 22, and 29 without the cache of `cargo-deny` and `cargo-audit`.
+
 ## End-to-end harness
 
 `reach-e2e` runs the relay in-process on a port of 127.0.0.1, the host core and the helper over the real tunnel. Its library has what the hostile cases need: a relay of the test's own that can alter, record, replay, swallow or hold back bytes, or drop the connection after a given number of them (`Mitm`), an SSH client that sends exactly what it is told to (`RawSsh`, and `RawSession` with an approved session), a host that answers each request as the test says (`with_hostile_host`), a capture of every diagnostic line, a look at everything in a directory before and after, and checks that processes are gone. The capture is one for the whole test process; a test that moves much data and does not look at it leaves itself out (`logs::leave_out`), because another test searches all of it. The product crates have nothing built in for any of it.
@@ -80,13 +82,13 @@ What holds a step of the product back is no such entry point. The seven there ar
 RUSTUP_TOOLCHAIN=nightly fuzz/run.sh invite 60
 ```
 
-The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed.
+The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed. In CI a cache for each target carries it from a run that passed to the next one. An input that makes a target fail is kept as an artifact of the run for three days only, because others can download it before the flaw is fixed: fetch it at once, and make it the unit test.
 
 Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
 
 ## CI
 
-Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
+Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority. When the tests fail on the project's own Mac, their output is an artifact of the run, `test-output-macos-<attempt>`, for 14 days.
 
 Every push to main also builds the unsigned pre-release downloads (`prerelease.yml`): the command-line program by itself, and the app with the command-line program beside it. Every check is made on what comes out of the packed archive (for the command-line program by itself, on the files that are uploaded):
 
