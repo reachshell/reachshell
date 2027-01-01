@@ -387,7 +387,8 @@ pub enum Effect {
     /// Take it away again. Answered with [`Report::CommandLineRemoved`], as above.
     RemoveCommandLine {
         /// Also if the file there is not the one that came with the app. The person said
-        /// so, of this file.
+        /// so, of this path: what lies there by then is not compared with what was asked
+        /// about.
         although_other: bool,
     },
     /// Put a text of the program's own on the clipboard.
