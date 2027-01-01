@@ -20,8 +20,16 @@ fail() {
 
 # In every download.
 files=("$@" LICENSE LICENSE-UNICODE LICENSES-OTHERS.txt LICENSES-RUST.html README.txt SHA256SUMS)
-is="$(find . ! -type d | sed 's|^\./||' | sort)"
-should="$(printf '%s\n' "${files[@]}" | sort)"
+# With the folders that the files are in, so that an empty one is noticed too.
+should="$(
+  for file in "${files[@]}"; do
+    while [ "$file" != . ]; do
+      echo "$file"
+      file="$(dirname "$file")"
+    done
+  done | sort -u
+)"
+is="$(find . -mindepth 1 | sed 's|^\./||' | sort)"
 echo "$is"
 # Nothing else: above all no reachshell-setup.txt, which can hold the access token of a
 # relay and which the app would take its relay from.
@@ -37,16 +45,30 @@ says=(
   'Linux: nothing warns you'
   'not a release' 'no outside security review'
 )
-# Every licence file by its name.
-for file in LICENSE*; do says+=("$file"); done
 for file in "$@"; do
-  if [[ $file = *reachshell-app* ]]; then says+=('setup text' reachshell-setup.txt); break; fi
+  if [[ $file = *reachshell-app* ]]; then
+    says+=('setup text' reachshell-setup.txt 'Windows 10' 'macOS 11' 'glibc 2.35')
+    break
+  fi
 done
 for words in "${says[@]}"; do
   grep -qF -e "$words" README.txt || fail "README.txt does not say: $words"
 done
-if grep -nE '@[A-Z]+@' README.txt; then fail 'README.txt has a place that nobody filled in'; fi
-if grep -nE 'rss?1\.[A-Za-z0-9_-]{8}' README.txt; then fail 'README.txt has a setup text or an invite'; fi
+# Every licence file by its whole name: LICENSE is also a part of the others.
+for file in LICENSE*; do
+  grep -qE "(^|[^A-Za-z0-9._-])${file//./\\.}([^A-Za-z0-9_-]|\$)" README.txt \
+    || fail "README.txt does not name $file"
+done
+if grep -nE '@[A-Z_]+@' README.txt; then fail 'README.txt has a place that nobody filled in'; fi
+# In no file and no name. Only the programs, which know how such texts begin, and the
+# icon are left out. The log of the run is public, so it gets the name of the file and
+# not what is in it.
+found="$(
+  find . -type f ! -name reachshell ! -name reachshell-app ! -name '*.exe' ! -name '*.icns' \
+    -exec grep -alE 'rss?1\.[A-Za-z0-9_-]{8}' {} ';' || true
+)"
+[ -z "$found" ] || fail "there is a setup text or an invite in: $found"
+if grep -qE 'rss?1\.[A-Za-z0-9_-]{8}' <<< "$is"; then fail 'a name has a setup text or an invite in it'; fi
 grep -qF 'SIL OPEN FONT LICENSE' LICENSES-OTHERS.txt \
   || [[ " $* " != *reachshell-app* ]] || fail 'the licence of the fonts is missing'
 
@@ -54,6 +76,6 @@ if [ -f SHA256SUMS ]; then
   sha256sum -c SHA256SUMS || fail 'SHA256SUMS does not hold'
   # `sha256sum -c` says nothing of a file that is not in the list.
   listed="$(sed -E 's/^[0-9a-f]{64} [ *]//; s|^\./||' SHA256SUMS | sort)"
-  [ "$listed" = "$(grep -vx SHA256SUMS <<< "$is")" ] || fail 'SHA256SUMS does not list every file once'
+  [ "$listed" = "$(printf '%s\n' "${files[@]}" | grep -vx SHA256SUMS | sort)" ] || fail 'SHA256SUMS does not list every file once'
 fi
 exit "$wrong"

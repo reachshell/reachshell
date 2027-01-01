@@ -18,7 +18,11 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     # The macOS check of a maintainer's own push runs on the project's own
     # Mac, because hosted macOS runners are often not to be had. Code from a
-    # fork or from Dependabot never runs there: it gets a hosted runner.
+    # fork or from Dependabot gets a hosted runner. This line alone does not
+    # hold a fork to that: its pull request runs with its own copy of this file
+    # and could name that Mac. No run of an outside contributor starts before
+    # the maintainer approves it, which is a setting of the repository, and none
+    # is approved before its changes to the workflows were read (threat 14).
     runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.actor != 'dependabot[bot]') && fromJSON('["self-hosted", "macOS", "ARM64", "reachshell"]') || matrix.os }}
     timeout-minutes: 30
     steps:

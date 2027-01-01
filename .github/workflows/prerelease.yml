@@ -137,7 +137,11 @@ jobs:
           if (-not ($needs -match 'KERNEL32\.dll')) { throw 'dumpbin listed no libraries' }
           if ($needs -match 'VCRUNTIME|MSVCP') { throw 'the program needs the Visual C++ runtime' }
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        # Nothing built from a fork is offered for download here.
+        # Nothing built from a fork is offered for download here, as long as the fork
+        # leaves this file as it is: the run of a pull request uses the pull request's
+        # own copy. So a run of an outside contributor waits for the maintainer, who
+        # reads its changes to the workflows first (threat 14), and a download for
+        # other people comes from a push to `main` only (README.md).
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         with:
           name: ${{ steps.collect.outputs.artifact }}
@@ -239,6 +243,7 @@ jobs:
           packaging/licences.sh "$TARGET" reach-gui reachshell > "$NAME/LICENSES-OTHERS.txt"
           cp "$(rustc --print sysroot)/share/doc/rust/COPYRIGHT-library.html" "$NAME/LICENSES-RUST.html"
           sed -e "s/@VERSION@/$VERSION/" -e "s/@COMMIT@/$COMMIT/" -e "s/@TARGET@/$TARGET/" \
+            -e "s/@MINIMUM_SYSTEM@/$MACOSX_DEPLOYMENT_TARGET/" \
             packaging/README.txt.in > "$NAME/README.txt"
           case "$RUNNER_OS" in
             Windows)
@@ -421,8 +426,9 @@ jobs:
           echo "$linked"
           # An empty list was not read.
           [ -n "$linked" ]
-          # libgcc_s unwinds the stack. It is the compiler's, and glibc's own package
-          # depends on it.
+          # libgcc_s unwinds the stack. It is the compiler's. On Debian and Ubuntu
+          # glibc's own package depends on it; elsewhere it is a package of its own,
+          # which a desktop has but glibc does not bring.
           if grep -vxE 'libc\.so\.6|libm\.so\.6|ld-linux-x86-64\.so\.2|libgcc_s\.so\.1' <<< "$linked"; then
             echo 'the app is linked to something else than glibc'
             exit 1

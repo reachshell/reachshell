@@ -22,6 +22,19 @@ Do this only with a person you know, and only if you asked for help. Nobody
 serious calls you and asks you to start this program.
 
 
+What it runs on
+---------------
+
+Windows: Windows 10 or 11, 64 bit (x86_64).
+macOS:   macOS @MINIMUM_SYSTEM@ or later. There is one download for Apple silicon
+         (aarch64) and one for Intel (x86_64).
+Linux:   64 bit (x86_64), glibc 2.35 or later, such as Ubuntu 22.04 or Debian 12,
+         and a desktop with X11 or Wayland and OpenGL.
+
+On an older system it does not start, and only the system says something about it.
+"Target" above says which system this download is for.
+
+
 This program is not signed
 --------------------------
 
