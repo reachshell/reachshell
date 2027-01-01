@@ -168,3 +168,42 @@ fn an_answer_to_no_restart_changes_nothing() {
         }
     }
 }
+
+/// The person can go to the settings while the prompt is there. What came of it is
+/// said there, and on Start, where they asked for it, when they are back.
+#[test]
+fn an_answer_that_comes_on_the_settings_is_not_lost() {
+    let now = Instant::now();
+    let on_settings = |answer| {
+        let mut app = asked(now);
+        nothing(&app.action(Action::OpenSettings, now));
+        nothing(&app.report(Report::Elevation(answer), now));
+        app
+    };
+    let said = |problems: &[Problem]| -> Vec<Text> {
+        problems.iter().map(|problem| problem.sentence).collect()
+    };
+    let mut app = on_settings(Elevation::Failed(SAID.to_owned()));
+    let Screen::Settings(settings) = app.screen() else {
+        panic!("not the settings: {:?}", app.screen());
+    };
+    assert_eq!(said(&settings.problems), [Text::RestartFailed]);
+    nothing(&app.action(Action::LeaveSettings, now));
+    let problems = &at_start_screen(&app).problems;
+    assert_eq!(said(problems), [Text::RestartFailed]);
+    assert_eq!(problems[0].rows[0].as_str(), SAID);
+    // Once.
+    nothing(&app.action(Action::OpenSettings, now));
+    nothing(&app.action(Action::LeaveSettings, now));
+    assert!(at_start_screen(&app).problems.is_empty());
+
+    let mut app = on_settings(Elevation::Refused);
+    nothing(&app.action(Action::LeaveSettings, now));
+    assert!(at_start_screen(&app).problems.is_empty());
+    assert_eq!(offer(&app, Control::GetHelp), Some(true));
+
+    let mut app = asked(now);
+    nothing(&app.action(Action::OpenSettings, now));
+    let effects = app.report(Report::Elevation(Elevation::Started), now);
+    assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+}

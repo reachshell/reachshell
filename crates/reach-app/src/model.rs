@@ -442,6 +442,9 @@ pub struct App {
     /// said that it did not. No host is started then: the lock of the app is given
     /// up, and the other one may be there already.
     elevating: bool,
+    /// What went wrong with something that is asked for on Start, if the person was
+    /// not there when the answer came. Start says it once.
+    for_start: Vec<Problem>,
     /// Whether whatever drives the app has failed. No host can be watched then,
     /// so none is started.
     driver_failed: bool,
@@ -506,6 +509,7 @@ impl App {
             host: HostIs::Absent,
             asked: None,
             elevating: false,
+            for_start: Vec::new(),
             driver_failed: false,
             notes: Vec::new(),
             counts_from: None,
@@ -914,7 +918,8 @@ impl App {
                 if matches!(self.screen, Screen::Setup(_)) {
                     self.show_settings();
                 } else {
-                    self.show(first_screen(&self.start));
+                    let first = self.first_screen();
+                    self.show(first);
                 }
                 Vec::new()
             }
@@ -1138,6 +1143,9 @@ impl App {
             Elevation::Failed(said) => vec![failed(Text::RestartFailed, &said)],
         };
         self.elevating = false;
+        if !matches!(self.screen, Screen::Start(_)) {
+            self.for_start.clone_from(&problems);
+        }
         self.says(problems);
         Vec::new()
     }
@@ -1226,9 +1234,18 @@ impl App {
     /// meanwhile.
     fn starts_over(&mut self) {
         if self.problems().is_some() {
-            self.screen = first_screen(&self.start);
+            self.screen = self.first_screen();
         }
         self.raise();
+    }
+
+    /// The screen the app starts with, and on Start what was kept for it.
+    fn first_screen(&mut self) -> Screen {
+        let mut screen = first_screen(&self.start);
+        if let Screen::Start(start) = &mut screen {
+            start.problems.append(&mut self.for_start);
+        }
+        screen
     }
 
     /// Goes on with what was found after "Forget". If something of the text may still
