@@ -35,6 +35,7 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
         eprint_line(NO_WINDOW);
         return ExitCode::from(WILL_NOT_START);
     }
+    let says_where = paths::host_says_where(args.audit_dir.is_some());
     let config = match configure(args) {
         Ok(config) => config,
         Err(why) => {
@@ -42,8 +43,7 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
             return ExitCode::from(WILL_NOT_START);
         }
     };
-    // Not where this person would look for it.
-    if reach_host::system_directories().is_some() {
+    if says_where {
         let kept = config.audit_dir.display();
         output::say(format_args!(
             "The audit log of this host is kept in {kept}."

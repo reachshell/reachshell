@@ -105,7 +105,8 @@ pub(crate) struct HostArgs {
     /// if it is missing. A host run by root keeps them in
     /// /var/lib/reachshell/audit (macOS: /private/var/db/...) unless named here;
     /// it does not read the variable. A directory named to root has to be root's,
-    /// with everything above it.
+    /// with everything above it. A host that runs as administrator on Windows does
+    /// not read the variable either.
     #[arg(long, value_name = "DIR")]
     pub(crate) audit_dir: Option<PathBuf>,
 }
