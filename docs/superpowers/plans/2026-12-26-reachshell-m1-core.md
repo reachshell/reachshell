@@ -1,5 +1,7 @@
 # reachshell Milestone 1 (Core) Implementation Plan
 
+> **Note of 2027-01-01:** built and merged into `main` on 2026-12-27 (pull request #2). The boxes below were not kept: one without a tick does not mean open work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A helper can run `reachshell connect`, `wait`, `exec` and `disconnect` against a host running `reachshell host --no-gui`, through a self-run `reachshell relay`, on Windows, macOS and Linux, with every security invariant enforced and tested.
