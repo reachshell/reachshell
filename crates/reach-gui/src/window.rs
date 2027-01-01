@@ -1,7 +1,7 @@
 //! The one window: how it is built, and all it is ever told.
 
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use egui::ViewportCommand;
@@ -96,9 +96,16 @@ pub(crate) fn show_folder(
 ) -> Option<Report> {
     let answer =
         |shown: io::Result<()>| Report::FolderShown(shown.map_err(|error| error.to_string()));
-    let shows = move || report(answer(platform::show_folder(&folder)));
+    let shows = move || report(answer(there_and_shown(&folder, platform::show_folder)));
     let thread = std::thread::Builder::new().spawn(shows);
     thread.err().map(|error| answer(Err(error)))
+}
+
+/// The folder of the audit logs comes with the first host, and the settings offer to
+/// show it before that.
+fn there_and_shown(folder: &Path, show: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    platform::create_private_dir(folder)?;
+    show(folder)
 }
 
 /// How long the window of a live session goes without a frame at the most.
@@ -292,14 +299,36 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_shown_is_told_from_another_thread() {
         let (tell, told) = std::sync::mpsc::channel();
-        let gone = tempfile::tempdir().unwrap().path().join("gone");
-        let at_once = show_folder(gone, move |report| {
+        // It cannot be made either, so no file manager opens.
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let at_once = show_folder(file.join("audit"), move |report| {
             tell.send((report, std::thread::current().id())).unwrap();
         });
         assert!(at_once.is_none());
         let (report, thread) = told.recv_timeout(Duration::from_secs(60)).unwrap();
         assert!(matches!(report, Report::FolderShown(Err(_))));
         assert_ne!(thread, std::thread::current().id());
+    }
+
+    /// Where no host was started yet, nothing has made the folder of the audit logs.
+    #[test]
+    fn the_log_folder_can_be_shown_before_the_first_session() {
+        let state = tempfile::tempdir().unwrap();
+        let folder = state.path().join("reachshell").join("audit");
+        let mut shown = false;
+        let told = there_and_shown(&folder, |folder| {
+            shown = folder.is_dir();
+            Ok(())
+        });
+        assert!(shown, "{told:?}");
+        #[cfg(unix)]
+        for made in [&folder, &state.path().join("reachshell")] {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(made).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700, "{}", made.display());
+        }
     }
 
     #[test]
