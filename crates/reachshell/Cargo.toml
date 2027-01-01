@@ -45,8 +45,9 @@ rustix = { workspace = true, features = ["fs"] }
 libc = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# A child that inherits the handles it is given and no others.
-windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+# A child that inherits the handles it is given and no others, and where
+# libraries come from.
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_System_Threading"] }
 # The pipes to the session process.
 tokio = { workspace = true, features = ["fs"] }
 

@@ -4,12 +4,13 @@
 #![allow(clippy::expect_used)] // A helper program of a test.
 
 use std::path::PathBuf;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use reach_app::{
     Action, Driver, Events, FRAME_ROWS, Hosts, InviteState, Presence, RealHosts, Screen,
 };
-use reach_host::{HostError, HostEvent, HostHandle};
+use reach_host::{HostError, HostEvent, HostEvents, HostHandle};
 use reach_proto::ids::RelayUrl;
 use reach_proto::setup::RelaySetup;
 
@@ -35,6 +36,22 @@ impl Hosts for Stuck {
     }
 }
 
+/// The host of the app, once it has started.
+pub static HOST: OnceLock<HostHandle> = OnceLock::new();
+
+/// Real hosts, of which [`HOST`] has the first.
+struct Kept(RealHosts);
+
+impl Hosts for Kept {
+    type Events = HostEvents;
+
+    async fn start(&mut self, setup: &RelaySetup) -> Result<(HostHandle, HostEvents), HostError> {
+        let (handle, events) = self.0.start(setup).await?;
+        let _ = HOST.set(handle.clone());
+        Ok((handle, events))
+    }
+}
+
 /// The app at the relay of the first argument, with its audit logs in the folder of
 /// the second and "Get help" pressed, and the third argument. Its hosts are real
 /// ones, unless that is `stuck`.
@@ -54,7 +71,8 @@ pub fn with_host() -> (tokio::runtime::Runtime, Driver, String) {
         if what == "stuck" {
             reach_gui::testing::run_without_a_window(setup, audit_dir, |_| Stuck)
         } else {
-            reach_gui::testing::run_without_a_window(setup, audit_dir, RealHosts::of)
+            let hosts = |app: &_| Kept(RealHosts::of(app));
+            reach_gui::testing::run_without_a_window(setup, audit_dir, hosts)
         }
     };
     let draws = driver.clone();
@@ -99,6 +117,17 @@ pub fn closing(driver: &Driver) {
         matches!(screen, Screen::Closing).then_some(())
     });
     println!("closing");
+}
+
+/// Waits until the app says that the session has ended, and says with which
+/// sentence.
+#[allow(dead_code)] // Not in every helper program.
+pub fn ended(driver: &Driver) {
+    let sentence = until(driver, |screen| match screen {
+        Screen::Ended(ended) => Some(ended.sentence),
+        _ => None,
+    });
+    println!("{sentence:?}");
 }
 
 /// The next line of the test.

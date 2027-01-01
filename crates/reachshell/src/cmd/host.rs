@@ -9,11 +9,14 @@
 
 use std::io::{self, ErrorKind};
 use std::process::ExitCode;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reach_host::{Host, HostConfig, HostEvent, HostEvents};
+use reach_host::{Ends, HookHandle, Host, HostConfig, HostEvent, HostEvents, HostHandle, caught};
+use reach_proto::limits::CLEAN_UP_LIMIT;
 use reach_term::{CLOSE_TIMEOUT, Events, check_terminal, require_width, run as front_end};
-use tokio::io::BufReader;
+use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::task::unconstrained;
 use tokio::time::timeout;
 
@@ -25,12 +28,13 @@ const NO_WINDOW: &str =
     "For a window, start the app, reachshell-app; for this terminal, use --no-gui.";
 const NOT_CLOSED: &str = "the host did not close in time; check that nothing the helper started \
 is still running";
+const PROGRAM_FAILED: &str = "an error in this program ended the host and, if there was one, the \
+session; the helper has no access to this computer through reachshell any more";
 /// The exit code of a host that will not start.
 const WILL_NOT_START: u8 = 2;
 
 pub(crate) fn run(args: HostArgs) -> ExitCode {
-    // Only what is written changes: the panic unwinds, which ends the host.
-    std::panic::set_hook(Box::new(reach_host::say_where_it_panicked));
+    catches_panics();
     if !args.no_gui {
         eprint_line(NO_WINDOW);
         return ExitCode::from(WILL_NOT_START);
@@ -49,6 +53,39 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
             "The audit log of this host is kept in {kept}."
         ));
     }
+    on_a_runtime(serve(config))
+}
+
+/// The host of this program, for its panic hook. It must not keep the host: nothing
+/// drops a static, and the directory of the command files would stay.
+static HOST: OnceLock<HookHandle> = OnceLock::new();
+/// Whether there was a panic that ends the host.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
+/// Has every panic say where it was, and one that is not dealt with in the host core
+/// end the host: a part of it is missing, and nobody knows which. The panic unwinds
+/// then, and the program ends in order.
+fn catches_panics() {
+    std::panic::set_hook(Box::new(|panic| {
+        // In this order: what ends just the session kills in this call.
+        let ends_the_host = reach_host::what_this_panic_ends() == Ends::Program;
+        PANICKED.fetch_or(ends_the_host, Ordering::SeqCst);
+        disconnects_and_says(HOST.get().filter(|_| ends_the_host), || {
+            reach_host::say_where_it_panicked(panic);
+        });
+    }));
+}
+
+/// The words can take a second, and a helper's command would go on for as long.
+fn disconnects_and_says(host: Option<&HookHandle>, say: impl FnOnce()) {
+    if let Some(host) = host {
+        host.fail_now();
+    }
+    say();
+}
+
+/// The whole time of the host.
+fn on_a_runtime(host: impl Future<Output = ExitCode>) -> ExitCode {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build();
@@ -56,10 +93,16 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return failed(format_args!("the program cannot start: {error}")),
     };
-    let code = runtime.block_on(serve(config));
+    let code = runtime.block_on(host);
     // A read of the keyboard cannot be cancelled, and dropping the runtime
     // would wait for it.
-    runtime.shutdown_background();
+    if PANICKED.load(Ordering::SeqCst) {
+        // What a panic left of the host can still be on its way out, and with the
+        // last of it the directory of the command files.
+        runtime.shutdown_timeout(CLEAN_UP_LIMIT);
+    } else {
+        runtime.shutdown_background();
+    }
     code
 }
 
@@ -132,37 +175,70 @@ async fn serve(config: HostConfig) -> ExitCode {
         Ok(started) => started,
         Err(error) => return failed(error),
     };
+    let keyboard = BufReader::new(tokio::io::stdin());
+    attend(
+        handle,
+        events,
+        keyboard,
+        tokio::io::stdout(),
+        signals.received(),
+    )
+    .await
+}
+
+/// A host from its start to its end, at this keyboard and screen.
+async fn attend(
+    handle: HostHandle,
+    events: HostEvents,
+    keyboard: impl AsyncBufRead + Unpin,
+    screen: impl AsyncWrite + Unpin,
+    interrupt: impl Future<Output = ()>,
+) -> ExitCode {
+    // There is one in a program.
+    let _ = HOST.set(handle.for_a_panic_hook());
     let mut reached = Reached::default();
-    let ran = front_end(
+    // Caught here and not by the runtime, which would wait for the keyboard.
+    let ran = caught(front_end(
         handle.clone(),
         Watched {
             events,
             reached: &mut reached,
         },
-        BufReader::new(tokio::io::stdin()),
-        tokio::io::stdout(),
-        signals.received(),
-    )
+        keyboard,
+        screen,
+        interrupt,
+    ))
     .await;
     // `run` returns a host that is still open only if it did not close in
     // time. Unconstrained: a spent task budget must not read as "open".
-    let closed_at_return = timeout(Duration::ZERO, unconstrained(handle.closed()))
-        .await
-        .is_ok();
-    // The front end has done both; the process must not exit with a command
-    // still running.
+    // One that panicked has not waited for it at all.
+    let closed_at_return = ran.is_err()
+        || timeout(Duration::ZERO, unconstrained(handle.closed()))
+            .await
+            .is_ok();
+    // The front end has done both, unless it panicked; the process must not exit
+    // with a command still running.
     handle.disconnect().await;
     let closed = timeout(CLOSE_TIMEOUT, handle.closed()).await.is_ok();
+    let failed = handle.has_failed() || PANICKED.load(Ordering::SeqCst);
+    let ran = ran.ok().filter(|_| !failed);
     let (code, why) = report(ran, reached.served(), closed_at_return, closed);
+    let code = if handle.had_a_panic() {
+        // The screen has said why, or what else ended the session.
+        code.max(1)
+    } else {
+        code
+    };
     if let Some(why) = why {
         output::complain(why);
     }
     ExitCode::from(code)
 }
 
-/// The exit code of a host that has run, and what there is still to say.
+/// The exit code of a host that has run, and what there is still to say. `ran` is
+/// what the front end came back with, and none if a panic ended the host.
 fn report(
-    ran: io::Result<()>,
+    ran: Option<io::Result<()>>,
     served: bool,
     closed_at_return: bool,
     closed: bool,
@@ -170,6 +246,9 @@ fn report(
     if !closed_at_return || !closed {
         return (1, Some(NOT_CLOSED.to_owned()));
     }
+    let Some(ran) = ran else {
+        return (1, Some(PROGRAM_FAILED.to_owned()));
+    };
     let (code, why) = ended(ran);
     (if served { code } else { WILL_NOT_START }, why)
 }
@@ -197,6 +276,8 @@ fn eprint_line(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod panics;
 
     /// Set for the program that the test below starts: this test program once more.
     const PANICS: &str = "TEST_PANICS_AS_A_HOST";
@@ -234,7 +315,7 @@ mod tests {
 
     #[test]
     fn a_host_that_did_not_close_in_time_is_never_silent() {
-        let report = |ran, at_return, in_the_end| report(ran, true, at_return, in_the_end);
+        let report = |ran, at_return, in_the_end| report(Some(ran), true, at_return, in_the_end);
         let ok = || Ok(());
         let late = || Err(std::io::Error::from(ErrorKind::TimedOut));
         assert_eq!(report(ok(), true, true), (0, None));
@@ -281,12 +362,24 @@ mod tests {
 
     #[test]
     fn a_host_that_never_reached_its_relay_or_was_refused_did_not_start() {
-        assert_eq!(report(Ok(()), false, true, true), (WILL_NOT_START, None));
+        let report = |ran, at_return| report(Some(ran), false, at_return, true);
+        assert_eq!(report(Ok(()), true), (WILL_NOT_START, None));
         // What else went wrong is still said, and a command that may still run
         // matters more.
-        let (code, said) = report(Err(std::io::Error::other("broken")), false, true, true);
+        let (code, said) = report(Err(std::io::Error::other("broken")), true);
         assert_eq!(code, WILL_NOT_START);
         assert!(said.is_some());
-        assert_eq!(report(Ok(()), false, false, true).0, 1);
+        assert_eq!(report(Ok(()), false).0, 1);
+    }
+
+    #[test]
+    fn a_host_that_panicked_is_no_success_and_says_so() {
+        for served in [true, false] {
+            let (code, said) = report(None, served, true, true);
+            assert_eq!((code, said.as_deref()), (1, Some(PROGRAM_FAILED)));
+        }
+        // What may still run matters more.
+        let (code, said) = report(None, true, true, false);
+        assert_eq!((code, said.as_deref()), (1, Some(NOT_CLOSED)));
     }
 }

@@ -26,6 +26,8 @@ mod host;
 mod info;
 mod invite_state;
 mod last_words;
+mod panics;
+mod planted;
 mod platform;
 mod policy;
 mod progress;
@@ -38,9 +40,12 @@ pub use config::HostConfig;
 pub use connection::{HostError, serve};
 pub use connector::{Connector, ConnectorError, RelayConnector};
 pub use events::{EndReason, HostEvent, HostEvents, MAX_EVENT_BACKLOG_BYTES};
-pub use host::{Host, HostHandle};
+pub use host::{HookHandle, Host, HostHandle};
 pub use invite_state::{InviteState, SpendReason};
 pub use last_words::{say_on_standard_error, say_where_it_panicked};
+pub use panics::{Ends, Panicked, caught, what_this_panic_ends};
+#[doc(hidden)]
+pub use planted::PanicAt;
 pub use platform::{
     SystemDirectories, config_dir, prepare_chosen_directory, prepare_system_directory, state_dir,
     system_directories,

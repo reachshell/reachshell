@@ -11,6 +11,8 @@ mod platform;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Before anything that could load one.
+    platform::search_system_libraries_only();
     match cli::parse() {
         Ok(command) => cmd::run(command),
         Err(code) => code,

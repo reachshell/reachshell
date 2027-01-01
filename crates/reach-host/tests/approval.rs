@@ -15,12 +15,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use reach_host::{
-    Decision, EndReason, HostError, HostEvent, InvitePolicy, InviteState, SpendReason, serve,
-    server_config,
+    Admission, AdmissionPolicy, Decision, EndReason, HostError, HostEvent, InvitePolicy,
+    InviteState, SpendReason, serve, server_config,
 };
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::AuthPassword;
-use reach_proto::ids::OneTimeSecret;
+use reach_proto::ids::{DeviceKeyFingerprint, OneTimeSecret};
 use reach_proto::limits::{
     APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT, KEEPALIVE_INTERVAL, MAX_CONCURRENT_COMMANDS,
     SHUTDOWN_TIMEOUT,
@@ -76,6 +76,7 @@ type Server = JoinHandle<Result<EndReason, HostError>>;
 
 struct Host {
     config: Arc<russh::server::Config>,
+    policy: Arc<dyn AdmissionPolicy>,
     invite: Arc<Mutex<InviteState>>,
 }
 
@@ -158,6 +159,7 @@ impl Host {
     fn new() -> Self {
         Self {
             config: server_config(new_key()),
+            policy: Arc::new(InvitePolicy::new(OneTimeSecret::from_bytes(SECRET))),
             invite: Arc::new(Mutex::new(InviteState::new(now()))),
         }
     }
@@ -173,7 +175,7 @@ impl Host {
         tokio::spawn(serve(
             stream,
             self.config.clone(),
-            Arc::new(InvitePolicy::new(OneTimeSecret::from_bytes(SECRET))),
+            self.policy.clone(),
             self.invite.clone(),
             events,
             decisions,
@@ -298,10 +300,40 @@ async fn channel_open_waits_for_approval() {
     timeout(SOON, open).await.unwrap().unwrap();
 }
 
+/// Lets everybody in, whatever they show.
+struct Everybody;
+
+impl AdmissionPolicy for Everybody {
+    fn admit(&self, _: &DeviceKeyFingerprint, _: &OneTimeSecret) -> Admission {
+        Admission::Admitted
+    }
+}
+
+/// Being let in is not being approved: whatever a policy says, the host person is
+/// asked and nothing opens before they answer.
+#[tokio::test(start_paused = true)]
+async fn invariant_1_no_policy_opens_a_channel_without_approval() {
+    let host = Host {
+        policy: Arc::new(Everybody),
+        ..Host::new()
+    };
+    let mut conn = host.connect().await;
+    prove(&mut conn.client).await;
+    assert!(
+        sign_in(&mut conn.client, [0; 32]).await,
+        "it was the policy"
+    );
+    conn.approval_request().await;
+    no_channel_without_approval(conn).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn invariant_1_no_channel_before_approval() {
-    let host = Host::new();
-    let mut conn = host.pending().await;
+    no_channel_without_approval(Host::new().pending().await).await;
+}
+
+/// For a connection whose approval request has arrived.
+async fn no_channel_without_approval(mut conn: Conn) {
     let mut open = Box::pin(conn.client.channel_open_session());
     // Nearly the whole time the host person has.
     assert!(

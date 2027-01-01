@@ -169,6 +169,7 @@ impl Heard {
             Some(EndReason::AuditFailed) => Text::EndLogFailed,
             Some(EndReason::TooManyRefusals) => Text::EndTooManyRefusals,
             Some(EndReason::HelperStalled) => Text::EndHelperStalled,
+            Some(EndReason::HostFailed) => Text::EndProgramError,
             Some(EndReason::HostDisconnected) => match self.did {
                 Did::Disconnected => Text::EndYouDisconnected,
                 Did::WindowCouldNotShow => Text::EndWindowCouldNotShow,
@@ -201,7 +202,7 @@ impl Heard {
             Some(EndReason::AuditFailed) | None if self.no_log.is_some() => return Text::EndNoLog,
             Some(EndReason::AuditFailed) => return Text::SpentLogFailed,
             // Not without a session.
-            Some(EndReason::TooManyRefusals | EndReason::HelperStalled) => {
+            Some(EndReason::TooManyRefusals | EndReason::HelperStalled | EndReason::HostFailed) => {
                 return Text::EndProgramError;
             }
             // The host side, which is this program and the person at it.
@@ -839,6 +840,7 @@ mod tests {
             (EndReason::ConnectionLost, over, Text::EndConnectionLost),
             (EndReason::HelperStalled, over, Text::EndHelperStalled),
             (EndReason::TooManyRefusals, over, Text::EndTooManyRefusals),
+            (EndReason::HostFailed, over, Text::EndProgramError),
             (EndReason::AuditFailed, over, Text::EndLogFailed),
             (
                 EndReason::HostClosed,
@@ -1503,7 +1505,11 @@ mod tests {
     #[test]
     fn an_end_that_cannot_be_is_an_error_of_the_program() {
         let now = Instant::now();
-        for end in [EndReason::TooManyRefusals, EndReason::HelperStalled] {
+        for end in [
+            EndReason::TooManyRefusals,
+            EndReason::HelperStalled,
+            EndReason::HostFailed,
+        ] {
             let mut app = at_approval(now);
             finish(&mut app, end, SpendReason::SessionEnded, now);
             assert_no_session(&app, Text::EndProgramError);
@@ -2329,6 +2335,7 @@ mod tests {
             (EndReason::ConnectionLost, over, Text::EndConnectionLost),
             (EndReason::HelperStalled, over, Text::EndHelperStalled),
             (EndReason::TooManyRefusals, over, Text::EndTooManyRefusals),
+            (EndReason::HostFailed, over, Text::EndProgramError),
             (EndReason::AuditFailed, over, Text::EndLogFailed),
             (
                 EndReason::HostClosed,
