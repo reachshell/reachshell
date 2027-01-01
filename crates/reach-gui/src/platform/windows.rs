@@ -258,12 +258,57 @@ pub(crate) fn search_path() -> SearchPath {
 /// if it is not there. The one of the computer is not touched: that takes
 /// administrator rights.
 pub(crate) fn add_to_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
-    changes_path(key, folder, with_entry)
+    write(key, added(key, folder)?)
+}
+
+/// Whether that would work, as far as it can be told without writing.
+pub(crate) fn can_add_to_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
+    let _ = (key, folder);
+    Ok(())
 }
 
 /// Takes it out again, if it is there as it was added.
 pub(crate) fn take_from_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
-    changes_path(key, folder, without_entry)
+    write(key, taken_out(key, folder)?)
+}
+
+/// Whether that would work, as far as it can be told without writing.
+pub(crate) fn can_take_from_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
+    let _ = (key, folder);
+    Ok(())
+}
+
+/// What is to be written, and as which type. None if there is nothing to do.
+type Changed = Option<(String, u32)>;
+
+fn added(key: UserKey, folder: &Path) -> io::Result<Changed> {
+    let entry = entry(folder)?;
+    let (path, kind) = user_path(key)?;
+    let changed = with_entry(&path, entry);
+    if changed.as_deref().is_some_and(|path| !fits(path)) {
+        return Err(error(ERROR_BAD_ENVIRONMENT));
+    }
+    Ok(changed.map(|path| (path, kind)))
+}
+
+/// A folder that cannot be an entry is none there.
+fn taken_out(key: UserKey, folder: &Path) -> io::Result<Changed> {
+    let entry = entry(folder)?;
+    let (path, kind) = user_path(key)?;
+    Ok(without_entry(&path, entry).map(|path| (path, kind)))
+}
+
+/// Writes it. Two programs that read and write at once are not kept apart: Windows has
+/// no lock for it.
+///
+/// A value that is empty now held nothing but the entry, and goes with it: most users who
+/// come here so had none before. Who had an empty one has none now, which names as many
+/// folders.
+fn write(key: UserKey, changed: Changed) -> io::Result<()> {
+    match changed {
+        Some((path, kind)) => set_user_path(key, &path, kind),
+        None => Ok(()),
+    }
 }
 
 /// Whether it is there as it was added.
@@ -281,21 +326,6 @@ fn entry(folder: &Path) -> io::Result<&str> {
     let text = folder.to_str().filter(|_| folder.is_absolute());
     text.filter(|text| can_be_entry(text))
         .ok_or_else(|| error(ERROR_BAD_PATHNAME))
-}
-
-/// Reads the path, and writes what comes of `change`, if anything does. Two programs
-/// that do so at once are not kept apart: Windows has no lock for it.
-fn changes_path(
-    key: UserKey,
-    folder: &Path,
-    change: impl FnOnce(&str, &str) -> Option<String>,
-) -> io::Result<()> {
-    let entry = entry(folder)?;
-    let (path, kind) = user_path(key)?;
-    match change(&path, entry) {
-        Some(changed) => set_user_path(key, &changed, kind),
-        None => Ok(()),
-    }
 }
 
 /// A key below `HKEY_CURRENT_USER` with a value `Path`.
@@ -367,6 +397,12 @@ pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<
     }
     let value = with_zero(OsStr::new(value))?;
     write_path(key, &value, kind)?;
+    tell_if_it_counts(key);
+    Ok(())
+}
+
+/// Tells the programs that run, if this is the key that the system reads.
+fn tell_if_it_counts(key: UserKey) {
     if key == UserKey::ENVIRONMENT {
         // On a thread of its own, since each window may take its time. If there is none,
         // or the app ends before, a terminal finds the program after the next sign-in.
@@ -374,7 +410,6 @@ pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<
             .name("tell of the search path".to_owned())
             .spawn(tell_of_environment);
     }
-    Ok(())
 }
 
 /// Writes these units as the value, with the zero behind them that text has to have.
@@ -639,6 +674,18 @@ impl OwnKey {
         command.arg(verb).arg(key).args(others).output().unwrap()
     }
 
+    /// What another program says of the value. None if there is none.
+    fn value(&self) -> Option<Vec<u8>> {
+        let seen = self.reg(&["query", "/v", "Path"]);
+        seen.status.success().then_some(seen.stdout)
+    }
+
+    /// Half a letter, which no text has.
+    pub(crate) fn has_no_text(&self) {
+        let odd = [u16::from(b'a'), 0xd800, u16::from(b'b'), 0];
+        write_path(self.0, &odd, REG_EXPAND_SZ).unwrap();
+    }
+
     /// Written by another program than this one.
     fn has(&self, kind: &str, path: &str) {
         let added = self.reg(&["add", "/v", "Path", "/t", kind, "/d", path, "/f"]);
@@ -674,7 +721,7 @@ mod tests {
             key.has(name, before);
             assert_eq!(user_path(key.0).unwrap(), (before.to_owned(), kind));
             for _ in 0..2 {
-                changes_path(key.0, Path::new(OURS), with_entry).unwrap();
+                add_to_search_path(key.0, Path::new(OURS)).unwrap();
                 let added = (format!("{before};{OURS}"), kind);
                 assert_eq!(user_path(key.0).unwrap(), added);
             }
@@ -684,29 +731,47 @@ mod tests {
             assert!(seen.contains(&format!(" {name} ")), "{seen}");
             assert!(seen.contains(r"%USERPROFILE%\bin;C:\a b;;"), "{seen}");
             for _ in 0..2 {
-                changes_path(key.0, Path::new(OURS), without_entry).unwrap();
+                take_from_search_path(key.0, Path::new(OURS)).unwrap();
                 assert_eq!(user_path(key.0).unwrap(), (before.to_owned(), kind));
             }
         }
     }
 
     #[test]
-    fn a_user_without_a_path_gets_one() {
+    fn a_user_without_a_path_gets_one_and_has_none_after_it() {
         let key = OwnKey::new("none");
-        let none = (String::new(), REG_EXPAND_SZ);
-        assert_eq!(user_path(key.0).unwrap(), none);
-        changes_path(key.0, Path::new(OURS), with_entry).unwrap();
+        assert_eq!(key.value(), None);
+        assert_eq!(user_path(key.0).unwrap(), (String::new(), REG_EXPAND_SZ));
+        add_to_search_path(key.0, Path::new(OURS)).unwrap();
         let ours = (OURS.to_owned(), REG_EXPAND_SZ);
         assert_eq!(user_path(key.0).unwrap(), ours);
-        changes_path(key.0, Path::new(OURS), without_entry).unwrap();
-        assert_eq!(user_path(key.0).unwrap(), none);
+        take_from_search_path(key.0, Path::new(OURS)).unwrap();
+        assert_eq!(key.value(), None, "an empty one is left");
+        // There is nothing to take out of one that is not there, and none is made.
+        take_from_search_path(key.0, Path::new(OURS)).unwrap();
+        assert_eq!(key.value(), None);
+    }
+
+    /// An empty one that the app did not write to stays. One that it did goes too: that
+    /// it was there is not known any more.
+    #[test]
+    fn an_empty_path_goes_only_with_our_entry() {
+        let key = OwnKey::new("empty");
+        set_user_path(key.0, "", REG_SZ).unwrap();
+        let empty = key.value();
+        assert!(empty.is_some());
+        take_from_search_path(key.0, Path::new(OURS)).unwrap();
+        assert_eq!(key.value(), empty);
+        add_to_search_path(key.0, Path::new(OURS)).unwrap();
+        take_from_search_path(key.0, Path::new(OURS)).unwrap();
+        assert_eq!(key.value(), None);
     }
 
     /// Nothing is cut off and nothing is made up: what cannot be kept as it is stays.
     #[test]
     fn a_path_that_cannot_be_kept_whole_is_not_written() {
         let key = OwnKey::new("whole");
-        let add = || changes_path(key.0, Path::new(OURS), with_entry);
+        let add = || add_to_search_path(key.0, Path::new(OURS));
         // Longer than a command line of cmd can be, and far longer than most are.
         let long = r"C:\0123456789;".repeat(2000);
         set_user_path(key.0, &long, REG_SZ).unwrap();
@@ -738,7 +803,7 @@ mod tests {
             write_path(key.0, &odd, REG_SZ).unwrap();
             let before = key.reg(&["query", "/v", "Path"]).stdout;
             user_path(key.0).unwrap_err();
-            changes_path(key.0, Path::new(OURS), with_entry).unwrap_err();
+            add_to_search_path(key.0, Path::new(OURS)).unwrap_err();
             assert_eq!(key.reg(&["query", "/v", "Path"]).stdout, before);
         }
         // More than one zero at the end is no more than one.
@@ -750,7 +815,7 @@ mod tests {
     fn a_folder_that_would_be_read_as_another_is_not_added() {
         let key = OwnKey::new("folder");
         for folder in [r"C:\a;b", r"C:\%TEMP%\a", "C:\\a\"b", r"a\b", ""] {
-            changes_path(key.0, Path::new(folder), with_entry).unwrap_err();
+            add_to_search_path(key.0, Path::new(folder)).unwrap_err();
         }
         assert_eq!(user_path(key.0).unwrap().0, "");
     }

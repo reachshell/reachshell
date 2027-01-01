@@ -72,21 +72,24 @@ impl Places {
         CommandLine::offered(shipped, target, self.is_known, is_set_up || is_found())
     }
 
-    /// The copy, and then the search path. If the second fails it can be done again.
+    /// The copy, and then the search path, of which it is known by then that it can be
+    /// changed: else nothing is written. If the system refuses it all the same, the copy
+    /// is there, and this can be done again.
     pub(crate) fn set_up(&self) -> io::Result<SetUp> {
         let (shipped, target) = self.allowed()?;
         let folder = folder_of(target)?;
+        platform::can_add_to_search_path(self.key, folder)?;
         let done = set_up(shipped, target, self.is_known)?;
-        if done == SetUp::Done {
-            platform::add_to_search_path(self.key, folder)?;
-        }
+        platform::add_to_search_path(self.key, folder)?;
         Ok(done)
     }
 
-    /// The same backwards.
+    /// The file, and then the entry. Where it cannot be told whether there is an entry,
+    /// the file stays too.
     pub(crate) fn remove(&self, although_other: bool) -> io::Result<Removed> {
         let (shipped, target) = self.allowed()?;
         let folder = folder_of(target)?;
+        platform::can_take_from_search_path(self.key, folder)?;
         let removed = remove(shipped, target, although_other)?;
         if removed == Removed::Gone {
             platform::take_from_search_path(self.key, folder)?;
@@ -284,6 +287,55 @@ mod tests {
         assert_eq!(look(&mut rig.places), (true, false));
         rig.places.set_up().unwrap();
         assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "ours");
+    }
+
+    /// A profile whose folder no entry can name, and a search path that is no text.
+    #[cfg(windows)]
+    #[test]
+    fn a_search_path_that_cannot_be_changed_leaves_no_copy() {
+        let rig = rig("nocopy");
+        let all = rig.shipped.parent().unwrap();
+        let copies_to = |target: &Path| {
+            let target = target.to_owned();
+            Places::of_a_test(rig.shipped.clone(), target, rig.key.0).set_up()
+        };
+        for odd in ["50% of it", "a;b"] {
+            let folder = all.join(odd);
+            copies_to(&folder.join("reachshell")).unwrap_err();
+            assert!(!folder.exists(), "{odd}");
+        }
+        rig.key.has_no_text();
+        copies_to(&rig.target).unwrap_err();
+        assert!(!rig.target.parent().unwrap().exists());
+    }
+
+    /// There can be no entry for it, so there is none to take out.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_in_a_folder_that_no_entry_can_name_is_removed() {
+        let rig = rig("noentry");
+        for odd in ["50% of it", "a;b"] {
+            let folder = rig.shipped.parent().unwrap().join(odd);
+            let target = folder.join("reachshell");
+            std::fs::create_dir(&folder).unwrap();
+            std::fs::write(&target, "ours").unwrap();
+            let places = Places::of_a_test(rig.shipped.clone(), target.clone(), rig.key.0);
+            assert_eq!(places.remove(false).unwrap(), Removed::Gone);
+            assert!(!target.exists());
+        }
+    }
+
+    /// Whether there is an entry cannot be told. So "could not be removed" is true.
+    #[cfg(windows)]
+    #[test]
+    fn a_search_path_that_cannot_be_read_keeps_the_copy() {
+        let rig = rig("unread");
+        rig.places.set_up().unwrap();
+        rig.key.has_no_text();
+        for although_other in [false, true] {
+            rig.places.remove(although_other).unwrap_err();
+            assert!(rig.target.exists());
+        }
     }
 
     /// Not even if the model let it through.

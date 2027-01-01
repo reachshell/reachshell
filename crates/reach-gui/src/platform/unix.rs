@@ -146,6 +146,24 @@ impl UserKey {
     pub(crate) const ENVIRONMENT: Self = Self;
 }
 
+/// Nothing stands in the way, since nothing is done.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn can_add_to_search_path(_key: UserKey, _folder: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The same.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn can_take_from_search_path(_key: UserKey, _folder: &Path) -> io::Result<()> {
+    Ok(())
+}
+
 /// Nothing to do, see [`search_path`].
 ///
 /// # Errors
