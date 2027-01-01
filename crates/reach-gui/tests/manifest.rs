@@ -69,15 +69,33 @@ fn taken_unseen(source: &str) -> Vec<String> {
         if rest.starts_with('*') {
             taken.push("platform::*".to_owned());
         }
-        let Some((list, _)) = rest.strip_prefix('{').and_then(|rest| rest.split_once('}')) else {
+        let Some(rest) = rest.strip_prefix('{') else {
             continue;
         };
-        taken.extend(list.split(',').map(words).filter(|one| {
+        // A name within braces of its own counts like any other, also one of a module: it
+        // is better seen once too often.
+        let names = list(rest).split([',', '{', '}']);
+        taken.extend(names.map(words).filter(|one| {
             let name = one.split(' ').next().unwrap();
             STARTS.contains(&name) || name == "*" || one.starts_with("self as ")
         }));
     }
     taken
+}
+
+/// What is before the brace that closes the one before this text, or all of it if none
+/// does.
+fn list(rest: &str) -> &str {
+    let mut open = 1_usize;
+    let end = rest.find(|c| {
+        match c {
+            '{' => open += 1,
+            '}' => open -= 1,
+            _ => {}
+        }
+        open == 0
+    });
+    &rest[..end.unwrap_or(rest.len())]
 }
 
 #[test]
@@ -92,14 +110,27 @@ fn another_name_for_what_starts_a_program_is_seen() {
             "use crate::platform::{Launch, show_folder as y};",
             "show_folder as y",
         ),
+        (
+            "use crate::platform::{testing::{self, link}, launch as x};",
+            "launch as x",
+        ),
+        (
+            "use crate::{platform::{at_exit, {show_folder}}, life};",
+            "show_folder",
+        ),
         ("use crate::platform::*;", "platform::*"),
         ("use crate::platform::{self as p};", "self as p"),
         ("use crate::{life, platform as p};", "platform as p};"),
     ] {
         assert_eq!(taken_unseen(source), [seen], "{source}");
     }
-    let plain = "use crate::platform::{self, Launch};\nplatform::launch;\n";
-    assert_eq!(taken_unseen(plain), [""; 0]);
+    // What comes after the end of the list is none of it.
+    for plain in [
+        "use crate::platform::{self, Launch};\nplatform::launch;\n",
+        "use crate::{platform::{self, testing::{link}}, other::{launch}};",
+    ] {
+        assert_eq!(taken_unseen(plain), [""; 0], "{plain}");
+    }
 }
 
 /// A tripwire, which reads the source and does not understand it: what starts another
