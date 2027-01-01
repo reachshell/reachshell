@@ -79,13 +79,13 @@ What holds a step of the product back is no such entry point. The seven there ar
 RUSTUP_TOOLCHAIN=nightly fuzz/run.sh invite 60
 ```
 
-The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed.
+The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed. In CI a cache for each target carries it from a run that passed to the next one. An input that makes a target fail is kept as an artifact of the run for three days only, because others can download it before the flaw is fixed: fetch it at once, and make it the unit test.
 
 Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
 
 ## CI
 
-Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
+Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority. When the tests fail on the project's own Mac, their output is an artifact of the run, `test-output-macos-<attempt>`, for 14 days.
 
 Every push to main also builds the unsigned pre-release downloads (`prerelease.yml`): the command-line program by itself, and the app with the command-line program beside it. Every check is made on what comes out of the packed archive (for the command-line program by itself, on the files that are uploaded):
 
