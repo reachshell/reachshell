@@ -55,6 +55,9 @@ says=(
 for file in "$@"; do
   if [[ $file = *reachshell-app* ]]; then
     says+=('setup text' reachshell-setup.txt 'Windows 10' 'macOS 11' 'glibc 2.35')
+    # How to unpack it, what the person does next, and what the helper does.
+    says+=('unpack the whole .zip' 'unpack the .tar.gz' 'Get help' 'Copy invite'
+      'reachshell relay' 'reachshell connect -')
     break
   fi
 done

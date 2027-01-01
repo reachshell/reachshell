@@ -30,6 +30,7 @@ There is no release yet, and until there is one that is signed (milestone 4) the
 
    Once your own app has a setup text, "Set up command line" in its settings puts `reachshell` where a terminal finds it. If the relay asks for an access token, put it into `REACHSHELL_RELAY_TOKEN` first; the setup text then has it in it, so only the person you help may get it.
 3. **Send the archive and the setup text** to that person, in a way they know is you. Instead of the text you can put a file beside the app in your copy, made with `--output reachshell-setup.txt`; the `README.txt` in the archive says where.
+4. **Connect** once they have sent you their invite: `reachshell connect -` in your agent's terminal reads it from standard input and prints the six-digit code that you tell them. Until the command line is set up, the longer name from step 2 stands in the place of `reachshell`. The relay has to be one that both computers reach; `reachshell relay --help` says how to run one.
 
 These builds are **not signed**, so Windows and macOS warn about them; the `README.txt` in each download says what they say and how to start the program anyway. The status note above applies to them in full.
 
