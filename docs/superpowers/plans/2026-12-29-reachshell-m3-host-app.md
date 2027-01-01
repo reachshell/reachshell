@@ -1024,7 +1024,7 @@ Design: part C, approved by the user; then invariant 11 and the documents of A, 
 
 ### Task 26: An elevated host's shells start without the variables that load code
 
-**Built, and taken out again on 2027-01-01 by decision of the maintainer** (ADR 0016): a command behaves as if the person had typed it in their own terminal. In the place of this task's tests stands `a_command_gets_the_environment_of_the_host_as_it_is`. What follows is the task as it was done.
+**Built, and taken out again on 2027-01-01 by decision of the maintainer** (ADR 0016): a command is meant to behave as if the person had typed it in their own terminal. In the place of this task's tests stands `a_command_gets_the_environment_of_the_host_as_it_is`. What follows is the task as it was done.
 
 Design: part D, **decided by the user on 2026-12-29**. It changes the runner's rule that a command gets the host program's environment unchanged, for an elevated Windows host and for the variables listed here and no others. No other task rests on it.
 

@@ -35,12 +35,13 @@
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
 //! host's user (for an elevated host on Windows the one that the system names, whatever
-//! the variables say), and the environment is that of the host program: a support session
-//! is about that person's machine as they have set it up, and a command behaves as
-//! if they had typed it in a terminal of their own. Two things differ. The relay
-//! token is not in it. And an elevated host on Windows adds a variable by which
-//! `cmd` and `CreateProcess` do not find programs in the working directory by their
-//! bare names; programs that are not elevated can put some there. `ShellExecute`
+//! the variables say), and the environment is that of the host program, which is not
+//! that of a terminal: no start file of the person's is read. What else sets a command
+//! apart from one typed in the person's own terminal is in the overview, "How a command
+//! differs from the person's own terminal". The environment is changed in two things.
+//! The relay token is not in it. And an elevated host on Windows adds a variable by
+//! which `cmd` and `CreateProcess` do not find programs in the working directory by
+//! their bare names; programs that are not elevated can put some there. `ShellExecute`
 //! still finds them. What a command takes from the environment is in threat 19.
 //!
 //! Shells are found on the `PATH`, but `cmd` and `powershell` in the system

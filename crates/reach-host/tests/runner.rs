@@ -1065,9 +1065,8 @@ async fn run_again(test: &str, variables: &[(&str, &str)]) {
     );
 }
 
-/// A command behaves as if the person had typed it in a terminal of their own:
-/// it gets the environment of the host program, elevated or not, also what tells a
-/// shell or a runtime to load something. Only the relay token is kept from it.
+/// A command gets the environment of the host program, elevated or not, also what
+/// tells a shell or a runtime to load something. Only the relay token is kept from it.
 #[tokio::test]
 async fn a_command_gets_the_environment_of_the_host_as_it_is() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT_CHILD";
