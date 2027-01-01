@@ -190,6 +190,8 @@ pub enum CommandLine {
     },
     /// A panel: it is set up.
     Done {
+        /// What was done. None if nothing was copied.
+        done: Option<Text>,
         /// What the person adds to a file of their shell, if the terminal does not find
         /// the program. The app changes no such file.
         line_to_add: Option<&'static str>,

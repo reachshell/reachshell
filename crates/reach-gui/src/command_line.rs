@@ -81,7 +81,7 @@ impl Places {
         let folder = folder_of(target)?;
         platform::can_add_to_search_path(self.key, folder)?;
         let done = set_up(shipped, target, self.is_known)?;
-        if done == SetUp::Done {
+        if done != SetUp::FileCame {
             platform::add_to_search_path(self.key, folder)?;
         }
         Ok(done)
@@ -125,7 +125,7 @@ fn folder_of(target: &Path) -> io::Result<&Path> {
 pub(crate) fn set_up(shipped: &Path, target: &Path, may_replace: bool) -> io::Result<SetUp> {
     let mut from = program_at(shipped)?;
     if is_itself(shipped, target) {
-        return Ok(SetUp::Done);
+        return Ok(SetUp::WasThere);
     }
     let folder = folder_of(target)?;
     platform::create_private_dir(folder)?;
@@ -421,11 +421,14 @@ mod tests {
 
     /// The app was unpacked where the copy would go.
     #[test]
-    fn an_app_that_is_at_the_target_has_nothing_to_remove() {
+    fn an_app_that_is_at_the_target_has_nothing_to_copy_or_remove() {
         let rig = rig("itself");
         let mut places = Places::of_a_test(rig.shipped.clone(), rig.shipped.clone(), rig.key.0);
         assert_eq!(look(&mut places), (false, false));
-        assert_eq!(places.set_up().unwrap(), SetUp::Done);
+        assert_eq!(places.set_up().unwrap(), SetUp::WasThere);
+        let folder = rig.shipped.parent().unwrap();
+        let is_found = platform::is_in_search_path(rig.key.0, folder);
+        assert_eq!(is_found, cfg!(windows), "its folder");
         assert_eq!(std::fs::read_to_string(&rig.shipped).unwrap(), "ours");
     }
 }

@@ -56,9 +56,14 @@ pub(super) fn panel(
                 say(ui, Text::CommandLineOtherContent, language, Tone::Plain);
             }
             CommandLine::Done {
-                line_to_add, note, ..
+                done,
+                line_to_add,
+                note,
+                ..
             } => {
-                say(ui, Text::CommandLineDone, language, Tone::Plain);
+                if let Some(done) = done {
+                    say(ui, *done, language, Tone::Plain);
+                }
                 if let Some(note) = note {
                     say(ui, *note, language, Tone::Plain);
                 }

@@ -217,6 +217,7 @@ fn on_unix_the_line_to_add_is_shown_with_copy() {
     nothing(&app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), now));
     let is_copied = |app: &App| {
         let CommandLine::Done {
+            done: Some(Text::CommandLineDone),
             line_to_add,
             note,
             copied,
@@ -261,6 +262,22 @@ fn on_windows_there_is_no_line_to_add() {
     ));
     assert_eq!(controls(&app), [(Control::Back, true)]);
     nothing(&app.action(Action::CopyLine, now));
+}
+
+/// The app lies where the copy would go. What is left to do is the same.
+#[test]
+fn nothing_is_said_to_be_copied_if_nothing_was() {
+    let now = Instant::now();
+    let mut app = setting_up(start(), now);
+    app.report(Report::CommandLineSetUp(Ok(SetUp::WasThere)), now);
+    assert!(matches!(
+        command_line(&app),
+        CommandLine::Done {
+            done: None,
+            note: Some(Text::CommandLineOpenTerminal),
+            ..
+        }
+    ));
 }
 
 #[test]

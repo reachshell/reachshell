@@ -321,10 +321,10 @@ pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
         app.action(Action::SetUpCommandLine, now);
         app
     };
-    let set_up = |search_path, done: Result<(), &str>| {
+    let set_up = |search_path, done: Result<SetUp, &str>| {
         let mut app = asking(false, search_path);
         app.action(Action::ConfirmSetUp, now);
-        let done = done.map(|()| SetUp::Done).map_err(ToOwned::to_owned);
+        let done = done.map_err(ToOwned::to_owned);
         app.report(Report::CommandLineSetUp(done), now);
         app
     };
@@ -336,7 +336,7 @@ pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
         app.report(Report::CommandLineRemoved(removed), now);
         app
     };
-    let mut copied = set_up(BY_HAND, Ok(()));
+    let mut copied = set_up(BY_HAND, Ok(SetUp::Done));
     copied.action(Action::CopyLine, now);
     let mut is_asked = asking(true, BY_HAND);
     is_asked.action(Action::ConfirmSetUp, now);
@@ -353,11 +353,19 @@ pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
         ("Command line, replacing", asking(true, SearchPath::Changed)),
         ("Command line, the disk is asked", is_asked),
         ("Command line, the disk is late", is_late),
-        ("Command line, done", set_up(BY_HAND, Ok(()))),
+        ("Command line, done", set_up(BY_HAND, Ok(SetUp::Done))),
         ("Command line, copy pressed", copied),
         (
             "Command line, done on Windows",
-            set_up(SearchPath::Changed, Ok(())),
+            set_up(SearchPath::Changed, Ok(SetUp::Done)),
+        ),
+        (
+            "Command line, was there",
+            set_up(BY_HAND, Ok(SetUp::WasThere)),
+        ),
+        (
+            "Command line, was there on Windows",
+            set_up(SearchPath::Changed, Ok(SetUp::WasThere)),
         ),
         ("Command line, failed", set_up(BY_HAND, Err(DENIED))),
         ("Command line, other", removed(Ok(Removed::OtherContent))),

@@ -357,6 +357,17 @@ fn has_to_say(name: &str) -> Vec<Says> {
             vec![S(Text::CommandLineDone), S(Text::CommandLineOpenTerminal)],
             &[Text::Back],
         ),
+        // Not that it was copied.
+        "Command line, was there" => panel(
+            Text::SetUpCommandLine,
+            vec![S(Text::CommandLineAddLineMac), Is(LINE)],
+            &[Text::CopyLine, Text::Back],
+        ),
+        "Command line, was there on Windows" => panel(
+            Text::SetUpCommandLine,
+            vec![S(Text::CommandLineOpenTerminal)],
+            &[Text::Back],
+        ),
         "Command line, failed" => panel(
             Text::SetUpCommandLine,
             vec![S(Text::CommandLineFailed), Is(DENIED)],

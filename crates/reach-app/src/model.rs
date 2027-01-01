@@ -405,6 +405,9 @@ pub enum Elevation {
 pub enum SetUp {
     /// It is set up.
     Done,
+    /// It is set up, and nothing was copied: the program that came with the app is at the
+    /// target itself.
+    WasThere,
     /// Something is at the target that the person was not told of. Nothing was changed.
     /// They are asked again, and the panel says that it is replaced.
     FileCame,
@@ -1322,7 +1325,8 @@ impl App {
             SearchPath::ByHand { line, note } => (Some(line), Some(note)),
         };
         self.show_command_line(match done {
-            Ok(_) => CommandLine::Done {
+            Ok(done) => CommandLine::Done {
+                done: (done == SetUp::Done).then_some(Text::CommandLineDone),
                 line_to_add,
                 note,
                 copied: false,
