@@ -798,6 +798,40 @@ async fn on_a_low_screen_the_first_frame_maximises_the_window_and_later_ones_do_
     }
 }
 
+/// A session that ended while its window could not draw. What was on the screen by then
+/// is not true any more, and the first frame that is drawn again says so. A press that was
+/// meant for the old screen finds the new one.
+#[tokio::test(start_paused = true)]
+async fn the_first_frame_after_a_time_without_any_shows_that_the_session_has_ended() {
+    let mut rig = Rig::new(scripted::live(EN, "anna"));
+    let old = rig.harness.get_by_label(Text::Disconnect.in_language(EN));
+    let disconnect = old.rect().center();
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(rig.has(Text::Disconnect), "the old screen is not there");
+    let before = rig.driver.frame(0..0);
+    assert!(matches!(before.screen, Screen::Ended(_)));
+    for pressed in [true, false] {
+        rig.harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerButton {
+                pos: disconnect,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+    }
+    rig.frame();
+    assert!(rig.has(Text::EndWindowCouldNotShow));
+    assert!(!rig.has(Text::Disconnect));
+    for _ in 0..5 {
+        rig.frame();
+    }
+    let after = rig.driver.frame(0..0);
+    assert!(matches!(after.screen, Screen::Ended(_)));
+    assert_eq!(after.revision, before.revision, "the press did something");
+}
+
 /// Every pass over the window is one frame that is drawn, reported once. The
 /// toolkit takes its number of passes before the first frame could say so.
 #[tokio::test]

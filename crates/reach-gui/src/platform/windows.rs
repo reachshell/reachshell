@@ -46,6 +46,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use super::Launch;
 
+mod drawing;
+pub(crate) use drawing::keep_drawing;
+
 /// From here on a library that is asked for by its bare name comes from the
 /// system directory or not at all. Without it Windows looks first in the
 /// program's own directory, which for a download is a folder that others can put

@@ -4,6 +4,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use egui::ViewportCommand;
 use reach_app::{Action, Driver, Effect, Frame, Language, Text};
@@ -13,7 +14,7 @@ use crate::draw;
 use crate::life::{Ending, Restart};
 use crate::platform;
 use crate::settings::{Keep, Settings};
-use crate::window::{FileManager, Signal, ask_for_the_next_frame, commands_for, screen_of};
+use crate::window::{FileManager, Signal, Turns, ask_for_the_next_frame, commands_for, screen_of};
 
 /// The one window of the app.
 pub(crate) struct Window {
@@ -26,6 +27,7 @@ pub(crate) struct Window {
     restart: Restart,
     file_manager: FileManager,
     signal: Signal,
+    turns: Arc<Turns>,
     /// Whether the first frame's commands have been sent. Later the place of the
     /// window is the person's business.
     shown: bool,
@@ -54,11 +56,17 @@ impl Window {
             effects,
             ending,
             signal: Signal::default(),
+            turns: Arc::default(),
             shown: false,
             title: None,
             exits: false,
             was_drawn,
         }
+    }
+
+    /// Has the system draw the window also while the event loop of the toolkit stands.
+    pub(crate) fn is_drawn_by_the_system(&self, created: &eframe::CreationContext<'_>) {
+        platform::keep_drawing(created, self.turns.clone());
     }
 
     /// Draws with `draw` the frame the driver gives now. That is a copy, so the
@@ -178,6 +186,7 @@ impl eframe::App for Window {
             self.driver.act(Action::CloseWindow);
         }
         let frame = self.driver.frame(0..0);
+        self.turns.turned(&frame.screen, Instant::now());
         let title = Some((frame.title, frame.language));
         let is_new = title != self.title;
         self.title = title;

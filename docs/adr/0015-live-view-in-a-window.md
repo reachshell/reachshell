@@ -16,3 +16,4 @@ Invariant 5 asks for a live view and a disconnect control, and a window can be m
 - A window that is reported away and then hangs is not noticed until it is asked to draw again.
 - The watch needs a signal from the system. It is on everywhere and does not find out whether there is one: where there is none, a session can end because its window is away. All systems looked at give it, GNOME on Wayland among them (threat 28), so the way around that was planned for Wayland, to run through X11 or without the watch, was not needed.
 - A window that draws and whose picture does not reach the screen is not noticed.
+- A window in sight that stands still is never excused, whatever keeps it from drawing. On Windows an open window menu and a held button of the title bar did, and ended the session after 10 seconds (VM, 2027-01-01). The answer is to draw the window there too, and not to count that time as away.

@@ -2,8 +2,8 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use egui::{Vec2, ViewportCommand};
 use reach_app::{Action, Effect, Language, Presence, Report, Screen, Text};
@@ -216,10 +216,56 @@ impl Signal {
     }
 }
 
+/// The turns of the toolkit's event loop, as far as the app sees them. Windows can keep
+/// that loop from turning, with a menu of the window's or a button of its title bar, and
+/// the window is then drawn from outside it (`platform`).
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<Option<Turn>>);
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only Windows keeps the toolkit from drawing")
+)]
+struct Turn {
+    at: Instant,
+    /// Whether the app has a host, whose window owes frames.
+    has_host: bool,
+}
+
+/// Longer than a live session goes without a turn: [`NEXT_FRAME`], and what the toolkit
+/// lets a late frame have.
+#[cfg(any(windows, test))]
+const STUCK: Duration = Duration::from_millis(1500);
+
+impl Turns {
+    /// For every `logic`, with the screen that it is on.
+    pub(crate) fn turned(&self, screen: &Screen, at: Instant) {
+        let has_host = match screen {
+            Screen::Starting
+            | Screen::Invite(_)
+            | Screen::Approval(_)
+            | Screen::Live(_)
+            | Screen::Closing => true,
+            Screen::Setup(_)
+            | Screen::Settings(_)
+            | Screen::Start(_)
+            | Screen::Ended(_)
+            | Screen::AlreadyOpen => false,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Turn { at, has_host });
+    }
+
+    /// Whether a window that has to show a host was not run through for too long.
+    #[cfg(any(windows, test))]
+    pub(crate) fn are_stuck(&self, now: Instant) -> bool {
+        let last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref()
+            .is_some_and(|turn| turn.has_host && now.saturating_duration_since(turn.at) >= STUCK)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::draw::scripted::{ask, every_screen};
     use crate::draw::testing::LANGUAGES;
@@ -503,6 +549,32 @@ mod tests {
             assert!(matches!(back, Some(Action::Window(Presence::Asked))));
             assert_eq!(signal.presence(), Presence::Asked);
         }
+    }
+
+    /// Without a host the event loop rests until something happens, and nothing is owed.
+    #[test]
+    fn only_a_window_with_a_host_is_ever_stuck() {
+        let now = Instant::now();
+        assert!(!Turns::default().are_stuck(now + STUCK * 10));
+        for (name, app) in every_screen(Language::En) {
+            let turns = Turns::default();
+            turns.turned(app.screen(), now);
+            let has_host = matches!(
+                app.screen(),
+                Screen::Starting
+                    | Screen::Invite(_)
+                    | Screen::Approval(_)
+                    | Screen::Live(_)
+                    | Screen::Closing
+            );
+            // A live session asks for a frame this often, so it is not stuck by then.
+            assert!(!turns.are_stuck(now + NEXT_FRAME), "{name}");
+            assert_eq!(turns.are_stuck(now + STUCK), has_host, "{name}");
+            turns.turned(app.screen(), now + STUCK);
+            assert!(!turns.are_stuck(now + STUCK + NEXT_FRAME), "{name}");
+        }
+        // Long before the watch would end the session.
+        assert!(STUCK * 4 < reach_app::VIEW_DEADLINE);
     }
 
     #[test]

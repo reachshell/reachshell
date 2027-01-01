@@ -148,12 +148,13 @@ fn open() -> Over {
     let restart = Restart::new(config_dir, instance, platform::launch);
     let lock = restart.clone();
     let file_manager = FileManager::new(platform::show_folder);
-    let toolkit = |drawn| {
+    let toolkit = |drawn: Window| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
             Box::new(move |created| {
                 let _ = window.set(created.egui_ctx.clone());
+                drawn.is_drawn_by_the_system(created);
                 Ok(Box::new(drawn))
             }),
         )
