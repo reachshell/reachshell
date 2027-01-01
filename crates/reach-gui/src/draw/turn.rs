@@ -7,8 +7,8 @@
 //! The person's own press can bring another screen too, or change this one. Whoever
 //! clicks twice out of habit has not seen what the second press falls on, so of a
 //! double click only the first press counts, whatever lies there by then. What the
-//! toolkit takes for one is shorter than what a system may, so for half a second a new
-//! screen takes no press but on a way out.
+//! toolkit takes for one is shorter than what a system may, so this goes by a time of
+//! its own, and for as long a new screen takes no press but on a way out.
 
 use std::time::Duration;
 
@@ -18,9 +18,10 @@ use zeroize::Zeroize as _;
 
 use super::name;
 
-/// Seconds. Windows takes two clicks so far apart for a double click if nobody changed
-/// that; the toolkit's own limit is shorter.
-const SLOW_DOUBLE_CLICK: f64 = 0.5;
+/// Seconds. Longer than two clicks of a double click are apart where nobody changed that:
+/// 0.5 for Windows, 0.4 for GNOME. The toolkit's own limit is 0.3. A person can set the
+/// system to more, which is not asked for.
+const SLOW_DOUBLE_CLICK: f64 = 0.6;
 
 /// When, and where.
 type Moment = (f64, Pos2);
@@ -29,8 +30,8 @@ type Moment = (f64, Pos2);
 #[derive(Clone, Copy)]
 struct Press {
     at: Moment,
-    /// Whether it is the second one of a double click, or a later one, of which the
-    /// first pressed a button.
+    /// Whether it is the second one of a double click, however slow, or one of those that
+    /// follow as fast as the toolkit wants it, of which the first pressed a button.
     again: bool,
     /// The same for a way out, which waits for no more than the first double click.
     soon: bool,
@@ -114,12 +115,15 @@ impl Turn {
                     continue;
                 };
                 if pressed {
-                    let follows =
-                        |(time, place): Moment| now - time < delay && pos.distance(place) < dist;
+                    let follows = |(time, place): Moment, within: f64| {
+                        now - time < within && pos.distance(place) < dist
+                    };
+                    let soon =
+                        clicks.is_some_and(|clicks| follows(clicks.first, SLOW_DOUBLE_CLICK));
                     press = Some(Press {
                         at: (now, pos),
-                        again: clicks.is_some_and(|clicks| follows(clicks.last)),
-                        soon: clicks.is_some_and(|clicks| follows(clicks.first)),
+                        again: soon || clicks.is_some_and(|clicks| follows(clicks.last, delay)),
+                        soon,
                     });
                 } else if let Some(press) = press.take() {
                     if press.again
@@ -178,7 +182,7 @@ impl Turn {
                 once && here_for >= KEYS_AFTER.as_secs_f64()
             }
             // On a screen that has just come the press before may have been on the last
-            // one, slower than the toolkit's double click or on a disabled button.
+            // one, in another place or on a disabled button.
             _ => once && here_for >= SLOW_DOUBLE_CLICK,
         }
     }

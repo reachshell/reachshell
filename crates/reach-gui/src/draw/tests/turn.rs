@@ -8,10 +8,10 @@ use reach_app::{Action, App, KEYS_AFTER, Language, Screen, Text};
 
 use super::{are, boxes, click, key, let_go, tab_to};
 use crate::draw::scripted::{
-    asked, asked_a_while_ago, can_restart, connecting, ended, invite_ends, invited, live,
-    relay_is_called, started, starting, with_digits,
+    asked, asked_a_while_ago, can_restart, connecting, ended, every_screen, invite_ends, invited,
+    live, relay_is_called, started, starting, with_digits,
 };
-use crate::draw::testing::{LANGUAGES, Window, button, frame_of};
+use crate::draw::testing::{LANGUAGES, ROWS, Window, button, frame_of};
 
 /// What a person types into another program while the window comes to the front
 /// lands here.
@@ -247,6 +247,94 @@ fn a_double_click_on_new_invite_starts_one_host_and_does_not_cancel_it() {
                 .contains(at)
         );
     }
+}
+
+/// Presses there so many seconds after `first`, the time of another click.
+fn tap_after(window: &mut Window, at: egui::Pos2, first: f64, apart: f64) {
+    // `tap` presses in the second of its three frames.
+    const FRAME: f64 = 0.02;
+    window.pass_until(first + apart - 2.5 * FRAME);
+    window.tap(at);
+    let took = window.time() - FRAME - first;
+    assert!((took - apart).abs() < FRAME, "{took} and not {apart}");
+}
+
+/// Systems let a double click be slower than the toolkit does: 0.4 seconds for GNOME, 0.5
+/// for Windows.
+#[test]
+fn a_slow_double_click_on_new_invite_does_not_cancel_it_either() {
+    for language in LANGUAGES {
+        for apart in [0.35, 0.45, 0.55] {
+            let mut window = at_the_end(language);
+            let at = place(&window, Text::NewInvite, language);
+            window.tap(at);
+            let changed = window.time();
+            tap_after(&mut window, at, changed, apart);
+            are(&window.actions(), &[Action::NewInvite]);
+            tap_after(&mut window, at, changed, 0.7);
+            are(&window.actions(), &[Action::Cancel]);
+        }
+    }
+}
+
+/// Whatever screen comes, and whatever was pressed on the one before: what lies under
+/// the pointer then is not pressed by the second press of a slow double click, and is by
+/// one that comes later. "Disconnect" and "Deny" take every press.
+#[test]
+fn no_slow_double_click_presses_what_the_next_screen_has_in_its_place() {
+    let words = |text: Text| text.in_language(Language::En);
+    let no_buttons = ["EN", "DE", ROWS, boxes(Language::En)];
+    // No action comes of this one.
+    let paste = words(Text::PasteFromClipboard);
+    let buttons = |app: App| {
+        let mut controls = Window::quick(app).controls();
+        controls.retain(|one| {
+            let name = one.name.as_str();
+            let is_button = !no_buttons.contains(&name) && name != words(Text::SetupFieldHint);
+            one.enabled && is_button && name != paste
+        });
+        controls
+    };
+    let screen = |at: usize| every_screen(Language::En).swap_remove(at);
+    let all: Vec<_> = (0..every_screen(Language::En).len())
+        .map(|at| buttons(screen(at).1))
+        .collect();
+    let mut checked = 0;
+    for (next, controls) in all.iter().enumerate() {
+        for control in controls {
+            if [Text::Disconnect, Text::Deny]
+                .map(words)
+                .contains(&&*control.name)
+            {
+                continue;
+            }
+            let before = all.iter().enumerate().find_map(|(before, controls)| {
+                let met = controls.iter().map(|one| one.rect.intersect(control.rect));
+                let met = met.filter(|met| met.width() > 2.0 && met.height() > 2.0);
+                Some((before, met.map(|met| met.center()).next()?))
+            });
+            let Some((before, at)) = before else {
+                continue;
+            };
+            checked += 1;
+            let (from, app) = screen(before);
+            let (to, next) = screen(next);
+            let what = format!("{from}, then {} on {to}", control.name);
+            let mut window = Window::quick(app);
+            window.tap(at);
+            assert!(!window.actions().is_empty(), "nothing was pressed: {what}");
+            let changed = window.time();
+            window.turn_to(next);
+            tap_after(&mut window, at, changed, 0.55);
+            let mut actions = window.actions();
+            actions.retain(|action| *action != Action::ClickInWindow);
+            assert!(actions.is_empty(), "{what}: {actions:?}");
+            window.pass(1.1);
+            window.tap(at);
+            assert!(!window.actions().is_empty(), "not pressed later: {what}");
+        }
+    }
+    assert!(checked > 30, "only {checked}");
 }
 
 /// The host can be over at once, and the button there again.
@@ -497,7 +585,7 @@ fn a_double_click_on_allow_does_not_close_the_app() {
         window.turn_to(ended(language, "anna"));
         window.tap(both.center());
         are(&window.actions(), &[Action::Allow]);
-        window.pass(0.5);
+        window.pass(0.6);
         window.tap(both.center());
         are(&window.actions(), &[Action::Close]);
     }
@@ -625,7 +713,7 @@ fn nothing_is_started_or_allowed_in_the_first_second() {
 }
 
 /// With the first input after its screen was drawn once, and at any time after that:
-/// what holds the other buttons back for half a second does not hold these.
+/// what holds the other buttons back for a moment does not hold these.
 #[test]
 fn every_way_out_works_from_the_first_frame_of_its_screen() {
     for language in LANGUAGES {
@@ -641,7 +729,7 @@ fn every_way_out_works_from_the_first_frame_of_its_screen() {
             (&|| ended(language, "anna"), Text::Close, Action::Close),
         ];
         for (next, text, action) in ways {
-            for after in [0.0, 0.1, 0.3, 0.45] {
+            for after in [0.0, 0.1, 0.3, 0.45, 0.55] {
                 let mut window = Window::quick(started(language, false));
                 window.turn_to(next());
                 window.pass(after);
@@ -667,7 +755,7 @@ fn a_deliberate_click_on_cancel_after_new_invite_cancels() {
     let at = place(&window, Text::NewInvite, Language::En);
     // Later than a double click.
     window.tap(at);
-    window.pass(0.3);
+    window.pass(0.6);
     window.tap(at);
     are(&window.actions(), &[Action::NewInvite, Action::Cancel]);
 

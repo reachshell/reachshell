@@ -431,7 +431,7 @@ fn a_double_click_on_continue_leaves_the_reason_there() {
             is_handed_on(&mut window, "rs1.AAAA");
             assert!(window.has_text(Text::SetupAnInvite.in_language(language)));
             // It is only the double click that is held back.
-            window.pass(0.5);
+            window.pass(0.6);
             window.tap(at);
             is_handed_on(&mut window, "");
             assert!(window.has_text(Text::SetupAnInvite.in_language(language)));
@@ -476,7 +476,7 @@ fn a_double_click_on_continue_does_not_pass_start_by() {
             }
             is_handed_on(&mut window, &text);
             assert!(matches!(window.screen(), Screen::Start(_)));
-            window.pass(0.5);
+            window.pass(0.6);
             window.tap(at);
             are(&window.actions(), &[Action::OpenSettings]);
         }
@@ -510,7 +510,7 @@ fn does_not_pass_start_by(apart: f64, disabled: bool) {
         assert!((took - apart).abs() < FRAME, "{took} and not {apart}");
         is_handed_on(&mut window, &text);
         assert!(matches!(window.screen(), Screen::Start(_)));
-        window.pass(0.5);
+        window.pass(0.6);
         window.tap(at);
         are(&window.actions(), &[Action::OpenSettings]);
     }
@@ -527,10 +527,15 @@ fn a_click_on_continue_and_one_after_0_45_seconds_do_not_pass_start_by() {
     does_not_pass_start_by(0.45, false);
 }
 
+#[test]
+fn a_click_on_continue_and_one_after_0_55_seconds_do_not_pass_start_by() {
+    does_not_pass_start_by(0.55, false);
+}
+
 /// A click on a disabled button does nothing, so the next one is not its second.
 #[test]
 fn a_click_on_the_disabled_continue_and_one_right_after_do_not_pass_start_by() {
-    for apart in [0.1, 0.35, 0.45] {
+    for apart in [0.1, 0.35, 0.45, 0.55] {
         does_not_pass_start_by(apart, true);
     }
 }
@@ -603,7 +608,7 @@ fn a_double_click_on_replace_does_not_read_the_clipboard() {
             assert!(matches!(window.screen(), Screen::Setup(_)));
             window.tap(at);
             assert_eq!(is_asked_for(&window), 0);
-            window.pass(0.5);
+            window.pass(0.6);
             window.tap(at);
             assert_eq!(is_asked_for(&window), 1);
         }
