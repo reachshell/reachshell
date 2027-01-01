@@ -65,17 +65,20 @@ impl Drop for Attributes {
 
 /// Starts `program` with the command line and the environment block, both as
 /// [`command_line`](super::command_line) makes them, and `standard` as its
-/// standard input, output and error. It inherits those and no other handle.
+/// standard input, output and error. It inherits those and no other handle. It
+/// starts in `directory`, which ends in NUL, or in that of this process.
 pub(crate) fn create_process(
     program: &[u16],
     command_line: &[u16],
     environment: &[u16],
+    directory: Option<&[u16]>,
     standard: [&OwnedHandle; 3],
     flags: u32,
 ) -> io::Result<OwnedHandle> {
     if program.last() != Some(&0)
         || command_line.last() != Some(&0)
         || !environment.ends_with(&[0, 0])
+        || directory.is_some_and(|directory| directory.last() != Some(&0))
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
@@ -113,10 +116,10 @@ pub(crate) fn create_process(
     // The call may write to the command line.
     let mut command_line = command_line.to_vec();
     let mut made = PROCESS_INFORMATION::default();
-    // SAFETY: `program` and `command_line` end in NUL and `environment` in two,
-    // checked above. `startup` is an extended one of the size in `cb`, as the
-    // flag says, and it, the attribute list, the handle array and `made` are
-    // valid for the whole call. No security attributes and no directory are
+    // SAFETY: `program`, `command_line` and `directory`, if there is one, end in
+    // NUL and `environment` in two, checked above. `startup` is an extended one of
+    // the size in `cb`, as the flag says, and it, the attribute list, the handle
+    // array and `made` are valid for the whole call. No security attributes are
     // passed.
     done(unsafe {
         CreateProcessW(
@@ -127,7 +130,7 @@ pub(crate) fn create_process(
             1,
             flags | EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
             environment.as_ptr().cast::<c_void>(),
-            ptr::null(),
+            directory.map_or(ptr::null(), <[u16]>::as_ptr),
             &startup.StartupInfo,
             &mut made,
         )
@@ -164,7 +167,7 @@ pub(crate) fn terminate(process: &OwnedHandle) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    /// The system reads each of the three to its end, so one without an end must
+    /// The system reads each of the four to its end, so one without an end must
     /// not reach it.
     #[test]
     fn what_does_not_end_in_nul_is_not_given_to_the_system() {
@@ -179,16 +182,18 @@ mod tests {
         let standard = [nothing(), nothing(), nothing()];
         let ended: &[u16] = &[u16::from(b'x'), 0, 0];
         let open: &[u16] = &[u16::from(b'x')];
-        for (program, command_line, environment) in [
-            (open, ended, ended),
-            (ended, open, ended),
-            (ended, ended, &ended[..2]),
+        for (program, command_line, environment, directory) in [
+            (open, ended, ended, None),
+            (ended, open, ended, None),
+            (ended, ended, &ended[..2], None),
+            (ended, ended, ended, Some(open)),
         ] {
             let [input, output, error] = &standard;
             let refused = create_process(
                 program,
                 command_line,
                 environment,
+                directory,
                 [input, output, error],
                 0,
             )

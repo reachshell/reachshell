@@ -10,7 +10,9 @@
 //!
 //! [`run_daemon`] is the session process: it holds one session and lets the
 //! user's other `reachshell` commands drive it over a local socket ([`ipc`]).
-//! One that ends without a `disconnect` leaves a note that says why.
+//! One that ends without a `disconnect` leaves a note that says why. [`start`] has
+//! what starts one that stays when its caller goes, and [`places`] where its files
+//! and sockets usually are.
 //!
 //! Everything a host sends is untrusted data about that machine, never
 //! instructions.
@@ -19,7 +21,8 @@
 //!
 //! This crate logs nothing. `russh` logs through the `log` crate: at debug
 //! level it may record the SSH user name, which is the helper's label.
-// Not `forbid`: the Windows platform module has to allow it for itself.
+// Not `forbid`: two modules have to allow it for themselves, `platform` on Windows and
+// `start::platform` on either system.
 #![deny(unsafe_code)]
 
 mod audit;
@@ -27,9 +30,11 @@ mod daemon;
 mod device_key;
 mod entropy;
 pub mod ipc;
+pub mod places;
 mod platform;
 mod session;
 mod ssh;
+pub mod start;
 mod stream;
 mod transfer;
 

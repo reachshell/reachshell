@@ -6,7 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 # The workspace lints, but `unsafe_code` is denied rather than forbidden, so that
-# `platform/windows.rs` can allow it (docs/engineering/rust-guidelines.md,
+# the `platform` modules can allow it (docs/engineering/rust-guidelines.md,
 # "Safety"). Keep the rest as in the workspace manifest.
 [lints.rust]
 unsafe_code = "deny"
@@ -40,8 +40,13 @@ zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 # `system` for the machine's name, `fs` for opening a file without following a
-# link, `net` for a connect that does not wait.
+# link and for the listing of the open descriptors, `net` for a connect that does
+# not wait.
 rustix = { workspace = true, features = ["fs", "net", "system"] }
+# The flag that keeps a descriptor from a child, set by number.
+libc = { workspace = true }
+# The session process that is started.
+tokio = { workspace = true, features = ["process"] }
 
 [target.'cfg(windows)'.dependencies]
 # Named pipes with a security descriptor, and who a process runs as.
@@ -49,14 +54,14 @@ interprocess = { workspace = true }
 sysinfo = { workspace = true }
 widestring = { workspace = true }
 # Who owns a pipe, and closing one without waiting for its client. Its integrity
-# label and that of this process are read in `reach-transfer`.
-windows-sys = { workspace = true }
+# label and that of this process are read in `reach-transfer`. `Threading`: a child
+# that inherits the handles it is given and no others, and in the tests lowering the
+# integrity level of a thread.
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+# The pipes to the session process.
+tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
 reach-host = { workspace = true }
 tokio = { workspace = true, features = ["macros", "process", "rt", "test-util"] }
-
-# To lower the integrity level of a thread.
-[target.'cfg(windows)'.dev-dependencies]
-windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

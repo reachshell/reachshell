@@ -2247,6 +2247,30 @@ fn a_note_beside_a_relative_device_key_is_not_read() {
     assert!(planted.join("planted.ended").exists());
 }
 
+/// Who names a place for the device key has the notes there too, and not at the
+/// usual place.
+#[cfg(windows)]
+#[test]
+fn a_note_beside_a_named_device_key_is_read() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let beside = world.dir.path().join("named");
+    std::fs::create_dir_all(beside.join("sessions")).unwrap();
+    std::fs::write(
+        beside.join("sessions").join("told.ended"),
+        r#"{"kind":"lost","message":"the reason in the note"}"#,
+    )
+    .unwrap();
+    let mut command = world.command(&["wait", "-s", "told"]);
+    command
+        .env_remove("REACHSHELL_RUNTIME_DIR")
+        .env("REACHSHELL_DEVICE_KEY", beside.join("device_key"));
+    let ended = finish(command, b"", PATIENCE);
+    let said = text(&ended.stderr);
+    assert!(said.contains("the reason in the note"), "{said}");
+}
+
 /// A copy of `reachshell` that Windows starts one integrity level below this
 /// process: a new process has no higher one than the label of its program file
 /// says. Low would prove nothing beside an elevated process, because Windows

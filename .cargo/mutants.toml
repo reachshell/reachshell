@@ -6,9 +6,9 @@
 exclude_globs = [
     "**/platform/windows.rs",
     "**/platform/windows/*.rs",
-    "crates/reachshell/src/platform/command_line.rs",
-    "crates/reachshell/src/platform/handle_list.rs",
-    "crates/reachshell/src/platform/breakaway.rs",
+    "crates/reach-client/src/start/platform/command_line.rs",
+    "crates/reach-client/src/start/platform/handle_list.rs",
+    "crates/reach-client/src/start/platform/breakaway.rs",
 ]
 
 # Many tests wait for real processes; a shared runner is slower than the run
@@ -49,7 +49,7 @@ exclude_re = [
     'reach-audit/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (open_directory|create_log_with)$',
     'reach-client/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in open_own_file$',
     'reach-transfer/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (Target::find|Target::entry|look_at|create_new|open_regular)$',
-    'reachshell/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in listed$',
+    'reach-client/src/start/platform/unix\.rs:\d+:\d+: replace \| with \^ in listed$',
     'reach-host/src/runner/platform/unix\.rs:\d+:\d+: replace \| with \^ in <impl Spawned for Process>::exited$',
 
     # reach-transfer: the versions for other systems, which are not compiled on
@@ -153,11 +153,11 @@ exclude_re = [
     # names, which are all the program's own. Named by column: for a single name
     # the same condition matters, and is tested.
     'reachshell/src/cli\.rs:\d+:47: replace match guard ours with true in own_names$',
-    # reachshell: without these two flags of the listing something that is no
+    # reach-client: without these two flags of the listing something that is no
     # directory fails at the next call, and the descriptor is closed again before
     # any program starts.
-    'reachshell/src/platform/unix\.rs:\d+:\d+: replace \| with & in listed$',
-    # reachshell: the call fails for one reason only, that nothing is open under
+    'reach-client/src/start/platform/unix\.rs:\d+:\d+: replace \| with & in listed$',
+    # reach-client: the call fails for one reason only, that nothing is open under
     # the number, which is no error here.
-    'reachshell/src/platform/unix\.rs:\d+:\d+: delete - in mark$',
+    'reach-client/src/start/platform/unix\.rs:\d+:\d+: delete - in mark$',
 ]

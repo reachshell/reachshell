@@ -341,6 +341,12 @@ crates/
                tells their panic hooks what a panic ends, a step, the session or
                the program (`what_this_panic_ends`): it is the one crate below both.
   reach-client    helper core: SSH client role, session process, local IPC.
+               `start` starts a process that stays when its caller goes, and
+               `places` says where a helper's device key, audit logs, sockets
+               and notes usually are, in the directories its caller names:
+               both are for every program that starts a session process. Which
+               variables name other places, and what root uses, is the business
+               of `reachshell`. `start` has a `platform` module of its own.
   reach-term      terminal front end over reach-host events (`host --no-gui`):
                the lines, markers and wrapping of the terminal over the rules of
                `reach-text`. Its sanitiser and `reach-text`'s size form also serve

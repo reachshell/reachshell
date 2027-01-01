@@ -5,6 +5,7 @@ use std::io::{self, Read};
 use std::process::ExitCode;
 
 use reach_client::default_label;
+use reach_client::start::{Withheld, spawn_detached};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{CONNECT_TIMEOUT, ENDED_NOTE_MAX_AGE};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -13,7 +14,7 @@ use zeroize::Zeroizing;
 
 use crate::cli::{ConnectArgs, RELAY_TOKEN};
 use crate::cmd::daemon::{CODE, ERROR};
-use crate::{output, paths, platform};
+use crate::{output, paths};
 
 /// Most bytes read of an invite, pasted with whatever a chat program added.
 pub(crate) const MAX_PASTE: u64 = 16 * 1024;
@@ -81,7 +82,8 @@ async fn start(name: &str, label: &str, invite: &str) -> ExitCode {
         format!("--label={label}").into(),
     ];
     // The invite carries the token; the session process needs no other.
-    let mut child = match platform::spawn_detached(&program, &arguments, RELAY_TOKEN) {
+    let withheld = Withheld::Name(RELAY_TOKEN);
+    let mut child = match spawn_detached(&program, &arguments, withheld, None) {
         Ok(child) => child,
         Err(error) => {
             return output::fail(format_args!("the session process cannot start: {error}"));

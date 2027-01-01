@@ -33,23 +33,17 @@ reach-term = { workspace = true }
 # `info --json`.
 serde_json = { workspace = true }
 terminal_size = { workspace = true }
-tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = { workspace = true, features = ["std"] }
 zeroize = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
-# The number of the stop signal, which tokio has no name for, and the listing of
-# the open descriptors.
-rustix = { workspace = true, features = ["fs"] }
-# The flag that keeps a descriptor from a child, set by number.
-libc = { workspace = true }
+# The number of the stop signal, which tokio has no name for.
+rustix = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
-# A child that inherits the handles it is given and no others, and where
-# libraries come from.
-windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_System_Threading"] }
-# The pipes to the session process.
-tokio = { workspace = true, features = ["fs"] }
+# Where libraries come from.
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 
 [dev-dependencies]
 reach-tunnel = { workspace = true }

@@ -48,7 +48,7 @@ fn pipe_is_elevated(owner: &str, user: &str, label: Option<Label>, own: u32) -> 
 }
 
 #[cfg(windows)]
-// The one module with `unsafe`: the owner of a pipe and the closing of one have no
+// The one module with `unsafe` beside `start::platform`: the owner of a pipe and the closing of one have no
 // safe route. What is read of integrity labels is in `reach-transfer`.
 #[allow(unsafe_code)]
 mod windows;
