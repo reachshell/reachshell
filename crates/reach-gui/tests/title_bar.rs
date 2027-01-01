@@ -180,7 +180,8 @@ fn every_part_of_a_button_of_the_title_bar_does_what_the_button_says() {
         app.window.is_restored();
         app.comes_to_the_front();
     }
-    // Where the mouse stops if it is thrown there.
+    // Where the mouse stops if it is thrown there. That the click works, and not who
+    // handled it: it also does if the press is left to Windows.
     app.window.is_made_maximised();
     app.comes_to_the_front();
     platform::moves_to(Button::Maximise.at(&app.window, 3).0, 0);
@@ -202,9 +203,9 @@ fn every_part_of_a_button_of_the_title_bar_does_what_the_button_says() {
     println!("with a real mouse: checked");
 }
 
-/// Windows would count it, in its own loop, in which the window is not drawn. So this also
-/// says that the app takes the press itself, and that Windows said where the button is: a
-/// click works either way.
+/// Windows would count it (seen in CI with every press passed on). So this also says that
+/// the app takes the press itself, and that Windows said where the button is: a click works
+/// either way. At the middle height of the buttons only.
 #[test]
 fn a_press_that_was_slid_off_its_button_and_back_is_not_counted() {
     if !is_asked_for() {

@@ -12,9 +12,12 @@
 //! nothing arrives and nothing is drawn.
 //!
 //! **The loop of a button of the title bar**, while the mouse is held on it, waits for the
-//! mouse and lets nothing else through, sent or posted (seen on Windows in CI). Nothing can
-//! be drawn from in there, so the window does not go in: it takes the press itself, holds
-//! the mouse for as long, and does what the button says when it is let go on it.
+//! mouse, and the toolkit does not come to draw. Whether the window can be had to draw from
+//! in there is not settled. A window that stands in for the app, pressed by message, got
+//! nothing that was sent or posted. The app itself, held with a real mouse, answered what
+//! was sent to it (both in CI on Windows Server 2025, build 26100). So the window does not
+//! rely on it and does not go in: it takes the press itself, holds the mouse for as long,
+//! and does what the button says when it is let go on it.
 
 use std::cell::Cell;
 use std::io;
@@ -117,9 +120,10 @@ fn take_presses(window: isize) -> io::Result<()> {
 
 /// What the buttons of the title bar do, without the loop of Windows. Everything else goes
 /// to the toolkit, and so does a press on a button of which Windows does not say that it is
-/// there. Windows does with that what it always does: a click works, and a button that is
-/// held keeps the window from being drawn, so that the watch over the frames ends the
-/// session.
+/// there. Windows does with that what it always does, and a click works. While such a
+/// button is held, either the window is drawn from outside as with a menu, and a session
+/// goes on in sight, or no frame comes and the watch over the frames ends it. Which of the
+/// two was not tried with a session. Neither leaves one behind a window that shows nothing.
 ///
 /// As in that loop, the window holds the mouse from the press on. Without that Windows
 /// tells it nothing of a mouse that is held outside it, and nothing of its own accord when
@@ -849,6 +853,7 @@ mod tests {
 
     /// Else such a button would be dead while the window goes on being drawn, and the watch
     /// over its frames would have nothing to end. With Windows' own handling a click works.
+    /// This shows only that the press is passed on, and not what Windows does with it.
     #[test]
     fn a_press_on_a_button_that_windows_does_not_place_there_is_left_to_windows() {
         with_a_mouse(|mouse| {
