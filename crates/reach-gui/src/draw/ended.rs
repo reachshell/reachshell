@@ -1,4 +1,4 @@
-//! The end: why, what there was, and that nobody has access any more.
+//! The end: why, what there was, and that nobody has access through reachshell any more.
 
 use egui::Ui;
 use reach_app::{Control, EndedScreen, Language, Summary, Text, Value};

@@ -297,7 +297,7 @@ pub(super) fn de(text: Text) -> &'static str {
             "Die Sitzung wird beendet … Alles, was der Helfer gestartet hat, wird gestoppt."
         }
         Text::EndedHeading => "Die Sitzung ist beendet",
-        Text::NobodyHasAccess => "Niemand hat mehr Zugriff auf diesen Computer.",
+        Text::NobodyHasAccess => "Über reachshell hat niemand mehr Zugriff auf diesen Computer.",
         Text::NoSessionHeading => "Es gab keine Sitzung",
         Text::NobodyHadAccess => "Niemand hatte Zugriff auf diesen Computer.",
         Text::NotClosedHeading => "Das Beenden hat zu lange gedauert",

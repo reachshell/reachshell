@@ -588,6 +588,20 @@ mod tests {
         );
     }
 
+    /// A command can have left a program or an account behind (threat 12).
+    #[test]
+    fn the_end_speaks_only_of_the_access_through_reachshell() {
+        let access = |language| Text::NobodyHasAccess.in_language(language);
+        assert_eq!(
+            access(Language::En),
+            "Nobody has access to this computer through reachshell any more."
+        );
+        assert_eq!(
+            access(Language::De),
+            "Über reachshell hat niemand mehr Zugriff auf diesen Computer."
+        );
+    }
+
     #[test]
     fn a_failed_transfer_has_the_words_of_the_core() {
         for failure in Failure::ALL {

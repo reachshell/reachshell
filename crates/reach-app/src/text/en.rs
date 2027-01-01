@@ -265,7 +265,7 @@ pub(super) fn en(text: Text) -> &'static str {
             "Ending the session … Everything the helper started is being stopped."
         }
         Text::EndedHeading => "The session has ended",
-        Text::NobodyHasAccess => "Nobody has access to this computer any more.",
+        Text::NobodyHasAccess => "Nobody has access to this computer through reachshell any more.",
         Text::NoSessionHeading => "No session took place",
         Text::NobodyHadAccess => "Nobody had access to this computer.",
         Text::NotClosedHeading => "Closing took too long",
