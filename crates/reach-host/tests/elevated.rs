@@ -285,8 +285,8 @@ async fn as_elevated_a_lowered_token_cannot_create_or_change_a_command_file() {
 
 const PLANTED_HOME: &str = "REACH_HOST_PLANTED_HOME";
 
-/// Not a test of its own: a host whose user has the home directory that the
-/// variables name.
+/// Not a test of its own: a host whose variables name another home directory, in which
+/// programs were planted, and a command that goes there.
 #[tokio::test]
 #[ignore = "started by as_elevated_a_planted_program_is_not_run_by_its_bare_name"]
 async fn runs_programs_by_their_names() {
@@ -294,8 +294,9 @@ async fn runs_programs_by_their_names() {
         return;
     };
     let runner = Runner::in_directory(&home.join("files")).unwrap();
-    let text = "@echo off\r\n\
-                for /f \"delims=\" %%a in ('cd') do echo went: in %%a\r\n\
+    let begins = "@echo off\r\n\
+                  for /f \"delims=\" %%a in ('cd') do echo went: begins in %%a\r\n";
+    let text = "for /f \"delims=\" %%a in ('cd') do echo went: in %%a\r\n\
                 for /f \"delims=\" %%a in ('whoami') do echo went: whoami %%a\r\n\
                 for /f \"delims=\" %%a in ('hostname') do echo went: hostname %%a\r\n\
                 for /f \"delims=\" %%a in ('cmd /c whoami') do echo went: child whoami %%a\r\n\
@@ -305,7 +306,7 @@ async fn runs_programs_by_their_names() {
     let spec = CommandSpec {
         seq: 1,
         shell: Some(Shell::Cmd),
-        text: text.to_owned(),
+        text: format!("{begins}cd /d \"{}\"\r\n{text}", home.display()),
         timeout: Duration::from_secs(60),
     };
     let (out, mut chunks) = mpsc::channel(64);
@@ -323,9 +324,10 @@ async fn runs_programs_by_their_names() {
     println!("\n{}", String::from_utf8_lossy(&said));
 }
 
-/// Commands start in the user's home directory. A program that is not elevated
-/// can put one there under the name of a system program, and `cmd` would look
-/// there first.
+/// Commands start in the user's home directory, the one that the system names. A
+/// program that is not elevated can put one there under the name of a system program,
+/// and `cmd` would look there first. Nothing is put into the real one here: the command
+/// goes to a directory of the test, which for `cmd` is the same.
 #[test]
 fn as_elevated_a_planted_program_is_not_run_by_its_bare_name() {
     if !elevated(is_elevated()) {
@@ -357,7 +359,10 @@ fn as_elevated_a_planted_program_is_not_run_by_its_bare_name() {
         .lines()
         .filter_map(|line| line.strip_prefix(WENT))
         .collect();
+    // Nobody has changed it for this process.
+    let real = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
     let expected = [
+        format!("begins in {}", real.display()),
         format!("in {}", home.display()),
         format!("whoami {user}"),
         format!("hostname {computer}"),

@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -27,21 +28,31 @@ pub fn prepare_chosen_directory(_directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn absolute(variable: &str) -> Option<PathBuf> {
-    std::env::var_os(variable)
+/// The folder in which programs keep what is this user's and for this computer:
+/// what `LOCALAPPDATA` names.
+pub(crate) fn local_application_data(
+    variable: impl Fn(&str) -> Option<OsString>,
+    _elevated: bool,
+) -> io::Result<PathBuf> {
+    variable("LOCALAPPDATA")
         .map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| io::Error::other("LOCALAPPDATA does not name a directory"))
+}
+
+fn of_this_process() -> Option<PathBuf> {
+    local_application_data(|name| std::env::var_os(name), crate::is_elevated()).ok()
 }
 
 /// The directory in which this user's programs keep their settings:
 /// `%LOCALAPPDATA%`. Not the roaming profile: a device key identifies one
 /// installation. None if the variable names no directory.
 pub fn config_dir() -> Option<PathBuf> {
-    absolute("LOCALAPPDATA")
+    of_this_process()
 }
 
 /// The directory in which this user's programs keep what they have recorded:
 /// `%LOCALAPPDATA%`. None as with [`config_dir`].
 pub fn state_dir() -> Option<PathBuf> {
-    absolute("LOCALAPPDATA")
+    of_this_process()
 }

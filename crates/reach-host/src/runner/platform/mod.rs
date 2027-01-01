@@ -119,6 +119,11 @@ pub(super) trait OperatingSystem {
     /// Whether this process has elevated privileges.
     fn is_elevated() -> bool;
 
+    /// The home directory as the system itself names it, where the variables may not
+    /// be asked. None: they are. Windows: for an elevated host, whose variables any
+    /// program of its user can set.
+    fn named_home(elevated: bool) -> Option<io::Result<PathBuf>>;
+
     /// The release of the system, if it gives one without elevated calls.
     fn release() -> Option<String>;
 

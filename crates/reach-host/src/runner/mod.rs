@@ -475,7 +475,7 @@ impl Runner {
         command
             // After the removal, which must not take it away again.
             .envs(Os::added_environment(elevated).iter().copied())
-            .current_dir(working_directory())
+            .current_dir(working_directory().map_err(RunError::Io)?)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
@@ -748,9 +748,14 @@ async fn look_for(named: Option<Shell>) -> Result<(Shell, PathBuf), RunError> {
 }
 
 /// Where commands start, and what a relative path of a transfer is under: the
-/// home directory of the user, or the temporary one without it.
-pub(crate) fn working_directory() -> PathBuf {
-    usable_home(std::env::home_dir())
+/// home directory of the user, or the temporary one without it. An elevated host on
+/// Windows asks the system and not the environment, which names both, and has no other.
+pub(crate) fn working_directory() -> io::Result<PathBuf> {
+    working_directory_of(Os::is_elevated())
+}
+
+fn working_directory_of(elevated: bool) -> io::Result<PathBuf> {
+    Os::named_home(elevated).unwrap_or_else(|| Ok(usable_home(std::env::home_dir())))
 }
 
 fn usable_home(home: Option<PathBuf>) -> PathBuf {

@@ -12,6 +12,7 @@ use reach_proto::limits::CLEAN_UP_LIMIT;
 use super::super::platform::{
     AFTER_CHECK, OperatingSystem as _, Os, UserFolders, default_parent_in,
 };
+use super::super::working_directory_of;
 use super::held::{cmd, marking};
 use super::*;
 use common::{elevated, junction};
@@ -223,39 +224,30 @@ fn as_elevated_nothing_is_removed_from_the_folder_of_other_levels() {
     assert!(!own.exists(), "its own was not cleared");
 }
 
-/// A program without administrator rights can set both variables for the next
-/// elevated program of its user, and would choose the place. Asks only, and makes
-/// nothing in the profile of whoever runs this.
-#[test]
-fn invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment() {
-    const EXPECTED: &str = "REACH_HOST_TEST_USER_FOLDERS";
-    let said = || {
-        let folders = UserFolders::of(|name| std::env::var_os(name), true).unwrap();
-        format!("{}|{}", folders.profile.display(), folders.local.display())
-    };
-    if let Some(expected) = std::env::var_os(EXPECTED) {
-        assert_eq!(said(), expected.to_str().unwrap());
-        return;
+/// For the tests that ask as an elevated host does, whatever this process is: they do
+/// their checks on every Windows machine. Where it is elevated that is said as the
+/// others say it, for the step of CI that counts.
+fn checks_in_any_process() {
+    if super::super::is_elevated() {
+        elevated(true);
     }
-    if !elevated(super::super::is_elevated()) {
-        return;
-    }
-    // Nobody has changed them for this process.
-    let usual = |name| PathBuf::from(std::env::var_os(name).unwrap());
-    let folders = UserFolders::of(|name| std::env::var_os(name), true).unwrap();
-    let resolved = |path: &Path| path.canonicalize().unwrap();
-    assert_eq!(folders.profile, resolved(&usual("USERPROFILE")));
-    assert_eq!(resolved(&folders.local), resolved(&usual("LOCALAPPDATA")));
+}
 
-    let planted = Profile::new();
+/// What a test hands to itself in another process: what it has to find there.
+const EXPECTED: &str = "REACH_HOST_TEST_EXPECTED";
+
+/// Runs this test again in a process whose variables name another profile, as a program
+/// without administrator rights can have them for the next elevated program of its user.
+fn again_with_planted_places(name: &str, expected: &str, planted: &Profile) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "runner::tests::elevated::invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment",
-        ])
-        .env(EXPECTED, said())
+        .args(["--exact", &format!("runner::tests::elevated::{name}")])
+        .env(EXPECTED, expected)
         .env("USERPROFILE", &planted.path)
+        .env("HOME", &planted.path)
         .env("LOCALAPPDATA", planted.path.join("Local"))
+        .env("APPDATA", planted.path.join("Local"))
+        .env("TEMP", &planted.path)
+        .env("TMP", &planted.path)
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stdout);
@@ -263,6 +255,68 @@ fn invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment
         output.status.success() && said.contains("1 passed"),
         "{output:?}"
     );
+}
+
+fn variable(name: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(name)
+}
+
+/// A program without administrator rights can set both variables for the next
+/// elevated program of its user, and would choose the place. Asks only, and makes
+/// nothing in the profile of whoever runs this.
+#[test]
+fn invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment() {
+    let said = || {
+        let folders = UserFolders::of(variable, true).unwrap();
+        format!("{}|{}", folders.profile.display(), folders.local.display())
+    };
+    if let Some(expected) = variable(EXPECTED) {
+        assert_eq!(said(), expected.to_str().unwrap());
+        return;
+    }
+    checks_in_any_process();
+    // Nobody has changed them for this process.
+    let usual = |name| PathBuf::from(variable(name).unwrap());
+    let folders = UserFolders::of(variable, true).unwrap();
+    let resolved = |path: &Path| path.canonicalize().unwrap();
+    assert_eq!(folders.profile, resolved(&usual("USERPROFILE")));
+    assert_eq!(resolved(&folders.local), resolved(&usual("LOCALAPPDATA")));
+
+    let name = "invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment";
+    again_with_planted_places(name, &said(), &Profile::new());
+}
+
+/// Nor where its settings and audit logs are, where its commands start and what a
+/// relative path of a transfer is under. Asks only.
+#[test]
+fn invariant_11_no_place_of_an_elevated_host_is_taken_from_the_environment() {
+    let places = |elevated| {
+        let local = crate::platform::local_application_data(variable, elevated).unwrap();
+        [local, working_directory_of(elevated).unwrap()]
+    };
+    let said = || {
+        let [local, home] = places(true);
+        format!("{}|{}", local.display(), home.display())
+    };
+    if let Some(expected) = variable(EXPECTED) {
+        assert_eq!(said(), expected.to_str().unwrap());
+        // A host that is not elevated goes on asking them.
+        let planted = PathBuf::from(variable("USERPROFILE").unwrap());
+        let of_others = [planted.join("Local"), planted];
+        assert_eq!(places(false), of_others);
+        // What the product asks is the one of this process.
+        let [local, home] = places(super::super::is_elevated());
+        assert_eq!(crate::config_dir(), Some(local.clone()));
+        assert_eq!(crate::state_dir(), Some(local));
+        assert_eq!(super::super::working_directory().unwrap(), home);
+        return;
+    }
+    checks_in_any_process();
+    // Nobody has changed them for this process.
+    let resolved = |elevated| places(elevated).map(|path: PathBuf| path.canonicalize().unwrap());
+    assert_eq!(resolved(true), resolved(false));
+    let name = "invariant_11_no_place_of_an_elevated_host_is_taken_from_the_environment";
+    again_with_planted_places(name, &said(), &Profile::new());
 }
 
 /// Whoever runs the server at the other end of a share can say that a folder has any

@@ -26,6 +26,7 @@
 
 use std::collections::VecDeque;
 use std::future::ready;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -344,6 +345,12 @@ pub(crate) enum Transfer {
     Pull(PullHeader, Arc<Permits>),
 }
 
+/// The path that the helper's `named` means: a relative one starts where commands do.
+fn place_of(named: &str) -> Result<PathBuf, Failure> {
+    let base = working_directory().map_err(|_| Failure::Io)?;
+    Ok(resolve(&base, named))
+}
+
 impl Transfer {
     fn seq(&self) -> u64 {
         match self {
@@ -499,8 +506,7 @@ impl Commands {
         } = header;
         // The record and the event of the start may have taken a while.
         moving(wire, ready(())).await?;
-        let mut incoming =
-            on_disk(move || Incoming::create(&resolve(&working_directory(), &path), force)).await?;
+        let mut incoming = on_disk(move || Incoming::create(&place_of(&path)?, force)).await?;
         let arrived = loop {
             // In here nothing fails with the file in hand.
             let (bytes, block) = match moving(wire, intake.next()).await {
@@ -574,8 +580,7 @@ impl Commands {
         let path = header.path;
         // As in `receive`.
         moving(wire, ready(())).await?;
-        let mut outgoing =
-            on_disk(move || Outgoing::open(&resolve(&working_directory(), &path))).await?;
+        let mut outgoing = on_disk(move || Outgoing::open(&place_of(&path)?)).await?;
         let size = outgoing.size();
         permits.opened(size)?;
         self.hand_on(wire, Bytes::copy_from_slice(&size.to_be_bytes()))

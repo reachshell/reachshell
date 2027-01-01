@@ -21,6 +21,8 @@ pub use unix::{
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::local_application_data;
+#[cfg(windows)]
 pub use windows::{
     config_dir, prepare_chosen_directory, prepare_system_directory, state_dir, system_directories,
 };

@@ -140,6 +140,10 @@ impl OperatingSystem for Os {
         rustix::process::geteuid().is_root()
     }
 
+    fn named_home(_elevated: bool) -> Option<io::Result<PathBuf>> {
+        None
+    }
+
     fn release() -> Option<String> {
         let name = rustix::system::uname();
         name.release().to_str().ok().map(str::to_owned)

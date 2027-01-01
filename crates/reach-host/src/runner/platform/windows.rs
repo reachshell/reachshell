@@ -35,6 +35,7 @@ const FILE_SHARE_READ: u32 = 0x0000_0001;
 use super::super::{RunError, shell};
 use super::find::{self, Found, Places, find_shell};
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
+use crate::platform::local_application_data;
 
 /// The process creation flag that gives a child a console of its own, without a
 /// window, so no window opens for each command. The child also does not share
@@ -223,6 +224,10 @@ impl OperatingSystem for Os {
         privilege::is_elevated().unwrap_or(true)
     }
 
+    fn named_home(_elevated: bool) -> Option<io::Result<PathBuf>> {
+        None
+    }
+
     fn release() -> Option<String> {
         None
     }
@@ -272,7 +277,7 @@ impl UserFolders {
         }
         Ok(Self {
             profile: directory(&variable, "USERPROFILE")?.canonicalize()?,
-            local: directory(&variable, "LOCALAPPDATA")?,
+            local: local_application_data(&variable, elevated)?,
         })
     }
 }
