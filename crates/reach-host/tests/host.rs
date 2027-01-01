@@ -444,6 +444,31 @@ async fn disconnect_now_kills_without_a_runtime() {
     );
 }
 
+/// The log names the cause, and the first one counts: what comes after it ends nothing.
+#[tokio::test]
+async fn the_log_says_that_the_front_end_could_not_show_the_session() {
+    let unseen = "the front end could not show the session";
+    for (unseen_first, reason) in [(true, unseen), (false, "host disconnected")] {
+        let mut rig = Rig::new().await;
+        let _client = rig.session().await;
+        if unseen_first {
+            rig.handle.disconnect_unseen();
+            rig.handle.disconnect_now();
+        } else {
+            rig.handle.disconnect_now();
+            rig.handle.disconnect_unseen();
+        }
+        rig.ends_with(EndReason::HostDisconnected, SpendReason::SessionEnded)
+            .await;
+        assert_eq!(
+            rig.records().last(),
+            Some(&Record::SessionClosed {
+                reason: reason.to_owned()
+            })
+        );
+    }
+}
+
 #[tokio::test]
 async fn disconnect_now_twice_is_once() {
     let mut rig = Rig::new().await;
