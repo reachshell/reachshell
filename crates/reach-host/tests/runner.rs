@@ -1085,7 +1085,9 @@ async fn a_host_that_is_not_elevated_passes_its_environment_on() {
         ("ENV", "given-6"),
     ];
     if cfg!(windows) && reach_host::is_elevated() {
-        eprintln!("SKIPPED: this process is elevated");
+        // Past the capture of the test runner.
+        let said = b"SKIPPED: this process is elevated\n";
+        std::io::Write::write_all(&mut std::io::stderr(), said).unwrap();
         return;
     }
     if std::env::var_os(CHILD).is_none() {
