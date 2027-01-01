@@ -14,6 +14,9 @@ pub(crate) struct Launch {
     pub(crate) parameters: Option<String>,
     /// The directory it starts in.
     pub(crate) directory: Option<PathBuf>,
+    /// Whether its first window is not to be seen. Never so for the app: only the tests
+    /// start programs that nobody needs to see.
+    pub(crate) hidden: bool,
 }
 
 /// Has this program started as administrator, and hands it nothing of the app's own. It
@@ -27,6 +30,7 @@ pub(crate) fn elevated_launch(program: &Path) -> Launch {
         file: program.to_owned(),
         parameters: None,
         directory: None,
+        hidden: false,
     }
 }
 

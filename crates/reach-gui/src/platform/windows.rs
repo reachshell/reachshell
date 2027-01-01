@@ -39,7 +39,7 @@ use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    HWND_BROADCAST, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG,
+    HWND_BROADCAST, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG, SW_HIDE,
     SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 
@@ -149,7 +149,11 @@ fn shell_execute(launch: &Launch) -> io::Result<()> {
         lpFile: file.as_ptr(),
         lpParameters: pointer(&parameters),
         lpDirectory: pointer(&directory),
-        nShow: SW_SHOWNORMAL,
+        nShow: if launch.hidden {
+            SW_HIDE
+        } else {
+            SW_SHOWNORMAL
+        },
         ..Default::default()
     };
     let _com = Com::begin()?;
@@ -931,6 +935,7 @@ mod tests {
             file: windows_directory().unwrap().join(r"System32\cmd.exe"),
             parameters: Some("/d /u /c cd> written & ren written there".to_owned()),
             directory: Some(directory.clone()),
+            hidden: true,
         });
         assert!(matches!(came, Elevation::Started), "{came:?}");
         let end = Instant::now() + PATIENCE;
@@ -983,6 +988,7 @@ mod tests {
             file: file.to_owned(),
             parameters: Some(parameters.to_owned()),
             directory: None,
+            hidden: true,
         };
         let mut longer = cmd.clone().into_os_string();
         longer.push("\0.txt");

@@ -536,6 +536,7 @@ async fn nothing_is_handed_to_the_new_instance() {
         file: std::env::current_exe().unwrap(),
         parameters: None,
         directory: None,
+        hidden: false,
     };
     assert_eq!(launch, expected);
     assert_eq!(meanwhile, before);
