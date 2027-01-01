@@ -28,6 +28,7 @@
 mod audit;
 mod daemon;
 mod device_key;
+mod ended;
 mod entropy;
 pub mod ipc;
 pub mod places;
@@ -40,6 +41,7 @@ mod transfer;
 
 pub use daemon::{DaemonArgs, DaemonError, run_daemon};
 pub use device_key::{DeviceKey, DeviceKeyError};
+pub use ended::{Ended, ended_of};
 pub use reach_audit::Exit;
 pub use reach_tunnel::TunnelError;
 pub use ssh::{ActiveSession, Chunk, ConnectError, ExecError, PendingSession, default_label, open};

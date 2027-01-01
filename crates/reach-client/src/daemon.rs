@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use crate::ipc::server::{self, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
 use crate::session::Phase;
-use crate::{ConnectError, DeviceKey, open};
+use crate::{ConnectError, DeviceKey, ended, open};
 
 /// What a session process is started with.
 #[derive(Clone, Debug)]
@@ -44,7 +44,7 @@ pub enum DaemonError {
     #[error("the folder for the audit log cannot be used: {0}")]
     AuditDir(String),
     /// It was told to stop, or its socket was lost, before it had a session.
-    #[error("the session process was told to stop")]
+    #[error("{}", ended::PROCESS_STOPPED)]
     Stopped,
 }
 
@@ -311,6 +311,14 @@ async fn usable_audit_dir(directory: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who started it and who waited for its session are told the same.
+    #[test]
+    fn the_daemons_line_for_a_stop_is_the_constant() {
+        let said = DaemonError::Stopped.to_string();
+        assert_eq!(said, ended::PROCESS_STOPPED);
+        assert_eq!(ended::ended_of(&said), ended::Ended::Here);
+    }
 
     /// Found before the host person is asked, or the approval would be for
     /// nothing.

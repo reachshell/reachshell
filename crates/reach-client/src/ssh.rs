@@ -67,6 +67,7 @@ use tokio::time::{Instant, timeout, timeout_at};
 
 use crate::audit::AuditLog;
 use crate::device_key::DeviceKey;
+use crate::ended;
 use crate::entropy::random;
 use crate::platform;
 use crate::stream::{Cord, Cut};
@@ -124,19 +125,19 @@ pub enum ConnectError {
     #[error("the host does not offer the required encryption")]
     KeyExchangeRefused,
     /// The host did not accept the sign-in. It does not say why.
-    #[error("the host did not accept the sign-in; the invite may be used up or wrong")]
+    #[error("{}", ended::SIGN_IN_FAILED)]
     AuthenticationFailed,
     /// The host ended the connection instead of approving it.
-    #[error("the host did not approve the session")]
+    #[error("{}", ended::REFUSED)]
     Refused,
     /// The connection ended or stopped answering.
-    #[error("the connection to the host was lost")]
+    #[error("{}", ended::CONNECTION_LOST)]
     Lost,
     /// The relay gave no connection.
     #[error(transparent)]
     Tunnel(#[from] TunnelError),
     /// The helper's audit log cannot be written, and why.
-    #[error("the audit log cannot be written: {0}")]
+    #[error("{line}{0}", line = ended::NO_AUDIT_LOG)]
     AuditLog(std::io::Error),
     /// No verification code could be drawn.
     #[error("the operating system provides no randomness")]
@@ -195,10 +196,20 @@ pub enum Chunk {
 
 /// How a connection ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum End {
+pub(crate) enum End {
     /// The host said goodbye.
     Goodbye,
     Lost,
+}
+
+/// What the helper's audit log says of a session whose connection had ended this
+/// way, or not yet, when this side closed it.
+pub(crate) fn reason(end: Option<End>) -> &'static str {
+    match end {
+        Some(End::Goodbye) => ended::LOG_HOST,
+        Some(End::Lost) => ended::LOG_LOST,
+        None => ended::LOG_HELPER,
+    }
 }
 
 /// The client's side of the SSH connection. It lives as long as the
@@ -910,11 +921,7 @@ impl ActiveSession {
     /// that is not is waited for only a few seconds and then has no finished
     /// record.
     pub async fn disconnect(&self) {
-        let reason = match self.link.ended() {
-            Some(End::Goodbye) => "host disconnected",
-            Some(End::Lost) => "connection lost",
-            None => "helper disconnected",
-        };
+        let reason = reason(self.link.ended());
         self.link.leave();
         let goodbye = async {
             let sent = self

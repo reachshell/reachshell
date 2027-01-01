@@ -57,7 +57,7 @@ A host that permanently trusts one device key and needs no approval per session.
 _Avoid_: unattended host, managed device, trusted device
 
 **Note**:
-What a session process leaves on the helper's computer when its session ends without a disconnect: which session, and why. It is shown once.
+What a session process leaves on the helper's computer when its session ends without a disconnect: which session, and why. The command-line program shows it once; the app shows it and leaves it.
 _Avoid_: marker, tombstone, status file
 
 ### During a session

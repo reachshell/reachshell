@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use crate::ipc::frame::ErrorKind;
-use crate::{ActiveSession, ConnectError};
+use crate::{ActiveSession, ConnectError, ended};
 
 /// Where the session stands. Only an active one can run a command or transfer a file.
 #[derive(Clone)]
@@ -19,27 +19,18 @@ pub(crate) enum Phase {
 impl Phase {
     /// The end by a `disconnect` of the helper.
     pub(crate) fn disconnected() -> Self {
-        Self::Ended(
-            ErrorKind::NotActive,
-            "the session was disconnected".to_owned(),
-        )
+        Self::Ended(ErrorKind::NotActive, ended::DISCONNECTED.to_owned())
     }
 
     /// The end of a session whose process was told to stop: by a signal, or
     /// because nobody could reach its socket any more.
     pub(crate) fn stopped() -> Self {
-        Self::Ended(
-            ErrorKind::NotActive,
-            "the session process was told to stop".to_owned(),
-        )
+        Self::Ended(ErrorKind::NotActive, ended::PROCESS_STOPPED.to_owned())
     }
 
     /// The end of a session by the goodbye of the host.
     pub(crate) fn host_ended() -> Self {
-        Self::Ended(
-            ErrorKind::NotActive,
-            "the host ended the session".to_owned(),
-        )
+        Self::Ended(ErrorKind::NotActive, ended::HOST_ENDED.to_owned())
     }
 
     /// The end of a session whose connection is gone.
@@ -49,10 +40,7 @@ impl Phase {
 
     /// The end of a session that can no longer be recorded.
     pub(crate) fn not_recorded() -> Self {
-        Self::Ended(
-            ErrorKind::Lost,
-            "the audit log could not be written".to_owned(),
-        )
+        Self::Ended(ErrorKind::Lost, ended::NOT_RECORDED.to_owned())
     }
 
     /// The end of a session that was never approved.

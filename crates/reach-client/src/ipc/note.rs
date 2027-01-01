@@ -7,6 +7,9 @@
 //! have written it: it is read with a bound and strictly, and whoever shows it
 //! treats it as foreign text.
 //!
+//! [`take_note`](LocalSockets::take_note) tells a note once.
+//! [`read_note`](LocalSockets::read_note) reads it and changes nothing.
+//!
 //! A session of the same name can end, and leave its note, at any moment. So a
 //! note is never removed under its name: whoever takes it, throws away what is
 //! none or clears an old one first renames it to a name nobody else uses, and
@@ -93,6 +96,18 @@ impl LocalSockets {
         }
         let (directory, path) = self.note_path(name, false).ok()?;
         let note = take(&directory, &path, read)?;
+        Some((note.kind, note.message))
+    }
+
+    /// The note of the session `name`, read by the same checks as
+    /// [`take_note`](Self::take_note) reads it. Nothing is removed or renamed, so
+    /// whoever asks next finds it too; what is no note counts as none and stays as
+    /// well.
+    ///
+    /// The text is foreign, as that of every note.
+    pub fn read_note(&self, name: &str) -> Option<(ErrorKind, String)> {
+        let (_, path) = self.note_path(name, false).ok()?;
+        let note = read(&path).ok()?;
         Some((note.kind, note.message))
     }
 
@@ -610,11 +625,88 @@ mod tests {
             assert_eq!(names(&directory), [""; 0]);
             junction(&path);
             assert!(read(&path).is_err());
+            assert!(sockets.read_note("one").is_none());
+            assert_eq!(names(&directory), ["one.ended"]);
         });
         junction(&directory.join(".note-abcdef.ended-tmp"));
         sockets.clear_old_notes(Duration::ZERO);
         assert_eq!(names(&directory), [""; 0]);
         assert_eq!(fs::read(elsewhere.join("kept")).unwrap(), b"x");
+    }
+
+    #[test]
+    fn reading_a_note_leaves_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        assert_eq!(sockets.read_note("one"), None);
+        let (directory, _) = left(&sockets, "why");
+        let note = Some((ErrorKind::Lost, "why".to_owned()));
+        assert_eq!(sockets.read_note("one"), note);
+        assert_eq!(sockets.read_note("one"), note);
+        assert_eq!(names(&directory), ["one.ended"]);
+        assert_eq!(sockets.take_note("one"), note);
+        assert_eq!(sockets.read_note("one"), None);
+    }
+
+    /// The same checks, and what fails them is left where it is, since whoever
+    /// only reads removes nothing. That a file of another user is refused is
+    /// shown beside `platform::open_own_file`: a test cannot make one.
+    #[test]
+    fn read_note_reads_what_take_note_reads_and_no_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let good = r#"{"kind":"lost","message":"why"}"#;
+        let (directory, path) = left(&sockets, "old");
+        let refused = |what: &str| {
+            assert_eq!(sockets.read_note("one"), None, "{what}");
+            assert_eq!(names(&directory), ["one.ended"], "{what}");
+            assert_eq!(taken(&sockets), None, "{what}");
+        };
+
+        // The longest that is read, and one byte more.
+        fs::write(&path, format!("{good:<MAX_ENDED_NOTE_LEN$}")).unwrap();
+        let note = Some((ErrorKind::Lost, "why".to_owned()));
+        assert_eq!(sockets.read_note("one"), note);
+        fs::write(
+            &path,
+            format!("{good:<width$}", width = MAX_ENDED_NOTE_LEN + 1),
+        )
+        .unwrap();
+        refused("too long");
+
+        left(&sockets, "old");
+        fs::write(&path, r#"{"kind":"lost","message":"why","more":1}"#).unwrap();
+        refused("an unknown field");
+
+        fs::create_dir(&path).unwrap();
+        refused("a directory");
+
+        // A name that is none would lead out of the directory.
+        left(&sockets, "old");
+        fs::copy(&path, directory.join("../outside.ended")).unwrap();
+        assert_eq!(sockets.read_note("../outside"), None);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+
+            let mode = |path: &Path, mode| {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            mode(&path, 0o640);
+            refused("one that others can read");
+
+            let elsewhere = dir.path().join("elsewhere");
+            fs::write(&elsewhere, good).unwrap();
+            mode(&elsewhere, 0o600);
+            symlink(&elsewhere, &path).unwrap();
+            refused("a link");
+            assert_eq!(fs::read_to_string(&elsewhere).unwrap(), good);
+
+            left(&sockets, "old");
+            mode(&directory, 0o770);
+            refused("a directory that is not private");
+        }
     }
 
     /// Only a regular file is one of these.
