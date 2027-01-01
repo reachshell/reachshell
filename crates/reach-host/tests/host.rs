@@ -24,7 +24,7 @@ use common::{
 use data_encoding::BASE64;
 use reach_audit::{Exit, Record, Side};
 use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReason, Trouble};
-use reach_proto::ids::RelayUrl;
+use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     AUTH_TIMEOUT, COMMAND_TEXT_TIMEOUT, EVENT_CHANNEL_CAPACITY, HELPER_SEND_TIMEOUT, INVITE_TTL,
@@ -283,7 +283,7 @@ async fn audit_log_verifies_and_has_expected_records() {
             assert_eq!(*side, Side::Host);
             assert_eq!(*session_id, session);
             assert_eq!(*host_key, rig.invite.host_key.to_string());
-            assert!(device_key.starts_with("SHA256:"));
+            assert!(device_key.parse::<DeviceKeyFingerprint>().is_ok());
             assert_eq!(helper_label, USER);
             assert!(verification_code == common::CODE, "another code");
             assert_eq!(relay, "ws://127.0.0.1:1");
