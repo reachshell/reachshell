@@ -5,7 +5,7 @@ use reach_app::{Action, Control, KEYS_AFTER, Language, Screen, Text};
 
 use super::{are, boxes, click, key, tab_to};
 use crate::draw::scripted::{
-    ask, asked, asked_a_while_ago, invited, longest_labels, started, with_digits,
+    ask, asked, asked_a_while_ago, can_restart, invited, longest_labels, started, with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -228,6 +228,32 @@ fn elevated_is_marked_on_start_and_on_approval() {
         }
         let tag = Text::NotAnAdministrator.in_language(language);
         assert!(approval(false).has_text(tag) && !approval(true).has_text(tag));
+    }
+}
+
+/// Beside what it changes, and never in an app that has the rights.
+#[test]
+fn restart_as_administrator_stands_beside_the_rights_on_start() {
+    for language in LANGUAGES {
+        let words = |text: Text| text.in_language(language);
+        let restart = words(Text::RestartAsAdministrator);
+        let window = Window::of_app(can_restart(language));
+        let button = window.control(restart);
+        assert!(button.enabled);
+        let rights = window.text(words(Text::RunningAsUser));
+        let settings = window.control(words(Text::Settings));
+        assert!(rights.rect.right() < button.rect.left(), "{language:?}");
+        assert!(button.rect.right() < settings.rect.left(), "{language:?}");
+        for text in [&rights.rect, &settings.rect] {
+            assert!(text.y_range().intersects(button.rect.y_range()));
+        }
+        // On one line.
+        assert!(rights.rect.height() < 25.0, "{:?}", rights.rect);
+        assert!(!window.control_is_there(words(Text::RunningAsAdministrator)));
+
+        for app in [started(language, false), started(language, true)] {
+            assert!(!Window::of_app(app).control_is_there(restart));
+        }
     }
 }
 

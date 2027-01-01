@@ -6,8 +6,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Beside, DISK_ANSWERS_WITHIN, Effect, Events, Found, Hosts, KEYS_AFTER, Language,
-    Report, SetupAtStart, Source, Start, Unusable, relay_of,
+    Action, App, Beside, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found, Hosts, KEYS_AFTER,
+    Language, Report, SetupAtStart, Source, Start, Unusable, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -37,6 +37,30 @@ pub(crate) fn longest_labels() -> [String; 5] {
 /// The app at Start, with these rights.
 pub(crate) fn started(language: Language, elevated: bool) -> App {
     App::new(at_start(language, elevated), Instant::now())
+}
+
+/// The app at Start, where it can be restarted as administrator.
+pub(crate) fn can_restart(language: Language) -> App {
+    let start = Start {
+        can_elevate: true,
+        ..at_start(language, false)
+    };
+    App::new(start, Instant::now())
+}
+
+/// The system was asked for that.
+pub(crate) fn restarting(language: Language) -> App {
+    let mut app = can_restart(language);
+    app.action(Action::RestartElevated, Instant::now());
+    app
+}
+
+/// And could not, for this reason.
+pub(crate) fn not_restarted(language: Language, why: &str) -> App {
+    let mut app = restarting(language);
+    let failed = Elevation::Failed(why.to_owned());
+    app.report(Report::Elevation(failed), Instant::now());
+    app
 }
 
 /// Without a setup text.
@@ -546,6 +570,9 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Start", started(language, false)),
         ("Start, the disk is late", late_at_start),
         ("Start, elevated", started(language, true)),
+        ("Start, can be restarted", can_restart(language)),
+        ("Start, being restarted", restarting(language)),
+        ("Start, not restarted", not_restarted(language, DENIED)),
         ("Starting", starting(language)),
         ("Invite, connecting", connecting(language)),
         ("Invite, unreachable", no_relay),

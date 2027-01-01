@@ -12,7 +12,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
-use reach_app::ShowsFolder;
+use reach_app::{Elevation, ShowsFolder};
 use reach_host::is_elevated;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
@@ -24,6 +24,8 @@ use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
 };
+
+use super::Launch;
 
 /// From here on a library that is asked for by its bare name comes from the
 /// system directory or not at all. Without it Windows looks first in the
@@ -82,6 +84,16 @@ fn show_box(reason: &'static str) {
 /// Root is of the other systems. An app that runs elevated says so on its screens.
 pub(crate) fn is_root() -> bool {
     false
+}
+
+/// Whether the app can be restarted as administrator, if it does not run so already.
+pub(crate) fn can_elevate() -> bool {
+    true
+}
+
+/// Not built yet.
+pub(crate) fn launch(_launch: &Launch) -> Elevation {
+    Elevation::Failed(io::Error::from(io::ErrorKind::Unsupported).to_string())
 }
 
 /// Nothing to do: every command is in a job that closes with the program, however

@@ -8,14 +8,14 @@
 use std::fs::{File, TryLockError};
 use std::io;
 use std::panic::PanicHookInfo;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
-use reach_app::{Action, CLOSE_TIMEOUT, Driver};
+use reach_app::{Action, CLOSE_TIMEOUT, Driver, Elevation, Report};
 
-use crate::platform;
+use crate::platform::{self, Launch};
 use crate::settings::Settings;
 
 /// The driver of this program, for the ends that nobody can hand it to.
@@ -150,13 +150,30 @@ impl Ending {
 /// Whether this is the only app of its user.
 pub(crate) enum Instance {
     /// It is, for as long as this is open.
-    Held(#[expect(dead_code, reason = "held, not read")] File),
+    Held(File),
     /// Another one is open.
     AlreadyOpen,
     /// Nothing says it: the file system cannot lock, or something else has the name
     /// of the file. Two apps are a confusion and no danger, each with a window that
     /// shows what its own host does, so that is no reason not to start.
     CannotLock,
+}
+
+impl Instance {
+    /// Lets another app be the one. It unlocks in so many words: Windows unlocks a
+    /// file that is only closed when it comes to it, and a copy of the open file
+    /// would keep the lock.
+    fn give_up(self) {
+        if let Self::Held(file) = self {
+            // If it fails, closing the file does it, sooner or later.
+            let _ = file.unlock();
+        }
+    }
+}
+
+/// Takes the lock for the app with this configuration directory, if there is one.
+pub(crate) fn instance_for(config_dir: Option<&Path>) -> Instance {
+    config_dir.map_or(Instance::CannotLock, lock_instance)
 }
 
 /// Takes the lock that says that the app of this user is open.
@@ -180,11 +197,84 @@ fn instance(file: File, lock: impl FnOnce(&File) -> Result<(), TryLockError>) ->
     }
 }
 
+/// What has the app started again as administrator, and the lock of the app, which
+/// it gives up for that. The one that is kept until the end keeps the lock.
+#[derive(Clone)]
+pub(crate) struct Restart(Arc<Asks>);
+
+struct Asks {
+    config_dir: Option<PathBuf>,
+    instance: Mutex<Instance>,
+    launch: Box<dyn Fn(&Launch) -> Elevation + Send + Sync>,
+}
+
+impl Restart {
+    /// `launch` asks the system, which asks the person, and comes back with the
+    /// answer.
+    pub(crate) fn new(
+        config_dir: Option<PathBuf>,
+        instance: Instance,
+        launch: impl Fn(&Launch) -> Elevation + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(Asks {
+            config_dir,
+            instance: Mutex::new(instance),
+            launch: Box::new(launch),
+        }))
+    }
+
+    /// Asks on a thread of its own: a person at a prompt takes their time, and the
+    /// window goes on. That thread gives the answer to `report`. Without a thread
+    /// the answer is returned.
+    #[must_use]
+    pub(crate) fn ask(&self, report: impl FnOnce(Report) + Send + 'static) -> Option<Report> {
+        let asks = self.0.clone();
+        let thread = std::thread::Builder::new()
+            .spawn(move || report(Report::Elevation(asks.started_again())));
+        thread.err().map(|error| Report::Elevation(failed(&error)))
+    }
+}
+
+impl Asks {
+    /// The lock is given up first: the other app looks for it as soon as it is there,
+    /// and would find that the app is open already. The model starts no host until
+    /// it has the answer.
+    fn started_again(&self) -> Elevation {
+        let program = match std::env::current_exe() {
+            Ok(program) => program,
+            Err(error) => return failed(&error),
+        };
+        let mut instance = self.instance.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::replace(&mut *instance, Instance::CannotLock).give_up();
+        let elevation = (self.launch)(&platform::elevated_launch(&program));
+        if !matches!(elevation, Elevation::Started) {
+            // If a third one has it by now, both stay open, each with what its own
+            // host does in its window.
+            *instance = instance_for(self.config_dir.as_deref());
+        }
+        elevation
+    }
+}
+
+fn failed(error: &io::Error) -> Elevation {
+    Elevation::Failed(error.to_string())
+}
+
+#[cfg(test)]
+impl Restart {
+    /// For a test in which nobody asks for it.
+    pub(crate) fn of_nobody() -> Self {
+        Self::new(None, Instance::CannotLock, |_| {
+            panic!("nobody asked for it")
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Instant;
 
-    use reach_app::{Language, Report, Store};
+    use reach_app::{Language, Store};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
@@ -333,6 +423,70 @@ mod tests {
         let twice = begin.elapsed();
         assert!(twice < once + SETTINGS_ARE_KEPT_WITHIN, "it waited twice");
         assert!(SETTINGS_ARE_KEPT_WITHIN < WINDOW_CLOSES_WITHIN);
+    }
+
+    /// Asks with this in the place of the system, and gives what is reported.
+    fn restarts(
+        config_dir: &Path,
+        instance: Instance,
+        launch: impl Fn(&Launch) -> Elevation + Send + Sync + 'static,
+    ) -> (Restart, Elevation) {
+        let restart = Restart::new(Some(config_dir.to_owned()), instance, launch);
+        let (tell, told) = std::sync::mpsc::channel();
+        let at_once = restart.ask(move |report| tell.send(report).unwrap());
+        assert!(at_once.is_none(), "no thread");
+        let Report::Elevation(came) = told.recv_timeout(PATIENCE).unwrap() else {
+            panic!("another report");
+        };
+        (restart, came)
+    }
+
+    /// The other one is open as soon as the system has started it, and has to find
+    /// the lock free. A copy of the open file, which a program that is just being
+    /// started has for a moment, does not keep it.
+    #[test]
+    fn the_lock_is_given_up_before_and_taken_again_after_a_refusal() {
+        for (refused, said) in [
+            (true, Elevation::Refused),
+            (false, Elevation::Failed("why".to_owned())),
+        ] {
+            let place = tempfile::tempdir().unwrap();
+            let config = place.path().to_owned();
+            let first = lock_instance(&config);
+            let Instance::Held(file) = &first else {
+                panic!("not held");
+            };
+            let _copy = file.try_clone().unwrap();
+            let there = config.clone();
+            let said = std::sync::Mutex::new(Some(said));
+            let (_restart, came) = restarts(&config, first, move |_| {
+                let other = lock_instance(&there);
+                assert!(matches!(other, Instance::Held(_)), "it is held still");
+                other.give_up();
+                said.lock().unwrap().take().unwrap()
+            });
+            assert_eq!(matches!(came, Elevation::Refused), refused);
+            assert!(matches!(lock_instance(&config), Instance::AlreadyOpen));
+        }
+    }
+
+    #[test]
+    fn the_lock_stays_with_the_app_that_was_started() {
+        let place = tempfile::tempdir().unwrap();
+        let first = lock_instance(place.path());
+        let (_restart, came) = restarts(place.path(), first, |_| Elevation::Started);
+        assert!(matches!(came, Elevation::Started));
+        assert!(matches!(lock_instance(place.path()), Instance::Held(_)));
+    }
+
+    /// Where nothing said that this is the only one, nothing does afterwards.
+    #[test]
+    fn an_app_without_a_lock_asks_all_the_same() {
+        let place = tempfile::NamedTempFile::new().unwrap();
+        let first = lock_instance(place.path());
+        assert!(matches!(first, Instance::CannotLock));
+        let (_restart, came) = restarts(place.path(), first, |_| Elevation::Refused);
+        assert!(matches!(came, Elevation::Refused));
     }
 
     #[test]

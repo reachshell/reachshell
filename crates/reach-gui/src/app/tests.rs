@@ -7,11 +7,13 @@ use std::time::Duration;
 use egui::{OutputCommand, ViewportEvent, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use reach_app::{App, CLOSE_TIMEOUT, Hosts, InviteState, Screen, Store};
+use reach_app::{App, CLOSE_TIMEOUT, Elevation, Hosts, InviteState, Screen, Store};
 use tokio::sync::oneshot;
 
 use super::*;
 use crate::draw::scripted::{self, NeverStarted};
+use crate::life::{Instance, Restart};
+use crate::platform::Launch;
 use crate::platform::testing::on_exit;
 use crate::window::{MIN_WINDOW, first_frame_commands};
 
@@ -33,12 +35,22 @@ fn over(app: App, hosts: impl Hosts, limit: Duration) -> Window {
 }
 
 fn over_store(app: App, hosts: impl Hosts, limit: Duration, store: Store) -> Window {
+    over_restart(app, hosts, limit, store, Restart::of_nobody())
+}
+
+fn over_restart(
+    app: App,
+    hosts: impl Hosts,
+    limit: Duration,
+    store: Store,
+    restart: Restart,
+) -> Window {
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
     let driver = Driver::spawn(app, hosts, setup, to_window, || {});
     let settings = Settings::new(store, driver.clone()).unwrap();
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
-    Window::new(driver, effects, settings, ending, Arc::default())
+    Window::new(driver, effects, settings, ending, restart, Arc::default())
 }
 
 struct Rig {
@@ -383,6 +395,122 @@ async fn a_folder_that_was_not_shown_is_said() {
     }
     rig.frame();
     assert!(rig.has(Text::FolderNotShown));
+}
+
+/// Start of an app that can be restarted, with this in the place of the system.
+/// Gives the window after the press, once the answer is there.
+fn restarted(launch: impl Fn(&Launch) -> Elevation + Send + Sync + 'static) -> Rig {
+    let (ends, end) = oneshot::channel();
+    let (tell, told) = channel();
+    let restart = Restart::new(None, Instance::CannotLock, move |what| {
+        let came = launch(what);
+        tell.send(()).unwrap();
+        came
+    });
+    let window = over_restart(
+        scripted::can_restart(EN),
+        NeverStarted(end),
+        Duration::ZERO,
+        Store::new(None, None),
+        restart,
+    );
+    let mut rig = Rig::of(window, ends);
+    assert!(told.try_recv().is_err(), "without a press");
+    rig.press(Text::RestartAsAdministrator);
+    told.recv_timeout(PATIENCE).expect("nobody was asked");
+    rig
+}
+
+impl Rig {
+    /// Frames until this is so of one of them.
+    fn until(&mut self, what: &str, is_so: impl Fn(&Self, &[ViewportCommand]) -> bool) {
+        let end = std::time::Instant::now() + PATIENCE;
+        loop {
+            let commands = self.frame();
+            if is_so(self, &commands) {
+                return;
+            }
+            assert!(std::time::Instant::now() < end, "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The names of the variables that the app has of its own.
+fn own_variables() -> Vec<std::ffi::OsString> {
+    let names = std::env::vars_os().map(|(name, _)| name);
+    let is_own = |name: &std::ffi::OsString| {
+        let name = name.to_string_lossy().to_ascii_uppercase();
+        name.starts_with("REACHSHELL_")
+    };
+    names.filter(is_own).collect()
+}
+
+/// Not the relay, whose token would show, and nothing else either: what an app
+/// without the rights hands on, a program without them has chosen.
+#[tokio::test(start_paused = true)]
+async fn nothing_is_handed_to_the_new_instance() {
+    let before = own_variables();
+    let (tell, told) = channel();
+    let mut rig = restarted(move |launch| {
+        tell.send((launch.clone(), own_variables())).unwrap();
+        Elevation::Refused
+    });
+    let (launch, meanwhile) = told.recv_timeout(PATIENCE).unwrap();
+    let expected = Launch {
+        verb: "runas",
+        file: std::env::current_exe().unwrap(),
+        parameters: None,
+        directory: None,
+    };
+    assert_eq!(launch, expected);
+    assert_eq!(meanwhile, before);
+    rig.until("no host can be started", |rig, _| {
+        let offers = rig.driver.frame(0..0).offers;
+        let get_help = reach_app::Control::GetHelp;
+        offers
+            .iter()
+            .any(|one| one.control == get_help && one.enabled)
+    });
+    assert_eq!(own_variables(), before);
+    assert!(matches!(rig.screen(), Screen::Start(start) if start.problems.is_empty()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_window_closes_for_the_app_that_was_started() {
+    let mut rig = restarted(|_| Elevation::Started);
+    rig.until("it stays open", |_, commands| closes(commands));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_restart_that_failed_is_said_with_the_words_of_the_system() {
+    let mut rig = restarted(|_| Elevation::Failed(scripted::DENIED.to_owned()));
+    rig.until("nothing is said", |rig, _| rig.has(Text::RestartFailed));
+    let Screen::Start(start) = rig.screen() else {
+        panic!("not Start");
+    };
+    assert_eq!(start.problems[0].rows[0].as_str(), scripted::DENIED);
+}
+
+/// The thread that draws does not wait for the person at the prompt.
+#[tokio::test(start_paused = true)]
+async fn the_window_draws_while_the_prompt_is_there() {
+    let (answers, waits) = channel::<()>();
+    let waits = std::sync::Mutex::new(waits);
+    let (ends, end) = oneshot::channel();
+    let restart = Restart::new(None, Instance::CannotLock, move |_| {
+        let _ = waits.lock().unwrap().recv_timeout(PATIENCE * 4);
+        Elevation::Refused
+    });
+    let store = Store::new(None, None);
+    let app = scripted::can_restart(EN);
+    let window = over_restart(app, NeverStarted(end), Duration::ZERO, store, restart);
+    let mut rig = Rig::of(window, ends);
+    let begin = std::time::Instant::now();
+    rig.press(Text::RestartAsAdministrator);
+    rig.frame();
+    assert!(begin.elapsed() < PATIENCE * 2, "it waited for the prompt");
+    drop(answers);
 }
 
 /// One frame of the window is all it takes, and it does not wait for the disk.

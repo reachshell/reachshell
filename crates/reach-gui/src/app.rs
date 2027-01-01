@@ -10,7 +10,7 @@ use reach_app::{Action, Driver, Effect, Frame, Language, Text};
 use tokio::sync::mpsc;
 
 use crate::draw;
-use crate::life::Ending;
+use crate::life::{Ending, Restart};
 use crate::platform;
 use crate::settings::{Keep, Settings};
 use crate::window::{Signal, ask_for_the_next_frame, commands_for, show_folder};
@@ -23,6 +23,7 @@ pub(crate) struct Window {
     ending: Ending,
     /// What it hands on to the disk. Nothing here waits for that.
     settings: Settings,
+    restart: Restart,
     signal: Signal,
     /// Whether the first frame's commands have been sent. Later the place of the
     /// window is the person's business.
@@ -40,10 +41,12 @@ impl Window {
         effects: mpsc::Receiver<Effect>,
         settings: Settings,
         ending: Ending,
+        restart: Restart,
         was_drawn: Arc<AtomicBool>,
     ) -> Self {
         Self {
             settings,
+            restart,
             driver,
             effects,
             ending,
@@ -96,6 +99,13 @@ impl Window {
                 Effect::ShowFolder(folder) => {
                     let driver = self.driver.clone();
                     let answer = show_folder(folder, move |report| driver.report(report));
+                    if let Some(report) = answer {
+                        self.driver.report(report);
+                    }
+                }
+                Effect::RestartElevated => {
+                    let driver = self.driver.clone();
+                    let answer = self.restart.ask(move |report| driver.report(report));
                     if let Some(report) = answer {
                         self.driver.report(report);
                     }

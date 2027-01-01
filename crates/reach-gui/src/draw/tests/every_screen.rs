@@ -84,6 +84,7 @@ fn a_click_on_each_control_gives_its_action() {
         Control::Close => Action::Close,
         Control::CopyPath => Action::CopyPath,
         Control::ShowLogFolder => Action::ShowLogFolder,
+        Control::RestartElevated => Action::RestartElevated,
         Control::Settings => Action::OpenSettings,
         Control::Back => Action::LeaveSettings,
         Control::ReplaceSetup => Action::ReplaceSetup,

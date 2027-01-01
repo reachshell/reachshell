@@ -1,21 +1,49 @@
 //! What differs between operating systems, and the only place with `unsafe`.
 
+use std::path::{Path, PathBuf};
+
+/// What is handed to `ShellExecuteExW`, as plain data, so that a test can read it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub(crate) struct Launch {
+    /// What to do with the file. `runas` starts it as administrator, for which
+    /// Windows asks the person.
+    pub(crate) verb: &'static str,
+    /// The program, by its whole path.
+    pub(crate) file: PathBuf,
+    /// Its command line, without the program.
+    pub(crate) parameters: Option<String>,
+    /// The directory it starts in.
+    pub(crate) directory: Option<PathBuf>,
+}
+
+/// Has this program started as administrator, and hands it nothing. It is the same
+/// for every user and every relay: what came from here, a program without the rights
+/// could have chosen, and on a command line the relay's token would be there to read.
+pub(crate) fn elevated_launch(program: &Path) -> Launch {
+    Launch {
+        verb: "runas",
+        file: program.to_owned(),
+        parameters: None,
+        directory: None,
+    }
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
 pub(crate) use unix::{
-    at_exit, create_private_dir, end_signals, has_display, is_root, native_options, on_exit,
-    open_lock, renderer_setup_printed, say_no_window, search_system_libraries_only, show_folder,
-    shows_folder,
+    at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
+    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
+    search_system_libraries_only, show_folder, shows_folder,
 };
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    at_exit, create_private_dir, end_signals, has_display, is_root, native_options, on_exit,
-    open_lock, renderer_setup_printed, say_no_window, search_system_libraries_only, show_folder,
-    shows_folder,
+    at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
+    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
+    search_system_libraries_only, show_folder, shows_folder,
 };
 
 #[cfg(test)]

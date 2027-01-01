@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
 
 use crate::draw::scripted::{
-    ask, connecting, ended, every_screen, files_stay, invite_ends, invited, live, longest_labels,
-    relay_fails, started, with_digits,
+    DENIED, ask, connecting, ended, every_screen, files_stay, invite_ends, invited, live,
+    longest_labels, relay_fails, started, with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -243,6 +243,12 @@ fn start(rights: Text) -> Vec<Says> {
     says
 }
 
+fn can_restart() -> Vec<Says> {
+    let mut says = start(Text::RunningAsUser);
+    says.insert(says.len() - 1, S(Text::RestartAsAdministrator));
+    says
+}
+
 fn setup(replaces: bool) -> Vec<Says> {
     let mut says = vec![
         S(Text::SetupHeading),
@@ -303,6 +309,12 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Start" => start(Text::RunningAsUser),
         "Start, the disk is late" => late(start(Text::RunningAsUser)),
         "Start, elevated" => start(Text::RunningAsAdministrator),
+        "Start, can be restarted" | "Start, being restarted" => can_restart(),
+        "Start, not restarted" => {
+            let mut says = can_restart();
+            says.splice(1..1, [S(Text::RestartFailed), Is(DENIED)]);
+            says
+        }
         "Start, a problem" => {
             let mut says = start(Text::RunningAsUser);
             says.insert(1, S(Text::StartRunner));

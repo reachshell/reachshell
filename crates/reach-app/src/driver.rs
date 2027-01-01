@@ -124,7 +124,8 @@ impl Driver {
             Report::LanguageStored(_)
             | Report::FolderShown(_)
             | Report::SetupStored(_)
-            | Report::SetupForgotten { .. } => {
+            | Report::SetupForgotten { .. }
+            | Report::Elevation(_) => {
                 self.0.change(|model, now| model.app.report(report, now));
             }
         }
@@ -348,6 +349,7 @@ impl Shared {
                     | Effect::StoreLanguage(_)
                     | Effect::StoreSetup(_)
                     | Effect::ForgetSetup
+                    | Effect::RestartElevated
                     | Effect::Exit => model.for_window.keep(effect),
                 }
             }

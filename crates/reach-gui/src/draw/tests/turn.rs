@@ -8,8 +8,8 @@ use reach_app::{Action, App, KEYS_AFTER, Language, Screen, Text};
 
 use super::{are, boxes, click, key, let_go, tab_to};
 use crate::draw::scripted::{
-    asked, asked_a_while_ago, connecting, ended, invite_ends, invited, live, relay_is_called,
-    started, starting, with_digits,
+    asked, asked_a_while_ago, can_restart, connecting, ended, invite_ends, invited, live,
+    relay_is_called, started, starting, with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, button, frame_of};
 
@@ -573,6 +573,23 @@ fn a_double_click_is_held_back_also_with_another_click_in_its_frame() {
             window.frame_with(events);
             are(&window.actions(), &[]);
         }
+    }
+}
+
+/// It brings up a prompt of the system, which nobody is to answer out of habit.
+#[test]
+fn a_restart_takes_no_press_on_a_start_that_has_just_come() {
+    for language in LANGUAGES {
+        let mut window = Window::quick(invited(language));
+        window.turn_to(can_restart(language));
+        let at = place(&window, Text::RestartAsAdministrator, language);
+        window.pass(0.4);
+        window.tap(at);
+        are(&window.actions(), &[]);
+        window.pass(0.6);
+        window.tap(at);
+        window.tap(at);
+        are(&window.actions(), &[Action::RestartElevated]);
     }
 }
 

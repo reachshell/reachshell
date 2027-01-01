@@ -10,8 +10,10 @@ use std::sync::OnceLock;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use reach_app::ShowsFolder;
+use reach_app::{Elevation, ShowsFolder};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+
+use super::Launch;
 
 /// Nothing to do: neither system looks beside the program for a library that is
 /// asked for by its bare name.
@@ -26,6 +28,16 @@ pub(crate) fn say_no_window(reason: &'static str) {
 /// Whether the program runs as root, as the host core sees it.
 pub(crate) fn is_root() -> bool {
     reach_host::system_directories().is_some()
+}
+
+/// Whether the app can be restarted as administrator. It refuses to run as root.
+pub(crate) fn can_elevate() -> bool {
+    false
+}
+
+/// Nothing asks for it: [`can_elevate`] says no.
+pub(crate) fn launch(_launch: &Launch) -> Elevation {
+    Elevation::Failed(io::Error::from(io::ErrorKind::Unsupported).to_string())
 }
 
 /// What [`at_exit`] was given.

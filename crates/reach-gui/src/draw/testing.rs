@@ -75,6 +75,7 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::SetupField => Text::SetupFieldHint,
         Control::PasteFromClipboard => Text::PasteFromClipboard,
         Control::Continue => Text::Continue,
+        Control::RestartElevated => Text::RestartAsAdministrator,
         Control::Settings => Text::Settings,
         Control::Back => Text::Back,
         Control::ReplaceSetup => Text::ReplaceSetup,
@@ -434,6 +435,10 @@ impl Window {
         controls.retain(|control| control.name == name);
         assert_eq!(controls.len(), 1, "{name}");
         controls.remove(0)
+    }
+
+    pub(crate) fn control_is_there(&self, name: &str) -> bool {
+        self.controls().iter().any(|control| control.name == name)
     }
 
     pub(crate) fn focused(&self) -> Option<String> {

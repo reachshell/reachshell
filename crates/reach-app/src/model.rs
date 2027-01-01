@@ -80,7 +80,7 @@ pub struct Start {
     pub beside: Vec<Problem>,
     /// Whether it runs with administrator rights.
     pub elevated: bool,
-    /// Whether it can be restarted with them.
+    /// Whether it can be restarted with them: on Windows only.
     pub can_elevate: bool,
     /// Whether it can show the folder of the audit logs.
     pub shows_folder: ShowsFolder,
@@ -131,6 +131,10 @@ pub enum Control {
     PasteFromClipboard,
     /// Takes what is in the field.
     Continue,
+    /// Starts the app again with administrator rights, in the place of this one.
+    /// Offered on Start only, where no host can be lost by it, and only if it can be
+    /// done and the app does not have them.
+    RestartElevated,
     /// Opens the settings.
     Settings,
     /// Leaves them, or a setup that would replace one.
@@ -219,6 +223,8 @@ pub enum Action {
     /// "Continue", with what is in the field. It can hold an access token, and is
     /// wiped whether it counts or not.
     PasteSetup(Zeroizing<String>),
+    /// "Restart as administrator".
+    RestartElevated,
     /// "Settings".
     OpenSettings,
     /// Back from the settings, or from a setup that would replace one.
@@ -246,6 +252,7 @@ impl Action {
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
             Self::PasteSetup(_) => Control::Continue,
+            Self::RestartElevated => Control::RestartElevated,
             Self::OpenSettings => Control::Settings,
             Self::LeaveSettings => Control::Back,
             Self::ReplaceSetup => Control::ReplaceSetup,
@@ -283,6 +290,7 @@ impl std::fmt::Debug for Action {
             Self::ShowLogFolder => "ShowLogFolder",
             Self::SetLanguage(language) => return write!(f, "SetLanguage({language:?})"),
             Self::PasteSetup(_) => "PasteSetup(<redacted>)",
+            Self::RestartElevated => "RestartElevated",
             Self::OpenSettings => "OpenSettings",
             Self::LeaveSettings => "LeaveSettings",
             Self::ReplaceSetup => "ReplaceSetup",
@@ -324,8 +332,22 @@ pub enum Effect {
     /// Remove the stored setup text, and take it from the driver. Answered with
     /// [`Report::SetupForgotten`], as above.
     ForgetSetup,
+    /// Ask the system to start the app as administrator, which asks the person.
+    /// Answered with [`Report::Elevation`], and until then no host can be started.
+    RestartElevated,
     /// Close the window and end the program.
     Exit,
+}
+
+/// What came of [`Effect::RestartElevated`].
+#[derive(Debug)]
+pub enum Elevation {
+    /// The other one was started, and this one is to end.
+    Started,
+    /// The person said no at the prompt.
+    Refused,
+    /// It could not be started. This is what the system said.
+    Failed(String),
 }
 
 /// What came of an effect that was carried out outside. A text in it is what the
@@ -367,6 +389,9 @@ pub enum Report {
         /// What there is to say of the file beside the program.
         beside: Vec<Problem>,
     },
+    /// What came of the restart as administrator. Comes once the app has its lock
+    /// again, if it goes on.
+    Elevation(Elevation),
 }
 
 /// What the disk was asked to do with the setup text.
@@ -413,6 +438,10 @@ pub struct App {
     revision: u64,
     host: HostIs,
     asked: Option<Asked>,
+    /// Whether the system was asked to start the app as administrator, and has not
+    /// said that it did not. No host is started then: the lock of the app is given
+    /// up, and the other one may be there already.
+    elevating: bool,
     /// Whether whatever drives the app has failed. No host can be watched then,
     /// so none is started.
     driver_failed: bool,
@@ -476,6 +505,7 @@ impl App {
             revision: 0,
             host: HostIs::Absent,
             asked: None,
+            elevating: false,
             driver_failed: false,
             notes: Vec::new(),
             counts_from: None,
@@ -536,7 +566,7 @@ impl App {
         // for the next one's. And its relay is the one it was started with: that
         // changes only while there is none.
         let can_change = self.host == HostIs::Absent && !self.driver_failed;
-        let can_start = can_change && self.asked.is_none();
+        let can_start = can_change && self.asked.is_none() && !self.elevating;
         let can_look = can_change && self.asked.as_ref().is_none_or(|asked| asked.is_late);
         let log_folder = offer(
             Control::ShowLogFolder,
@@ -569,10 +599,13 @@ impl App {
                 }
                 offers.push(offer(Control::Back, can_look));
             }
-            Screen::Start(_) => offers.extend([
-                offer(Control::GetHelp, can_start),
-                offer(Control::Settings, can_look),
-            ]),
+            Screen::Start(_) => {
+                offers.push(offer(Control::GetHelp, can_start));
+                if self.start.can_elevate && !self.start.elevated {
+                    offers.push(offer(Control::RestartElevated, can_start));
+                }
+                offers.push(offer(Control::Settings, can_look));
+            }
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
                 if matches!(invite.state, InviteState::Ready { .. }) {
@@ -868,6 +901,11 @@ impl App {
                 vec![Effect::StoreLanguage(language)]
             }
             Action::PasteSetup(text) => self.take_setup(&text, now),
+            Action::RestartElevated => {
+                self.elevating = true;
+                self.says(Vec::new());
+                vec![Effect::RestartElevated]
+            }
             Action::OpenSettings => {
                 self.show_settings();
                 Vec::new()
@@ -1081,7 +1119,27 @@ impl App {
                 }
                 Vec::new()
             }
+            Report::Elevation(elevation) => self.elevation(elevation),
         }
+    }
+
+    /// Goes on, or ends for the one that was started. Of an answer that nobody waits
+    /// for nothing is believed.
+    fn elevation(&mut self, elevation: Elevation) -> Vec<Effect> {
+        if !self.elevating {
+            return Vec::new();
+        }
+        let problems = match elevation {
+            // It goes on counting as asked: until the window is closed no host may
+            // be started beside the other app.
+            Elevation::Started => return self.close(),
+            // They know that they did.
+            Elevation::Refused => Vec::new(),
+            Elevation::Failed(said) => vec![failed(Text::RestartFailed, &said)],
+        };
+        self.elevating = false;
+        self.says(problems);
+        Vec::new()
     }
 
     /// Whatever drives the app has failed: no event comes any more, some may be
@@ -1677,6 +1735,8 @@ fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
     (read == CODE_DIGITS).then_some(digits)
 }
 
+#[cfg(test)]
+mod elevation_tests;
 #[cfg(test)]
 mod setup_tests;
 

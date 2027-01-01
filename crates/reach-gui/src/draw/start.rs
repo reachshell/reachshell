@@ -98,13 +98,17 @@ fn rights_and_settings(ui: &mut Ui, screen: &StartScreen, pen: &mut Pen<'_>) {
         (Text::RunningAsUser, Tone::Quiet)
     };
     ui.horizontal(|ui| {
-        let button = pen.width_of(ui, Control::Settings) + GAP;
-        let room = vec2((ui.available_width() - button).max(0.0), BUTTON_HEIGHT);
+        let buttons = [Control::RestartElevated, Control::Settings];
+        let widths = buttons.map(|control| pen.width_of(ui, control));
+        let taken: f32 = widths.iter().filter(|w| **w > 0.0).map(|w| w + GAP).sum();
+        let room = vec2((ui.available_width() - taken).max(0.0), BUTTON_HEIGHT);
         ui.allocate_ui_with_layout(room, Layout::left_to_right(Align::Max), |ui| {
             ui.set_min_size(room);
             say(ui, rights, language, tone);
         });
-        pen.button(ui, Control::Settings);
+        for control in buttons {
+            pen.button(ui, control);
+        }
     });
 }
 

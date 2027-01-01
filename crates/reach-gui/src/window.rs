@@ -72,7 +72,8 @@ pub(crate) fn commands_for(
             | Effect::ShowFolder(_)
             | Effect::StoreLanguage(_)
             | Effect::StoreSetup(_)
-            | Effect::ForgetSetup => {}
+            | Effect::ForgetSetup
+            | Effect::RestartElevated => {}
         }
     }
     if let Some((title, language)) = title {

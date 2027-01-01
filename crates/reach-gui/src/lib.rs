@@ -24,7 +24,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use app::Window;
-use life::{Ending, Instance};
+use life::{Ending, Instance, Restart};
 use settings::Settings;
 
 const NO_ARGUMENT: &str = "reachshell-app takes no argument except --version.";
@@ -108,12 +108,10 @@ fn open() -> Over {
     };
     let inside = runtime.enter();
     let config_dir = reach_host::config_dir();
-    let instance = config_dir
-        .as_deref()
-        .map_or(Instance::CannotLock, life::lock_instance);
+    let instance = life::instance_for(config_dir.as_deref());
     let program = std::env::current_exe().ok();
     let program_dir = program.as_deref().and_then(reach_app::folder_of);
-    let store = Store::new(config_dir, program_dir.map(Path::to_owned));
+    let store = Store::new(config_dir.clone(), program_dir.map(Path::to_owned));
     let log_folder = log_folder(reach_host::state_dir());
     let system = sys_locale::get_locale();
     let (app, setup) = first(&store, &instance, log_folder, system.as_deref());
@@ -135,7 +133,9 @@ fn open() -> Over {
     let Ok(settings) = Settings::new(store, driver.clone()) else {
         return Over::NeverOpened;
     };
-    let over = run_window(driver, effects, settings, CLOSE_TIMEOUT, |drawn| {
+    let restart = Restart::new(config_dir, instance, platform::launch);
+    let lock = restart.clone();
+    let over = run_window(driver, effects, settings, restart, CLOSE_TIMEOUT, |drawn| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
@@ -149,8 +149,9 @@ fn open() -> Over {
     // What still waits for the relay or a disk does not hold the program. A
     // connection that is not closed yet goes with the runtime, in moments.
     runtime.shutdown_background();
-    // Until here no other app of this user starts a host.
-    drop(instance);
+    // Until here no other app of this user starts a host, unless this one gave the
+    // lock up for it.
+    drop(lock);
     over
 }
 
@@ -207,12 +208,20 @@ fn run_window(
     driver: Driver,
     effects: mpsc::Receiver<reach_app::Effect>,
     settings: Settings,
+    restart: Restart,
     limit: Duration,
     toolkit: impl FnOnce(Window) -> eframe::Result,
 ) -> Over {
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
     let was_drawn = Arc::<AtomicBool>::default();
-    let window = Window::new(driver, effects, settings, ending.clone(), was_drawn.clone());
+    let window = Window::new(
+        driver,
+        effects,
+        settings,
+        ending.clone(),
+        restart,
+        was_drawn.clone(),
+    );
     let ran = toolkit(window);
     ending.end();
     match ran {
@@ -230,7 +239,7 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
         setup,
         beside: Vec::new(),
         elevated: reach_host::is_elevated(),
-        can_elevate: false,
+        can_elevate: platform::can_elevate(),
         shows_folder: platform::shows_folder(),
         log_folder,
         version: env!("CARGO_PKG_VERSION"),
@@ -362,7 +371,8 @@ mod tests {
         #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
         let runs = tokio::task::spawn_blocking(move || {
             let settings = Settings::new(Store::new(None, None), driver.clone()).unwrap();
-            let over = run_window(driver.clone(), effects, settings, limit, toolkit);
+            let restart = Restart::of_nobody();
+            let over = run_window(driver.clone(), effects, settings, restart, limit, toolkit);
             let has_had_its_time = limit < PATIENCE;
             assert_eq!(driver.has_host(), has_had_its_time, "the host");
             over
@@ -430,11 +440,20 @@ mod tests {
             let app = started(before, false);
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
             let settings = Settings::new(store(), driver.clone()).unwrap();
-            run_window(driver.clone(), effects, settings, PATIENCE, |mut window| {
+            let restart = Restart::of_nobody();
+            let toolkit = |mut window: Window| {
                 driver.act(Action::SetLanguage(language));
                 draw(&mut window);
                 Ok(())
-            });
+            };
+            run_window(
+                driver.clone(),
+                effects,
+                settings,
+                restart,
+                PATIENCE,
+                toolkit,
+            );
             assert_eq!(store().language(), Some(language));
         }
     }
@@ -491,6 +510,12 @@ mod tests {
         assert_eq!(app.language(), Language::De);
         assert!(matches!(app.screen(), Screen::AlreadyOpen));
         assert!(found.is_none());
+    }
+
+    #[test]
+    fn the_app_can_be_restarted_as_administrator_on_windows_only() {
+        let start = start(SetupAtStart::Missing, PathBuf::from("/logs"));
+        assert_eq!(start.can_elevate, cfg!(windows));
     }
 
     #[test]

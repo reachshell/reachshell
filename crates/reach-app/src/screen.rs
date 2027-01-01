@@ -153,7 +153,7 @@ pub struct StartScreen {
     /// Whether the app, and so every command, has administrator rights.
     pub elevated: bool,
     /// What went wrong: with a setup text whose disk answered only when the person had
-    /// come here, and later with a restart as administrator.
+    /// come here, or with a restart as administrator.
     pub problems: Vec<Problem>,
 }
 
