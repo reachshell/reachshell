@@ -1,5 +1,7 @@
 # reachshell Milestone 2 (Helper CLI complete) Implementation Plan
 
+> **Note of 2027-01-01:** built and merged into `main` on 2026-12-29 (pull request #8). The boxes below were not kept: one without a tick does not mean open work.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A helper can copy one file to and from a host (`push`, `pull`), ask what the host is (`info`), list its sessions (`sessions`) and compare the two audit logs of a session (`audit compare`), on Windows, macOS and Linux, with every transfer shown to the host person, logged on both sides, and never leaving a partial or altered file.

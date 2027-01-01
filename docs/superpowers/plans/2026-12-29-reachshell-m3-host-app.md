@@ -1,5 +1,7 @@
 # reachshell Milestone 3 (the app, "Get help") Implementation Plan
 
+> **Note of 2027-01-01:** built and merged into `main` on 2027-01-01 (pull request #17). The boxes below were not kept: one without a tick does not mean open work. What was not observed by hand is named in the text.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** A host person on Windows, macOS or Linux double-clicks `reachshell-app`, pastes a setup text once, and gets help through a window that shows the invite, asks for the typed six-digit code, shows everything the helper does, and disconnects by a button or by closing.
@@ -15,6 +17,8 @@
 **Scope:** Milestone 3 only. Not in this plan: "Give help" in the window, installers, signing, a public download, screen-reader support, a tray icon or any hidden mode, a terminal fallback inside the app.
 
 **Still to be confirmed by the maintainer** (marked **Proposed** where it stands): the fallback for Wayland in Task 1. It was not needed: the signal is there on GNOME, and the frame watch is on everywhere (ADR 0015, threat 28). Task 26 (part D of the hardening) was proposed too; the user decided for it on 2026-12-29, and on 2027-01-01 had it taken out again.
+
+> **Note of 2027-01-01:** no work waits for that confirmation. The fallback was not built.
 
 ## Global Constraints
 
