@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
 use reach_proto::exec::Shell;
-use reach_proto::ids::DeviceKeyFingerprint;
+use reach_proto::ids::{DeviceKeyFingerprint, FINGERPRINT_LINE_LEN};
 use reach_proto::limits::MAX_LABEL_CHARS;
 use reach_proto::transfer::{Direction, Failure};
 use reach_text::{Kind, Marks, Utf8, in_line, readable_size, shown_label};
@@ -519,7 +519,15 @@ fn approval(out: &mut String, label: &str, device: &DeviceKeyFingerprint, elevat
     if elevated {
         line(out, ELEVATED);
     }
-    line(out, &format!("{DEVICE} {device}"));
+    // In two lines, which one of 80 columns needs. Each says what it is, since a
+    // line of the program's own begins with no marker and no blanks; the second has
+    // the sign of a line that goes on.
+    let device = device.to_string();
+    let (first, second) = device
+        .split_at_checked(FINGERPRINT_LINE_LEN)
+        .unwrap_or((&device, ""));
+    line(out, &format!("{DEVICE}  {first}"));
+    line(out, &format!("{DEVICE} +{second}"));
     line(out, "");
     line(out, PROMPT);
 }
