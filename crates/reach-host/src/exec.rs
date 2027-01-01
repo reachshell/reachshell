@@ -56,6 +56,7 @@ use crate::events::{Backlog, HostEvent};
 use crate::progress::Progress;
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
 use crate::ssh::HANDLE_QUEUE;
+use crate::transfer::on_disk;
 
 /// The extended data type of standard error (RFC 4254).
 const STDERR: u32 = 1;
@@ -463,8 +464,20 @@ impl Commands {
         };
         let text =
             received.and_then(|bytes| String::from_utf8(bytes).map_err(|_| Some(Refusal::NotUtf8)));
-        let text = match text {
-            Ok(text) => text,
+        let ready = match (text, header.shell) {
+            (Ok(text), Some(shell)) => Ok((text, shell)),
+            // That is looked up on the disk, which can stand still.
+            (Ok(text), None) => tokio::select! {
+                biased;
+                _ = ending.wait_for(|&ending| ending) => return,
+                found = on_disk(|| Ok(Runner::default_shell())) => {
+                    found.map(|shell| (text, shell)).map_err(|_| Some(Refusal::NotStarted))
+                }
+            },
+            (Err(refusal), _) => Err(refusal),
+        };
+        let (text, shell) = match ready {
+            Ok(ready) => ready,
             Err(refusal) => {
                 // A channel that is gone was closed by the helper, or refused
                 // and counted by the SSH handler.
@@ -482,7 +495,6 @@ impl Commands {
         };
 
         let seq = header.seq;
-        let shell = header.shell.unwrap_or_else(Runner::default_shell);
         // Audit first: without this record nothing is started.
         if self.log.append(started(seq, shell, &text)).await.is_err() {
             tracing::error!(seq, "command not run: the audit log cannot be written");

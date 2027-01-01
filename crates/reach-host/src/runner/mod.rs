@@ -241,6 +241,10 @@ type BeforeStep = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
 
 #[cfg(test)]
 thread_local! {
+    /// Before a shell is looked for, on the thread that looks. Of one test only, as
+    /// below.
+    static BEFORE_LOOK: std::cell::RefCell<Option<SlowStart>> =
+        const { std::cell::RefCell::new(None) };
     /// Before every attempt to hold a command file, which is closed by then.
     /// Of one test only: the test and its runs share a thread. A run hands it on
     /// to the thread that writes the file.
@@ -354,7 +358,8 @@ impl Runner {
 
     /// The shell of commands that name none: on Windows `pwsh` if it is on the
     /// `PATH`, for an elevated host in a program folder, and `powershell`
-    /// otherwise; elsewhere `sh`.
+    /// otherwise; elsewhere `sh`. Looks on the disk, so not for a thread of the
+    /// runtime.
     pub fn default_shell() -> Shell {
         Os::default_shell()
     }
@@ -385,12 +390,10 @@ impl Runner {
         if *self.closed.borrow() {
             return Err(RunError::Closed);
         }
-        let shell = spec.shell.unwrap_or_else(Self::default_shell);
-        tracing::debug!(seq = spec.seq, %shell, "starting a command");
         // Outside the execution, so that the group is killed before the file is
         // removed. If this future is dropped, dropping the file removes it.
         let mut script = None;
-        let execution = self.execute(shell, &spec.text, out, &mut script);
+        let execution = self.execute(&spec, out, &mut script);
         let result = match tokio::time::timeout(spec.timeout, execution).await {
             Ok(result) => result,
             // Dropping the execution has killed the group.
@@ -451,13 +454,13 @@ impl Runner {
 
     async fn execute(
         &self,
-        shell: Shell,
-        text: &str,
+        spec: &CommandSpec,
         out: mpsc::Sender<Chunk>,
         script: &mut Option<Script>,
     ) -> Result<Exit, RunError> {
-        let program = Os::executable(shell)?;
-        let script = script.insert(self.write_script(shell, text).await?);
+        let (shell, program) = look_for(spec.shell).await?;
+        tracing::debug!(seq = spec.seq, %shell, "starting a command");
+        let script = script.insert(self.write_script(shell, &spec.text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
         // The person's credential for the relay is not the command's.
         command.env_remove(TOKEN_VARIABLE);
@@ -725,6 +728,23 @@ fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
             ended => return ended,
         }
     }
+}
+
+/// The shell to start, or the one of commands that name none, and where it is. Not on
+/// a thread of the runtime: the folders of the `PATH` are looked through, and one can
+/// be on a disk or a share that takes its time.
+async fn look_for(named: Option<Shell>) -> Result<(Shell, PathBuf), RunError> {
+    #[cfg(test)]
+    let before_look = BEFORE_LOOK.with_borrow(Clone::clone);
+    let look = move || {
+        #[cfg(test)]
+        if let Some(before) = before_look {
+            before();
+        }
+        let shell = named.unwrap_or_else(Os::default_shell);
+        Ok((shell, Os::executable(shell)?))
+    };
+    blocking(look).await.map_err(RunError::Io)?
 }
 
 /// Where commands start, and what a relative path of a transfer is under: the

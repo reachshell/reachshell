@@ -11,7 +11,9 @@ use reach_proto::exec::Shell;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use super::{BEFORE_HOLD, Chunk, CommandSpec, RunError, Runner, START_WAIT, Script, usable_home};
+use super::{
+    BEFORE_HOLD, BEFORE_LOOK, Chunk, CommandSpec, RunError, Runner, START_WAIT, Script, usable_home,
+};
 #[cfg(windows)]
 use super::{BEFORE_SPAWN, HOLD_ATTEMPTS};
 
@@ -290,6 +292,42 @@ async fn an_error_does_not_quote_a_panic() {
         panic!("{ended:?}");
     };
     assert_eq!(error.to_string(), "a step on the disk did not finish");
+}
+
+/// A folder of the `PATH` can be on a share that does not answer, and nothing else of
+/// the session may wait for it. The test and its runs share the one thread of the
+/// runtime, which has to go on for the look to end.
+#[tokio::test]
+async fn looking_for_a_shell_does_not_hold_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let runner = Runner::in_directory(&dir.path().join("command_files")).unwrap();
+    for shell in [None, Some(Runner::default_shell())] {
+        let (looking, mut looks) = mpsc::channel(1);
+        let (go_on, released) = threads::channel::<()>();
+        let released = Mutex::new(released);
+        let went_on = Arc::new(Mutex::new(None));
+        let saw = Arc::clone(&went_on);
+        BEFORE_LOOK.set(Some(Arc::new(move || {
+            let _ = looking.try_send(());
+            let answer = released.lock().unwrap().recv_timeout(PATIENCE);
+            *saw.lock().unwrap() = Some(answer.is_ok());
+        })));
+        let spec = CommandSpec {
+            seq: 1,
+            shell,
+            text: "exit 0".to_owned(),
+            timeout: Duration::from_secs(60),
+        };
+        let (out, _chunks) = mpsc::channel(64);
+        let meanwhile = async {
+            looks.recv().await;
+            let _ = go_on.send(());
+        };
+        let (ended, ()) = tokio::join!(runner.run(spec, out), meanwhile);
+        BEFORE_LOOK.set(None);
+        assert_eq!(*went_on.lock().unwrap(), Some(true), "{shell:?}: it stood");
+        assert_eq!(ended.unwrap(), Exit::Code(0));
+    }
 }
 
 /// Where the file of the latest command of this test is.
