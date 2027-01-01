@@ -326,6 +326,12 @@ impl Counts {
         }
     }
 
+    /// The files that went over whole, either way. The live view shows this number, so
+    /// that it says what the summary does.
+    pub(crate) fn whole_files(&self) -> u64 {
+        self.sent.saturating_add(self.received)
+    }
+
     /// With those that never said how they ended: it is not known how far they
     /// got.
     fn broken_off(&self) -> u64 {
@@ -883,6 +889,37 @@ mod tests {
                 })
             );
         }
+    }
+
+    /// The bar above the rows and the end say the same: a transfer counts once it is
+    /// whole, whichever way it went. One that failed has its row.
+    #[test]
+    fn the_live_view_counts_the_files_that_the_summary_does() {
+        let now = Instant::now();
+        let mut app = at_live(now);
+        let failed = || TransferResult::Failed(Failure::Io);
+        let mut seq = 0;
+        for (way, result, files) in [
+            (Direction::FromHost, TransferResult::Done, 1),
+            (Direction::ToHost, TransferResult::Done, 2),
+            (Direction::ToHost, TransferResult::Replaced, 3),
+            (Direction::ToHost, failed(), 3),
+            (Direction::FromHost, failed(), 3),
+        ] {
+            seq += 1;
+            let before = live(&app).files;
+            app.event(began(seq, way), now);
+            assert_eq!(live(&app).files, before, "it is on its way");
+            app.event(finished(seq, result), now);
+            assert_eq!(live(&app).files, files);
+        }
+        // The end of one that never began.
+        app.event(finished(99, TransferResult::Done), now);
+        assert_eq!(live(&app).files, 3);
+        app.event(session_ended(EndReason::HelperDisconnected), now);
+        app.event(spent(SpendReason::SessionEnded), now);
+        let summary = ended(&app).summary.as_ref().unwrap();
+        assert_eq!((summary.sent, summary.received), (1, 2));
     }
 
     fn command(app: &mut App, seq: u64, exit: Option<Exit>, now: Instant) {

@@ -880,15 +880,15 @@ impl App {
             }
             HostEvent::CommandFinished { exit, .. } => self.heard.counts.command_ended(&exit),
             HostEvent::TransferStarted { seq, direction, .. } => {
-                if let Screen::Live(live) = &mut self.screen {
-                    live.files = live.files.saturating_add(1);
-                }
                 self.heard.counts.transfer_began(seq, direction);
             }
             HostEvent::TransferFinished {
                 seq, result, size, ..
             } => {
                 self.heard.counts.transfer_ended(seq, &result, size);
+                if let Screen::Live(live) = &mut self.screen {
+                    live.files = self.heard.counts.whole_files();
+                }
             }
             HostEvent::AuditLogUnavailable { reason } => {
                 self.heard.no_log = Some(shown_line(&reason));
@@ -3026,7 +3026,14 @@ pub(crate) mod tests {
             size: Some(1),
             force: false,
         };
-        app.event(transfer, now + secs(4));
+        app.event(transfer, now);
+        let transferred = HostEvent::TransferFinished {
+            seq: 3,
+            result: reach_audit::TransferResult::Done,
+            size: 1,
+            sha256: "0".repeat(64),
+        };
+        app.event(transferred, now + secs(4));
         let shown = live(&app);
         assert_eq!((shown.commands, shown.files), (2, 1));
         assert_eq!(shown.since, secs(4));

@@ -352,7 +352,8 @@ pub struct LiveScreen {
     pub since: Duration,
     /// The commands so far.
     pub commands: u64,
-    /// The transfers so far.
+    /// The files so far that went over whole, either way, as the summary counts them.
+    /// One that is on its way or failed has its row.
     pub files: u64,
     /// Whether the host was told to disconnect.
     pub disconnecting: bool,
