@@ -12,9 +12,9 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, CommandLine, Control, Effect, InviteState, Language, Margin, Offer, Presence,
-    Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetUp, SetupAtStart, Shown, Source,
-    Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
+    Action, App, CommandLine, Control, Effect, Elevation, InviteState, Language, Margin, Offer,
+    Presence, Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetUp, SetupAtStart, Shown,
+    ShowsFolder, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -146,6 +146,11 @@ enum Input {
     CommandLineSetUp(Option<bool>),
     /// None if something else is there.
     CommandLineRemoved(Option<bool>),
+    /// Whether there is a program for the command line, and whether it is set up.
+    CommandLineIs(Option<bool>),
+    /// What came of the prompt of Windows: the other app, a refusal (None) or a
+    /// failure.
+    Elevation(Option<bool>),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -180,6 +185,7 @@ enum Act {
     RemoveCommandLine,
     ConfirmRemove,
     CopyLine,
+    RestartElevated,
 }
 
 impl Act {
@@ -214,6 +220,7 @@ impl Act {
             Self::RemoveCommandLine => Action::RemoveCommandLine,
             Self::ConfirmRemove => Action::ConfirmRemove,
             Self::CopyLine => Action::CopyLine,
+            Self::RestartElevated => Action::RestartElevated,
         }
     }
 
@@ -242,6 +249,7 @@ impl Act {
             Self::RemoveCommandLine => Control::RemoveCommandLine,
             Self::ConfirmRemove => Control::ConfirmRemove,
             Self::CopyLine => Control::CopyLine,
+            Self::RestartElevated => Control::RestartElevated,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -253,6 +261,7 @@ fn act() -> impl Strategy<Value = Act> {
     prop_oneof![
         3 => Just(Act::GetHelp),
         3 => Just(Act::NewInvite),
+        2 => Just(Act::RestartElevated),
         1 => Just(Act::Cancel),
         1 => Just(Act::CopyInvite),
         1 => Just(Act::CopyPath),
@@ -305,6 +314,8 @@ fn input() -> impl Strategy<Value = Input> {
         2 => any::<bool>().prop_map(Input::SetupForgotten),
         2 => any::<Option<bool>>().prop_map(Input::CommandLineSetUp),
         2 => any::<Option<bool>>().prop_map(Input::CommandLineRemoved),
+        1 => any::<Option<bool>>().prop_map(Input::CommandLineIs),
+        2 => any::<Option<bool>>().prop_map(Input::Elevation),
     ]
 }
 
@@ -703,7 +714,7 @@ fn ends() -> impl Strategy<Value = End> {
 /// The screen right after the failure is the one of the table, word for word.
 fn says_what_the_table_has(inputs: &[(Input, u64)], says: Says) -> Result<(), TestCaseError> {
     let now = Instant::now();
-    let mut app = app(now);
+    let mut app = app(now, false);
     for (input, _) in inputs {
         feed(&mut app, input, now);
         if matches!(input, Input::DriverFailed) {
@@ -730,7 +741,8 @@ fn setup() -> RelaySetup {
     }
 }
 
-fn app(now: Instant) -> App {
+/// One that runs elevated shows no folder and has no restart to offer.
+fn app(now: Instant, elevated: bool) -> App {
     let relay = Relay {
         host_and_port: Shown::new(),
         has_token: false,
@@ -741,9 +753,13 @@ fn app(now: Instant) -> App {
             language: Language::En,
             setup: SetupAtStart::Ready(relay),
             beside: Vec::new(),
-            elevated: false,
+            elevated,
             can_elevate: true,
-            shows_folder: reach_app::ShowsFolder::Yes,
+            shows_folder: if elevated {
+                ShowsFolder::Elevated
+            } else {
+                ShowsFolder::Yes
+            },
             log_folder: PathBuf::from("/logs"),
             command_line: command_line(),
             search_path: SearchPath::ByHand {
@@ -819,6 +835,23 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
                 None => Ok(Removed::OtherContent),
             };
             app.report(Report::CommandLineRemoved(removed), now)
+        }
+        Input::CommandLineIs(there) => {
+            let found = match there {
+                Some(there) => {
+                    CommandLine::offered(Path::new("/a"), Path::new("/b"), *there, *there)
+                }
+                None => CommandLine::NotShipped,
+            };
+            app.report(Report::CommandLineIs(found), now)
+        }
+        Input::Elevation(answer) => {
+            let elevation = match answer {
+                Some(true) => Elevation::Started,
+                Some(false) => Elevation::Failed("why".into()),
+                None => Elevation::Refused,
+            };
+            app.report(Report::Elevation(elevation), now)
         }
     }
 }
@@ -996,9 +1029,9 @@ fn look(app: &App) -> String {
 /// known stays, and there is a summary only if the end was heard. One thing
 /// nobody can know then, whether a session came of a code that was sent; the
 /// screen does not say that there was none.
-fn claims_only_what_is_known(inputs: &[(Input, u64)]) -> Result<(), TestCaseError> {
+fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<(), TestCaseError> {
     let mut now = Instant::now();
-    let mut app = app(now);
+    let mut app = app(now, elevated);
     // Judged by what went in, as above.
     let (mut told, mut over, mut closed, mut late) = (false, false, true, false);
     let mut session = false;
@@ -1242,18 +1275,28 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1536))]
 
     #[test]
-    fn invariant_5_a_host_starts_only_from_a_drawn_screen(inputs in inputs()) {
+    fn invariant_5_a_host_starts_only_from_a_drawn_screen(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         let mut failed = false;
+        // The prompt of Windows is there, or the other app is: two that run at once
+        // could each have a host.
+        let mut elevating = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             failed |= matches!(input, Input::DriverFailed);
+            elevating &= !matches!(input, Input::Elevation(None | Some(false)));
             let offers = app.offers();
-            let starts = feed(&mut app, input, now)
+            let effects = feed(&mut app, input, now);
+            let starts = effects
                 .iter()
                 .filter(|effect| matches!(effect, Effect::StartHost))
                 .count();
+            prop_assert!(starts == 0 || !elevating, "a host beside the prompt");
+            if effects.iter().any(|effect| matches!(effect, Effect::RestartElevated)) {
+                prop_assert!(!elevated && !elevating, "a second prompt");
+                elevating = true;
+            }
             prop_assert!(starts == 0 || !failed, "a host nobody watches");
             if starts > 0 {
                 prop_assert_eq!(starts, 1);
@@ -1269,9 +1312,9 @@ proptest! {
     }
 
     #[test]
-    fn invariant_5_disconnect_is_offered_wherever_a_helper_is_connected(inputs in inputs()) {
+    fn invariant_5_disconnect_is_offered_wherever_a_helper_is_connected(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         // A host that was started and not told to disconnect, and that nothing
         // said is over. Judged by what went in, never by the screen that came of
         // it: a screen that is wrong must not excuse itself.
@@ -1310,15 +1353,15 @@ proptest! {
     }
 
     #[test]
-    fn an_end_screen_claims_only_what_is_known(inputs in inputs()) {
-        claims_only_what_is_known(&inputs)?;
+    fn an_end_screen_claims_only_what_is_known(inputs in inputs(), elevated in any::<bool>()) {
+        claims_only_what_is_known(&inputs, elevated)?;
     }
 
     /// Nor does a host start while it is not known which relay is the next one's.
     #[test]
-    fn the_relay_changes_only_while_there_is_no_host(inputs in inputs()) {
+    fn the_relay_changes_only_while_there_is_no_host(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         // Judged by what went in: whether a host can be there, and what the disk was
         // asked for and has not answered.
         let mut host = false;
@@ -1372,9 +1415,9 @@ proptest! {
     }
 
     #[test]
-    fn an_action_that_is_not_offered_has_no_effect(inputs in inputs()) {
+    fn an_action_that_is_not_offered_has_no_effect(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             // Time alone changes what is offered.
@@ -1392,9 +1435,9 @@ proptest! {
     }
 
     #[test]
-    fn a_code_is_sent_only_by_allow_and_is_what_was_typed(inputs in inputs()) {
+    fn a_code_is_sent_only_by_allow_and_is_what_was_typed(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         // Kept by this test: the digits typed since the request that is open.
         let mut typed = String::new();
         let mut decisions = 0;
@@ -1443,9 +1486,9 @@ proptest! {
 
     /// Otherwise the window would go on showing what is no longer so.
     #[test]
-    fn whatever_changes_the_screen_raises_the_revision(inputs in inputs()) {
+    fn whatever_changes_the_screen_raises_the_revision(inputs in inputs(), elevated in any::<bool>()) {
         let mut now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, elevated);
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             let (before, revision) = (look(&app), app.revision());
@@ -1480,7 +1523,7 @@ proptest! {
         if let Some(says) = end.says {
             says_what_the_table_has(&end.inputs, says)?;
         }
-        claims_only_what_is_known(&end.inputs)?;
+        claims_only_what_is_known(&end.inputs, false)?;
     }
 }
 
@@ -1581,7 +1624,7 @@ proptest! {
         steps in prop::collection::vec(step(), 0..25),
     ) {
         let now = Instant::now();
-        let mut app = app(now);
+        let mut app = app(now, false);
         app.action(Action::GetHelp, now);
         app.event(event(6, 0), now);
         app.event(event(SESSION_ACTIVE, 0), now);
