@@ -11,7 +11,8 @@ unsound = "all"
 ignore = []
 
 # Extended only when `cargo deny check` names a licence.
-# ISC: aws-lc-rs, aws-lc-sys, rustls-webpki and untrusted, all behind TLS.
+# ISC: aws-lc-rs and aws-lc-sys, behind TLS and SSH, rustls-webpki and untrusted,
+# behind TLS, and libloading, behind the window.
 # 0BSD: recvmsg and doctest-file, behind interprocess (local IPC).
 # Zlib: slotmap, behind glow, and foldhash, behind hashbrown (the window).
 [licenses]
@@ -28,8 +29,6 @@ exceptions = [
     { allow = ["BSL-1.0"], crate = "clipboard-win" },
     { allow = ["BSL-1.0"], crate = "error-code" },
 ]
-# MIT is allowed up front; without this an empty dependency graph warns.
-unused-allowed-license = "allow"
 
 [bans]
 multiple-versions = "warn"

@@ -11,19 +11,19 @@ Rules for this codebase where they differ from, or go beyond, ordinary good Rust
 ## Safety
 
 - `#![forbid(unsafe_code)]` at the top of every crate. Where an operating-system API leaves no safe route (Job Objects, process groups, named-pipe permissions), prefer a maintained crate that wraps it. If `unsafe` is truly needed, it goes in that crate's `platform` module, the crate switches to `#![deny(unsafe_code)]` with a scoped `#[allow]`, and every block carries a `// SAFETY:` comment stating the invariant.
-- Code outside tests returns errors instead of panicking. The workspace lints deny `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo` and `unimplemented`. No lint watches arithmetic: on values that come from the network, the invite or local IPC use `checked_*`, `saturating_*` or `try_from`, since an overflow panics in a debug build and wraps in a release. (`clippy::arithmetic_side_effects` is not on: outside tests it reports 65 places, nearly all of them lengths in memory, limits added to the time and the calendar, and an `allow` at each would hide the one that matters.) A panic in the host core is a remote crash.
+- Code outside tests returns errors instead of panicking. The workspace lints deny `clippy::unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo` and `unimplemented`. No lint watches arithmetic: on values that come from the network, the invite or local IPC use `checked_*`, `saturating_*` or `try_from`, since an overflow panics, in a release as in a debug build: `overflow-checks` is on in the release profile, as it is for the fuzz targets, so what is fuzzed is what is shipped. That is the net and not the rule. Where a number is meant to wrap, write `wrapping_*`. (`clippy::arithmetic_side_effects` is not on: outside tests it reports 65 places, nearly all of them lengths in memory, limits added to the time and the calendar, and an `allow` at each would hide the one that matters.) A panic in the host core is a remote crash.
 - The in-test exemptions in `clippy.toml` reach only `#[test]` functions and `#[cfg(test)]` items, not test helpers. So every integration-test file `crates/*/tests/*.rs` starts with `#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]`, and the test-only crate `reach-e2e` carries the same allow at its crate root.
 - Every length, count or size read from the network, the invite, or local IPC is checked against a named constant limit before memory is allocated for it.
 
 ## Errors
 
-- Library crates define error enums with `thiserror`. Variants say what failed in domain terms (`InviteExpired`, `HostKeyMismatch`), not which library complained.
-- `anyhow` appears only in the `reachshell` executable crate.
+- Library crates define error enums with `thiserror`. Variants say what failed in domain terms (`HostKeyMismatch`, `KeyExchangeRefused`), not which library complained.
+- No crate uses `anyhow`. What fails in the `reachshell` executable crate ends as the sentence it prints, a `String`, and an exit code.
 - Error messages shown to the host person are written for a non-technical reader. Error text sent across the connection reveals nothing about why authentication failed.
 
 ## Secrets
 
-- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`, `secrecy`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
+- One-time secrets, private keys and derived key material live in types that zeroize on drop (`zeroize`) and implement no `Display`; `Debug` only hand-written and fully redacted, never derived. This makes printing one a compile error, and debug-printing a containing struct reveals nothing.
 - Secrets are compared with `subtle::ConstantTimeEq`.
 - Randomness comes from the operating system (`getrandom`). There is one function for it per crate, so tests can see every use.
 - Key files are created with owner-only permissions at creation, not fixed up afterwards.
@@ -54,7 +54,7 @@ Every crate added is code all users trust ([ADR 0002](../adr/0002-rust-with-egui
 ## Structure
 
 - Dependency direction between crates is fixed in the [architecture overview](../architecture/overview.md). A new edge between crates is an architecture change.
-- Operating-system differences sit behind a trait in a `platform` module with one file per OS. `cfg` attributes appear there and nowhere else.
+- Operating-system differences sit in a `platform` module. Where whole functions differ it has one file per OS, each with types and functions of the same names, and the module re-exports those of the system it is built for. Only the command runner of `reach-host` has traits for them; a new difference needs none. A `cfg` for an operating system appears there, in build scripts, and in tests and examples, and nowhere else.
 - `reach-host` knows no UI. It emits events; the app and terminal mode are two consumers of the same events.
 - Untrusted text reaches a screen only as `reach_text::Shown`, which only the rules of `reach-text` can make; terminal mode also puts it into sentences of its own with `in_line`, which is the same rule. A front end that filtered for itself would sooner or later let something through that the other does not.
 - The window draws only what `reach-app` hands it. It cannot make a `Shown`, so it has nothing else of foreign origin to draw.

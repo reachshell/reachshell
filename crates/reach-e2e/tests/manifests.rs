@@ -58,3 +58,20 @@ fn a_crate_with_lints_of_its_own_has_all_of_the_workspaces() {
     }
     assert!(copies > 0, "no crate has lints of its own");
 }
+
+/// The fuzz targets stop at an overflow. What is shipped must not go on with a
+/// wrapped number where they would have stopped.
+#[test]
+fn a_release_checks_for_overflow_as_the_fuzz_targets_do() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for manifest in ["Cargo.toml", "fuzz/Cargo.toml"] {
+        let text = std::fs::read_to_string(root.join(manifest)).unwrap();
+        let release = table(&text, "profile.release");
+        assert!(
+            release.iter().any(|line| line == "overflow-checks = true"),
+            "{manifest}: {release:?}"
+        );
+        // A table for one package would take it out again.
+        assert!(!text.contains("overflow-checks = false"), "{manifest}");
+    }
+}

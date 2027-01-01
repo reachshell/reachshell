@@ -4,7 +4,7 @@ This is a tool that hands out remote command execution. Tests are how we know th
 
 ## Test-first
 
-Work proceeds red, green, refactor: write a test that fails for the right reason, make it pass with the least code, then tidy. A change without a test that would have failed before it is incomplete. For a bug, the first commit is the test that reproduces it.
+Work proceeds red, green, refactor: write a test that fails for the right reason, make it pass with the least code, then tidy. A change without a test that would have failed before it is incomplete. For a bug, the work starts with the test that reproduces it. How the failure is kept is under "Rules".
 
 ## Layers
 
@@ -37,6 +37,7 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 - **Tests that need an elevated process** (Windows) are named `as_elevated_…`, and the test of invariant 11 is one of them under its own name. Elsewhere they skip themselves, visibly, and pass; where `REQUIRE_ELEVATED_TESTS` is set they fail instead. A CI step on Windows, whose runner is elevated, sets it, and fails if none ran or if one did not say `as elevated: checked`. A session over OpenSSH as an administrator is elevated too; one as a standard account has medium integrity, which is a way to run the tests that want no elevation (seen on Windows 11, VM, 2027-01-01, where `invariant_11_…` of `reach-host`, `a_command_gets_the_environment_of_the_host_as_it_is` and `the_hosts_of_the_app_itself_hold_a_session` passed so). Two tests of `reach-gui` run only where the variable is set, and skip themselves, visibly, in any other elevated process: for a moment they change which program Windows starts for this user (`as_elevated_a_planted_…`). Their keys must not be there before, are removed one by one by name, and are volatile, so that those of a test that was killed do not outlast the sign-in. Two tests do the opposite and skip themselves, visibly, where the process is elevated, and so on CI: `command_files_stay_in_the_profile_when_temp_is_redirected` in `reach-host` and `the_hosts_of_the_app_itself_hold_a_session` in `reach-e2e`. Nothing moves the command files of an elevated host out of the real profile, which no test writes into. So `Runner::new()` as an elevated host runs it, which makes the folder at its usual place, runs in no test of CI: that is a manual step on Windows, a whole session with an app that was restarted as administrator (done on the VM on 2027-01-01, at `0226a61`). What stands for a program that is not elevated is a thread or a process one integrity level down: a thread with a lowered token where `unsafe` is allowed, in the tests of a `platform` module, and elsewhere a copy of the test program whose file is labelled Medium with `icacls`.
 - **A fuzz finding becomes a unit test** with the offending input, committed with the fix.
 - **Every guard is seen to fail without its test.** A guard is a check whose only purpose is to refuse, bound or protect: an ownership check, a limit, a re-check after taking a lock, a refusal branch. Each has a test that is shown to fail when the guard is removed. The author shows this before review: remove or neutralise the guard, name the test that goes red, restore it; the change description or report lists guard → test → observed failure. A guard for which no such test can be written (a race too narrow to hit) says so in a comment at the guard and in the change description, with what was tried. Test-first covers what was thought of before writing; guards added while writing are exactly what it misses, and a green test proves nothing until it has been seen red against the thing it guards.
+- **Red first is shown, not committed.** The test and the change that makes it pass are in one commit, so that no commit is red on purpose and `git bisect` can use each. The proof is the failing run on the author's computer, before the change or with it taken out again: the pull request quotes the test's name and its message. A test that can only fail on another system is pushed without the change to a throwaway branch `proof/<topic>`, never to the branch of the pull request. The pull request links the CI run and quotes the failure as well, since a run's log is not kept for ever, and the branch is deleted afterwards. Commits from before this rule stay as they are, some of them red.
 - **Flaky means broken.** A test that fails intermittently is fixed or deleted the day it is noticed, never retried.
 
 ## Limits of the runners
@@ -44,6 +45,8 @@ Work proceeds red, green, refactor: write a test that fails for the right reason
 The app for Linux is built on GitHub's `ubuntu-22.04` runner, for a glibc that is old enough (`prerelease.yml`). GitHub has jobs on it fail on purpose on days from 23 March 2027 on and retires it on 17 April 2027. Until then the job needs another home, such as a container of Ubuntu 22.04, or the app a newer minimum than glibc 2.35.
 
 `reach-gui` is not among the crates that the nightly mutation run changes: it has about 950 places to change, and its tests take about a minute for each, which is more than the 350 minutes that a job may take. It needs its own split before it can join.
+
+The check of a push may take 30 minutes on Linux and macOS and 45 on Windows, where it usually takes 16 to 22, and 29 without the cache of `cargo-deny` and `cargo-audit`.
 
 ## End-to-end harness
 
@@ -79,18 +82,18 @@ What holds a step of the product back is no such entry point. The seven there ar
 RUSTUP_TOOLCHAIN=nightly fuzz/run.sh invite 60
 ```
 
-The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed.
+The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed. In CI a cache for each target carries it from a run that passed to the next one. An input that makes a target fail is kept as an artifact of the run for three days only, because others can download it before the flaw is fixed: fetch it at once, and make it the unit test.
 
 Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
 
 ## CI
 
-Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority.
+Every push: format, clippy, `cargo deny`, `cargo audit`, all test layers on Windows, macOS and Linux, short fuzz run (Linux). Nightly (`nightly.yml`): long fuzz run, dependency advisory check, the whole suite ten times on each system (five of them with every core busy), and a mutation run. A red main branch is the top priority. When the tests fail on the project's own Mac, their output is an artifact of the run, `test-output-macos-<attempt>`, for 14 days.
 
 Every push to main also builds the unsigned pre-release downloads (`prerelease.yml`): the command-line program by itself, and the app with the command-line program beside it. Every check is made on what comes out of the packed archive (for the command-line program by itself, on the files that are uploaded):
 
 - *Every download* (`packaging/check-archive.sh`): it holds the files it should and no other, so no `reachshell-setup.txt`; `README.txt` says that the program is unsigned, what each system says about that and what each licence file is for, in the app's download also how to unpack it, what the person does after the setup text and what the helper does, and has no setup text in it; `SHA256SUMS` holds and lists every file. The programs start and say their version.
-- *Windows*: the app is a window program, loads libraries from the system directory only and carries its version; neither program needs the Visual C++ runtime.
+- *Windows*: the app is a window program and carries its version; the libraries that either program names are loaded from the system directory only, and neither needs the Visual C++ runtime.
 - *macOS*: the bundle has no key that would hide the app, both programs are linked for the oldest macOS that it names, and the ad hoc signature holds, that of the program inside too.
 - *Linux*: the app needs no glibc above 2.35 and no library but those of glibc and `libgcc_s`; without a display it says so and exits 2; on a display without a screen (Xvfb, `packaging/check-display.sh`) it stays up for 5 seconds and ends within 10 seconds of `SIGTERM` with exit code 0. The command-line program is static.
 

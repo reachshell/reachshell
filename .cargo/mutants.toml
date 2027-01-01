@@ -79,8 +79,9 @@ exclude_re = [
     # left out. The front end is told in any case, which is tested.
     'reach-host/src/exec\.rs:\d+:\d+: replace > with (==|<|>=) in Commands::command$',
     # reach-host: the most that is still read from the pipe of a killed command.
-    # Still more than a pipe holds, which is all it has to be.
-    'reach-host/src/runner/mod\.rs:68:34: replace \* with \+$',
+    # Still more than a pipe holds, which is all it has to be. Named by column: a
+    # constant has no name here, and no other one in the file has its `*` there.
+    'reach-host/src/runner/mod\.rs:\d+:34: replace \* with \+$',
     # reach-host: when this is reached nobody can use the invite any more: the
     # connector is gone and no connection is served. What ends an invite before
     # that is tested (invariant 4).
