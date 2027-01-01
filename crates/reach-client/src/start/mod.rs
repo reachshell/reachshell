@@ -46,6 +46,10 @@ const MAX_ANSWER: u64 = 4096;
 /// signing in each have their own limit, so only one that is stuck takes longer.
 pub const START_PATIENCE: Duration = CONNECT_TIMEOUT.saturating_mul(6);
 
+/// How long the look at the notes may take. The disk may stand still, and without
+/// that look there is a session all the same.
+const LOOK_LIMIT: Duration = Duration::from_secs(5);
+
 /// Which variables of this program's environment a process started by
 /// [`spawn_detached`] does not get. On Windows, where the system takes no notice
 /// of it, the case of letters makes no difference.
@@ -114,7 +118,8 @@ pub struct Started {
 }
 
 /// Starts a session process, hands it the invite on its standard input and waits
-/// for its answer. Needs a tokio runtime.
+/// for its answer, [`START_PATIENCE`] at most. The look at the notes before that has
+/// a short limit of its own. Needs a tokio runtime.
 ///
 /// A session process that gives no code is ended, and so is one whose start is
 /// dropped before it answers: it has the invite. One that gave its code stays.
@@ -144,12 +149,23 @@ pub async fn start_session_with(
 ) -> Result<Started, StartError> {
     validate_name(request.name).map_err(|error| StartError::Told(error.to_string()))?;
     let (notes, name) = (sockets.clone(), request.name.to_owned());
-    let looked = blocking(move || {
+    let look = move || {
         notes.clear_old_notes(ENDED_NOTE_MAX_AGE);
         notes.in_place_of_note(&name)
-    });
-    // Without that look there is a session all the same.
-    let in_place_of_note = looked.await.ok().flatten();
+    };
+    start_after(look, request, invite, patience).await
+}
+
+/// Starts it once `look` has said what stands in the place of its note, or has taken
+/// too long for that.
+async fn start_after(
+    look: impl FnOnce() -> Option<(PathBuf, io::Error)> + Send + 'static,
+    request: &StartRequest<'_>,
+    invite: &Zeroizing<String>,
+    patience: Duration,
+) -> Result<Started, StartError> {
+    let looked = timeout(LOOK_LIMIT.min(patience), blocking(look)).await;
+    let in_place_of_note = looked.ok().and_then(Result::ok).flatten();
 
     let arguments = [
         "session-daemon".into(),
@@ -265,6 +281,37 @@ mod tests {
                 "{none:?}"
             );
         }
+    }
+
+    #[test]
+    fn the_look_at_the_notes_has_five_seconds() {
+        assert_eq!(LOOK_LIMIT, Duration::from_secs(5));
+    }
+
+    /// As on a disk that stands still. That the program is then asked for shows that
+    /// the start went on.
+    #[tokio::test]
+    async fn a_look_at_the_notes_that_never_ends_does_not_hold_up_the_start() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let look = move || {
+            let _ = released.recv();
+            None
+        };
+        let request = StartRequest {
+            program: Path::new("/nonexistent/program"),
+            name: "fw",
+            label: "test",
+            withheld: Withheld::Prefix("REACHSHELL_"),
+            directory: None,
+            given: &[],
+        };
+        let invite = Zeroizing::new("made up".to_owned());
+        let started = start_after(look, &request, &invite, Duration::from_millis(50));
+        let started = timeout(Duration::from_secs(20), started).await;
+        // The runtime of this test waits for the thread of the look.
+        drop(release);
+        let why = started.expect("it waits for the look").err();
+        assert!(matches!(why, Some(StartError::Program(_))), "{why:?}");
     }
 
     #[tokio::test]
