@@ -12,6 +12,7 @@ mod frame;
 mod model;
 mod platform;
 mod screen;
+pub mod search_path;
 mod settings;
 mod text;
 mod value;
