@@ -133,6 +133,19 @@ jobs:
           file "$PROGRAM" | grep -E 'static-pie linked|statically linked'
           # ldd fails on some static programs; what it says is what counts.
           { ldd "$PROGRAM" 2>&1 || true; } | grep -E 'statically linked|not a dynamic executable'
+      - name: The Windows program takes libraries from the system only
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.collect.outputs.program }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          $flag = (& $dumpbin /loadconfig $env:PROGRAM) -match 'Dependent Load Flag'
+          "${env:PROGRAM}: $flag"
+          # LOAD_LIBRARY_SEARCH_SYSTEM32
+          if (-not ($flag -match '^\s*0*800 Dependent Load Flag')) { throw 'libraries beside the program would be loaded' }
       - name: The Windows program needs no Visual C++ runtime
         if: runner.os == 'Windows'
         shell: pwsh
@@ -334,7 +347,7 @@ jobs:
           said="$("$COMMAND_LINE" --version)"
           echo "$said"
           [ "$said" = "reachshell $VERSION" ]
-      - name: The Windows app opens no console and takes libraries from the system only
+      - name: The Windows app opens no console
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
         env:
@@ -346,10 +359,22 @@ jobs:
           $subsystem = (& $dumpbin /headers $env:PROGRAM) -match 'subsystem \('
           $subsystem
           if (-not ($subsystem -match '^\s*2 subsystem \(Windows GUI\)')) { throw 'not a window program' }
-          $flag = (& $dumpbin /loadconfig $env:PROGRAM) -match 'Dependent Load Flag'
-          $flag
-          # LOAD_LIBRARY_SEARCH_SYSTEM32
-          if (-not ($flag -match '^\s*0*800 Dependent Load Flag')) { throw 'libraries beside the program would be loaded' }
+      - name: The Windows programs take libraries from the system only
+        if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
+        shell: pwsh
+        env:
+          PROGRAM: ${{ steps.name.outputs.program }}
+          COMMAND_LINE: ${{ steps.name.outputs.command_line }}
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          if (-not $dumpbin) { throw 'dumpbin not found' }
+          foreach ($program in $env:PROGRAM, $env:COMMAND_LINE) {
+            $flag = (& $dumpbin /loadconfig $program) -match 'Dependent Load Flag'
+            "${program}: $flag"
+            # As above.
+            if (-not ($flag -match '^\s*0*800 Dependent Load Flag')) { throw "libraries beside $program would be loaded" }
+          }
       - name: The Windows programs need no Visual C++ runtime
         if: ${{ !cancelled() && steps.pack.outcome == 'success' && runner.os == 'Windows' }}
         shell: pwsh
