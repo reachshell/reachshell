@@ -40,6 +40,7 @@ use reach_app::{
 };
 
 use look::{GAP, Tone};
+use reach_proto::ids::FINGERPRINT_LINE_LEN;
 use turn::{By, Turn, drop_keys};
 
 /// Draws the screen, with one control for each offer and no other, and adds what
@@ -92,11 +93,11 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
 /// of its own, laid out by itself, as it is. Nothing in it is a link or a format,
 /// and the letters are those of no sentence of the program.
 pub(crate) fn foreign(ui: &mut Ui, text: &Shown) {
-    ui.add(Label::new(letters(text)).wrap().selectable(true));
+    ui.add(Label::new(letters(text.as_str())).wrap().selectable(true));
 }
 
-fn letters(text: &Shown) -> egui::RichText {
-    egui::RichText::new(text.as_str()).monospace()
+fn letters(text: &str) -> egui::RichText {
+    egui::RichText::new(text).monospace()
 }
 
 /// The ground beside foreign text that has a margin, and the space behind it.
@@ -111,14 +112,32 @@ fn relay_name(ui: &mut Ui, name: &Shown) {
         foreign(ui, name);
         return;
     }
-    let lines = foreign_lines(ui, name, width - MARGIN - BEHIND_MARGIN);
+    beside_margin(ui, width, name.as_str(), |ui| foreign(ui, name));
+}
+
+/// The fingerprint of a device key, which the host core writes, in two lines of whole
+/// groups at any size of the window. The second has the sign of a line that goes on.
+fn fingerprint(ui: &mut Ui, device: &str) {
+    let first = device.get(..FINGERPRINT_LINE_LEN).unwrap_or(device);
+    // A little more, so that rounding does not cut off a group.
+    let line = lines_of(ui, first, f32::INFINITY).size().x + 1.0;
+    beside_margin(ui, line + MARGIN + BEHIND_MARGIN, device, |ui| {
+        ui.add(Label::new(letters(device)).wrap().selectable(true));
+    });
+}
+
+/// What `add` draws of this text, in the letters of foreign text and as wide as this
+/// with a margin of the program's, which has a sign on each line that goes on from the
+/// one above.
+fn beside_margin(ui: &mut Ui, width: f32, text: &str, add: impl FnOnce(&mut Ui)) {
+    let lines = lines_of(ui, text, width - MARGIN - BEHIND_MARGIN);
     let (_, rect) = ui.allocate_space(egui::vec2(width, lines.size().y));
     let left = rect.left() + MARGIN;
-    let text = UiBuilder::new().max_rect(rect.with_min_x(left + BEHIND_MARGIN));
-    let mut text = ui.new_child(text);
+    let beside = UiBuilder::new().max_rect(rect.with_min_x(left + BEHIND_MARGIN));
+    let mut beside = ui.new_child(beside);
     let output = reach_app::Margin::Output;
-    look::margin(&mut text, rect.with_max_x(left), &lines, output, output);
-    foreign(&mut text, name);
+    look::margin(&mut beside, rect.with_max_x(left), &lines, output, output);
+    add(&mut beside);
 }
 
 /// How high [`relay_name`] is in this width.
@@ -133,6 +152,10 @@ fn relay_name_height(ui: &Ui, name: &Shown, width: f32) -> f32 {
 
 /// The lines in which [`foreign`] draws this text in this width.
 fn foreign_lines(ui: &Ui, text: &Shown, width: f32) -> Arc<egui::Galley> {
+    lines_of(ui, text.as_str(), width)
+}
+
+fn lines_of(ui: &Ui, text: &str, width: f32) -> Arc<egui::Galley> {
     let wrap = Some(egui::TextWrapMode::Wrap);
     let text = egui::WidgetText::from(letters(text));
     text.into_galley(ui, wrap, width, egui::TextStyle::Body)

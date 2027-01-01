@@ -1,7 +1,11 @@
 //! The approval: the code boxes, and who asks.
 
+use std::time::Duration;
+
 use egui::{Event, Key};
-use reach_app::{Action, Control, KEYS_AFTER, Language, Screen, Text};
+use reach_app::{Action, Control, KEYS_AFTER, Language, Screen, Text, Value, fill};
+use reach_host::HostEvent;
+use reach_proto::ids::DeviceKeyFingerprint;
 
 use super::{are, boxes, click, key, tab_to};
 use crate::draw::scripted::{
@@ -163,10 +167,70 @@ fn the_fingerprint_is_shown_whole() {
                 panic!("not the approval");
             };
             let device = approval.device.clone();
-            assert!(device.starts_with("SHA256:") && device.len() == 50);
-            let painted = Window::of(frame).text(&device);
+            assert_eq!(device, DeviceKeyFingerprint([7; 32]).to_string());
+            let window = Window::of(frame);
+            let painted = window.text(&device);
             assert!(painted.clip.contains_rect(painted.rect));
+            // In two lines of whole groups, and the second says that it goes on.
+            let halves = device.split_at(40);
+            assert_eq!(painted.said, [halves.0, halves.1]);
+            let signs = window.texts("+");
+            assert_eq!(signs.len(), 1);
+            assert_eq!(signs[0].at.y, painted.lines[1]);
+            assert!(signs[0].rect.right() < painted.rect.left());
         }
+    }
+}
+
+/// Six digits above the boxes for six digits could be typed into them (threat 24),
+/// and who holds an invite can try keys until they like the digits.
+#[test]
+fn invariant_12_no_shown_fingerprint_has_a_digit() {
+    let app = asked_a_while_ago(Language::En, "anna");
+    let mut window = Window::of(frame_of(&app));
+    let left = vec![("time", Value::Clock(Duration::ZERO))];
+    let left = fill(&(Text::TimeToAnswer, left), Language::En);
+    let mut check = |device: [u8; 32]| {
+        let device = DeviceKeyFingerprint(device);
+        let mut app = invited(Language::En);
+        let event = HostEvent::ApprovalRequested {
+            label: "anna".to_owned(),
+            device,
+            elevated: false,
+        };
+        app.event(event, std::time::Instant::now());
+        let mut frame = frame_of(&app);
+        if let Screen::Approval(approval) = &mut frame.screen {
+            approval.left = Duration::ZERO;
+        }
+        window.harness.state_mut().frame = frame;
+        window.harness.step();
+        let painted = window.painted();
+        // The time left is the program's, and the one thing here with digits.
+        let digits = |text: &&str| text.contains(char::is_numeric) && *text != left;
+        let texts = painted.iter().map(|one| one.text.as_str());
+        assert_eq!(texts.filter(digits).collect::<Vec<_>>(), [""; 0]);
+        assert!(!window.told().iter().any(|told| digits(&told.as_str())));
+        let shown = window.text(&device.to_string());
+        assert_eq!(shown.said.concat().parse(), Ok(device));
+    };
+    // Those that read "123456781234…" in base64, as digits in hex, or in ASCII.
+    let base64 = [0xd7, 0x6d, 0xf8, 0xe7, 0xae, 0xfc];
+    check(std::array::from_fn(|at| base64[at % 6]));
+    check(std::array::from_fn(|at| [0x12, 0x34, 0x56][at % 3]));
+    check(std::array::from_fn(|at| b"483921"[at % 6]));
+    for byte in 0..=u8::MAX {
+        check([byte; 32]);
+    }
+    // Keys as they come, the same in every run (xorshift).
+    let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+    for _ in 0..256 {
+        check(std::array::from_fn(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()[0]
+        }));
     }
 }
 
