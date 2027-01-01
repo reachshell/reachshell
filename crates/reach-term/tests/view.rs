@@ -440,6 +440,7 @@ fn every_reason_has_a_sentence_of_its_own() {
         EndReason::AuditFailed,
         EndReason::TooManyRefusals,
         EndReason::HelperStalled,
+        EndReason::HostFailed,
     ]
     .map(|reason| HostEvent::SessionEnded { reason });
     let spent = [

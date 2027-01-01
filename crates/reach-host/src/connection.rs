@@ -28,6 +28,7 @@ use crate::channels::{Channels, Request};
 use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
+use crate::planted::Planted;
 use crate::policy::AdmissionPolicy;
 use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
 use crate::runner::{RunError, Runner};
@@ -151,6 +152,7 @@ pub(crate) struct Setup {
     pub(crate) backlog: Backlog,
     /// The command tasks that exist.
     pub(crate) live_tasks: Arc<AtomicUsize>,
+    pub(crate) planted: Planted,
     /// Records the log takes before it fails, for the tests of a failing disk.
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
@@ -401,6 +403,7 @@ fn reason_text(end: EndReason) -> &'static str {
         EndReason::AuditFailed => "the audit log could not be written",
         EndReason::TooManyRefusals => "the helper had too many commands refused",
         EndReason::HelperStalled => "the helper stopped taking the output",
+        EndReason::HostFailed => "the host failed",
     }
 }
 
@@ -529,6 +532,7 @@ impl FrontEnd<'_> {
                         events: self.events.clone(),
                         backlog: setup.backlog.clone(),
                         live: setup.live_tasks.clone(),
+                        planted: setup.planted.clone(),
                         elevated,
                         handle: connection.handle.clone(),
                         channels: running.channels.clone(),
@@ -565,6 +569,7 @@ impl FrontEnd<'_> {
                     Fault::Audit => Outcome::over(EndReason::AuditFailed),
                     Fault::FrontEnd => Outcome::host_closed(),
                     Fault::HelperStalled => Outcome::over(EndReason::HelperStalled),
+                    Fault::Panicked => Outcome::over(EndReason::HostFailed),
                 },
                 () = running.channels.refused_too_often() => {
                     return Outcome::over(EndReason::TooManyRefusals);
@@ -578,7 +583,11 @@ impl FrontEnd<'_> {
                 }
                 // Reaped as they finish, and never more of them than there are
                 // places for commands.
-                Some(_) = running.tasks.join_next() => {}
+                // A panic is caught in the task, which then says so as a fault. One
+                // that is lost all the same leaves something without its end.
+                Some(ended) = running.tasks.join_next() => if ended.is_err() {
+                    return Outcome::over(EndReason::HostFailed);
+                },
                 Some(request) = running.requests.recv(),
                     if running.tasks.len() < MAX_CONCURRENT_COMMANDS =>
                 {

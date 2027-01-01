@@ -43,7 +43,8 @@ use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio::time::timeout;
 
 use crate::events::HostEvent;
-use crate::exec::{Commands, Fault, Piece, Refusal, Wire, reason, send};
+use crate::exec::{Commands, Fault, Moving, Open, Piece, Refusal, Wire, reason, send};
+use crate::planted::PanicAt;
 use crate::runner::working_directory;
 
 /// The failure of a transfer whose helper, channel or session went away: the
@@ -51,7 +52,7 @@ use crate::runner::working_directory;
 const CUT_SHORT: Failure = Failure::Mismatch;
 
 /// How many bytes of content were written or sent, and their SHA-256.
-type Moved = (u64, [u8; TRANSFER_HASH_LEN]);
+pub(crate) type Moved = (u64, [u8; TRANSFER_HASH_LEN]);
 
 /// What is next in the stream of a push.
 #[derive(Debug, PartialEq, Eq)]
@@ -387,12 +388,18 @@ impl Transfer {
     }
 }
 
+/// Why a transfer failed, as the helper reads it on standard error.
+pub(crate) fn failed(failure: Failure) -> Piece {
+    (true, Bytes::from(format!("{}\n", failure.line())))
+}
+
 impl Commands {
     /// Runs one transfer to its end. Dropping the future removes the file beside
     /// a target.
     pub(crate) async fn transfer(
         &self,
         transfer: Transfer,
+        open: &mut Open,
         mut wire: Wire,
         permit: Arc<OwnedSemaphorePermit>,
     ) {
@@ -406,8 +413,12 @@ impl Commands {
                 .end(wire, rest, EXIT_REACHSHELL_ERROR.into(), true, permit)
                 .await;
         }
-        let shown = self.tell(event).await;
-        let mut moved = (0, Sha256::digest(b"").into());
+        let Moving { moved, .. } = open.transfer.insert(Moving {
+            seq,
+            moved: (0, Sha256::digest(b"").into()),
+        });
+        open.shown = self.tell(event).await;
+        let shown = open.shown;
         let ended = if !shown {
             // No live view, so nothing is read or written.
             self.fault(Fault::FrontEnd);
@@ -416,10 +427,10 @@ impl Commands {
             tracing::info!(seq, "transfer");
             match transfer {
                 Transfer::Push(header, intake) => {
-                    self.receive(header, &intake, &mut wire, &mut moved).await
+                    self.receive(header, &intake, &mut wire, moved).await
                 }
                 Transfer::Pull(header, permits) => self
-                    .send_file(header, &permits, &mut wire, &mut moved)
+                    .send_file(header, &permits, &mut wire, moved)
                     .await
                     .map(|()| TransferResult::Done),
             }
@@ -433,8 +444,7 @@ impl Commands {
             Err(failure) => {
                 tracing::info!(seq, ?failure, "transfer failed");
                 let (line, status) = if shown {
-                    let line = format!("{}\n", failure.line());
-                    ((true, Bytes::from(line)), EXIT_TRANSFER_FAILED)
+                    (failed(failure), EXIT_TRANSFER_FAILED)
                 } else {
                     // Not begun, which is no reason a transfer fails for.
                     (reason(Refusal::NoLiveView), EXIT_REACHSHELL_ERROR)
@@ -444,6 +454,15 @@ impl Commands {
             }
         };
 
+        let told = self.transfer_finished(open, result).await;
+        self.end(wire, rest, status, !told, permit).await;
+    }
+
+    /// The end of the transfer that is open, if one is, as for a command.
+    pub(crate) async fn transfer_finished(&self, open: &mut Open, result: TransferResult) -> bool {
+        let Some(Moving { seq, moved }) = open.transfer.take() else {
+            return true;
+        };
         let (size, sha256) = (moved.0, HEXLOWER.encode(&moved.1));
         let record = Record::TransferFinished {
             seq,
@@ -451,22 +470,13 @@ impl Commands {
             size,
             sha256: sha256.clone(),
         };
-        let recorded = self.log.append(record).await.is_ok();
-        if !recorded {
-            self.fault(Fault::Audit);
-        }
         let event = HostEvent::TransferFinished {
             seq,
             result,
             size,
             sha256,
         };
-        let told = shown && self.tell(event).await;
-        if shown && !told {
-            self.fault(Fault::FrontEnd);
-        }
-        self.end(wire, rest, status, !recorded || !told, permit)
-            .await;
+        self.finished(record, event, open.shown).await
     }
 
     /// Hands something of a running transfer to the connection: all of it, or on
@@ -520,6 +530,7 @@ impl Commands {
                 Ok((incoming, written))
             })
             .await?;
+            self.planted.here(PanicAt::Work);
             if block {
                 let told = match intake.written() {
                     Ok(()) => self.hand_on(wire, Bytes::from_static(&[ACK])).await,
@@ -605,6 +616,7 @@ impl Commands {
             permits.leaves(bytes.len())?;
             self.hand_on(wire, bytes.into()).await?;
             *moved = read;
+            self.planted.here(PanicAt::Work);
         }
         // The last block needed no further permission, so nothing has looked
         // since at what the helper said.

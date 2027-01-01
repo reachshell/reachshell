@@ -11,6 +11,8 @@
 #[path = "../../tests/common/mod.rs"]
 mod common;
 mod disconnect;
+#[cfg(debug_assertions)] // No other build can plant a panic.
+mod panics;
 mod slow_disk;
 
 use crate::HostEvents;

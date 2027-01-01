@@ -2,7 +2,8 @@
 //! thread panics when the test says so. The third argument is which: `thread` for
 //! one of its own, `task` for a worker of the runtime, where the panic is caught
 //! and the program would go on. `held` is `thread`, and the end of the program is
-//! held up at its first step until the test says so.
+//! held up at its first step until the test says so. `request` is the task of the
+//! next command, which ends the session and not the program.
 
 mod support;
 
@@ -42,6 +43,17 @@ fn main() {
     }
     support::session(&driver);
     support::told();
+    if what == "request" {
+        // No other panic can be planted in the host core, and none in a release.
+        #[cfg(debug_assertions)]
+        if let Some(host) = support::HOST.get() {
+            host.plant_a_panic(reach_host::PanicAt::Work);
+        }
+        println!("planted");
+        support::ended(&driver);
+        support::told();
+        return;
+    }
     if what == "task" {
         let task = runtime.spawn(async { panics() });
         let _ = runtime.block_on(task);
