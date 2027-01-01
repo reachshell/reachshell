@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 
 use reach_proto::setup::{RelaySetup, SetupError};
 use reach_text::shown_line;
+use tempfile::NamedTempFile;
 use zeroize::Zeroizing;
 
 use crate::model::path;
@@ -323,6 +324,11 @@ impl Store {
     /// one before or this one, and a link that has the name is replaced, not
     /// followed.
     fn write(&self, name: &str, line: &str) -> io::Result<()> {
+        self.put_in_place(self.written_beside(name, line)?, name)
+    }
+
+    /// The first step: the whole file, beside its name.
+    pub(crate) fn written_beside(&self, name: &str, line: &str) -> io::Result<NamedTempFile> {
         let directory = self.directory.as_ref().ok_or(io::ErrorKind::NotFound)?;
         platform::create_private_dir(directory)?;
         let mut file = tempfile::Builder::new()
@@ -334,6 +340,12 @@ impl Store {
         file.write_all(line.as_bytes())?;
         file.write_all(b"\n")?;
         file.as_file().sync_all()?;
+        Ok(file)
+    }
+
+    /// The second: it takes the name, or the one before stays and this says why.
+    pub(crate) fn put_in_place(&self, file: NamedTempFile, name: &str) -> io::Result<()> {
+        let directory = self.directory.as_ref().ok_or(io::ErrorKind::NotFound)?;
         // What is not kept removes itself.
         file.persist(directory.join(name))
             .map_err(|error| error.error)?;
@@ -396,7 +408,12 @@ fn bounded(content: impl Read) -> Result<Zeroizing<Vec<u8>>, Unusable> {
 
 /// Removes a file, or a link and not what it leads to, if there is one.
 fn remove(file: &Path) -> io::Result<()> {
-    match fs::remove_file(file) {
+    gone(fs::remove_file(file))
+}
+
+/// It counts as removed if there was nothing.
+fn gone(removed: io::Result<()>) -> io::Result<()> {
+    match removed {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
         _ => Ok(()),
     }
@@ -419,7 +436,7 @@ fn remove_leftovers(directory: &Path, name: &str) -> io::Result<()> {
             .is_some_and(|found| is_leftover(found, name));
         // This app makes no directory with such a name.
         if is_one && !entry.file_type()?.is_dir() {
-            done = done.and(remove(&entry.path()));
+            done = done.and(gone(platform::remove_leftover(&entry.path())));
         }
     }
     done

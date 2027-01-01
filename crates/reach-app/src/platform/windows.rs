@@ -8,7 +8,8 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
 
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 use crate::Unusable;
@@ -55,4 +56,76 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
 #[must_use]
 pub fn folder_of(program: &Path) -> Option<&Path> {
     program.parent()
+}
+
+/// Removes a file that a write left beside the name it was for, or a link and not
+/// what it leads to.
+pub(crate) fn remove_leftover(path: &Path) -> io::Result<()> {
+    opened_to_remove(path).map(drop)
+}
+
+/// The file at `path`, which is gone once this is closed.
+fn opened_to_remove(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::{Language, Store};
+
+    /// What Windows says if somebody has the file open and does not share what is
+    /// asked for: `ERROR_SHARING_VIOLATION`.
+    const IN_USE: Option<i32> = Some(32);
+
+    fn names(directory: &Path) -> Vec<String> {
+        let entries = fs::read_dir(directory).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        names.collect()
+    }
+
+    /// Two that store at once: the second takes the new file of the first for a
+    /// leftover. If that file could still take its name, what was stored would go
+    /// with it, and the first would say that it was kept.
+    #[test]
+    fn what_is_being_removed_cannot_become_the_stored_file() {
+        for name in ["relay_setup", "language"] {
+            let place = tempfile::tempdir().unwrap();
+            let store = Store::new(Some(place.path().to_owned()), None);
+            store.set_language(Language::De).unwrap();
+            let directory = place.path().join("reachshell");
+            let stored = directory.join(name);
+            fs::write(&stored, "the one before").unwrap();
+            let new = store.written_beside(name, "the new one").unwrap();
+            let removal = opened_to_remove(new.path()).unwrap();
+            let told = store.put_in_place(new, name);
+            drop(removal);
+            assert_eq!(fs::read_to_string(&stored).unwrap(), "the one before");
+            assert_eq!(told.unwrap_err().raw_os_error(), IN_USE);
+            assert!(!names(&directory).iter().any(|name| name.ends_with(".new")));
+        }
+    }
+
+    /// The other order: what is being renamed is not removed.
+    #[test]
+    fn what_is_being_renamed_is_left_alone() {
+        let place = tempfile::tempdir().unwrap();
+        let file = place.path().join("relay_setup.aB3dE9.new");
+        fs::write(&file, "the new one").unwrap();
+        // As the system opens a file to rename it.
+        let renaming = OpenOptions::new().access_mode(DELETE).open(&file).unwrap();
+        let told = remove_leftover(&file);
+        drop(renaming);
+        assert_eq!(fs::read_to_string(&file).unwrap(), "the new one");
+        assert_eq!(told.unwrap_err().raw_os_error(), IN_USE);
+        // And nobody is in its way afterwards.
+        remove_leftover(&file).unwrap();
+        assert!(names(place.path()).is_empty());
+    }
 }

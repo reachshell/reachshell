@@ -85,6 +85,13 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// Removes a file that a write left beside the name it was for, or a link and not
+/// what it leads to. The name goes and nothing else: if the file has another one by
+/// then, it keeps that.
+pub(crate) fn remove_leftover(path: &Path) -> io::Result<()> {
+    std::fs::remove_file(path)
+}
+
 /// The folder in which a person sees the app: that of the program, on macOS that of
 /// the bundle it is in.
 #[must_use]
