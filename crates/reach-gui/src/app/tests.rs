@@ -798,6 +798,20 @@ async fn on_a_low_screen_the_first_frame_maximises_the_window_and_later_ones_do_
     }
 }
 
+/// The toolkit gets its app only from here. In this one it has no window, which Windows
+/// needs, and the other systems do not.
+#[tokio::test]
+async fn a_window_that_windows_cannot_be_had_to_draw_is_said_and_opens_all_the_same() {
+    let (window, _ends) = parts(scripted::started(EN, false));
+    let created = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut said = Vec::new();
+    let _app = Unmade::new(window).made(&created, |line| said.push(line));
+    let sentence = "reachshell-app cannot draw its window while a menu of it is open. If one \
+                    stays open during a session, the session ends.";
+    let expected = if cfg!(windows) { &[sentence][..] } else { &[] };
+    assert_eq!(said, expected);
+}
+
 /// A session that ended while its window could not draw. What was on the screen by then
 /// is not true any more, and the first frame that is drawn again says so. A press that was
 /// meant for the old screen finds the new one.

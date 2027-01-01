@@ -17,6 +17,7 @@ use eframe::egui_wgpu::WgpuSetupCreateNew;
 use reach_app::search_path::{MOST_OF_PATH, can_be_entry, fits, with_entry, without_entry};
 use reach_app::{Elevation, SearchPath, ShowsFolder};
 use reach_host::is_elevated;
+use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_ENVIRONMENT, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
     ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM,
@@ -48,6 +49,16 @@ use super::Launch;
 
 mod drawing;
 pub(crate) use drawing::keep_drawing;
+mod place;
+pub(crate) use place::is_all_in_sight;
+
+/// The number of the toolkit's window, if it has one.
+fn window_of(toolkit: &impl HasWindowHandle) -> Option<isize> {
+    match toolkit.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(window) => Some(window.hwnd.get()),
+        _ => None,
+    }
+}
 
 /// From here on a library that is asked for by its bare name comes from the
 /// system directory or not at all. Without it Windows looks first in the

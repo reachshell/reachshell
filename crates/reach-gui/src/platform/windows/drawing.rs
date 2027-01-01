@@ -13,8 +13,8 @@
 //!
 //! **The loop of a button of the title bar**, while the mouse is held on it, waits for the
 //! mouse and lets nothing else through, sent or posted (seen on Windows in CI). Nothing can
-//! be drawn from in there, so the window does not go in: it takes the press itself, and
-//! does what the button says when it is let go on it.
+//! be drawn from in there, so the window does not go in: it takes the press itself, holds
+//! the mouse for as long, and does what the button says when it is let go on it.
 
 use std::cell::Cell;
 use std::io;
@@ -22,18 +22,18 @@ use std::ptr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use wgpu::rwh::{HasWindowHandle as _, RawWindowHandle};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GUI_INMENUMODE, GUI_POPUPMENUMODE,
     GUI_SYSTEMMENUMODE, GUITHREADINFO, GWLP_USERDATA, GWLP_WNDPROC, GetGUIThreadInfo,
-    GetWindowLongPtrW, GetWindowThreadProcessId, HTCLOSE, HTMAXBUTTON, HTMINBUTTON, HWND_MESSAGE,
-    IsIconic, IsWindow, IsZoomed, PostMessageW, RegisterClassW, ReplyMessage, SC_CLOSE,
-    SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SendMessageW, SetWindowLongPtrW, WM_APP, WM_MOUSEMOVE,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_SYSCOMMAND, WNDCLASSW,
-    WNDPROC,
+    GetMessagePos, GetWindowLongPtrW, GetWindowThreadProcessId, HTCLOSE, HTMAXBUTTON, HTMINBUTTON,
+    HWND_MESSAGE, IsIconic, IsWindow, IsZoomed, PostMessageW, RegisterClassW, ReplyMessage,
+    SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_RESTORE, SendMessageW, SetWindowLongPtrW, WM_APP,
+    WM_CAPTURECHANGED, WM_LBUTTONUP, WM_MOUSEFIRST, WM_MOUSELAST, WM_MOUSEMOVE, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_SYSCOMMAND, WNDCLASSW, WNDPROC,
 };
 
 use crate::window::Turns;
@@ -44,39 +44,64 @@ const BEAT: Duration = Duration::from_millis(250);
 /// Has the window of this message window drawn.
 const DRAW: u32 = WM_APP;
 
+/// In the `wparam` of a message of the mouse: its left button is down. `windows-sys` has it
+/// in a feature that is for nothing else here.
+const MK_LBUTTON: WPARAM = 1;
+
 /// Draws the window of the app, which was just made on this thread, also where Windows
-/// keeps the toolkit from it. If that cannot be set up, the window is drawn by
-/// the toolkit alone, and the watch over its frames ends a session that it cannot show.
-pub(crate) fn keep_drawing(created: &eframe::CreationContext<'_>, turns: Arc<Turns>) {
-    if let Ok(handle) = created.window_handle()
-        && let RawWindowHandle::Win32(window) = handle.as_raw()
-    {
-        take_presses(window.hwnd.get());
-        let _ = draw_from_outside(window.hwnd.get(), turns);
-    }
+/// keeps the toolkit from it. If a part of that cannot be set up, the others are, and the
+/// watch over the frames ends a session that the window cannot show.
+pub(crate) fn keep_drawing(
+    created: &eframe::CreationContext<'_>,
+    turns: Arc<Turns>,
+) -> io::Result<()> {
+    let window = super::window_of(created).ok_or(io::ErrorKind::NotFound)?;
+    keep_drawn(window, turns)
+}
+
+fn keep_drawn(window: isize, turns: Arc<Turns>) -> io::Result<()> {
+    let (presses, draws) = (take_presses(window), draw_from_outside(window, turns));
+    presses.and(draws)
+}
+
+/// The mouse was pressed on a button of the title bar and is held.
+#[derive(Clone, Copy)]
+struct Press {
+    button: u32,
+    /// Whether the mouse was anywhere else meanwhile. Then nothing comes of it.
+    was_left: bool,
 }
 
 thread_local! {
     /// The procedure that the toolkit gave its window. There is one window on the thread.
     static OF_THE_TOOLKIT: Cell<WNDPROC> = const { Cell::new(None) };
-    /// The button of the title bar that the mouse was pressed on and has not left.
-    static PRESSED: Cell<Option<WPARAM>> = const { Cell::new(None) };
+    static PRESS: Cell<Option<Press>> = const { Cell::new(None) };
 }
 
 /// Puts [`title_bar`] before the procedure of the window, which is on this thread.
 #[allow(unsafe_code)]
-fn take_presses(window: isize) {
+fn take_presses(window: isize) -> io::Result<()> {
     let ours = title_bar as *const () as isize;
     // SAFETY: the window is on this thread, so nothing calls its procedure meanwhile, and
     // `title_bar` is a window procedure of this program, which stays loaded.
     let before = unsafe { SetWindowLongPtrW(window as HWND, GWLP_WNDPROC, ours) };
-    // SAFETY: what Windows gives back for this index is the procedure that was there, or 0,
-    // which is `None`, the same in size and form.
+    if before == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: what Windows gives back for this index is the procedure that was there. It is
+    // not 0, and a `WNDPROC` is the same in size and form.
     OF_THE_TOOLKIT.set(unsafe { std::mem::transmute::<isize, WNDPROC>(before) });
+    Ok(())
 }
 
 /// What the buttons of the title bar do, without the loop of Windows. Everything else goes
-/// to the toolkit. Who leaves a button while holding it has let go of it.
+/// to the toolkit.
+///
+/// As in that loop, the window holds the mouse from the press on. Without that Windows
+/// tells it nothing of a mouse that is held outside it, and nothing of its own accord when
+/// another window comes to the front, and the button stays lit after a release outside (all
+/// seen on Windows in CI). With it all of the mouse comes here until it is let go, and
+/// Windows takes the hold back with a message.
 #[allow(unsafe_code)]
 unsafe extern "system" fn title_bar(
     window: HWND,
@@ -87,14 +112,44 @@ unsafe extern "system" fn title_bar(
     let button = u32::try_from(wparam)
         .ok()
         .filter(|place| [HTMINBUTTON, HTMAXBUTTON, HTCLOSE].contains(place));
-    match (message, button) {
-        (WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK, Some(_)) => {
-            PRESSED.set(Some(wparam));
+    match (message, button, PRESS.get()) {
+        (WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK, Some(button), _) => {
+            // SAFETY: the window is on this thread. Who held the mouse before is told.
+            unsafe { SetCapture(window) };
+            PRESS.set(Some(Press {
+                button,
+                was_left: false,
+            }));
             return 0;
         }
-        (WM_NCLBUTTONUP, Some(button)) => {
-            if PRESSED.take() == Some(wparam) {
-                let does = match button {
+        (WM_MOUSEFIRST..=WM_MOUSELAST, _, Some(press)) => {
+            held(window, message, wparam, press);
+            return 0;
+        }
+        // Windows does this when another window comes to the front or a menu opens, and
+        // `let_go` does.
+        (WM_CAPTURECHANGED, ..) => PRESS.set(None),
+        _ => {}
+    }
+    of_the_toolkit(window, message, wparam, lparam)
+}
+
+/// The mouse did something while it is held since `press`.
+#[allow(unsafe_code)]
+fn held(window: HWND, message: u32, wparam: WPARAM, press: Press) {
+    // SAFETY: the call takes nothing. It is where the mouse was for this message, on the
+    // screen and in the form of an `LPARAM`.
+    let place = unsafe { GetMessagePos() }.cast_signed() as LPARAM;
+    let is_on_it = || {
+        let hit = of_the_toolkit(window, WM_NCHITTEST, 0, place);
+        u32::try_from(hit) == Ok(press.button)
+    };
+    match message {
+        WM_LBUTTONUP => {
+            let counts = !press.was_left && is_on_it();
+            let_go();
+            if counts {
+                let does = match press.button {
                     HTMINBUTTON => SC_MINIMIZE,
                     HTCLOSE => SC_CLOSE,
                     // SAFETY: the call takes any value.
@@ -103,16 +158,35 @@ unsafe extern "system" fn title_bar(
                 };
                 // SAFETY: the message has no pointer in it: the command, and where the
                 // mouse is.
-                unsafe { PostMessageW(window, WM_SYSCOMMAND, does as WPARAM, lparam) };
+                unsafe { PostMessageW(window, WM_SYSCOMMAND, does as WPARAM, place) };
             }
-            return 0;
         }
-        (WM_NCMOUSEMOVE, _) if PRESSED.get() == Some(wparam) => {}
-        (WM_NCMOUSEMOVE | WM_MOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONUP, _) => PRESSED.set(None),
+        // It was let go and the window was not told.
+        WM_MOUSEMOVE if wparam & MK_LBUTTON == 0 => let_go(),
+        WM_MOUSEMOVE if !press.was_left && !is_on_it() => {
+            PRESS.set(Some(Press {
+                was_left: true,
+                ..press
+            }));
+        }
         _ => {}
     }
-    // SAFETY: the procedure that was there, with what Windows called this with. None
-    // stands for a window that had none, and the call then does nothing.
+}
+
+/// Gives the mouse back, of which Windows tells [`title_bar`] in the same call.
+#[allow(unsafe_code)]
+fn let_go() {
+    // SAFETY: the call takes nothing.
+    unsafe { ReleaseCapture() };
+    // Also if the window did not hold it: else it would get nothing of the mouse any more.
+    PRESS.set(None);
+}
+
+#[allow(unsafe_code)]
+fn of_the_toolkit(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // SAFETY: the procedure that was there, with what Windows called `title_bar` with or a
+    // message without a pointer in it. It is not `None`: `title_bar` is called only where
+    // `take_presses` has put it, which then kept what was there.
     unsafe { CallWindowProcW(OF_THE_TOOLKIT.get(), window, message, wparam, lparam) }
 }
 
@@ -258,21 +332,23 @@ fn has_menu_open(window: isize) -> bool {
     is_known && info.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE | GUI_POPUPMENUMODE) != 0
 }
 
+/// A window in the place of the app's, for the tests here and beside.
 #[cfg(test)]
-mod tests {
+pub(super) mod testing {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::mpsc::{RecvTimeoutError, channel};
 
-    use windows_sys::Win32::Graphics::Gdi::{RDW_INTERNALPAINT, UpdateWindow};
+    use windows_sys::Win32::Graphics::Gdi::UpdateWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SC_KEYMENU, WM_CANCELMODE, WM_PAINT, WS_CAPTION,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_MINIMIZEBOX,
-        WS_POPUP, WS_SYSMENU, WS_VISIBLE,
+        HTCLIENT, WM_PAINT, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TRANSPARENT, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU, WS_VISIBLE,
     };
 
     use super::*;
 
-    const PATIENCE: Duration = Duration::from_secs(30);
+    thread_local! {
+        /// What the stand-in says of the place where the mouse is.
+        pub(super) static UNDER_THE_MOUSE: Cell<u32> = const { Cell::new(HTCLIENT) };
+    }
 
     /// Counts how often the window is drawn.
     #[allow(unsafe_code)]
@@ -282,6 +358,9 @@ mod tests {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        if message == WM_NCHITTEST {
+            return UNDER_THE_MOUSE.get() as LRESULT;
+        }
         if message == WM_PAINT {
             // SAFETY: `stand_in` put a reference there that lives for ever, or it is 0.
             let drawn = unsafe {
@@ -299,7 +378,7 @@ mod tests {
     /// A window on this thread in the place of the app's. Windows takes it for visible and
     /// draws it, and nobody sees it: it is a layered one that was never given a picture.
     #[allow(unsafe_code)]
-    fn stand_in() -> (isize, &'static AtomicUsize) {
+    pub(crate) fn stand_in() -> (isize, &'static AtomicUsize) {
         let name: Vec<u16> = "reachshell test\0".encode_utf16().collect();
         let drawn: &'static AtomicUsize = Box::leak(Box::default());
         // SAFETY: as in `message_window`; the reference that is kept lives for ever.
@@ -332,6 +411,26 @@ mod tests {
             (window as isize, drawn)
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::{RecvTimeoutError, channel};
+
+    use reach_app::{Language, Screen};
+    use windows_sys::Win32::Graphics::Gdi::RDW_INTERNALPAINT;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetCapture;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, GetMessageW, HTCAPTION, HTCLIENT, HTNOWHERE, MSG, PM_NOREMOVE, PM_REMOVE,
+        PeekMessageW, SC_KEYMENU, WM_CANCELMODE, WM_NCLBUTTONUP, WM_NCMOUSEMOVE, WM_PAINT,
+    };
+
+    use super::testing::{UNDER_THE_MOUSE, stand_in};
+    use super::*;
+    use crate::draw::scripted::every_screen;
+
+    const PATIENCE: Duration = Duration::from_secs(30);
 
     /// Why the toolkit's own way of asking comes to nothing in the loop of a menu, and why
     /// this one does not.
@@ -388,6 +487,49 @@ mod tests {
         end.recv_timeout(PATIENCE).expect("the loop does not end");
     }
 
+    /// A window that is not run through is drawn without any menu, and the buttons of its
+    /// title bar are taken: all that the app sets up, on the thread of a window that
+    /// does nothing but take its messages.
+    #[allow(unsafe_code)]
+    #[test]
+    fn a_window_that_is_stuck_is_drawn_and_its_title_bar_is_taken() {
+        let (tell, told) = channel();
+        // Not joined: it is over with the program.
+        std::thread::spawn(move || {
+            let (window, drawn) = stand_in();
+            let (_, app) = every_screen(Language::En)
+                .into_iter()
+                .find(|(_, app)| matches!(app.screen(), Screen::Live(_)))
+                .unwrap();
+            let turns = Arc::<Turns>::default();
+            turns.turned(app.screen(), Instant::now());
+            keep_drawn(window, turns).unwrap();
+            // SAFETY: the call reads a number of a window on this thread.
+            let takes = unsafe { GetWindowLongPtrW(window as HWND, GWLP_WNDPROC) };
+            assert_eq!(takes, title_bar as *const () as isize);
+            tell.send((drawn, drawn.load(Ordering::SeqCst))).unwrap();
+            let mut message = MSG::default();
+            // SAFETY: `message` may be written to, and is handed on as it came.
+            unsafe {
+                while GetMessageW(&raw mut message, ptr::null_mut(), 0, 0) > 0 {
+                    DispatchMessageW(&raw const message);
+                }
+            }
+        });
+        let (drawn, before) = told.recv_timeout(PATIENCE).unwrap();
+        let limit = Instant::now() + PATIENCE;
+        while drawn.load(Ordering::SeqCst) < before + 3 {
+            assert!(Instant::now() < limit, "it is not drawn");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn what_cannot_be_set_up_is_an_error() {
+        assert!(take_presses(0).is_err());
+        assert!(keep_drawn(0, Arc::default()).is_err());
+    }
+
     /// What the window was told to do since the last call.
     #[allow(unsafe_code)]
     fn commands(window: isize) -> Vec<u32> {
@@ -404,51 +546,125 @@ mod tests {
         all
     }
 
-    /// Without [`take_presses`] the first press does not come back (seen in CI): Windows
-    /// waits for the mouse in there, and no window of the thread is drawn.
-    #[test]
-    fn a_held_button_of_the_title_bar_keeps_nobody() {
+    /// The mouse over a stand-in, as Windows tells of it: in messages of the inside if the
+    /// window holds it, and else in those of the title bar.
+    struct Mouse(isize);
+
+    #[allow(unsafe_code)]
+    impl Mouse {
+        fn send(&self, message: u32, wparam: WPARAM) {
+            // SAFETY: the window is on this thread, and the message has no pointer in it.
+            unsafe { SendMessageW(self.0 as HWND, message, wparam, 0) };
+        }
+
+        fn is_held(&self) -> bool {
+            // SAFETY: the call takes nothing.
+            unsafe { GetCapture() == self.0 as HWND }
+        }
+
+        fn is_pressed_on(&self, button: u32) {
+            UNDER_THE_MOUSE.set(button);
+            self.send(WM_NCLBUTTONDOWN, button as WPARAM);
+            assert!(commands(self.0).is_empty(), "before it is let go");
+        }
+
+        /// With its button down.
+        fn moves_to(&self, place: u32) {
+            UNDER_THE_MOUSE.set(place);
+            if self.is_held() {
+                self.send(WM_MOUSEMOVE, MK_LBUTTON);
+            } else {
+                self.send(WM_NCMOUSEMOVE, place as WPARAM);
+            }
+        }
+
+        fn is_let_go_on(&self, place: u32) -> Vec<u32> {
+            UNDER_THE_MOUSE.set(place);
+            if self.is_held() {
+                self.send(WM_LBUTTONUP, 0);
+            } else {
+                self.send(WM_NCLBUTTONUP, place as WPARAM);
+            }
+            commands(self.0)
+        }
+    }
+
+    const BUTTONS: [(u32, u32); 3] = [
+        (HTMINBUTTON, SC_MINIMIZE),
+        (HTMAXBUTTON, SC_MAXIMIZE),
+        (HTCLOSE, SC_CLOSE),
+    ];
+
+    /// On a thread of its own, which is not joined: without [`take_presses`] the first
+    /// press does not come back (seen in CI). Windows waits for the mouse in there, and no
+    /// window of the thread is drawn.
+    fn with_a_mouse(does: impl FnOnce(&Mouse) + Send + 'static) {
         let (tell, told) = channel();
-        // Not joined, for the same reason as above.
         std::thread::spawn(move || {
             let (window, _) = stand_in();
-            take_presses(window);
-            #[allow(unsafe_code)]
-            let mouse = |message, place: u32| {
-                // SAFETY: the window is on this thread, and the message has no pointer in it.
-                unsafe { SendMessageW(window as HWND, message, place as WPARAM, 0) };
-                commands(window)
-            };
-            for (button, does) in [
-                (HTMINBUTTON, SC_MINIMIZE),
-                (HTMAXBUTTON, SC_MAXIMIZE),
-                (HTCLOSE, SC_CLOSE),
-            ] {
-                // As a click does it, and as the second one of a double click.
-                for down in [WM_NCLBUTTONDOWN, WM_NCLBUTTONDBLCLK] {
-                    assert!(mouse(down, button).is_empty());
-                    assert!(mouse(WM_NCMOUSEMOVE, button).is_empty());
-                    assert_eq!(mouse(WM_NCLBUTTONUP, button), [does]);
-                    assert!(mouse(WM_NCLBUTTONUP, button).is_empty(), "twice");
-                }
-                // Let go of elsewhere.
-                let other = if button == HTCLOSE {
-                    HTMINBUTTON
-                } else {
-                    HTCLOSE
-                };
-                mouse(WM_NCLBUTTONDOWN, button);
-                assert!(mouse(WM_NCLBUTTONUP, other).is_empty());
-                assert!(mouse(WM_NCLBUTTONUP, button).is_empty());
-                for (away, place) in [(WM_NCMOUSEMOVE, other), (WM_MOUSEMOVE, 0)] {
-                    mouse(WM_NCLBUTTONDOWN, button);
-                    mouse(away, place);
-                    assert!(mouse(WM_NCLBUTTONUP, button).is_empty());
-                }
-            }
+            take_presses(window).unwrap();
+            does(&Mouse(window));
             tell.send(()).unwrap();
         });
         told.recv_timeout(PATIENCE)
             .expect("the press keeps it, or the test failed");
+    }
+
+    #[test]
+    fn a_held_button_of_the_title_bar_keeps_nobody() {
+        with_a_mouse(|mouse| {
+            for (button, does) in BUTTONS {
+                mouse.is_pressed_on(button);
+                mouse.moves_to(button);
+                assert_eq!(mouse.is_let_go_on(button), [does]);
+                assert!(mouse.is_let_go_on(button).is_empty(), "twice");
+                // The second press of a double click.
+                mouse.send(WM_NCLBUTTONDBLCLK, button as WPARAM);
+                assert_eq!(mouse.is_let_go_on(button), [does]);
+            }
+        });
+    }
+
+    /// As in every window, but for the way back, on which an ordinary one counts it again.
+    #[test]
+    fn a_press_that_was_slid_off_its_button_does_nothing() {
+        with_a_mouse(|mouse| {
+            for (button, _) in BUTTONS {
+                for place in [HTCLIENT, HTNOWHERE, HTCAPTION] {
+                    mouse.is_pressed_on(button);
+                    assert!(mouse.is_let_go_on(place).is_empty(), "straight off");
+                    mouse.is_pressed_on(button);
+                    mouse.moves_to(place);
+                    mouse.moves_to(button);
+                    assert!(mouse.is_let_go_on(button).is_empty(), "and back");
+                }
+            }
+        });
+    }
+
+    /// Windows sends `WM_CANCELMODE` to the window that holds the mouse when another one
+    /// comes to the front, as with Alt+Tab, and its own answer to that takes the mouse
+    /// away (seen in CI with a real mouse and keyboard).
+    #[test]
+    fn a_press_is_forgotten_when_another_window_comes_to_the_front() {
+        with_a_mouse(|mouse| {
+            for (button, _) in BUTTONS {
+                mouse.is_pressed_on(button);
+                mouse.send(WM_CANCELMODE, 0);
+                assert!(mouse.is_let_go_on(button).is_empty(), "{button}");
+            }
+        });
+    }
+
+    /// Else the app would get nothing of the mouse any more.
+    #[test]
+    fn a_mouse_that_was_let_go_unseen_is_not_held() {
+        with_a_mouse(|mouse| {
+            mouse.is_pressed_on(HTCLOSE);
+            assert!(mouse.is_held());
+            mouse.send(WM_MOUSEMOVE, 0);
+            assert!(!mouse.is_held());
+            assert!(mouse.is_let_go_on(HTCLOSE).is_empty());
+        });
     }
 }

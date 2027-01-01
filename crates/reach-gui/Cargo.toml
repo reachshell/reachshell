@@ -79,7 +79,9 @@ eframe = { workspace = true, features = ["wgpu_no_default_features"] }
 wgpu = { workspace = true }
 # The call that starts the app as administrator is in `Win32_UI_Shell`. It asks for
 # COM on its thread, and a field of what it takes is a type of the registry. The window
-# is made invalid, to be drawn while a menu is open, with a call in `Win32_Graphics_Gdi`.
+# is made invalid, to be drawn while a menu is open, with a call in `Win32_Graphics_Gdi`,
+# where the work area of a screen is asked for too. The one that holds the mouse during a
+# press on the title bar is in `Win32_UI_Input_KeyboardAndMouse`.
 windows-sys = { workspace = true, features = [
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
@@ -87,6 +89,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

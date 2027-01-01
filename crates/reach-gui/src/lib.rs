@@ -24,7 +24,7 @@ use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
-use app::Window;
+use app::{Unmade, Window};
 use command_line::Places;
 use life::{Ending, Instance, Restart};
 use settings::Settings;
@@ -148,14 +148,16 @@ fn open() -> Over {
     let restart = Restart::new(config_dir, instance, platform::launch);
     let lock = restart.clone();
     let file_manager = FileManager::new(platform::show_folder);
-    let toolkit = |drawn: Window| {
+    let toolkit = |window_of_ours: Unmade| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
             Box::new(move |created| {
                 let _ = window.set(created.egui_ctx.clone());
-                drawn.is_drawn_by_the_system(created);
-                Ok(Box::new(drawn))
+                // Not in a box, which would hold up a window that works.
+                Ok(window_of_ours.made(created, |line| {
+                    reach_host::say_on_standard_error(line.to_owned());
+                }))
             }),
         )
     };
@@ -236,7 +238,7 @@ fn run_window(
     restart: Restart,
     file_manager: FileManager,
     limit: Duration,
-    toolkit: impl FnOnce(Window) -> eframe::Result,
+    toolkit: impl FnOnce(Unmade) -> eframe::Result,
 ) -> Over {
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
     let was_drawn = Arc::<AtomicBool>::default();
@@ -249,7 +251,7 @@ fn run_window(
         file_manager,
         was_drawn.clone(),
     );
-    let ran = toolkit(window);
+    let ran = toolkit(Unmade::new(window));
     ending.end();
     match ran {
         Ok(()) => Over::Closed,
@@ -434,7 +436,7 @@ mod tests {
                 restart,
                 shows,
                 limit,
-                toolkit,
+                |window| toolkit(window.without_a_system()),
             );
             let has_had_its_time = limit < PATIENCE;
             assert_eq!(driver.has_host(), has_had_its_time, "the host");
@@ -504,7 +506,8 @@ mod tests {
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
             let settings = Settings::new(store(), driver.clone(), Places::nowhere()).unwrap();
             let restart = Restart::of_nobody();
-            let toolkit = |mut window: Window| {
+            let toolkit = |window: Unmade| {
+                let mut window = window.without_a_system();
                 driver.act(Action::SetLanguage(language));
                 draw(&mut window);
                 Ok(())

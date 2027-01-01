@@ -223,7 +223,17 @@ pub(crate) fn has_display() -> bool {
 
 /// Nothing to do: that a menu or a button of the title bar keeps the toolkit from
 /// drawing was seen on Windows only.
-pub(crate) fn keep_drawing(_created: &eframe::CreationContext<'_>, _turns: Arc<Turns>) {}
+pub(crate) fn keep_drawing(
+    _created: &eframe::CreationContext<'_>,
+    _turns: Arc<Turns>,
+) -> io::Result<()> {
+    Ok(())
+}
+
+/// Not asked: these systems place a window themselves.
+pub(crate) fn is_all_in_sight(_frame: &eframe::Frame) -> Option<bool> {
+    None
+}
 
 /// The toolkit's options around `viewport`: OpenGL, as it is set up by default.
 pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {

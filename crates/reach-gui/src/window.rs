@@ -53,37 +53,41 @@ const FRAME: f32 = 39.0;
 const TASK_BAR: f32 = 48.0;
 
 /// Whether a window of the usual size, which the toolkit puts in the middle of the whole
-/// screen, would have its bottom row, with its buttons, behind the task bar. The toolkit
-/// knows how large the screen is, in points, and not where the task bar is, so this
-/// takes it to be at the bottom and of its usual height.
+/// screen, would have its bottom row, with its buttons, behind the task bar. For where the
+/// system does not say how much of the screen is free: this takes the task bar to be at
+/// the bottom and of its usual height.
 fn is_too_low(screen: Vec2) -> bool {
     let [_, height] = WINDOW;
     let bottom = (screen.y - height) / 2.0 + height + FRAME;
     bottom > screen.y - TASK_BAR
 }
 
-/// The screen the window opens on, in points, for [`commands_for`] in the first frame.
-/// On Windows only: the other systems place a window themselves.
-pub(crate) fn screen_of(ctx: &egui::Context) -> Option<Vec2> {
-    ctx.input(|input| input.viewport().monitor_size)
-        .filter(|_| cfg!(windows))
+/// Whether the window has opened where a part of it is not to be seen, for
+/// [`commands_for`] in the first frame: by the work area, and else by the size of the
+/// screen. On Windows only: the other systems place a window themselves.
+pub(crate) fn opens_too_low(ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    let by_size = || {
+        let screen = ctx.input(|input| input.viewport().monitor_size);
+        cfg!(windows) && screen.is_some_and(is_too_low)
+    };
+    platform::is_all_in_sight(frame).map_or_else(by_size, |is_all| !is_all)
 }
 
 /// What the window is told, and the only source of it. It comes to the front if
 /// the model says so and at no other time, and nothing here hides or minimises it
-/// (invariant 5). On a low `screen` its first frame maximises it. `title` is given if
+/// (invariant 5). If it opens `too_low` its first frame maximises it. `title` is given if
 /// it is another than before; it is a sentence of the program's, so no label can be in
 /// it.
 pub(crate) fn commands_for(
     effects: &[Effect],
     first_frame: bool,
-    screen: Option<Vec2>,
+    too_low: bool,
     title: Option<(Text, Language)>,
 ) -> Vec<ViewportCommand> {
     let mut commands = Vec::new();
     if first_frame {
         commands.extend(first_frame_commands());
-        if screen.is_some_and(is_too_low) {
+        if too_low {
             commands.push(ViewportCommand::Maximized(true));
         }
     }
@@ -233,7 +237,8 @@ struct Turn {
 }
 
 /// Longer than a live session goes without a turn: [`NEXT_FRAME`], and what the toolkit
-/// lets a late frame have.
+/// lets a late frame have. The other screens with a host ask for no frame by themselves,
+/// so on Windows they are drawn about this often although nothing is stuck.
 #[cfg(any(windows, test))]
 const STUCK: Duration = Duration::from_millis(1500);
 
@@ -353,7 +358,7 @@ mod tests {
                 }
                 for effects in run {
                     let title = Some((reach_app::title(app.screen()), language));
-                    let mut commands = commands_for(&effects, first_frame, None, title);
+                    let mut commands = commands_for(&effects, first_frame, false, title);
                     commands.retain(|command| !matches!(command, ViewportCommand::Title(_)));
                     if first_frame {
                         let first: Vec<_> = commands.drain(..3).collect();
@@ -390,7 +395,7 @@ mod tests {
         for language in LANGUAGES {
             for (name, app) in every_screen(language) {
                 let title = reach_app::title(app.screen());
-                let commands = commands_for(&[], false, None, Some((title, language)));
+                let commands = commands_for(&[], false, false, Some((title, language)));
                 let [ViewportCommand::Title(said)] = &commands[..] else {
                     panic!("{name}: {commands:?}");
                 };
@@ -400,7 +405,7 @@ mod tests {
                 assert_eq!(title == Text::TitleSession, live, "{name}");
             }
         }
-        assert!(commands_for(&[], false, None, None).is_empty());
+        assert!(commands_for(&[], false, false, None).is_empty());
     }
 
     /// The thread that draws must not wait for another program, and an answer
@@ -480,9 +485,9 @@ mod tests {
             (1920.0, 1080.0, false),
             (2560.0, 1440.0, false),
         ] {
-            let screen = Some(Vec2::new(width, height));
+            let too_low = is_too_low(Vec2::new(width, height));
             let maximises = |first_frame| {
-                let commands = commands_for(&[], first_frame, screen, None);
+                let commands = commands_for(&[], first_frame, too_low, None);
                 let maximises = commands.contains(&ViewportCommand::Maximized(true));
                 // Whatever else it is told, and in the end: it has to be seen first.
                 let shows = if first_frame { 3 } else { 0 };
@@ -494,9 +499,6 @@ mod tests {
             // Later its size is the person's business.
             assert!(!maximises(false), "{width} x {height}");
         }
-        // Where the system does not say.
-        let unknown = commands_for(&[], true, None, None);
-        assert_eq!(unknown, first_frame_commands());
     }
 
     /// Also in a window that the system does not draw, where only `logic` runs.

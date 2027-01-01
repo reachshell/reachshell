@@ -39,9 +39,9 @@ mod unix;
 pub(crate) use unix::{
     UserKey, add_to_search_path, at_exit, can_add_to_search_path, can_elevate,
     can_take_from_search_path, command_line_target, create_private_dir, end_signals, has_display,
-    is_in_search_path, is_root, keep_drawing, launch, make_program, native_options, on_exit,
-    open_lock, renderer_setup_printed, say_no_window, search_path, search_system_libraries_only,
-    shipped_program, shows_folder, take_from_search_path,
+    is_all_in_sight, is_in_search_path, is_root, keep_drawing, launch, make_program,
+    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window, search_path,
+    search_system_libraries_only, shipped_program, shows_folder, take_from_search_path,
 };
 
 #[cfg(all(unix, not(test)))]
@@ -53,9 +53,9 @@ mod windows;
 pub(crate) use windows::{
     UserKey, add_to_search_path, at_exit, can_add_to_search_path, can_elevate,
     can_take_from_search_path, command_line_target, create_private_dir, end_signals, has_display,
-    is_in_search_path, is_root, keep_drawing, launch, make_program, native_options, on_exit,
-    open_lock, renderer_setup_printed, say_no_window, search_path, search_system_libraries_only,
-    shipped_program, shows_folder, take_from_search_path,
+    is_all_in_sight, is_in_search_path, is_root, keep_drawing, launch, make_program,
+    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window, search_path,
+    search_system_libraries_only, shipped_program, shows_folder, take_from_search_path,
 };
 
 #[cfg(all(windows, not(test)))]
