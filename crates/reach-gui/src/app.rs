@@ -13,7 +13,7 @@ use crate::draw;
 use crate::life::{Ending, Restart};
 use crate::platform;
 use crate::settings::{Keep, Settings};
-use crate::window::{FileManager, Signal, ask_for_the_next_frame, commands_for};
+use crate::window::{FileManager, Signal, ask_for_the_next_frame, commands_for, screen_of};
 
 /// The one window of the app.
 pub(crate) struct Window {
@@ -90,7 +90,8 @@ impl Window {
     fn carry_out(&mut self, ctx: &egui::Context, title: Option<(Text, Language)>) {
         let effects: Vec<_> = std::iter::from_fn(|| self.effects.try_recv().ok()).collect();
         let first_frame = !std::mem::replace(&mut self.shown, true);
-        for command in commands_for(&effects, first_frame, title) {
+        let screen = screen_of(ctx).filter(|_| first_frame);
+        for command in commands_for(&effects, first_frame, screen, title) {
             ctx.send_viewport_cmd(command);
         }
         for effect in effects {

@@ -777,6 +777,27 @@ async fn invariant_5_the_first_frame_shows_the_window_and_later_ones_leave_it_al
     }
 }
 
+/// On Windows only: the other systems place the window themselves.
+#[tokio::test]
+async fn on_a_low_screen_the_first_frame_maximises_the_window_and_later_ones_do_not() {
+    for (height, is_low) in [(533.0, true), (640.0, true), (800.0, false)] {
+        let ctx = egui::Context::default();
+        let (mut window, _ends) = parts(scripted::started(EN, false));
+        for is_first in [true, false] {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+            viewport.monitor_size = Some(egui::vec2(1024.0, height));
+            let output = ctx.run_logic(&input, |ctx| {
+                eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            let commands = output.viewport_commands.get(&ViewportId::ROOT);
+            let maximises =
+                commands.is_some_and(|all| all.contains(&ViewportCommand::Maximized(true)));
+            assert_eq!(maximises, cfg!(windows) && is_low && is_first, "{height}");
+        }
+    }
+}
+
 /// Every pass over the window is one frame that is drawn, reported once. The
 /// toolkit takes its number of passes before the first frame could say so.
 #[tokio::test]

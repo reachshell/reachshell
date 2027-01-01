@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use egui::ViewportCommand;
+use egui::{Vec2, ViewportCommand};
 use reach_app::{Action, Effect, Language, Presence, Report, Screen, Text};
 
 use crate::platform;
@@ -47,18 +47,45 @@ pub(crate) fn first_frame_commands() -> [ViewportCommand; 3] {
     ]
 }
 
+/// What the title bar and the lower border add to the height of a window, and how high
+/// the task bar is, in points: Windows 11 at 100 % (VM, 2027-01-01).
+const FRAME: f32 = 39.0;
+const TASK_BAR: f32 = 48.0;
+
+/// Whether a window of the usual size, which the toolkit puts in the middle of the whole
+/// screen, would have its bottom row, with its buttons, behind the task bar. The toolkit
+/// knows how large the screen is, in points, and not where the task bar is, so this
+/// takes it to be at the bottom and of its usual height.
+fn is_too_low(screen: Vec2) -> bool {
+    let [_, height] = WINDOW;
+    let bottom = (screen.y - height) / 2.0 + height + FRAME;
+    bottom > screen.y - TASK_BAR
+}
+
+/// The screen the window opens on, in points, for [`commands_for`] in the first frame.
+/// On Windows only: the other systems place a window themselves.
+pub(crate) fn screen_of(ctx: &egui::Context) -> Option<Vec2> {
+    ctx.input(|input| input.viewport().monitor_size)
+        .filter(|_| cfg!(windows))
+}
+
 /// What the window is told, and the only source of it. It comes to the front if
 /// the model says so and at no other time, and nothing here hides or minimises it
-/// (invariant 5). `title` is given if it is another than before; it is a sentence
-/// of the program's, so no label can be in it.
+/// (invariant 5). On a low `screen` its first frame maximises it. `title` is given if
+/// it is another than before; it is a sentence of the program's, so no label can be in
+/// it.
 pub(crate) fn commands_for(
     effects: &[Effect],
     first_frame: bool,
+    screen: Option<Vec2>,
     title: Option<(Text, Language)>,
 ) -> Vec<ViewportCommand> {
     let mut commands = Vec::new();
     if first_frame {
         commands.extend(first_frame_commands());
+        if screen.is_some_and(is_too_low) {
+            commands.push(ViewportCommand::Maximized(true));
+        }
     }
     for effect in effects {
         match effect {
@@ -280,7 +307,7 @@ mod tests {
                 }
                 for effects in run {
                     let title = Some((reach_app::title(app.screen()), language));
-                    let mut commands = commands_for(&effects, first_frame, title);
+                    let mut commands = commands_for(&effects, first_frame, None, title);
                     commands.retain(|command| !matches!(command, ViewportCommand::Title(_)));
                     if first_frame {
                         let first: Vec<_> = commands.drain(..3).collect();
@@ -317,7 +344,7 @@ mod tests {
         for language in LANGUAGES {
             for (name, app) in every_screen(language) {
                 let title = reach_app::title(app.screen());
-                let commands = commands_for(&[], false, Some((title, language)));
+                let commands = commands_for(&[], false, None, Some((title, language)));
                 let [ViewportCommand::Title(said)] = &commands[..] else {
                     panic!("{name}: {commands:?}");
                 };
@@ -327,7 +354,7 @@ mod tests {
                 assert_eq!(title == Text::TitleSession, live, "{name}");
             }
         }
-        assert!(commands_for(&[], false, None).is_empty());
+        assert!(commands_for(&[], false, None, None).is_empty());
     }
 
     /// The thread that draws must not wait for another program, and an answer
@@ -392,6 +419,38 @@ mod tests {
         let asked = crate::platform::native_options(viewport()).viewport;
         assert_eq!(asked.inner_size, Some(egui::vec2(800.0, 600.0)));
         assert_ne!(asked.clamp_size_to_monitor_size, Some(false));
+    }
+
+    /// The first three are 1280 x 800 as Windows shows it at 100, 125 and 150 %, where
+    /// a window of the usual size was measured (VM, 2027-01-01): at 100 % its bottom row
+    /// was free, at the others it was hidden.
+    #[test]
+    fn the_window_is_maximised_on_a_screen_that_would_hide_its_bottom_row() {
+        for (width, height, is_low) in [
+            (1280.0, 800.0, false),
+            (1024.0, 640.0, true),
+            (853.3, 533.3, true),
+            (1366.0, 768.0, true),
+            (1920.0, 1080.0, false),
+            (2560.0, 1440.0, false),
+        ] {
+            let screen = Some(Vec2::new(width, height));
+            let maximises = |first_frame| {
+                let commands = commands_for(&[], first_frame, screen, None);
+                let maximises = commands.contains(&ViewportCommand::Maximized(true));
+                // Whatever else it is told, and in the end: it has to be seen first.
+                let shows = if first_frame { 3 } else { 0 };
+                assert_eq!(commands.len(), shows + usize::from(maximises));
+                assert!(!maximises || commands.ends_with(&[ViewportCommand::Maximized(true)]));
+                maximises
+            };
+            assert_eq!(maximises(true), is_low, "{width} x {height}");
+            // Later its size is the person's business.
+            assert!(!maximises(false), "{width} x {height}");
+        }
+        // Where the system does not say.
+        let unknown = commands_for(&[], true, None, None);
+        assert_eq!(unknown, first_frame_commands());
     }
 
     /// Also in a window that the system does not draw, where only `logic` runs.
