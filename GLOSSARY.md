@@ -78,6 +78,18 @@ _Avoid_: upload, download, copy
 What the host person sees during a session: every command, its output, and every transfer, as they happen.
 _Avoid_: monitor, console, terminal
 
+**Frame watch**:
+What ends a session in the app when its window should be drawing the live view and does not. A window that is minimised or covered owes nothing.
+_Avoid_: watchdog, heartbeat, timeout
+
+**Terminal mode**:
+The way to be a host without the app: the command-line program shows the live view in the terminal it was started in.
+_Avoid_: headless mode, console mode, CLI host
+
+**Command file**:
+The file on the host that holds the text of one command while it runs, and from which the shell reads it.
+_Avoid_: temporary file, batch file
+
 **Audit log**:
 The tamper-evident record of one session that each side keeps locally.
 _Avoid_: history, transcript, debug log
