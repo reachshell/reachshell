@@ -18,8 +18,8 @@ use reach_app::search_path::{with_entry, without_entry};
 use reach_app::{Elevation, SearchPath, ShowsFolder};
 use reach_host::is_elevated;
 use windows_sys::Win32::Foundation::{
-    ERROR_BAD_ENVIRONMENT, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_MORE_DATA, ERROR_SUCCESS,
-    LPARAM,
+    ERROR_BAD_ENVIRONMENT, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND,
+    ERROR_MORE_DATA, ERROR_SUCCESS, LPARAM,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
@@ -279,7 +279,8 @@ pub(crate) fn is_in_search_path(key: UserKey, folder: &Path) -> bool {
 /// there, or as two.
 fn entry(folder: &Path) -> io::Result<&str> {
     let text = folder.to_str().filter(|_| folder.is_absolute());
-    text.ok_or_else(|| error(ERROR_BAD_PATHNAME))
+    text.filter(|text| !text.contains([';', '%', '"', '\0']))
+        .ok_or_else(|| error(ERROR_BAD_PATHNAME))
 }
 
 /// Reads the path, and writes what comes of `change`, if anything does. Two programs
@@ -342,6 +343,7 @@ pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
     };
     match result {
         ERROR_SUCCESS => {}
+        ERROR_FILE_NOT_FOUND => return Ok((String::new(), REG_EXPAND_SZ)),
         ERROR_MORE_DATA => return Err(error(ERROR_BAD_ENVIRONMENT)),
         other => return Err(error(other)),
     }
@@ -351,9 +353,7 @@ pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
     while buffer.last() == Some(&0) {
         buffer.pop();
     }
-    let path = String::from_utf16(&buffer).ok();
-    let path = path.filter(|path| !path.contains('\0'));
-    Ok((path.ok_or_else(|| error(ERROR_BAD_ENVIRONMENT))?, kind))
+    Ok((String::from_utf16_lossy(&buffer), kind))
 }
 
 /// Writes it, as a value of this type, and tells the programs that run if it is the one
@@ -362,39 +362,47 @@ pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
 /// # Errors
 ///
 /// It cannot be written, or is longer than a variable can be. Then it is as it was.
-#[allow(unsafe_code)]
 pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<()> {
+    let value = with_zero(OsStr::new(value))?;
+    if value.len() > MOST_OF_PATH {
+        return Err(error(ERROR_BAD_ENVIRONMENT));
+    }
+    write_path(key, &value, kind)?;
+    if key == UserKey::ENVIRONMENT {
+        // On a thread of its own, since each window may take its time. If there is none,
+        // or the app ends before, a terminal finds the program after the next sign-in.
+        let _ = std::thread::Builder::new()
+            .name("tell of the search path".to_owned())
+            .spawn(tell_of_environment);
+    }
+    Ok(())
+}
+
+/// Writes these units as the value, with the zero behind them that text has to have.
+#[allow(unsafe_code)]
+fn write_path(key: UserKey, value: &[u16], kind: u32) -> io::Result<()> {
     let (subkey, name) = (
         with_zero(OsStr::new(key.0))?,
         with_zero(OsStr::new("Path"))?,
     );
-    let _ = kind;
-    let value = with_zero(OsStr::new(value))?;
-    let bytes = u32::try_from(size_of_val(&*value)).map_err(io::Error::other)?;
-    // SAFETY: all three texts end with a zero and live past the call, which keeps none
-    // of them. `bytes` is the size of the value with its zero, as the call asks of text.
+    let bytes = u32::try_from(size_of_val(value)).map_err(io::Error::other)?;
+    // SAFETY: both names end with a zero. They and the value live past the call, which
+    // keeps none of them, and reads of the value the `bytes` that it has.
     let result = unsafe {
         RegSetKeyValueW(
             HKEY_CURRENT_USER,
             subkey.as_ptr(),
             name.as_ptr(),
-            REG_EXPAND_SZ,
+            kind,
             value.as_ptr().cast(),
             bytes,
         )
     };
-    if result != ERROR_SUCCESS {
-        return Err(error(result));
+    if result == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(error(result))
     }
-    if key != UserKey::ENVIRONMENT {
-        return Ok(());
-    }
-    // On a thread of its own, since each window may take its time. If there is none, or
-    // the app ends before, a terminal finds the program after the next sign-in.
-    let _ = std::thread::Builder::new()
-        .name("tell of the search path".to_owned())
-        .spawn(tell_of_environment);
-    Ok(())
 }
 
 /// Tells every window that the variables have changed. Explorer then reads them again
@@ -703,6 +711,24 @@ mod tests {
         user_path(key.0).unwrap_err();
         let seen = key.reg(&["query", "/v", "Path"]);
         assert!(String::from_utf8_lossy(&seen.stdout).contains("REG_DWORD"));
+    }
+
+    /// What is no text, or has a zero in it, would come back changed.
+    #[test]
+    fn a_path_that_is_no_text_is_not_written_again() {
+        let key = OwnKey::new("text");
+        let units = |text: &str| -> Vec<u16> { text.encode_utf16().collect() };
+        let half_a_letter = [&units(r"C:\a")[..], &[0xd800], &units(";b"), &[0]].concat();
+        for odd in [half_a_letter, units("C:\\a\0;C:\\b\0")] {
+            write_path(key.0, &odd, REG_SZ).unwrap();
+            let before = key.reg(&["query", "/v", "Path"]).stdout;
+            user_path(key.0).unwrap_err();
+            changes_path(key.0, Path::new(OURS), with_entry).unwrap_err();
+            assert_eq!(key.reg(&["query", "/v", "Path"]).stdout, before);
+        }
+        // More than one zero at the end is no more than one.
+        write_path(key.0, &units("C:\\a\0\0"), REG_SZ).unwrap();
+        assert_eq!(user_path(key.0).unwrap(), (r"C:\a".to_owned(), REG_SZ));
     }
 
     #[test]

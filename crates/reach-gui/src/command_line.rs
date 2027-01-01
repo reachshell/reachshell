@@ -75,8 +75,8 @@ impl Places {
     /// The copy, and then the search path. If the second fails it can be done again.
     pub(crate) fn set_up(&self) -> io::Result<()> {
         let (shipped, target) = self.allowed()?;
-        let is_new = target.symlink_metadata().is_ok() && !is_itself(shipped, target);
-        if is_new && !self.is_known {
+        let is_there = target.symlink_metadata().is_ok() && !is_itself(shipped, target);
+        if is_there && !self.is_known {
             // The person was not told that it would be replaced. The next panel says so.
             return Err(io::ErrorKind::AlreadyExists.into());
         }

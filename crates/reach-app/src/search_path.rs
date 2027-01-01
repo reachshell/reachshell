@@ -63,7 +63,13 @@ mod tests {
         assert_eq!(without_entry(&path, OURS).as_deref(), Some(r"C:\a;C:\b"));
         assert_eq!(without_entry(OURS, OURS).as_deref(), Some(""));
         // Somebody else wrote these.
-        for other in ["", r"C:\a", &OURS.to_uppercase(), &format!(r"{OURS}\")] {
+        for other in [
+            "",
+            r"C:\a",
+            &OURS.to_uppercase(),
+            &OURS.replace("Users", "users"),
+            &format!(r"{OURS}\"),
+        ] {
             assert_eq!(without_entry(other, OURS), None, "{other}");
         }
     }

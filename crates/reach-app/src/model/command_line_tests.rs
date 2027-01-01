@@ -346,6 +346,15 @@ fn while_it_is_done_nothing_else_can_be() {
         let of_the_folder = matches!(control, Control::CopyPath | Control::ShowLogFolder);
         assert_eq!(enabled, of_the_folder, "{control:?}");
     }
+    let mut app = removing(now);
+    let other = Report::CommandLineRemoved(Ok(Removed::OtherContent));
+    nothing(&app.report(other, now));
+    assert_eq!(app.action(Action::ConfirmRemove, now).len(), 1);
+    nothing(&app.action(Action::ConfirmRemove, now));
+    assert_eq!(
+        controls(&app),
+        [(Control::Cancel, false), (Control::ConfirmRemove, false)]
+    );
 }
 
 /// A disk that does not answer holds nobody, and a failure finds them.
