@@ -3,7 +3,7 @@
 
 use data_encoding::HEXLOWER;
 use libfuzzer_sys::fuzz_target;
-use reach_audit::verify_reader;
+use reach_audit::{check_opening, verify_reader};
 use sha2::{Digest, Sha256};
 
 /// How a line of a log begins, up to the hash of the line before it.
@@ -12,6 +12,8 @@ const PREV: &[u8] = b"{\"prev\":\"";
 fn check(log: &[u8]) {
     if let Ok(verified) = verify_reader(log) {
         assert!(!verified.records.is_empty());
+        // Reads the fingerprints, in either form.
+        let _ = check_opening(&verified);
     }
 }
 

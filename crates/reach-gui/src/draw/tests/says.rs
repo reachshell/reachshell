@@ -31,7 +31,8 @@ fn time(seconds: u64) -> Vec<(&'static str, Value)> {
     vec![("time", Value::Clock(Duration::from_secs(seconds)))]
 }
 
-const FINGERPRINT: &str = "SHA256:BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc";
+const FINGERPRINT: &str =
+    "bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk-bkbk";
 const LOG: &str = "/logs/2026-12-31/one.jsonl";
 const INVITE_LEFT: u64 = 582;
 const ANSWER_LEFT: u64 = 271;
@@ -80,6 +81,8 @@ fn approval(elevated: bool, digits: &'static [&'static str], hint: bool) -> Vec<
         Is("anna"),
         S(Text::NotVerified),
         S(Text::DeviceFingerprint),
+        // It goes on in a second line.
+        Is("+"),
         Is(FINGERPRINT),
         S(Text::RightsOfProgram),
     ];

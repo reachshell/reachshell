@@ -13,7 +13,7 @@ use reach_app::{Action, ApprovalScreen, Control, Language, Text, Value};
 
 use super::look::{self, Tone};
 use super::turn::By;
-use super::{Pen, label_not_verified, named, say, toned};
+use super::{Pen, fingerprint, label_not_verified, named, say, toned};
 
 const BOXES: usize = 6;
 const BOX: Vec2 = vec2(42.0, 48.0);
@@ -59,9 +59,8 @@ fn who(ui: &mut Ui, screen: &ApprovalScreen, language: Language) {
         label_not_verified(ui, &screen.label, language);
     });
     named(ui, Text::DeviceFingerprint, language, |ui| {
-        // The host core computes it. Whole: it wraps if it has to.
-        let text = egui::RichText::new(&screen.device).monospace();
-        ui.add(egui::Label::new(text).wrap().selectable(true));
+        // The host core computes it. Whole, and no digit in it (invariant 12).
+        fingerprint(ui, &screen.device);
     });
     named(ui, Text::RightsOfProgram, language, |ui| {
         if screen.elevated {

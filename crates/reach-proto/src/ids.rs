@@ -1,6 +1,6 @@
 //! Identifiers, secrets, fingerprints and the relay URL.
 
-use core::fmt;
+use core::fmt::{self, Write as _};
 use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
@@ -150,14 +150,87 @@ impl fmt::Debug for AccessToken {
     }
 }
 
-/// The OpenSSH way of writing a SHA-256 key fingerprint.
+/// What half a byte of a fingerprint is written as, from 0 to 15. No digit, so that
+/// nobody takes a part of it for the verification code; no vowel and no `y`, so that
+/// it hardly spells a word; and none of `l`, `m`, `q` and `w`, which look like `1`,
+/// `rn`, `g` and `vv`. That `z`, `s`, `b` and `g` can look like digits is accepted
+/// (threat 24).
+const FINGERPRINT_LETTERS: [char; 16] = [
+    'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'n', 'p', 'r', 's', 't', 'v', 'x', 'z',
+];
+
+/// How many characters of a written fingerprint stand in the first of two lines,
+/// where it does not go into one: eight of the sixteen groups, with the hyphen
+/// behind the last.
+pub const FINGERPRINT_LINE_LEN: usize = 40;
+
+/// How a fingerprint was written before it had letters only, as OpenSSH does it.
+/// Audit logs have it.
+const FORMER_LABEL: &str = "SHA256:";
+
+/// The text is not a fingerprint as this project writes one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a fingerprint is 16 groups of 4 letters with a hyphen between them")]
+pub struct FingerprintError;
+
+/// The one way a fingerprint is written: two letters for each byte, in groups of
+/// four (ADR 0018).
 fn write_fingerprint(f: &mut fmt::Formatter<'_>, digest: &[u8; FINGERPRINT_LEN]) -> fmt::Result {
-    write!(f, "SHA256:{}", BASE64_NOPAD.encode(digest))
+    for (at, byte) in digest.iter().enumerate() {
+        if at > 0 && at % 2 == 0 {
+            f.write_char('-')?;
+        }
+        for half in [byte >> 4, byte & 0xf] {
+            let letter = FINGERPRINT_LETTERS.get(usize::from(half));
+            f.write_char(*letter.ok_or(fmt::Error)?)?;
+        }
+    }
+    Ok(())
+}
+
+/// Reads what [`write_fingerprint`] writes, in either case, and nothing else.
+fn read_fingerprint(text: &str) -> Option<[u8; FINGERPRINT_LEN]> {
+    let half = |letter: u8| {
+        let letter = char::from(letter.to_ascii_lowercase());
+        let at = FINGERPRINT_LETTERS.iter().position(|one| *one == letter)?;
+        u8::try_from(at).ok()
+    };
+    let mut digest = [0; FINGERPRINT_LEN];
+    let mut groups = text.split('-');
+    for bytes in digest.as_chunks_mut().0 {
+        let &[a, b, c, d] = groups.next()?.as_bytes() else {
+            return None;
+        };
+        *bytes = [half(a)? * 16 + half(b)?, half(c)? * 16 + half(d)?];
+    }
+    groups.next().is_none().then_some(digest)
+}
+
+/// The same, or the former way.
+fn recorded_fingerprint(text: &str) -> Option<[u8; FINGERPRINT_LEN]> {
+    match text.strip_prefix(FORMER_LABEL) {
+        Some(digest) => {
+            let digest = BASE64_NOPAD.decode(digest.as_bytes()).ok()?;
+            digest.try_into().ok()
+        }
+        None => read_fingerprint(text),
+    }
 }
 
 /// SHA-256 of the host's SSH public key blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct HostKeyFingerprint(pub [u8; FINGERPRINT_LEN]);
+
+impl HostKeyFingerprint {
+    /// Reads what an audit log has, which can be older than the form of today.
+    ///
+    /// # Errors
+    ///
+    /// [`FingerprintError`] for a text in neither form.
+    pub fn from_record(text: &str) -> Result<Self, FingerprintError> {
+        recorded_fingerprint(text).map(Self).ok_or(FingerprintError)
+    }
+}
 
 impl fmt::Display for HostKeyFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -165,13 +238,40 @@ impl fmt::Display for HostKeyFingerprint {
     }
 }
 
+impl FromStr for HostKeyFingerprint {
+    type Err = FingerprintError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        read_fingerprint(text).map(Self).ok_or(FingerprintError)
+    }
+}
+
 /// SHA-256 of the SSH public key blob of a device key.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceKeyFingerprint(pub [u8; FINGERPRINT_LEN]);
 
+impl DeviceKeyFingerprint {
+    /// Reads what an audit log has, which can be older than the form of today.
+    ///
+    /// # Errors
+    ///
+    /// [`FingerprintError`] for a text in neither form.
+    pub fn from_record(text: &str) -> Result<Self, FingerprintError> {
+        recorded_fingerprint(text).map(Self).ok_or(FingerprintError)
+    }
+}
+
 impl fmt::Display for DeviceKeyFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write_fingerprint(f, &self.0)
+    }
+}
+
+impl FromStr for DeviceKeyFingerprint {
+    type Err = FingerprintError;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        read_fingerprint(text).map(Self).ok_or(FingerprintError)
     }
 }
 
@@ -445,17 +545,99 @@ mod tests {
         }
     }
 
+    /// SHA-256 of nothing, in hex, as it is written now, and as it was written
+    /// before (the way of `ssh-keygen -l`).
+    const NOTHING: [&str; 3] = [
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "xfsb-tggd-pnzt-ctcg-przs-zgtn-ppjz-spdg-dkrx-gcxg-jgps-pfgt-rgph-ppcs-knhd-snhh",
+        "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+    ];
+
+    fn nothing() -> [u8; FINGERPRINT_LEN] {
+        let digest = HEXLOWER.decode(NOTHING[0].as_bytes()).unwrap();
+        digest.try_into().unwrap()
+    }
+
     #[test]
-    fn fingerprints_display_in_openssh_form() {
-        // SHA-256 of the empty string, as `ssh-keygen -l` would render it.
-        let digest: [u8; 32] = HEXLOWER
-            .decode(b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
-            .unwrap()
-            .try_into()
-            .unwrap();
-        let expected = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
-        assert_eq!(HostKeyFingerprint(digest).to_string(), expected);
-        assert_eq!(DeviceKeyFingerprint(digest).to_string(), expected);
+    fn fingerprints_are_written_in_groups_of_letters() {
+        assert_eq!(HostKeyFingerprint(nothing()).to_string(), NOTHING[1]);
+        assert_eq!(DeviceKeyFingerprint(nothing()).to_string(), NOTHING[1]);
+        assert_eq!(NOTHING[1].parse(), Ok(HostKeyFingerprint(nothing())));
+        assert_eq!(NOTHING[1].parse(), Ok(DeviceKeyFingerprint(nothing())));
+    }
+
+    /// Where a front end goes on in a second line, a group begins.
+    #[test]
+    fn a_line_of_a_fingerprint_ends_between_two_groups() {
+        let (first, second) = NOTHING[1].split_at(FINGERPRINT_LINE_LEN);
+        assert!(first.ends_with('-') && !second.starts_with('-'));
+        assert_eq!(first.len(), second.len() + 1);
+    }
+
+    #[test]
+    fn a_fingerprint_is_read_in_its_one_form_only() {
+        let good = NOTHING[1];
+        let doubled = format!("{good}-{good}");
+        let mut bad = vec![
+            String::new(),
+            "-".to_owned(),
+            doubled,
+            good[1..].to_owned(),
+            good[..good.len() - 1].to_owned(),
+            good[5..].to_owned(),
+            format!("{good}-"),
+            format!("-{good}"),
+            format!("{good}b"),
+            format!("{good}\n"),
+            format!(" {good}"),
+            good.replace('-', ""),
+            good.replace('-', " "),
+            good.replacen('-', "--", 1),
+            good.replacen("xfsb-tggd", "xfs-btggd", 1),
+            good.replacen("xfsb", "xfé", 1),
+            // The older form is for records only.
+            NOTHING[2].to_owned(),
+            NOTHING[0].to_owned(),
+        ];
+        // Every letter and sign that is not one of the sixteen.
+        for c in (0..=0x7f_u8).map(char::from) {
+            if !"bcdfghjknprstvxz".contains(c.to_ascii_lowercase()) {
+                bad.push(good.replacen('x', &c.to_string(), 1));
+            }
+        }
+        for bad in bad {
+            assert_eq!(
+                bad.parse::<DeviceKeyFingerprint>(),
+                Err(FingerprintError),
+                "{bad:?}"
+            );
+            assert_eq!(bad.parse::<HostKeyFingerprint>(), Err(FingerprintError));
+        }
+    }
+
+    #[test]
+    fn a_record_has_a_fingerprint_in_either_form() {
+        for text in [NOTHING[1], NOTHING[2]] {
+            let host = HostKeyFingerprint::from_record(text);
+            assert_eq!(host, Ok(HostKeyFingerprint(nothing())), "{text}");
+            let device = DeviceKeyFingerprint::from_record(text);
+            assert_eq!(device, Ok(DeviceKeyFingerprint(nothing())), "{text}");
+        }
+        let old = NOTHING[2];
+        for bad in [
+            "SHA256:",
+            "SHA256:host",
+            &old[7..],
+            &old[..old.len() - 1],
+            &format!("{old}="),
+            &format!("{old}A"),
+            &old.replacen("SHA256", "sha256", 1),
+            // The same bytes with a bit set that stands for none of them.
+            &format!("{}V", &old[..old.len() - 1]),
+        ] {
+            let read = DeviceKeyFingerprint::from_record(bad);
+            assert_eq!(read, Err(FingerprintError), "{bad:?}");
+        }
     }
 
     #[test]
@@ -565,6 +747,29 @@ mod tests {
         #[test]
         fn session_id_parse_never_panics(s in ".*") {
             let _ = s.parse::<SessionId>();
+        }
+
+        #[test]
+        fn a_written_fingerprint_is_read_back_and_has_no_digit(digest: [u8; FINGERPRINT_LEN]) {
+            let written = DeviceKeyFingerprint(digest).to_string();
+            proptest::prop_assert!(written.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
+            proptest::prop_assert_eq!(written.parse(), Ok(DeviceKeyFingerprint(digest)));
+            let upper = written.to_ascii_uppercase();
+            proptest::prop_assert_eq!(upper.parse(), Ok(HostKeyFingerprint(digest)));
+            let old = format!("SHA256:{}", BASE64_NOPAD.encode(&digest));
+            for text in [written, upper, old] {
+                let read = DeviceKeyFingerprint::from_record(&text);
+                proptest::prop_assert_eq!(read, Ok(DeviceKeyFingerprint(digest)));
+            }
+        }
+
+        /// What is read at all is what would be written, but for the case.
+        #[test]
+        fn no_two_texts_are_one_fingerprint(s in "([bcdfghBCDFGH]{4}-){15}[jknprstvxz]{4}|.*") {
+            if let Ok(read) = s.parse::<DeviceKeyFingerprint>() {
+                proptest::prop_assert_eq!(read.to_string(), s.to_ascii_lowercase());
+            }
+            let _ = HostKeyFingerprint::from_record(&s);
         }
     }
 }
