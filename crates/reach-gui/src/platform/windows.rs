@@ -1,28 +1,37 @@
 //! Windows.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
 use std::io;
+use std::marker::PhantomData;
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::os::windows::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::ptr;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
 use reach_app::{Elevation, ShowsFolder};
 use reach_host::is_elevated;
+use windows_sys::Win32::Foundation::ERROR_CANCELLED;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
+};
+use windows_sys::Win32::System::Com::{
+    COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+use windows_sys::Win32::UI::Shell::{
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW,
+    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL,
 };
 
 use super::Launch;
@@ -91,13 +100,97 @@ pub(crate) fn can_elevate() -> bool {
     true
 }
 
-/// Not built yet.
-pub(crate) fn launch(_launch: &Launch) -> Elevation {
-    not_started(&io::ErrorKind::Unsupported.into())
+/// Has the system start this, and waits until it did or the person has said no: for
+/// a thread of its own, which has no windows.
+pub(crate) fn launch(launch: &Launch) -> Elevation {
+    match shell_execute(launch) {
+        Ok(()) => Elevation::Started,
+        Err(error) => not_started(&error),
+    }
 }
 
 fn not_started(error: &io::Error) -> Elevation {
-    Elevation::Failed(error.to_string())
+    let code = error
+        .raw_os_error()
+        .and_then(|code| u32::try_from(code).ok());
+    if code == Some(ERROR_CANCELLED) {
+        Elevation::Refused
+    } else {
+        Elevation::Failed(error.to_string())
+    }
+}
+
+#[allow(unsafe_code)]
+fn shell_execute(launch: &Launch) -> io::Result<()> {
+    let verb = with_zero(OsStr::new(launch.verb))?;
+    let file = with_zero(launch.file.as_os_str())?;
+    let parameters = launch.parameters.as_ref().map(OsStr::new);
+    let parameters = parameters.map(with_zero).transpose()?;
+    let directory = launch.directory.as_ref().map(|path| path.as_os_str());
+    let directory = directory.map(with_zero).transpose()?;
+    // Null says that there is none.
+    let pointer = |text: &Option<Vec<u16>>| text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
+    let mut asked = SHELLEXECUTEINFOW {
+        cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).map_err(io::Error::other)?,
+        // This thread has no message loop and ends after the call, and so may the
+        // program. An error is for the screen of the app and not for a box of the
+        // system's; the prompt comes all the same.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        lpVerb: verb.as_ptr(),
+        lpFile: file.as_ptr(),
+        lpParameters: pointer(&parameters),
+        lpDirectory: pointer(&directory),
+        nShow: SW_SHOWNORMAL,
+        ..Default::default()
+    };
+    let _com = Com::begin()?;
+    // SAFETY: `asked` is a whole structure that says its own size, and may be written
+    // to. Each text in it is null or ends with a zero, and lives until the end of this
+    // function, past the call. The mask names none of the fields that are left at zero.
+    // The call gives back no handle to close, since the mask does not ask for one.
+    if unsafe { ShellExecuteExW(&raw mut asked) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// A text as Windows reads it: up to the first zero. So one with a zero in it is
+/// refused, or something else would be started than what was said.
+fn with_zero(text: &OsStr) -> io::Result<Vec<u16>> {
+    let mut wide: Vec<u16> = text.encode_wide().collect();
+    if wide.contains(&0) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    wide.push(0);
+    Ok(wide)
+}
+
+/// COM on this thread, which parts of the shell that the call can come to ask for.
+/// It stays on its thread: the pointer makes it neither `Send` nor `Sync`.
+struct Com(PhantomData<*const ()>);
+
+impl Com {
+    #[allow(unsafe_code)]
+    fn begin() -> io::Result<Self> {
+        let how = COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE;
+        // SAFETY: the first argument has to be null, and the other is made of values
+        // that the call knows. Every call that did not fail is undone once, on the
+        // same thread, when this is dropped.
+        let result = unsafe { CoInitializeEx(ptr::null(), how.cast_unsigned()) };
+        if result < 0 {
+            return Err(io::Error::from_raw_os_error(result));
+        }
+        Ok(Self(PhantomData))
+    }
+}
+
+impl Drop for Com {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `begin` made this after a call that did not fail, and on this thread,
+        // which it cannot leave. Nothing of COM is kept beyond it.
+        unsafe { CoUninitialize() };
+    }
 }
 
 /// Nothing to do: every command is in a job that closes with the program, however
@@ -303,7 +396,6 @@ fn command(folder: &Path, elevated: bool) -> io::Result<Command> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
     use std::time::{Duration, Instant};
 
     /// Longest a test waits for another program.

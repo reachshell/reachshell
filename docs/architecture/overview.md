@@ -113,6 +113,8 @@ While a request is open, six digits are the answer, `deny` refuses, and any othe
 
 **One app for each user.** It holds a lock on `reachshell/app.lock` in the configuration directory. A second one shows that reachshell is open already, and nothing else; where the file system cannot lock, or the file is no regular one, it starts all the same. As root (Unix) the app refuses and names terminal mode.
 
+**Restart as administrator** (Windows) is on Start only, where no host can be lost by it, and not in an app that has the rights. The model asks for it as for anything outside; a thread of the window gives up the lock, has Windows start the program's own path with the verb `runas`, which brings up the prompt, and reports the answer. If the other app was started, this one closes. If the person said no, it takes the lock again and is as it was; any other failure is said on Start with the words of the system. Until there is an answer no host can be started. Nothing is handed over: the other app finds its setup text as at any start, and under another account, whose password the prompt can ask for, that is the other account's or the file beside the program.
+
 ### Helper core
 
 `reach-client` is the other end of the SSH connection. It takes a byte stream that is already paired and knows nothing about how to get one. `open` runs key exchange, public key and password without a pause, bounded by the 30 seconds the host allows, and yields a *pending session* with the verification code it drew. `approved` opens one session channel, which the host answers only once it has decided, closes it again and yields the *active session*; only that type can run commands. The host ending the connection instead reads as refused, a connection that just drops as lost.
@@ -347,7 +349,8 @@ crates/
                keys the actions; it decides nothing. `window` is how the window is
                built and all it is ever told, `app` runs it over the driver, and
                `life` sees to every way the program can end. Its `platform`
-               module also shows a folder in the file manager.
+               module also shows a folder in the file manager, and on Windows
+               has the system start the app as administrator.
   reachshell   the command-line executable: argument parsing and wiring only.
   reach-e2e       test-only package: end-to-end, invariant and adversarial tests
                that need all three roles.

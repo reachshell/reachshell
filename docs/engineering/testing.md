@@ -91,6 +91,7 @@ Nobody starts the app from a downloaded archive on a real desktop there: that is
 ## Outside automated tests
 
 - Before each release: a manual session on a freshly installed machine of each OS, following the user documentation exactly.
+- The prompt of Windows at "Restart as administrator": no test can answer it. What is handed to Windows and what comes of each answer is tested with a function in the place of the call, and the call itself with `runas` in an elevated process, which is not asked, and with another verb. That the prompt comes, and a yes and a no to it, belong to the manual session on Windows.
 - Before 1.0: an external security review of the invite, rendezvous and approval design.
 
 ## The mutation run
