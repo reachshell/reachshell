@@ -313,6 +313,9 @@ pub enum EndReason {
     /// [`HELPER_SEND_TIMEOUT`](reach_proto::limits::HELPER_SEND_TIMEOUT), so a
     /// command's output or exit status could not be delivered.
     HelperStalled,
+    /// The host itself failed: the task of a command, a transfer or a request for
+    /// information panicked.
+    HostFailed,
 }
 
 impl std::fmt::Debug for HostEvent {

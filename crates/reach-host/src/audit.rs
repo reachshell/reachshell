@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
-use reach_transfer::blocking;
+
+use crate::panics::blocking;
 
 /// Where the time of records and file names comes from.
 pub(crate) type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -71,7 +72,7 @@ impl AuditLog {
 
     /// Writes the last record. Every later append fails. An error means that
     /// the log does not say how the session ended, whichever record failed.
-    pub(crate) async fn close(self: &Arc<Self>, reason: &'static str) -> Result<(), AuditFailed> {
+    pub(crate) async fn close(self: &Arc<Self>, reason: &str) -> Result<(), AuditFailed> {
         let log = self.clone();
         let record = Record::SessionClosed {
             reason: reason.to_owned(),

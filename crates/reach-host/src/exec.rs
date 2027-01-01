@@ -12,6 +12,9 @@
 //! No safety action (ending the session, killing, a record, an event that says
 //! what happens) comes after a wait that the helper can stall.
 //!
+//! A panic in here ends the session too: everything is killed, and what was
+//! recorded as begun gets its end; see [`crate::panics`].
+//!
 //! # Who waits for whom
 //!
 //! The helper holds a running command back: the next piece of output is taken
@@ -37,13 +40,13 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
-use reach_audit::{Exit, OutputDigest, Record};
+use reach_audit::{Exit, OutputDigest, Record, TransferResult};
 use reach_proto::exec::{ExecHeader, Shell};
 use reach_proto::limits::{
     COMMAND_TEXT_TIMEOUT, EVENT_SEND_TIMEOUT, EXIT_REACHSHELL_ERROR, EXIT_TIMED_OUT,
-    HELPER_NOTICE_TIMEOUT, OUTPUT_EVENT_RESERVE,
+    EXIT_TRANSFER_FAILED, HELPER_NOTICE_TIMEOUT, OUTPUT_EVENT_RESERVE,
 };
-use reach_proto::transfer::{self, HeaderError, parse_request};
+use reach_proto::transfer::{self, Failure, HeaderError, parse_request};
 use russh::ChannelId;
 use russh::server::{Handle, Session};
 use sha2::{Digest, Sha256};
@@ -53,10 +56,12 @@ use tokio::time::timeout;
 use crate::audit::AuditLog;
 use crate::channels::{Channels, Request, Work};
 use crate::events::{Backlog, HostEvent};
+use crate::panics::{Failed, caught_for};
+use crate::planted::{PanicAt, Planted};
 use crate::progress::Progress;
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
 use crate::ssh::HANDLE_QUEUE;
-use crate::transfer::on_disk;
+use crate::transfer::{Moved, failed, on_disk};
 
 /// The extended data type of standard error (RFC 4254).
 const STDERR: u32 = 1;
@@ -105,6 +110,13 @@ refusals! {
     BadPath => "reachshell: the path is not valid\n",
     FileTooLarge => "reachshell: the file is larger than 512 MiB\n",
 }
+
+/// What the record of a command and the live view have at the end of its standard
+/// error if the host failed under it. The format of the log has no field for that.
+/// The log keeps only the start of much output, and then not this line; the last
+/// record of the session names the command, if nothing else ended it first. The helper does not get the line:
+/// it could lack output that the log has, and the two would differ.
+const HOST_FAILED: &str = "reachshell: the host failed and ended the session\n";
 
 impl Refusal {
     fn of(error: &RunError) -> Self {
@@ -157,21 +169,26 @@ pub(crate) enum Fault {
     FrontEnd,
     /// The helper took nothing of what was meant for it.
     HelperStalled,
+    /// The task of a request panicked.
+    Panicked,
 }
 
-/// Counts a command's task for as long as it exists.
-struct LiveTask(Arc<AtomicUsize>);
+/// Counts a command's task for as long as it exists, and notices if it is lost.
+struct LiveTask(Arc<AtomicUsize>, Failed);
 
 impl LiveTask {
-    fn new(count: Arc<AtomicUsize>) -> Self {
+    fn new(count: Arc<AtomicUsize>, failed: Failed) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+        Self(count, failed)
     }
 }
 
 impl Drop for LiveTask {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        if std::thread::panicking() {
+            self.1.set(None);
+        }
     }
 }
 
@@ -194,6 +211,8 @@ pub(crate) struct Commands {
     pub(crate) fault: mpsc::Sender<Fault>,
     /// The tasks that exist.
     pub(crate) live: Arc<AtomicUsize>,
+    pub(crate) planted: Planted,
+    pub(crate) failed: Failed,
 }
 
 /// A piece of output on its way to the helper.
@@ -338,6 +357,8 @@ struct Output {
     seq: u64,
     stdout: OutputDigest,
     stderr: OutputDigest,
+    /// Whether standard error has begun a line and not ended it.
+    in_a_line: bool,
     skipped: u64,
 }
 
@@ -347,6 +368,7 @@ impl Output {
             seq,
             stdout: OutputDigest::new(),
             stderr: OutputDigest::new(),
+            in_a_line: false,
             skipped: 0,
         }
     }
@@ -356,6 +378,7 @@ impl Output {
     fn pass(&mut self, (stderr, bytes): &Piece, commands: &Commands) {
         if *stderr {
             self.stderr.update(bytes);
+            self.in_a_line = bytes.last().map_or(self.in_a_line, |&last| last != b'\n');
         } else {
             self.stdout.update(bytes);
         }
@@ -389,6 +412,33 @@ impl Output {
     }
 }
 
+/// What is in the audit log with a start and without an end. It is kept outside of
+/// the work of the request, so that a panic in there leaves it.
+#[derive(Default)]
+pub(crate) struct Open {
+    /// Whether the live view has the start.
+    pub(crate) shown: bool,
+    command: Option<Output>,
+    pub(crate) transfer: Option<Moving>,
+}
+
+impl Open {
+    /// Which request it is, in the words of the audit log.
+    fn under(&self) -> Option<String> {
+        let command = self
+            .command
+            .as_ref()
+            .map(|of| format!("command {}", of.seq));
+        command.or_else(|| Some(format!("transfer {}", self.transfer.as_ref()?.seq)))
+    }
+}
+
+/// A transfer that is under way.
+pub(crate) struct Moving {
+    pub(crate) seq: u64,
+    pub(crate) moved: Moved,
+}
+
 /// The reason of a refusal, as the helper reads it on standard error.
 pub(crate) fn reason(refusal: Refusal) -> Piece {
     (true, Bytes::from_static(refusal.message().as_bytes()))
@@ -409,16 +459,17 @@ impl Commands {
 
     /// The task of a request, counted from here to its end.
     pub(crate) fn task(self, request: Request) -> impl Future<Output = ()> + Send + 'static {
-        let live = LiveTask::new(self.live.clone());
+        let live = LiveTask::new(self.live.clone(), self.failed.clone());
         async move {
             let _live = live;
-            self.run(request).await;
+            self.planted.here(PanicAt::Outside);
+            self.look_after(request).await;
         }
     }
 
     /// Does what the request asks for, to its end. Dropping the future kills a
-    /// command and ends a transfer.
-    async fn run(self, request: Request) {
+    /// command and ends a transfer. A panic ends the session.
+    async fn look_after(&self, request: Request) {
         // Only an approved connection can make a request.
         let Request {
             approval: _approval,
@@ -427,17 +478,60 @@ impl Commands {
             cancelled,
             permit,
         } = request;
-        let wire = Wire {
+        let wire = || Wire {
             handle: self.handle.clone(),
             channel,
             progress: self.channels.progress.clone(),
             ending: self.ending.clone(),
-            cancelled,
+            cancelled: cancelled.clone(),
             gone: false,
         };
+        let mut open = Open::default();
+        let run = self.run(work, &mut open, wire(), permit.clone());
+        if caught_for(&self.runner, run).await.is_err() {
+            self.panicked(open, wire(), permit).await;
+        }
+    }
+
+    /// The end of a request whose work panicked. The kill comes first, and the
+    /// session ends whatever becomes of the rest.
+    async fn panicked(&self, mut open: Open, wire: Wire, permit: Arc<OwnedSemaphorePermit>) {
+        self.runner.kill_all();
+        self.failed.set(open.under());
+        self.fault(Fault::Panicked);
+        tracing::error!("the task of a request panicked, the session ends");
+        let mut status = EXIT_REACHSHELL_ERROR;
+        let mut rest = Vec::new();
+        if let Some(output) = &mut open.command {
+            if output.in_a_line {
+                output.pass(&(true, Bytes::from_static(b"\n")), self);
+            }
+            let line = Bytes::from_static(HOST_FAILED.as_bytes());
+            output.pass(&(true, line), self);
+            // Whether it is recorded and shown changes nothing here.
+            self.command_finished(&mut open, Exit::Killed).await;
+        } else if open.transfer.is_some() {
+            // The nearest that the log and the helper know.
+            let failure = Failure::Io;
+            rest.push(failed(failure));
+            status = EXIT_TRANSFER_FAILED;
+            self.transfer_finished(&mut open, TransferResult::Failed(failure))
+                .await;
+        }
+        self.end(wire, rest, status.into(), true, permit).await;
+    }
+
+    async fn run(
+        &self,
+        work: Work,
+        open: &mut Open,
+        wire: Wire,
+        permit: Arc<OwnedSemaphorePermit>,
+    ) {
+        self.planted.here(PanicAt::Begin);
         match work {
-            Work::Command { header, text } => self.command(header, text, wire, permit).await,
-            Work::Transfer(transfer) => self.transfer(transfer, wire, permit).await,
+            Work::Command { header, text } => self.command(header, text, open, wire, permit).await,
+            Work::Transfer(transfer) => self.transfer(transfer, open, wire, permit).await,
             Work::Info(header) => self.inform(header, wire, permit).await,
         }
     }
@@ -446,6 +540,7 @@ impl Commands {
         &self,
         header: ExecHeader,
         text: oneshot::Receiver<Vec<u8>>,
+        open: &mut Open,
         mut wire: Wire,
         permit: Arc<OwnedSemaphorePermit>,
     ) {
@@ -504,7 +599,8 @@ impl Commands {
                 .end(wire, rest, EXIT_REACHSHELL_ERROR.into(), true, permit)
                 .await;
         }
-        let shown = self
+        let output = open.command.insert(Output::new(seq));
+        open.shown = self
             .tell(HostEvent::CommandStarted {
                 seq,
                 shell,
@@ -512,8 +608,7 @@ impl Commands {
             })
             .await;
 
-        let mut output = Output::new(seq);
-        let (exit, rest) = if shown {
+        let (exit, rest) = if open.shown {
             tracing::info!(seq, %shell, "command");
             let spec = CommandSpec {
                 seq,
@@ -521,41 +616,55 @@ impl Commands {
                 text,
                 timeout: Duration::from_secs(header.timeout_secs.into()),
             };
-            self.execute(spec, &mut output, &mut wire).await
+            self.execute(spec, output, &mut wire).await
         } else {
             // No live view, so nothing runs.
             self.fault(Fault::FrontEnd);
-            let rest = vec![self.note(&mut output, Refusal::NoLiveView)];
+            let rest = vec![self.note(output, Refusal::NoLiveView)];
             (Exit::Code(EXIT_REACHSHELL_ERROR.into()), rest)
         };
 
-        let (record, output_skipped) = output.record(exit.clone());
-        let recorded = self.log.append(record).await.is_ok();
-        if !recorded {
-            self.fault(Fault::Audit);
-        }
-        if output_skipped > 0 {
-            tracing::warn!(seq, output_skipped, "the live view skipped output");
-        }
-        let told = shown
-            && self
-                .tell(HostEvent::CommandFinished {
-                    seq,
-                    exit: exit.clone(),
-                    output_skipped,
-                })
-                .await;
-        if shown && !told {
-            self.fault(Fault::FrontEnd);
-        }
+        let told = self.command_finished(open, exit.clone()).await;
         let status = match exit {
             // As the protocol has it: the bits of the code.
             Exit::Code(code) => code as u32,
             Exit::TimedOut => EXIT_TIMED_OUT.into(),
             Exit::Killed => EXIT_REACHSHELL_ERROR.into(),
         };
-        self.end(wire, rest, status, !recorded || !told, permit)
-            .await;
+        self.end(wire, rest, status, !told, permit).await;
+    }
+
+    /// The end of the command that is open, if one is: the record, then the event.
+    /// False if one of them was not taken, which ends the session.
+    async fn command_finished(&self, open: &mut Open, exit: Exit) -> bool {
+        let Some(output) = open.command.take() else {
+            return true;
+        };
+        let seq = output.seq;
+        let (record, output_skipped) = output.record(exit.clone());
+        if output_skipped > 0 {
+            tracing::warn!(seq, output_skipped, "the live view skipped output");
+        }
+        let event = HostEvent::CommandFinished {
+            seq,
+            exit,
+            output_skipped,
+        };
+        self.finished(record, event, open.shown).await
+    }
+
+    /// Writes the record of an end and then tells the front end, if that has the
+    /// start. False if it is not recorded or not shown, which ends the session.
+    pub(crate) async fn finished(&self, record: Record, event: HostEvent, shown: bool) -> bool {
+        let recorded = self.log.append(record).await.is_ok();
+        if !recorded {
+            self.fault(Fault::Audit);
+        }
+        let told = shown && self.tell(event).await;
+        if shown && !told {
+            self.fault(Fault::FrontEnd);
+        }
+        recorded && told
     }
 
     /// Ends the channel and then gives up its place. The place is held for as
@@ -618,6 +727,7 @@ impl Commands {
                     Chunk::Stderr(bytes) => (true, bytes),
                 };
                 output.pass(&piece, self);
+                self.planted.here(PanicAt::Work);
                 match wire.stream(piece, &mut has_run).await {
                     Streamed::Done => {}
                     Streamed::Kept(piece) => rest.push(piece),

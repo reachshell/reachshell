@@ -28,6 +28,8 @@ use crate::channels::{Channels, Request};
 use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
+use crate::panics::Failed;
+use crate::planted::Planted;
 use crate::policy::AdmissionPolicy;
 use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
 use crate::runner::{RunError, Runner};
@@ -151,6 +153,8 @@ pub(crate) struct Setup {
     pub(crate) backlog: Backlog,
     /// The command tasks that exist.
     pub(crate) live_tasks: Arc<AtomicUsize>,
+    pub(crate) planted: Planted,
+    pub(crate) failed: Failed,
     /// Records the log takes before it fails, for the tests of a failing disk.
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
@@ -356,9 +360,22 @@ where
         stop: &mut link.stop,
         setup: link.session.as_deref(),
     };
-    let outcome = front_end
+    let mut outcome = front_end
         .run(&mut connection, admission, session, &mut running)
         .await;
+
+    // A panic hook ends the session by the same way as the person, and what the panic
+    // took along can look like a front end that stopped.
+    if matches!(
+        outcome.end,
+        EndReason::HostDisconnected | EndReason::HostClosed
+    ) && link
+        .session
+        .as_ref()
+        .is_some_and(|setup| setup.failed.is_set())
+    {
+        outcome.end = EndReason::HostFailed;
+    }
 
     // Shut the gate and record why before the connection is driven any further:
     // the handler spends the invite too when it goes, and the first reason stays.
@@ -387,10 +404,15 @@ where
         tracing::warn!("commands did not finish in time and are abandoned");
         running.tasks.shutdown().await;
     }
-    let mut outcome = outcome;
     let stop = *link.stop.borrow();
+    let mut reason = reason_text(outcome.end, stop).to_owned();
+    if outcome.end == EndReason::HostFailed
+        && let Some(under) = link.session.as_ref().and_then(|setup| setup.failed.under())
+    {
+        reason = format!("{reason} under {under}");
+    }
     if let Some(log) = running.log.take()
-        && log.close(reason_text(outcome.end, stop)).await.is_err()
+        && log.close(&reason).await.is_err()
     {
         // The host person is not to believe in a record that is not there,
         // whatever else ended the session.
@@ -414,6 +436,7 @@ fn reason_text(end: EndReason, stop: Option<Stop>) -> &'static str {
         EndReason::AuditFailed => "the audit log could not be written",
         EndReason::TooManyRefusals => "the helper had too many commands refused",
         EndReason::HelperStalled => "the helper stopped taking the output",
+        EndReason::HostFailed => "the host failed",
     }
 }
 
@@ -542,6 +565,8 @@ impl FrontEnd<'_> {
                         events: self.events.clone(),
                         backlog: setup.backlog.clone(),
                         live: setup.live_tasks.clone(),
+                        planted: setup.planted.clone(),
+                        failed: setup.failed.clone(),
                         elevated,
                         handle: connection.handle.clone(),
                         channels: running.channels.clone(),
@@ -578,6 +603,7 @@ impl FrontEnd<'_> {
                     Fault::Audit => Outcome::over(EndReason::AuditFailed),
                     Fault::FrontEnd => Outcome::host_closed(),
                     Fault::HelperStalled => Outcome::over(EndReason::HelperStalled),
+                    Fault::Panicked => Outcome::over(EndReason::HostFailed),
                 },
                 () = running.channels.refused_too_often() => {
                     return Outcome::over(EndReason::TooManyRefusals);
@@ -591,7 +617,11 @@ impl FrontEnd<'_> {
                 }
                 // Reaped as they finish, and never more of them than there are
                 // places for commands.
-                Some(_) = running.tasks.join_next() => {}
+                // A panic is caught in the task, which then says so as a fault. One
+                // that is lost all the same leaves something without its end.
+                Some(ended) = running.tasks.join_next() => if ended.is_err() {
+                    return Outcome::over(EndReason::HostFailed);
+                },
                 Some(request) = running.requests.recv(),
                     if running.tasks.len() < MAX_CONCURRENT_COMMANDS =>
                 {

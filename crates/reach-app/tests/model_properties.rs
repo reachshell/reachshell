@@ -34,7 +34,7 @@ const INVITE_SPENT: usize = 17;
 const SESSION_ACTIVE: usize = 7;
 const SESSION_ENDED: usize = 16;
 
-const ENDS: [EndReason; 7] = [
+const ENDS: [EndReason; 8] = [
     EndReason::HostDisconnected,
     EndReason::HelperDisconnected,
     EndReason::ConnectionLost,
@@ -42,6 +42,7 @@ const ENDS: [EndReason; 7] = [
     EndReason::AuditFailed,
     EndReason::TooManyRefusals,
     EndReason::HelperStalled,
+    EndReason::HostFailed,
 ];
 const SPENT: [SpendReason; 6] = [
     SpendReason::SessionEnded,
@@ -940,7 +941,9 @@ fn reasons(said: Said, cause: Option<Cause>, session: bool) -> Vec<Text> {
         (Some(End::AuditFailed), false) => Some(Text::SpentLogFailed),
         (Some(End::TooManyRefusals), true) => Some(Text::EndTooManyRefusals),
         (Some(End::HelperStalled), true) => Some(Text::EndHelperStalled),
-        (Some(End::TooManyRefusals | End::HelperStalled), false) => Some(Text::EndProgramError),
+        (Some(End::HostFailed), _) | (Some(End::TooManyRefusals | End::HelperStalled), false) => {
+            Some(Text::EndProgramError)
+        }
         (Some(End::HostDisconnected) | None, _) => None,
     };
     if session {

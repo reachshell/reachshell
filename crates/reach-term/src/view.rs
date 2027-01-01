@@ -148,6 +148,7 @@ const END_AUDIT_FAILED: &str = "The session ended because the audit log could no
 const END_TOO_MANY_REFUSALS: &str =
     "The session ended because too many of the helper's commands were refused.";
 const END_HELPER_STALLED: &str = "The session ended because the helper stopped receiving.";
+const END_HOST_FAILED: &str = "The session ended because of an error in this program.";
 
 const SPENT_SESSION_ENDED: &str = "The invite has been used and cannot be used again.";
 const SPENT_DENIED: &str = "You refused the helper. The invite cannot be used again.";
@@ -568,6 +569,7 @@ fn end_text(reason: EndReason) -> &'static str {
         EndReason::AuditFailed => END_AUDIT_FAILED,
         EndReason::TooManyRefusals => END_TOO_MANY_REFUSALS,
         EndReason::HelperStalled => END_HELPER_STALLED,
+        EndReason::HostFailed => END_HOST_FAILED,
     }
 }
 

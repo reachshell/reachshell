@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use common::{example, nobody_reads};
 use reach_app::CLOSE_TIMEOUT;
-use reach_client::{ActiveSession, DeviceKey, open};
-use reach_e2e::{Family, LABEL, only_log, process, start_relay, tunnel, within};
+use reach_client::{ActiveSession, DeviceKey, ExecError, Exit, open};
+use reach_e2e::{Family, LABEL, exec, only_log, process, start_relay, tunnel, within};
 use reach_proto::invite::Invite;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Lines};
@@ -45,7 +45,7 @@ struct App {
 /// The helper's side of a session, with processes that a command started. What is
 /// left of them goes with this.
 struct Session {
-    _session: Arc<ActiveSession>,
+    session: Arc<ActiveSession>,
     family: Family,
 }
 
@@ -119,10 +119,7 @@ impl App {
         let session = within("approval", pending.approved(&logs)).await.unwrap();
         let session = Arc::new(session);
         let family = Family::start(&session, LIMIT).await;
-        Session {
-            _session: session,
-            family,
-        }
+        Session { session, family }
     }
 
     /// Sends the program a signal.
@@ -207,6 +204,63 @@ async fn a_panic_on_any_thread_ends_the_program() {
         assert!(said.contains("ends_by_panic.rs"), "{said}");
         assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
     }
+}
+
+/// The one panic that does not: in the task of a command it is known what is
+/// missing, and the session ends as a disconnect ends it, with its records and with
+/// words on the screen.
+#[tokio::test(flavor = "multi_thread")]
+async fn invariant_6_a_panic_in_the_task_of_a_command_ends_the_session_in_order() {
+    let relay = start_relay(None).await;
+    let mut app = App::start("ends_by_panic", &relay, "request").await;
+    let session = app.session().await;
+    app.tell("panic").await;
+    assert_eq!(app.line().await, "planted");
+    let failed = exec(&session.session, "echo spoken; sleep 300", LIMIT).await;
+    assert!(
+        matches!(failed.ended, Ok(Exit::Killed) | Err(ExecError::Lost)),
+        "{failed:?}"
+    );
+    assert_gone(&session);
+    assert_eq!(app.line().await, "EndProgramError");
+    within("the helper to hear of it", session.session.closed()).await;
+    within("the helper's end", session.session.disconnect()).await;
+
+    let log = only_log(&app.logs());
+    assert!(log.closed);
+    let last = format!("{:?}", log.records.last());
+    assert!(last.contains("the host failed"), "{last}");
+
+    app.tell("end").await;
+    assert_eq!(app.ended().await.code(), Some(0), "the program goes on");
+    let said = app.said().await;
+    assert!(said.contains("planted.rs"), "{said}");
+    assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
+}
+
+/// As in terminal mode: the transfer fails, and the session goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panic_in_a_step_on_the_disk_fails_only_that_step() {
+    let relay = start_relay(None).await;
+    let mut app = App::start("ends_by_panic", &relay, "disk").await;
+    let session = app.session().await;
+    app.tell("panic").await;
+    assert_eq!(app.line().await, "planted");
+    let from = app.place.path().join("from");
+    let to = app.place.path().join("to");
+    std::fs::write(&from, "content").unwrap();
+    let pushed = session.session.push(&from, to.to_str().unwrap(), false);
+    let pushed = within("the push", pushed).await;
+    assert!(pushed.is_err(), "{pushed:?}");
+    assert!(!to.exists());
+    let goes_on = exec(&session.session, "echo spoken", LIMIT).await;
+    assert_eq!(goes_on.stdout, b"spoken\n");
+
+    app.tell("end").await;
+    assert_eq!(app.ended().await.code(), Some(0));
+    assert_gone(&session);
+    let said = app.said().await;
+    assert!(said.contains("planted.rs"), "{said}");
 }
 
 /// Whoever started the app can have left its standard error to nobody.

@@ -2565,6 +2565,21 @@ fn the_token_is_in_no_error() {
     refused(&["--relay-tokn=half-one"], None, "--help");
 }
 
+/// Threat 29. What the call does shows a test on Windows, in `src/platform`. That
+/// the program makes it, and before anything can load a library, shows only here.
+#[test]
+fn the_program_first_of_all_says_where_libraries_come_from() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs");
+    let source = std::fs::read_to_string(source).unwrap();
+    let first = source
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| *line != "fn main() -> ExitCode {")
+        .skip(1)
+        .find(|line| !line.is_empty() && !line.starts_with("//"));
+    assert_eq!(first, Some("platform::search_system_libraries_only();"));
+}
+
 /// Threat 29. What the build script asks of the linker, read from the file.
 #[cfg(windows)]
 #[test]
