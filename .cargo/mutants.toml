@@ -5,6 +5,7 @@
 # changed without being compiled, and every change reported as unnoticed.
 exclude_globs = [
     "**/platform/windows.rs",
+    "**/platform/windows/*.rs",
     "crates/reachshell/src/platform/command_line.rs",
     "crates/reachshell/src/platform/handle_list.rs",
     "crates/reachshell/src/platform/breakaway.rs",
@@ -30,7 +31,7 @@ exclude_re = [
     # throughput and patience. The bounds that protect something are pinned in
     # limits.rs and stay in the run. Named by line, as a constant has no other
     # name here: if the lines move, the two come back and this is updated.
-    'reach-proto/src/limits\.rs:(115|125):\d+: replace \* with [+/]$',
+    'reach-proto/src/limits\.rs:(118|128):\d+: replace \* with [+/]$',
     # reach-proto: a longer password is refused all the same by the check of
     # the two parts' lengths, and so is a shorter one. The first check only
     # spares the search for the dot.
@@ -79,7 +80,7 @@ exclude_re = [
     'reach-host/src/exec\.rs:\d+:\d+: replace > with (==|<|>=) in Commands::command$',
     # reach-host: the most that is still read from the pipe of a killed command.
     # Still more than a pipe holds, which is all it has to be.
-    'reach-host/src/runner/mod\.rs:66:34: replace \* with \+$',
+    'reach-host/src/runner/mod\.rs:68:34: replace \* with \+$',
     # reach-host: when this is reached nobody can use the invite any more: the
     # connector is gone and no connection is served. What ends an invite before
     # that is tested (invariant 4).

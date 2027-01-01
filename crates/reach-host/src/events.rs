@@ -9,7 +9,6 @@ use tokio::sync::{Semaphore, mpsc};
 
 use bytes::Bytes;
 use reach_audit::{Exit, TransferResult};
-use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::Direction;
@@ -20,8 +19,8 @@ use crate::invite_state::SpendReason;
 
 /// One thing that happened, for the front end to show.
 ///
-/// `Debug` leaves out the invite, the candidates, everything a command said and
-/// the path of a transfer.
+/// `Debug` leaves out the invite, everything a command said and the path of a
+/// transfer.
 pub enum HostEvent {
     /// Files of earlier commands, left by a host that was stopped hard, could
     /// not all be removed. Sent at most once, before anything else.
@@ -63,20 +62,30 @@ pub enum HostEvent {
         /// How long it stays usable.
         expires_in: Duration,
     },
-    /// A helper signed in. The front end shows the candidates and answers with
-    /// exactly one [`Decision`](crate::Decision).
+    /// A helper signed in. The front end asks for the verification code and
+    /// answers with exactly one [`Decision`](crate::Decision). It is not told
+    /// the code, but `label` can spell it out.
     ApprovalRequested {
-        /// What the helper calls itself: untrusted, for display only.
+        /// What the helper calls itself. Untrusted, for display only, and only
+        /// through `reach_text::shown_label`: the helper chooses the
+        /// verification code too and can write it here, for the person to read
+        /// off the screen. `shown_label` hides every digit of a label that has
+        /// more than three; a code in words or look-alike letters still shows
+        /// (threat 24).
         label: String,
         /// The device key it proved to hold.
         device: DeviceKeyFingerprint,
-        /// The helper's verification code and two decoys, in random order.
-        candidates: [VerificationCode; 3],
         /// Whether commands will run with elevated privileges.
         elevated: bool,
     },
     /// The host person approved.
-    SessionActive,
+    SessionActive {
+        /// The audit log of this session, in
+        /// [`HostConfig::audit_dir`](crate::HostConfig::audit_dir) as it was
+        /// given: a relative path if that is one.
+        /// None only from [`serve`](crate::serve), which keeps none.
+        audit_log: Option<PathBuf>,
+    },
     /// A command was received.
     CommandStarted {
         /// Number of the command.
@@ -129,8 +138,10 @@ pub enum HostEvent {
         seq: u64,
         /// How it ended.
         result: TransferResult,
-        /// Bytes of content; of a failed transfer, those written or sent until
-        /// then.
+        /// Bytes of content. Of a failed transfer to this computer, those that
+        /// were written until then, which are removed again; of a failed one
+        /// from it, those that were handed to the connection, which is never
+        /// less than what left.
         size: u64,
         /// Hash of those bytes, in lower-case hex.
         sha256: String,
@@ -315,14 +326,16 @@ impl std::fmt::Debug for HostEvent {
                 label,
                 device,
                 elevated,
-                ..
             } => f
                 .debug_struct("ApprovalRequested")
                 .field("label", label)
                 .field("device", device)
                 .field("elevated", elevated)
-                .finish_non_exhaustive(),
-            Self::SessionActive => f.write_str("SessionActive"),
+                .finish(),
+            Self::SessionActive { audit_log } => f
+                .debug_struct("SessionActive")
+                .field("audit_log", audit_log)
+                .finish(),
             Self::CommandStarted { seq, shell, .. } => f
                 .debug_struct("CommandStarted")
                 .field("seq", seq)
@@ -468,7 +481,6 @@ mod tests {
 
     #[test]
     fn debug_leaves_out_secrets_and_command_data() {
-        let code: VerificationCode = "483921".parse().unwrap();
         let events = [
             HostEvent::InviteReady {
                 invite: Zeroizing::new("hunter2".to_owned()),
@@ -477,7 +489,6 @@ mod tests {
             HostEvent::ApprovalRequested {
                 label: "anna".to_owned(),
                 device: DeviceKeyFingerprint([0; 32]),
-                candidates: [code; 3],
                 elevated: false,
             },
             HostEvent::CommandStarted {
@@ -507,11 +518,8 @@ mod tests {
         ];
         for (event, name) in events.into_iter().zip(names) {
             let text = format!("{event:?}");
+            assert!(!text.contains("hunter2"), "{name} shows it");
             assert!(text.starts_with(name), "{text}");
-            assert!(
-                !text.contains("483921") && !text.contains("hunter2"),
-                "{text}"
-            );
         }
     }
 

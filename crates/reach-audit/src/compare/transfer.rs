@@ -17,8 +17,10 @@ pub(super) struct TransferEnd<'a> {
 /// can leave both, and with these sizes and hashes.
 ///
 /// The rules follow the steps of a transfer, and are in the overview, "Comparing
-/// the two logs". The sender opens its file, then reads and sends block by block
-/// and counts a block once it has left, then sends the hash. The receiver creates
+/// the two logs". The sender opens its file, then reads and sends block by block,
+/// then sends the hash. A host counts a block as it hands it to the connection,
+/// whole or not at all; a helper counts one once all of it is handed over, which
+/// it does in pieces. The receiver creates
 /// its file, writes and counts block by block, and gives the file its name after
 /// the hash. The host records its end before it states it, and the helper gives a
 /// file from the host its name only after the host's success.
@@ -112,9 +114,15 @@ pub(super) fn judge(
     if helper.size == host.size && !told && !lost(mine) && !lost(theirs) && !creating {
         return kind;
     }
-    // And only a sender that was interrupted has sent a block that it did not
-    // count, which only a receiver that was interrupted after it has counted.
-    let uncounted = if lost(mine) && lost(theirs) { BLOCK } else { 0 };
+    // And only a helper that was interrupted while it sent has sent a block that
+    // it did not count, which only a host that was interrupted after it has
+    // counted. A host counts every block it sends: one that the helper has and the
+    // host's log has not was left out.
+    let uncounted = if to_host && lost(mine) && lost(theirs) {
+        BLOCK
+    } else {
+        0
+    };
     if !receiver.follows(sender, uncounted) {
         return content;
     }

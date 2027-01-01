@@ -12,7 +12,7 @@ pub enum SpendReason {
     SessionEnded,
     /// The host person refused.
     Denied,
-    /// The host person picked a decoy instead of the verification code.
+    /// The host person typed another code than the verification code.
     WrongCode,
     /// Too many failed authentications.
     TooManyFailures,

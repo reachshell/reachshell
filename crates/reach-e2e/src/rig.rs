@@ -67,6 +67,11 @@ pub async fn start_relay(token: Option<&str>) -> String {
 /// [`start_relay`], and what kills that relay: it then drops every connection
 /// without a word to either side, as a relay does whose process is killed.
 pub async fn start_relay_to_kill(token: Option<&str>) -> (String, AbortHandle) {
+    start_relay_at("127.0.0.1:0", token).await
+}
+
+/// [`start_relay_to_kill`] at an address, for one that comes back.
+pub async fn start_relay_at(address: &str, token: Option<&str>) -> (String, AbortHandle) {
     let admission: Arc<dyn Admission> = match token {
         Some(token) => Arc::new(TokenAdmission(AccessToken::parse(token).unwrap())),
         None => Arc::new(OpenAdmission),
@@ -75,12 +80,50 @@ pub async fn start_relay_to_kill(token: Option<&str>) -> (String, AbortHandle) {
         pairing_grace: PAIRING_GRACE,
         ..RelayLimits::default()
     };
-    let relay = Relay::bind("127.0.0.1:0".parse().unwrap(), admission, limits)
+    let relay = Relay::bind(address.parse().unwrap(), admission, limits)
         .await
         .unwrap();
     let url = format!("ws://{}", relay.local_addr());
     let running = tokio::spawn(relay.run(std::future::pending()));
     (url, running.abort_handle())
+}
+
+async fn tunnel_once(invite: &Invite) -> Result<TunnelStream, TunnelError> {
+    within(
+        "the relay",
+        reach_tunnel::connect(
+            &invite.relay,
+            invite.access_token.as_ref(),
+            &invite.session_id,
+            Role::Helper,
+        ),
+    )
+    .await
+}
+
+/// A byte stream to the host of this invite; see [`Rig::tunnel`].
+pub async fn tunnel(invite: &Invite) -> TunnelStream {
+    within("a host at the relay", async {
+        loop {
+            match tunnel_once(invite).await {
+                Ok(stream) => return stream,
+                // The relay has already held the attempt for its grace.
+                Err(TunnelError::NoHost) => {}
+                Err(error) => panic!("no stream to the host: {error}"),
+            }
+        }
+    })
+    .await
+}
+
+/// The authentication password of an invite with `code`.
+pub(crate) fn password(invite: &Invite, code: VerificationCode) -> String {
+    AuthPassword {
+        secret: OneTimeSecret::from_bytes(*invite.secret.expose()),
+        code,
+    }
+    .encode()
+    .to_string()
 }
 
 /// A host core at a relay, the person in front of it, and what its helpers
@@ -153,32 +196,13 @@ impl Rig {
 
     /// One attempt to get a byte stream to the host from the relay.
     pub async fn tunnel_once(&self) -> Result<TunnelStream, TunnelError> {
-        within(
-            "the relay",
-            reach_tunnel::connect(
-                &self.invite.relay,
-                self.invite.access_token.as_ref(),
-                &self.invite.session_id,
-                Role::Helper,
-            ),
-        )
-        .await
+        tunnel_once(&self.invite).await
     }
 
     /// A byte stream to a host that is, or will shortly be, waiting. After a
     /// dropped connection the host needs a moment to register again.
     pub async fn tunnel(&self) -> TunnelStream {
-        within("a host at the relay", async {
-            loop {
-                match self.tunnel_once().await {
-                    Ok(stream) => return stream,
-                    // The relay has already held the attempt for its grace.
-                    Err(TunnelError::NoHost) => {}
-                    Err(error) => panic!("no stream to the host: {error}"),
-                }
-            }
-        })
-        .await
+        tunnel(&self.invite).await
     }
 
     /// A raw SSH client after the key exchange.
@@ -233,12 +257,7 @@ impl Rig {
 
     /// The authentication password of this invite with `code`.
     pub fn password(&self, code: VerificationCode) -> String {
-        AuthPassword {
-            secret: OneTimeSecret::from_bytes(self.secret()),
-            code,
-        }
-        .encode()
-        .to_string()
+        password(&self.invite, code)
     }
 
     /// Why a further helper gets no stream any more. The host leaves the relay
@@ -271,20 +290,20 @@ impl Rig {
         event
     }
 
-    /// The candidates of the approval request, which must be the next event.
-    pub async fn approval_request(&mut self) -> [VerificationCode; 3] {
+    /// Takes the approval request, which must be the next event.
+    pub async fn approval_request(&mut self) {
         match self.event().await {
-            HostEvent::ApprovalRequested { candidates, .. } => candidates,
+            HostEvent::ApprovalRequested { .. } => {}
             other => panic!("expected an approval request, got {other:?}"),
         }
     }
 
-    /// The host person picks `code`, and the session becomes active.
+    /// The host person types `code`, and the session becomes active.
     pub async fn approve(&mut self, code: VerificationCode) {
         self.approval_request().await;
-        self.handle.decide(Decision::Pick(code)).await;
+        self.handle.decide(Decision::Code(code)).await;
         match self.event().await {
-            HostEvent::SessionActive => {}
+            HostEvent::SessionActive { .. } => {}
             other => panic!("expected an active session, got {other:?}"),
         }
     }

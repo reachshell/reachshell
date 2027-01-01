@@ -58,7 +58,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf, Prefix, absolute};
@@ -68,14 +68,22 @@ use windows_sys::Wdk::Storage::FileSystem::{FileRenameInformation, NtSetInformat
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, HANDLE, RtlNtStatusToDosError};
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_NAME_NORMALIZED, FILE_RENAME_INFO_0, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
-    FileDispositionInfo, GetFileType, GetFinalPathNameByHandleW, SECURITY_IDENTIFICATION,
-    SetFileInformationByHandle, VOLUME_NAME_DOS,
+    FILE_RENAME_INFO_0, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FileDispositionInfo,
+    GetFileType, SECURITY_IDENTIFICATION, SetFileInformationByHandle,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
 use super::{Entry, beside_name, split};
 use crate::failure;
+
+mod label;
+mod places;
+
+pub use label::{Allocated, create_labelled_dir, label_of, labels_of, own_level};
+pub use places::{
+    create_dir_in, hold_dir, keeps_lower_levels_out, profile_directory, program_folders,
+    resolved_path, system_directory,
+};
 
 /// Nothing: a file has the rights its directory hands down.
 pub(crate) type Rights = ();
@@ -176,13 +184,19 @@ fn meant(path: &Path) -> Result<PathBuf, Failure> {
 /// directory: with a colon it is a stream of another file, or (`C:name`) a
 /// path of its own, which replaces the directory when the two are joined.
 fn refuse_more_than_a_name(name: &OsStr) -> Result<(), Failure> {
-    let mut components = Path::new(name).components();
-    let is_one_name = matches!(components.next(), Some(Component::Normal(only)) if only == name)
-        && components.next().is_none();
-    if !is_one_name || name.encode_wide().any(|unit| unit == u16::from(b':')) {
-        return Err(Failure::NotAFile);
+    if is_one_name(name) {
+        Ok(())
+    } else {
+        Err(Failure::NotAFile)
     }
-    Ok(())
+}
+
+/// Whether `name` is one name in a directory, without a colon.
+fn is_one_name(name: &OsStr) -> bool {
+    let mut components = Path::new(name).components();
+    matches!(components.next(), Some(Component::Normal(only)) if only == name)
+        && components.next().is_none()
+        && !name.encode_wide().any(|unit| unit == u16::from(b':'))
 }
 
 /// Opens the directory above a target, so that it keeps its name.
@@ -225,7 +239,7 @@ impl Target {
 
     /// The target `name` in a directory that is held.
     fn within(held: File, name: &OsStr) -> Result<Self, Failure> {
-        let directory = final_path(&held).map_err(|error| failure(&error))?;
+        let directory = resolved_path(&held).map_err(|error| failure(&error))?;
         Ok(Self {
             path: directory.join(name),
             name: name.to_owned(),
@@ -278,7 +292,7 @@ impl Target {
             target: self,
         };
         let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
-        if final_path(&beside.file)? != beside.target.directory.join(name) {
+        if resolved_path(&beside.file)? != beside.target.directory.join(name) {
             return Err(io::Error::other("the directory became a junction"));
         }
         let file = once_more(&beside.file)?;
@@ -469,37 +483,6 @@ pub(crate) fn open_regular(path: &Path) -> Result<File, Failure> {
         return Err(Failure::NotAFile);
     }
     Ok(file)
-}
-
-/// Where an open file or directory is, without a link or junction in the path.
-#[allow(unsafe_code)]
-fn final_path(file: &File) -> io::Result<PathBuf> {
-    // Longer than most paths; the call says if it is not enough.
-    let mut buffer = vec![0_u16; 512];
-    loop {
-        let room = u32::try_from(buffer.len()).map_err(io::Error::other)?;
-        // SAFETY: the handle is open for as long as the file is borrowed. The
-        // pointer is to `room` writable values of the buffer, which nothing else
-        // uses during the call, and the call writes no more than that.
-        let length = unsafe {
-            GetFinalPathNameByHandleW(
-                file.as_raw_handle(),
-                buffer.as_mut_ptr(),
-                room,
-                FILE_NAME_NORMALIZED | VOLUME_NAME_DOS,
-            )
-        };
-        if length == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // The length of the path, or the room it needs with its end if that is
-        // more than there was.
-        let length = usize::try_from(length).map_err(io::Error::other)?;
-        match buffer.get(..length) {
-            Some(path) if length < buffer.len() => return Ok(OsString::from_wide(path).into()),
-            _ => buffer.resize(length.saturating_add(1), 0),
-        }
-    }
 }
 
 /// Whether an open handle is a file or directory rather than a pipe or device.

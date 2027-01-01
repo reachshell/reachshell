@@ -23,7 +23,9 @@ use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::MAX_WS_MESSAGE;
 use reach_proto::relay::{PAIRED, Role, close, relay_path};
 use reach_relay::{Admission, OpenAdmission, Relay, RelayCore, RelayLimits, TokenAdmission};
-use reach_tunnel::{TunnelError, TunnelStream, connect, connect_with, register, register_with};
+use reach_tunnel::{
+    Trouble, TunnelError, TunnelStream, connect, connect_with, register, register_with,
+};
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 use socket2::SockRef;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -242,7 +244,7 @@ async fn unreachable_relay_fails_within_connect_timeout() {
     let error = soon(connect(&ws_url(addr), None, &sid(1), Role::Helper))
         .await
         .unwrap_err();
-    assert!(matches!(error, TunnelError::Unreachable(_)), "{error:?}");
+    assert!(matches!(error, TunnelError::Unreachable(..)), "{error:?}");
 
     // Accepts, then never answers the upgrade.
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -354,7 +356,7 @@ async fn every_relay_close_code_has_its_error() {
         let got = connect_error(client).await;
         match error {
             Some(error) => assert_eq!(got, error),
-            None => assert!(matches!(got, TunnelError::Protocol(_)), "{got:?}"),
+            None => assert!(matches!(got, TunnelError::Protocol(..)), "{got:?}"),
         }
         assert!(!got.to_string().contains("chosen by the peer"));
     }
@@ -376,7 +378,7 @@ async fn anything_but_paired_before_pairing_is_a_protocol_error() {
             None => server.close(None).await.unwrap(),
         }
         let got = connect_error(client).await;
-        assert!(matches!(got, TunnelError::Protocol(_)), "{got:?}");
+        assert!(matches!(got, TunnelError::Protocol(..)), "{got:?}");
         assert!(!got.to_string().contains("chosen by the peer"));
     }
 }
@@ -386,7 +388,7 @@ async fn losing_the_connection_while_waiting_is_unreachable() {
     let (client, server, _) = scripted("", None).await;
     drop(server);
     let got = connect_error(client).await;
-    assert!(matches!(got, TunnelError::Unreachable(_)), "{got:?}");
+    assert!(matches!(got, TunnelError::Unreachable(..)), "{got:?}");
 }
 
 #[tokio::test]
@@ -644,6 +646,7 @@ async fn a_server_that_is_no_relay_is_said_to_be_that() {
     assert_eq!(
         error,
         TunnelError::Unreachable(
+            Trouble::NotARelay,
             "the server there does not answer as a relay (HTTP status 404)".to_owned()
         )
     );
@@ -678,7 +681,10 @@ async fn wss_refuses_a_certificate_the_system_does_not_trust() {
     // A fixed text: nothing of the certificate is quoted.
     assert_eq!(
         error,
-        TunnelError::Unreachable("its certificate is not trusted".to_owned())
+        TunnelError::Unreachable(
+            Trouble::CertificateNotTrusted,
+            "its certificate is not trusted".to_owned()
+        )
     );
 
     let refused = soon(server).await.unwrap().unwrap_err();
@@ -709,7 +715,7 @@ async fn wss_speaks_tls_and_sends_nothing_readable() {
     drop(stream);
 
     let error = connect_error(client).await;
-    assert!(matches!(error, TunnelError::Unreachable(_)), "{error:?}");
+    assert!(matches!(error, TunnelError::Unreachable(..)), "{error:?}");
 }
 
 /// A host is registered while no helper is there yet, and pairs later.

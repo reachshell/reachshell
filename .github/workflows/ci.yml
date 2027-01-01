@@ -18,7 +18,11 @@ jobs:
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     # The macOS check of a maintainer's own push runs on the project's own
     # Mac, because hosted macOS runners are often not to be had. Code from a
-    # fork or from Dependabot never runs there: it gets a hosted runner.
+    # fork or from Dependabot gets a hosted runner. This line alone does not
+    # hold a fork to that: its pull request runs with its own copy of this file
+    # and could name that Mac. No run of an outside contributor starts before
+    # the maintainer approves it, which is a setting of the repository, and none
+    # is approved before its changes to the workflows were read (threat 14).
     runs-on: ${{ (matrix.os == 'macos-latest' && github.event_name == 'push' && github.actor != 'dependabot[bot]') && fromJSON('["self-hosted", "macOS", "ARM64", "reachshell"]') || matrix.os }}
     timeout-minutes: 30
     steps:
@@ -28,7 +32,20 @@ jobs:
       - name: Install pinned toolchain
         # Reads the version and components from rust-toolchain.toml.
         run: rustup toolchain install
+      - name: Cache cargo-deny and cargo-audit
+        # Building them took 6 to 10 of the 16 to 25 minutes of a run on
+        # Windows. Only the two programs of these versions are kept. The
+        # project's own Mac keeps them by itself.
+        id: tools
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deny*
+            ~/.cargo/bin/cargo-audit*
+          key: tools-${{ runner.os }}-${{ runner.arch }}-deny-0.22.3-audit-0.23.0
       - name: Install cargo-deny and cargo-audit
+        if: steps.tools.outputs.cache-hit != 'true'
         run: cargo install --locked cargo-deny@0.22.3 cargo-audit@0.23.0
       - name: Format
         run: cargo fmt --all --check
@@ -48,8 +65,27 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER: sudo env REQUIRE_ROOT_TESTS=1
         run: |
           trap 'rm -f as-root.log' EXIT
-          cargo test -p reachshell --locked --test terminal as_root_ 2>&1 | tee as-root.log
-          grep -q 'as root: checked' as-root.log
+          for tests in 'reachshell --test terminal' 'reach-gui --test program'; do
+            cargo test --locked -p $tests as_root_ 2>&1 | tee as-root.log
+            grep -q 'as root: checked' as-root.log
+          done
+      - name: Test elevated
+        # The named tests only. GitHub's Windows runner is elevated; where it is
+        # not, they fail here instead of skipping themselves. The same build as
+        # above, so nothing is compiled again. Each test that did its checks
+        # prints a line, and there have to be as many as there are tests.
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          REQUIRE_ELEVATED_TESTS: 1
+        run: |
+          trap 'rm -f elevated.log' EXIT
+          cargo test --workspace --tests --locked -- as_elevated_ invariant_11_ 2>&1 | tee elevated.log
+          # From the summaries: the line of a test can have one of another in it.
+          passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' elevated.log)
+          checked=$(grep -o 'as elevated: checked' elevated.log | wc -l)
+          echo "$passed tests, $checked did their checks"
+          test "$passed" -gt 0 && test "$checked" -eq "$passed"
       - name: Deny
         run: cargo deny --locked check
       - name: Deny (fuzz targets)
@@ -77,6 +113,9 @@ jobs:
           - request_header
           - helper_label
           - ended_note
+          - shown_text
+          - setup_text
+          - access_list
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     # libFuzzer is at home on Linux.
     runs-on: ubuntu-latest

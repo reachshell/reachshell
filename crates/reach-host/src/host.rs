@@ -29,6 +29,7 @@ use reach_proto::limits::{
     MAX_EXTRA_CONNECTIONS, RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN,
     SESSION_ID_LEN,
 };
+use reach_transfer::blocking;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::Config;
@@ -83,14 +84,38 @@ impl HostHandle {
     }
 
     /// The disconnect control: kills every command and ends the host. Returns
-    /// without waiting for the end; see [`HostHandle::closed`].
+    /// without waiting for the end; see [`HostHandle::closed`]. It is
+    /// [`HostHandle::disconnect_now`], and like it can hold its thread, here a
+    /// worker of the runtime, for up to a second.
     ///
-    /// The embedding program must call this on `SIGINT`, `SIGTERM`, `SIGHUP`
-    /// and console close.
+    /// The embedding program must call one of them on `SIGINT`, `SIGTERM`,
+    /// `SIGHUP` and console close.
     pub async fn disconnect(&self) {
+        self.disconnect_now();
+    }
+
+    /// The disconnect control from any thread, with a runtime or without, any
+    /// number of times: from a window's own thread, a watchdog, a panic hook,
+    /// or while the process exits.
+    ///
+    /// Everything the session started is killed in the call itself, and nothing
+    /// is started after it. The rest follows on the runtime, if that still runs:
+    /// the end is recorded, the helper gets its goodbye, the last events are
+    /// sent.
+    ///
+    /// It waits for nothing the host core, the front end or the helper does. A
+    /// command that is being started at this moment cannot be killed before the
+    /// system has started it; only for that the call waits, once everything else
+    /// is done, and for at most a second. If that passes, whoever starts the
+    /// command still kills it as soon as it has been started, as long as this
+    /// program runs. On Unix a command that is still being started can outlive a
+    /// program that exits right after the call (threat 12 in the threat model);
+    /// on Windows its job closes with the program.
+    pub fn disconnect_now(&self) {
         // The kill first: it must not wait for anything the host core is doing.
         self.runner.kill_all();
         self.stop.send_replace(true);
+        self.runner.wait_for_starts();
     }
 
     /// Resolves once the host core has fully stopped: everything is killed, the
@@ -188,21 +213,20 @@ pub(crate) async fn launch<C: Connector>(
         command_files,
     } = config;
     let directory = audit_dir.clone();
-    tokio::task::spawn_blocking(move || prepare_audit_dir(&directory))
+    blocking(move || prepare_audit_dir(&directory))
         .await
-        .map_err(std::io::Error::other)
         .and_then(|created| created)
         .map_err(|error| {
             let named = format!("{}: {error}", audit_dir.display());
             HostError::AuditDir(std::io::Error::other(named))
         })?;
     // Clears away what earlier hosts left, before anything can run.
-    let runner = tokio::task::spawn_blocking(move || match command_files {
+    let runner = blocking(move || match command_files {
         Some(parent) => Runner::in_directory(&parent),
         None => Runner::new(),
     })
     .await
-    .map_err(|error| HostError::Runner(RunError::Io(std::io::Error::other(error))))?
+    .map_err(|error| HostError::Runner(RunError::Io(error)))?
     .map_err(HostError::Runner)?;
     let runner = Arc::new(runner);
 
@@ -565,7 +589,7 @@ impl Core {
                             }
                             ConnectorError::Conflict if registering => false,
                             ConnectorError::Conflict => first_answer,
-                            ConnectorError::Unavailable(_) => false,
+                            ConnectorError::Unavailable(..) => false,
                         };
                         // During a session the relay holds the pair, so that a
                         // further registration cannot succeed.
@@ -613,9 +637,9 @@ impl Core {
         drop(waiting);
         drop(connector);
         others.shutdown().await;
-        // No test can miss this: nobody can use the invite any more, as the
-        // connector is gone and no connection is served from here on. It is so
-        // that the invite does not look usable whatever is added below.
+        // No test: nobody can use the invite any more, as the connector is gone
+        // and no connection is served from here on. It is so that the invite
+        // does not look usable whatever is added below.
         self.spend(reason);
         let announce = async {
             if let Some(end) = session_end {
@@ -634,4 +658,4 @@ impl Core {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

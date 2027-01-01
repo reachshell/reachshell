@@ -48,11 +48,15 @@ rustix = { workspace = true, features = ["fs", "net", "system"] }
 interprocess = { workspace = true }
 sysinfo = { workspace = true }
 widestring = { workspace = true }
-# Who owns a pipe, its integrity label and that of this process, and closing one
-# without waiting for its client.
-windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
+# Who owns a pipe, and closing one without waiting for its client. Its integrity
+# label and that of this process are read in `reach-transfer`.
+windows-sys = { workspace = true }
 
 [dev-dependencies]
 proptest = { workspace = true }
 reach-host = { workspace = true }
 tokio = { workspace = true, features = ["macros", "process", "rt", "test-util"] }
+
+# To lower the integrity level of a thread.
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

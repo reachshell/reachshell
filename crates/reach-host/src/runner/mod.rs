@@ -9,7 +9,9 @@
 //! write or type into the terminal of the host program. The [`Runner`] keeps the groups of all running commands; together they are its
 //! kill group. A group is killed when its shell exits, when its run is stopped
 //! in any way (timeout, the consumer of the output gone, the future dropped),
-//! and by [`Runner::kill_all`], which also runs on drop.
+//! and by [`Runner::kill_all`], which also runs on drop. A command that is just
+//! being started then is in no group the runner knows yet: it is killed by
+//! whoever starts it, as soon as it has been started.
 //!
 //! What this cannot reach is listed in the threat model, threat 12.
 //!
@@ -23,10 +25,28 @@
 //!
 //! The text is written to a new file that only the host's user can read, and
 //! the shell is started on that file: the text is never part of a command line.
+//! On Windows the file is then held open, compared with the text through that
+//! handle, and kept until the shell has exited: until then nobody can write,
+//! rename, replace or remove it. A file that cannot be held is not run. What
+//! that leaves open is in the threat model, threat 19. An elevated host on
+//! Windows moreover keeps its files in a folder with an integrity label, which
+//! programs of the same user that are not elevated can neither write nor read,
+//! holds that folder, and names every file by where the held folder really is.
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
-//! host's user, and the environment is that of the host program, unchanged: a
-//! support session is about that person's machine as they have set it up.
+//! host's user (for an elevated host on Windows the one that the system names, whatever
+//! the variables say), and the environment is that of the host program, which is not
+//! that of a terminal: no start file of the person's is read. What else sets a command
+//! apart from one typed in the person's own terminal is in the overview, "How a command
+//! differs from the person's own terminal". The environment is changed in two things.
+//! The relay token is not in it. And an elevated host on Windows adds a variable by
+//! which `cmd` and `CreateProcess` do not find programs in the working directory by
+//! their bare names; programs that are not elevated can put some there. `ShellExecute`
+//! still finds them. What a command takes from the environment is in threat 19.
+//!
+//! Shells are found on the `PATH`, but `cmd` and `powershell` in the system
+//! directory. An elevated host on Windows starts only a shell that programs which
+//! are not elevated cannot change; see `platform`.
 
 mod platform;
 mod run_dir;
@@ -36,7 +56,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -44,6 +64,7 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
 use reach_proto::relay::TOKEN_VARIABLE;
+use reach_transfer::blocking;
 use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -71,6 +92,18 @@ const REMOVE_ATTEMPTS: u32 = 50;
 /// Pause between those attempts.
 const REMOVE_RETRY: Duration = Duration::from_millis(10);
 
+/// Attempts to hold a command file that somebody else has open, as a virus
+/// scanner may for a moment.
+const HOLD_ATTEMPTS: u32 = 5;
+
+/// Pause between those attempts.
+const HOLD_PAUSE: Duration = Duration::from_millis(20);
+
+/// Longest that [`Runner::wait_for_starts`] waits. Starting a process takes
+/// milliseconds; one that takes longer than this, from a file system that does
+/// not answer say, must not hold up whoever disconnects.
+const START_WAIT: Duration = Duration::from_secs(1);
+
 /// One command to run.
 pub struct CommandSpec {
     /// Number of the command within its session.
@@ -97,6 +130,10 @@ pub enum RunError {
     /// The shell is not installed, or does not exist on this system.
     #[error("the shell {0} is not available on this computer")]
     ShellNotFound(Shell),
+    /// An elevated host on Windows does not start a shell that programs without
+    /// administrator rights can change.
+    #[error("the shell {0} is installed where programs without administrator rights can change it")]
+    ShellOutOfReach(Shell),
     /// The shell could not be started.
     #[error("the shell could not be started")]
     Spawn(#[source] io::Error),
@@ -126,7 +163,7 @@ pub fn is_elevated() -> bool {
     Os::is_elevated()
 }
 
-/// The shells a command can name on this computer.
+/// The shells a command can name on this computer: those that would be started.
 pub(crate) fn shells() -> Vec<Shell> {
     [
         Shell::Sh,
@@ -136,7 +173,7 @@ pub(crate) fn shells() -> Vec<Shell> {
         Shell::Cmd,
     ]
     .into_iter()
-    .filter(|&shell| Os::executable(shell).is_some())
+    .filter(|&shell| Os::executable(shell).is_ok())
     .collect()
 }
 
@@ -151,8 +188,17 @@ pub(crate) fn user_name() -> Option<String> {
 }
 
 /// The groups of the running commands.
+///
+/// The disconnect control takes the lock of these, from any thread and from a
+/// panic hook. So it is only ever held for a look at the map and for kills,
+/// neither of which waits for anything or panics; never while a process is
+/// being started.
 #[derive(Default)]
 struct Groups {
+    /// True once [`Runner::kill_all`] was called: nothing is started any more.
+    closed: bool,
+    /// Commands that are being started and are not in `live` yet.
+    starting: usize,
     next: u64,
     live: HashMap<u64, <Process as platform::Spawned>::Group>,
 }
@@ -160,11 +206,17 @@ struct Groups {
 /// Runs commands and owns everything they start.
 pub struct Runner {
     groups: Mutex<Groups>,
-    /// True once [`Runner::kill_all`] was called. Set and checked for new
-    /// commands only under the lock of `groups`.
+    /// Told when a command is no longer being started.
+    started: Condvar,
+    /// Tells the runs that [`Runner::kill_all`] was called, once it has killed.
+    /// Whether a command may start is asked of `groups`.
     closed: watch::Sender<bool>,
     /// Holds the files of the running commands.
     scripts: RunDir,
+    /// What holds those files open, so that they go with the runner even where
+    /// a run was neither finished nor dropped. The locks in here are taken for
+    /// a moment and never with that of `groups`.
+    holds: Mutex<Vec<Weak<Mutex<Option<File>>>>>,
     /// The parent of the run directories, if something left behind in it could
     /// not be removed.
     not_cleared: Option<PathBuf>,
@@ -172,6 +224,37 @@ pub struct Runner {
     leftover: Option<Leftover>,
     /// See [`Runner::cannot_lock`].
     cannot_lock: bool,
+    /// Called when a process was started and its group is not known yet.
+    #[cfg(test)]
+    before_known: Mutex<Option<SlowStart>>,
+    /// In place of [`START_WAIT`], for a test that must not run into it.
+    #[cfg(test)]
+    start_wait: Mutex<Option<Duration>>,
+}
+
+/// What a test has put after the start of every process.
+#[cfg(test)]
+pub(crate) type SlowStart = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// What a test has put before a step with a command file, whose path it is given.
+#[cfg(test)]
+type BeforeStep = std::sync::Arc<dyn Fn(&Path) + Send + Sync>;
+
+#[cfg(test)]
+thread_local! {
+    /// Before a shell is looked for, on the thread that looks. Of one test only, as
+    /// below.
+    static BEFORE_LOOK: std::cell::RefCell<Option<SlowStart>> =
+        const { std::cell::RefCell::new(None) };
+    /// Before every attempt to hold a command file, which is closed by then.
+    /// Of one test only: the test and its runs share a thread. A run hands it on
+    /// to the thread that writes the file.
+    static BEFORE_HOLD: std::cell::RefCell<Option<BeforeStep>> =
+        const { std::cell::RefCell::new(None) };
+    /// Before a shell is started, whose command file is held by then. Of one test
+    /// only, whose runtime has one thread.
+    static BEFORE_SPAWN: std::cell::RefCell<Option<BeforeStep>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 impl Runner {
@@ -180,16 +263,20 @@ impl Runner {
     ///
     /// The directories are in `reachshell/command_files`, under
     /// `$XDG_RUNTIME_DIR` or, without it, `~/.local/state` on Unix, and in
-    /// `%LOCALAPPDATA%\reachshell\run` on Windows.
+    /// `%LOCALAPPDATA%\reachshell\run` on Windows. An elevated host on Windows has
+    /// them in `AppData\Local\reachshell\run-elevated` in the profile that the system
+    /// names, whatever the variables say, which programs of the same user that are not
+    /// elevated can neither write nor read, and looks at nothing in `run`.
     ///
     /// # Errors
     ///
     /// [`RunError::CommandFiles`] if there is no directory that only this user
-    /// can use.
+    /// can use, and on Windows, for an elevated host, only elevated programs.
     /// Failing to remove what was left behind is no error; see
     /// [`Runner::not_cleared`].
     pub fn new() -> Result<Self, RunError> {
-        Self::in_directory(&Os::default_parent().map_err(RunError::CommandFiles)?)
+        let prepared = Os::default_parent().map_err(RunError::CommandFiles)?;
+        Self::open_prepared(prepared, File::try_lock, CLEAN_UP_LIMIT)
     }
 
     /// [`Runner::new`] with another parent of the run directories, for tests.
@@ -201,15 +288,36 @@ impl Runner {
 
     /// [`Runner::in_directory`] with the call that locks a file.
     fn open(parent: &Path, try_lock: run_dir::TryLock) -> Result<Self, RunError> {
-        Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
-        let scripts = RunDir::create(parent, try_lock).map_err(|error| {
+        Self::open_within(parent, try_lock, CLEAN_UP_LIMIT)
+    }
+
+    /// [`Runner::open`] with another limit for the clean-up than
+    /// [`CLEAN_UP_LIMIT`].
+    fn open_within(
+        parent: &Path,
+        try_lock: run_dir::TryLock,
+        limit: Duration,
+    ) -> Result<Self, RunError> {
+        let prepared = Os::prepare_parent(parent).map_err(RunError::CommandFiles)?;
+        Self::open_prepared(prepared, try_lock, limit)
+    }
+
+    /// A runner in a parent that was prepared, by the path that came with it and
+    /// no other.
+    fn open_prepared(
+        (parent, held): (PathBuf, <Os as platform::OperatingSystem>::Parent),
+        try_lock: run_dir::TryLock,
+        limit: Duration,
+    ) -> Result<Self, RunError> {
+        let parent = parent.as_path();
+        let scripts = RunDir::create(parent, held, try_lock).map_err(|error| {
             let named = format!("{}: {error}", parent.display());
             RunError::CommandFiles(io::Error::other(named))
         })?;
         // Before this runner can run anything. Without locks there is no
         // telling what is left behind, and nothing is removed.
         let cannot_lock = !scripts.is_locked();
-        let deadline = std::time::Instant::now() + CLEAN_UP_LIMIT;
+        let deadline = std::time::Instant::now() + limit;
         let leftover = if cannot_lock {
             None
         } else {
@@ -217,11 +325,17 @@ impl Runner {
         };
         Ok(Self {
             groups: Mutex::default(),
+            started: Condvar::new(),
             closed: watch::Sender::new(false),
             scripts,
+            holds: Mutex::default(),
             not_cleared: (cannot_lock || leftover.is_some()).then(|| parent.to_owned()),
             leftover,
             cannot_lock,
+            #[cfg(test)]
+            before_known: Mutex::default(),
+            #[cfg(test)]
+            start_wait: Mutex::default(),
         })
     }
 
@@ -244,7 +358,9 @@ impl Runner {
     }
 
     /// The shell of commands that name none: on Windows `pwsh` if it is on the
-    /// `PATH` and `powershell` otherwise, elsewhere `sh`.
+    /// `PATH`, for an elevated host in a program folder, and `powershell`
+    /// otherwise; elsewhere `sh`. Looks on the disk, so not for a thread of the
+    /// runtime.
     pub fn default_shell() -> Shell {
         Os::default_shell()
     }
@@ -275,12 +391,10 @@ impl Runner {
         if *self.closed.borrow() {
             return Err(RunError::Closed);
         }
-        let shell = spec.shell.unwrap_or_else(Self::default_shell);
-        tracing::debug!(seq = spec.seq, %shell, "starting a command");
         // Outside the execution, so that the group is killed before the file is
         // removed. If this future is dropped, dropping the file removes it.
         let mut script = None;
-        let execution = self.execute(shell, &spec.text, out, &mut script);
+        let execution = self.execute(&spec, out, &mut script);
         let result = match tokio::time::timeout(spec.timeout, execution).await {
             Ok(result) => result,
             // Dropping the execution has killed the group.
@@ -295,35 +409,72 @@ impl Runner {
     /// Kills everything this runner started and refuses further commands.
     /// Every [`Runner::run`] in progress ends promptly, also one whose consumer
     /// takes nothing. Returns without waiting for the processes to be gone.
+    ///
+    /// Can be called from any thread, with a runtime or without. It waits for
+    /// no command that is being started at that moment: that one is killed as
+    /// soon as it has been.
     pub fn kill_all(&self) {
-        let groups = self.groups();
+        let mut groups = self.groups();
+        groups.closed = true;
         // The entries stay: each run removes its own.
         for group in groups.live.values() {
             group.kill();
         }
+        drop(groups);
         // Announced only now: a run that hears of it stops reading its pipes,
         // and a shell still alive then would end on a broken pipe with an exit
         // code of its own instead of being killed.
         self.closed.send_replace(true);
     }
 
+    /// After [`Runner::kill_all`]: waits until no command is being started any
+    /// more, so that each of those is killed too, for at most [`START_WAIT`].
+    /// For a caller after which the program may end: on Unix nobody would be
+    /// left to kill what was just started.
+    pub(crate) fn wait_for_starts(&self) {
+        let limit = START_WAIT;
+        #[cfg(test)]
+        let limit = self
+            .start_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .unwrap_or(limit);
+        let _ = self
+            .started
+            .wait_timeout_while(self.groups(), limit, |groups| groups.starting > 0);
+    }
+
+    /// Another limit than [`START_WAIT`].
+    #[cfg(test)]
+    pub(crate) fn wait_for_starts_at_most(&self, limit: Duration) {
+        *self
+            .start_wait
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(limit);
+    }
+
     async fn execute(
         &self,
-        shell: Shell,
-        text: &str,
+        spec: &CommandSpec,
         out: mpsc::Sender<Chunk>,
         script: &mut Option<Script>,
     ) -> Result<Exit, RunError> {
-        let program = Os::executable(shell).ok_or(RunError::ShellNotFound(shell))?;
-        let script = script.insert(self.write_script(shell, text).await?);
+        let (shell, program) = look_for(spec.shell).await?;
+        tracing::debug!(seq = spec.seq, %shell, "starting a command");
+        let script = script.insert(self.write_script(shell, &spec.text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
+        // The person's credential for the relay is not the command's.
+        command.env_remove(TOKEN_VARIABLE);
         command
-            // The person's credential for the relay is not the command's.
-            .env_remove(TOKEN_VARIABLE)
-            .current_dir(working_directory())
+            .envs(Os::added_environment(Os::is_elevated()).iter().copied())
+            .current_dir(working_directory().map_err(RunError::Io)?)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
+        #[cfg(test)]
+        if let Some(before) = BEFORE_SPAWN.with_borrow(Clone::clone) {
+            before(&script.path);
+        }
         let mut running = self.start(command)?;
         let id = running.id;
         let (stdout, stderr) = running.process.take_output().map_err(RunError::Spawn)?;
@@ -369,22 +520,41 @@ impl Runner {
     async fn write_script(&self, shell: Shell, text: &str) -> Result<Script, RunError> {
         let dir = self.scripts.path().to_owned();
         let content = shell::file_content(shell, text);
+        #[cfg(test)]
+        let before_hold = BEFORE_HOLD.with_borrow(Clone::clone);
         // If the run is dropped meanwhile, so is the result, and the file.
-        tokio::task::spawn_blocking(move || Script::create(&dir, shell, &content))
+        let create = move || {
+            #[cfg(test)]
+            BEFORE_HOLD.set(before_hold);
+            Script::create(&dir, shell, &content)
+        };
+        let script = blocking(create)
             .await
-            .map_err(io::Error::other)
             .and_then(|script| script)
-            .map_err(RunError::Io)
+            .map_err(RunError::Io)?;
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        // Those of runs that are over.
+        holds.retain(|hold| hold.strong_count() > 0);
+        holds.push(Arc::downgrade(&script.held));
+        Ok(script)
     }
 
-    /// Spawns under the lock, so that `kill_all` misses nothing: it sees the
-    /// group, or the spawn sees that the runner is closed.
+    /// Starts a process, not under the lock: that can take long, and `kill_all`
+    /// must not wait for it. It misses nothing all the same. Either it sees the
+    /// group, or it was there first, and then the process is not started or is
+    /// killed here.
     fn start(&self, command: Command) -> Result<Running<'_>, RunError> {
+        // Until the group is known or killed.
+        let _starting = Starting::new(self)?;
+        let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
+        #[cfg(test)]
+        self.hold_a_start();
         let mut groups = self.groups();
-        if *self.closed.borrow() {
+        if groups.closed {
+            // Before `process` is dropped, which may reap the shell.
+            group.kill();
             return Err(RunError::Closed);
         }
-        let (process, group) = Process::spawn(command).map_err(RunError::Spawn)?;
         let id = groups.next;
         groups.next = id.wrapping_add(1);
         groups.live.insert(id, group);
@@ -394,6 +564,28 @@ impl Runner {
             id,
             process,
         })
+    }
+
+    /// A slow start for a test: `hold` is called after every start of a process,
+    /// on the thread that started it, before its group is known.
+    #[cfg(test)]
+    pub(crate) fn before_a_group_is_known(&self, hold: SlowStart) {
+        *self
+            .before_known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(hold);
+    }
+
+    #[cfg(test)]
+    fn hold_a_start(&self) {
+        let hold = self
+            .before_known
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if let Some(hold) = hold {
+            hold();
+        }
     }
 
     /// Kills one command's group and forgets it.
@@ -418,6 +610,35 @@ impl Drop for Runner {
         // The run directory is removed when it is dropped, after this: one
         // attempt, so that no thread of the caller is blocked.
         self.kill_all();
+        // The directory cannot be removed with a file in it that is held.
+        let holds = self.holds.get_mut().unwrap_or_else(PoisonError::into_inner);
+        for hold in holds.drain(..).filter_map(|hold| hold.upgrade()) {
+            let_go(&hold);
+        }
+    }
+}
+
+/// A command that is being started, counted until this is dropped.
+struct Starting<'a>(&'a Runner);
+
+impl<'a> Starting<'a> {
+    /// Fails once the runner is closed.
+    fn new(runner: &'a Runner) -> Result<Self, RunError> {
+        let mut groups = runner.groups();
+        if groups.closed {
+            return Err(RunError::Closed);
+        }
+        groups.starting = groups.starting.saturating_add(1);
+        Ok(Self(runner))
+    }
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        let mut groups = self.0.groups();
+        groups.starting = groups.starting.saturating_sub(1);
+        drop(groups);
+        self.0.started.notify_all();
     }
 }
 
@@ -435,9 +656,16 @@ impl Drop for Running<'_> {
     }
 }
 
-/// The file of one command, removed on drop.
+/// The file of one command, held where the system can and removed on drop.
 struct Script {
+    /// Declared first, so that it is dropped before the file is removed: while
+    /// it is there, this program cannot remove the file either.
+    held: Arc<Mutex<Option<File>>>,
     path: TempPath,
+}
+
+fn let_go(held: &Mutex<Option<File>>) {
+    drop(held.lock().unwrap_or_else(PoisonError::into_inner).take());
 }
 
 impl Script {
@@ -448,10 +676,11 @@ impl Script {
             .rand_bytes(16)
             .tempfile_in(dir)?;
         io::Write::write_all(&mut file, content)?;
-        // Closed here: Windows would not let the shell open it otherwise.
-        Ok(Self {
-            path: file.into_temp_path(),
-        })
+        // Closed here: Windows would let neither the shell nor `hold` open it
+        // otherwise.
+        let path = file.into_temp_path();
+        let held = Arc::new(Mutex::new(hold(&path, content)?));
+        Ok(Self { held, path })
     }
 
     /// Removes the file, waiting for a while if a dying process still holds it
@@ -461,6 +690,7 @@ impl Script {
     /// run directory when the runner is dropped; if that fails too, the next
     /// runner removes it.
     async fn remove(self) {
+        let_go(&self.held);
         for _ in 0..REMOVE_ATTEMPTS {
             match std::fs::remove_file(&self.path) {
                 Ok(()) => return,
@@ -472,10 +702,52 @@ impl Script {
     }
 }
 
+/// [Holds](platform::OperatingSystem::hold) a command file, trying again for a
+/// while if somebody else has it open. Nothing else passes. Each attempt compares the content anew, so what
+/// somebody does to the file in between is noticed. Blocks the thread.
+fn hold(path: &Path, content: &[u8]) -> io::Result<Option<File>> {
+    let mut attempt = 1;
+    loop {
+        #[cfg(test)]
+        if let Some(before) = BEFORE_HOLD.with_borrow(Clone::clone) {
+            before(path);
+        }
+        match Os::hold(path, content) {
+            Err(error) if attempt < HOLD_ATTEMPTS && Os::is_in_use(&error) => {
+                attempt += 1;
+                std::thread::sleep(HOLD_PAUSE);
+            }
+            ended => return ended,
+        }
+    }
+}
+
+/// The shell to start, or the one of commands that name none, and where it is. Not on
+/// a thread of the runtime: the folders of the `PATH` are looked through, and one can
+/// be on a disk or a share that takes its time.
+async fn look_for(named: Option<Shell>) -> Result<(Shell, PathBuf), RunError> {
+    #[cfg(test)]
+    let before_look = BEFORE_LOOK.with_borrow(Clone::clone);
+    let look = move || {
+        #[cfg(test)]
+        if let Some(before) = before_look {
+            before();
+        }
+        let shell = named.unwrap_or_else(Os::default_shell);
+        Ok((shell, Os::executable(shell)?))
+    };
+    blocking(look).await.map_err(RunError::Io)?
+}
+
 /// Where commands start, and what a relative path of a transfer is under: the
-/// home directory of the user, or the temporary one without it.
-pub(crate) fn working_directory() -> PathBuf {
-    usable_home(std::env::home_dir())
+/// home directory of the user, or the temporary one without it. An elevated host on
+/// Windows asks the system and not the environment, which names both, and has no other.
+pub(crate) fn working_directory() -> io::Result<PathBuf> {
+    working_directory_of(Os::is_elevated())
+}
+
+fn working_directory_of(elevated: bool) -> io::Result<PathBuf> {
+    Os::named_home(elevated).unwrap_or_else(|| Ok(usable_home(std::env::home_dir())))
 }
 
 fn usable_home(home: Option<PathBuf>) -> PathBuf {
@@ -546,74 +818,4 @@ async fn pump(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The home directory comes from the environment, which can say anything.
-    #[test]
-    fn only_a_home_directory_that_is_there_is_where_commands_start() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().to_owned();
-        assert_eq!(usable_home(Some(home.clone())), home);
-        let file = home.join("file");
-        std::fs::write(&file, "").unwrap();
-        // The relative one is a directory: the tests run in that of the crate.
-        for unusable in [
-            None,
-            Some("src".into()),
-            Some(home.join("none")),
-            Some(file),
-        ] {
-            assert_eq!(
-                usable_home(unusable.clone()),
-                std::env::temp_dir(),
-                "{unusable:?}"
-            );
-        }
-    }
-
-    fn script(dir: &Path) -> Script {
-        Script::create(dir, Shell::Sh, b"exit 0").unwrap()
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn the_file_of_a_command_is_removed_without_a_wait() {
-        let dir = tempfile::tempdir().unwrap();
-        let began = Instant::now();
-        let there = script(dir.path());
-        let path = there.path.to_path_buf();
-        there.remove().await;
-        assert!(!path.exists());
-        // A command may have removed its own.
-        let gone = script(dir.path());
-        std::fs::remove_file(&gone.path).unwrap();
-        gone.remove().await;
-        assert_eq!(began.elapsed(), Duration::ZERO);
-    }
-
-    /// Unix: a directory that nothing can be removed from stands for the file
-    /// that a dying process holds open, which only Windows knows.
-    #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
-    async fn a_file_that_cannot_be_removed_yet_is_waited_for() {
-        use std::os::unix::fs::PermissionsExt;
-        // Root removes from a directory whatever its mode.
-        if is_elevated() {
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let mode = |mode| {
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode)).unwrap();
-        };
-        let held = script(dir.path());
-        let path = held.path.to_path_buf();
-        mode(0o500);
-        let mut removing = Box::pin(held.remove());
-        let early = tokio::time::timeout(REMOVE_RETRY * 5 / 2, &mut removing).await;
-        mode(0o700);
-        assert!(early.is_err(), "given up");
-        assert!(path.exists());
-        removing.await;
-        assert!(!path.exists());
-    }
-}
+pub(crate) mod tests;

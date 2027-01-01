@@ -12,6 +12,8 @@ use reach_client::ipc::LocalSockets;
 use reach_host::{Decision, Host, HostConfig, HostEvent, HostHandle};
 use reach_proto::code::VerificationCode;
 use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::invite::Invite;
+use reach_proto::setup::RelaySetup;
 use reach_relay::{OpenAdmission, Relay, RelayCore, RelayLimits};
 use tempfile::TempDir;
 use tokio::runtime::Runtime;
@@ -52,6 +54,41 @@ pub fn finish(mut command: Command, input: &[u8], limit: Duration) -> Output {
 
 pub fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// What was on a screen, for the message of a failed test, which is a log too:
+/// an invite, a setup text, a token of these tests and a code are each only
+/// named. After an invite or a setup text that is not whole nothing is shown.
+pub fn quiet(screen: &str) -> String {
+    let mut quiet = String::new();
+    for word in screen.split_inclusive(char::is_whitespace) {
+        let end = word.trim_end().len();
+        let (said, blank) = word.split_at(end);
+        // `rss1.` holds no `rs1.`.
+        let secret = ["rs1.", "rss1."].iter().find_map(|start| said.find(start));
+        if let Some(at) = secret {
+            quiet.push_str(&said[..at]);
+            quiet.push_str("<an invite or setup text>");
+            // Broken by the end of a line, most likely: what follows is of it too,
+            // and how far nobody can tell.
+            let text = &said[at..];
+            if Invite::decode(text).is_err() && RelaySetup::decode(text).is_err() {
+                quiet.push_str(" <and the rest, as it was not whole>");
+                break;
+            }
+        } else if said.contains("-token") {
+            quiet.push_str("<a token>");
+        } else if said
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() == 6)
+        {
+            quiet.push_str("<a code>");
+        } else {
+            quiet.push_str(said);
+        }
+        quiet.push_str(blank);
+    }
+    quiet
 }
 
 /// Everything of one test: a relay, and the directories of one helper.
@@ -317,13 +354,11 @@ impl Connected {
         let line = said.trim_end();
         let name = line.split('"').nth(1).unwrap().to_owned();
         let code = line.rsplit_once("this code: ").unwrap().1.to_owned();
-        assert_eq!(
-            line,
-            format!(
-                "Session \"{name}\" is waiting for approval. Tell the person at the host this \
-                 code: {code}"
-            )
+        let whole = format!(
+            "Session \"{name}\" is waiting for approval. Tell the person at the host this \
+             code: {code}"
         );
+        assert!(line == whole, "`connect` said something else as well");
         Self { name, code }
     }
 }
@@ -349,8 +384,8 @@ impl Hosted {
     pub fn approve(&mut self, runtime: &Runtime, code: &str) {
         self.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
         let code: VerificationCode = code.parse().unwrap();
-        runtime.block_on(self.handle.decide(Decision::Pick(code)));
-        self.until(|event| matches!(event, HostEvent::SessionActive).then_some(()));
+        runtime.block_on(self.handle.decide(Decision::Code(code)));
+        self.until(|event| matches!(event, HostEvent::SessionActive { .. }).then_some(()));
     }
 }
 

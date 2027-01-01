@@ -1,5 +1,5 @@
-//! What differs between operating systems: the user's directories, how a
-//! session process is detached, and the signals.
+//! What differs between operating systems: how a session process is detached, new
+//! private files, and the signals.
 
 #[cfg(any(windows, test))]
 mod breakaway;
@@ -13,13 +13,9 @@ mod handle_list;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub(crate) use unix::{
-    Signals, config_dir, keep_notes, spawn_detached, state_dir, without_no_name,
-};
+pub(crate) use unix::{Signals, create_private, keep_notes, spawn_detached, without_no_name};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::{
-    Signals, config_dir, keep_notes, spawn_detached, state_dir, without_no_name,
-};
+pub(crate) use windows::{Signals, create_private, keep_notes, spawn_detached, without_no_name};

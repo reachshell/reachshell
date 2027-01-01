@@ -1,0 +1,149 @@
+reachshell: help from a person and their AI agent, while you watch
+==================================================================
+
+Version @VERSION@, unsigned pre-release build
+Commit: @COMMIT@
+Target: @TARGET@
+
+This is an early build for trying the program out. It is not a release, and it
+has had no outside security review. Do not use it to give anyone access to a
+machine you care about.
+
+
+What it does
+------------
+
+You start reachshell-app and give the person who helps you an invite. Once you
+have typed the code that this person tells you, their AI agent can run commands
+on your computer and copy files to it and from it. The window shows each command
+and what came of it, and each file. "Disconnect" or closing the window ends it at
+any time.
+
+Do this only with a person you know, and only if you asked for help. Nobody
+serious calls you and asks you to start this program.
+
+
+What it runs on
+---------------
+
+Windows: Windows 10 or 11, 64 bit (x86_64).
+macOS:   macOS @MINIMUM_SYSTEM@ or later. There is one download for Apple silicon
+         (aarch64) and one for Intel (x86_64).
+Linux:   64 bit (x86_64), glibc 2.35 or later, such as Ubuntu 22.04 or Debian 12,
+         and a desktop with X11 or Wayland and OpenGL.
+
+On an older system it does not start, and only the system says something about it.
+"Target" above says which system this download is for.
+
+
+This program is not signed
+--------------------------
+
+So your system cannot tell who made it, and warns you. Go on only if you got the
+file from the person who helps you, in a way you trust.
+
+Windows: unpack the whole .zip first, then start reachshell-app.exe. A blue
+  window says "Windows protected your PC". Press "More info", then "Run anyway".
+  If Smart App Control is on, Windows 11 blocks the program and offers no way
+  past it. Leave it on: this program cannot be used on that computer then.
+
+macOS: open reachshell.app. macOS says that it was not opened, because Apple
+  could not verify it. Press "Done", not "Move to Trash". Then open System
+  Settings, "Privacy & Security", scroll down to the line about reachshell and
+  press "Open Anyway". Or, in a terminal in this folder:
+
+    xattr -dr com.apple.quarantine reachshell.app
+
+Linux: nothing warns you that the program is not signed. First unpack the .tar.gz;
+  in the file manager of Ubuntu 24.04 a double click on it does that. Then start
+  reachshell-app in the unpacked folder, there too with a double click or with a
+  right click and "Run". Or in a terminal in this folder:
+
+    ./reachshell-app
+
+
+The setup text
+--------------
+
+At its first start the program asks for a setup text. The person who helps you
+sends you one. It starts with rss1. and says which relay to use. Copy it, press
+"Paste from clipboard", then "Continue". This is needed only once.
+
+
+Getting help
+------------
+
+1. Press "Get help". After a moment the window shows your invite.
+2. Press "Copy invite" and send it to the person who helps you. It works once, and
+   only for some minutes: the window says how long.
+3. Wait until the window says "Someone wants to connect". Ask the person who helps
+   you for their six-digit code, click the boxes, type it and press "Allow
+   connection". You have a few minutes for that.
+4. Now you see what is done on your computer. "Disconnect" ends it.
+
+
+For the person who helps
+------------------------
+
+You need a relay that both computers can reach. The command-line program is one
+too: "reachshell relay --help" says how to run it. Then make the setup text, in a
+terminal in this folder. With a relay at the made-up address wss://relay.example:
+
+  Windows  command-line\reachshell.exe setup-text --relay wss://relay.example
+  macOS    reachshell.app/Contents/MacOS/reachshell setup-text --relay wss://relay.example
+  Linux    ./reachshell setup-text --relay wss://relay.example
+
+Once the app on your own computer has a setup text, "Set up command line" in its
+settings puts reachshell where a terminal finds it: a new one, and on Linux
+perhaps only after a restart. Until then "reachshell" alone is not found: in each
+command of this text put the longer name from above in its place, on Linux
+./reachshell.
+
+If the relay asks for an access token, put it into the environment variable
+REACHSHELL_RELAY_TOKEN before. The setup text then has the token in it: give it
+only to the person you help.
+
+Instead of sending the setup text you can put it into a file beside the program.
+In a terminal in this folder, on Linux:
+
+    ./reachshell setup-text --relay wss://relay.example --output reachshell-setup.txt
+
+On Windows and macOS with the longer name from above.
+
+Put that file into your copy of this folder, beside reachshell-app.exe,
+reachshell.app or reachshell-app, not inside reachshell.app. The download itself
+has no such file. On macOS the program finds it only once the quarantine is
+removed as above; without that it asks for the setup text, which can be copied
+out of the file.
+
+Once you have the invite, your agent connects with this command, which reads the
+invite from its standard input:
+
+    reachshell connect -
+
+It prints the six-digit code. Tell it to the person you help, who types it.
+"reachshell --help" lists what the agent can do then.
+
+
+Files
+-----
+
+The app, with a window:
+  Windows  reachshell-app.exe
+  macOS    reachshell.app
+  Linux    reachshell-app
+The command-line program, which the app does not need:
+  Windows  command-line\reachshell.exe
+  macOS    reachshell.app/Contents/MacOS/reachshell
+  Linux    reachshell
+
+LICENSE               the licence of reachshell, Apache-2.0
+LICENSE-UNICODE       the licence of the Unicode Character Database, from which a
+                      table of characters in the programs is derived
+LICENSES-OTHERS.txt   the licences of what else is built in: packages of others
+                      and the fonts of the window
+LICENSES-RUST.html    the licences of the Rust standard library
+SHA256SUMS            checksums of the files above. They show a damaged file, not
+                      who made it.
+
+Documentation: https://github.com/reachshell/reachshell

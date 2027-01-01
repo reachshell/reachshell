@@ -28,6 +28,7 @@ use reach_proto::ids::{AccessToken, RelayUrl, SessionId};
 use reach_proto::limits::IPC_REQUEST_TIMEOUT;
 use reach_proto::limits::{MAX_IPC_CONNECTIONS, MAX_TRANSFER_PATH_LEN};
 use reach_proto::relay::Role;
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 #[cfg(unix)]
 use reach_proto::transfer::HostInfo;
@@ -50,7 +51,7 @@ fn assert_own_failure(output: &Output, says: &str) {
 }
 
 #[test]
-fn host_without_no_gui_explains_and_exits_2() {
+fn host_without_no_gui_names_the_app() {
     let Some(world) = World::new() else {
         return;
     };
@@ -58,7 +59,7 @@ fn host_without_no_gui_explains_and_exits_2() {
     assert_eq!(output.status.code(), Some(2));
     assert_eq!(
         text(&output.stderr).trim_end(),
-        "The windowed host arrives in a later version; use --no-gui."
+        "For a window, start the app, reachshell-app; for this terminal, use --no-gui."
     );
     assert!(output.stdout.is_empty());
 }
@@ -98,7 +99,7 @@ fn connect_prints_code_and_returns_while_pending() {
     world.remember(&connected.name);
     assert!(connected.name.starts_with("host-") && connected.name.len() == 9);
     let code = connected.code.as_bytes();
-    assert_eq!(code.len(), 7, "{}", connected.code);
+    assert_eq!(code.len(), 7);
     assert_eq!(code[3], b' ');
     host.until(|event| matches!(event, HostEvent::ApprovalRequested { .. }).then_some(()));
 }
@@ -165,6 +166,15 @@ fn connect_with_damaged_invite_exits_125_with_message() {
     assert!(!text(&output.stderr).contains(&damaged[damaged.len() - 20..]));
     let output = world.run(&["connect", "nonsense"]);
     assert_own_failure(&output, "not a reachshell invite");
+    let setup = RelaySetup {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: Some(AccessToken::parse("setup-token").unwrap()),
+    };
+    let setup = setup.encode();
+    let output = world.run_with(&["connect", "-"], setup.as_bytes());
+    assert_own_failure(&output, "this is a setup text, not an invite");
+    let said = text(&output.stderr);
+    assert!(!said.contains(&setup[5..25]) && !said.contains("setup-token"));
     let bad_name = ["connect", "-", "--name", "Not/A Name"];
     let output = world.run_with(&bad_name, host.invite.as_bytes());
     assert_own_failure(&output, "session name");
@@ -205,13 +215,17 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
         let output = finish(command, b"", PATIENCE);
         assert_eq!(output.status.code(), Some(0));
         let said = text(&output.stdout);
-        assert!(!said.contains("sekret-token-value"), "{said}");
+        assert!(!said.contains("sekret-token-value"), "the token is in it");
         // Wrapped or not.
         said.split_whitespace().collect::<Vec<_>>().join(" ")
     };
     let top = help(&["--help"]);
     assert!(!top.contains("session-daemon"), "{top}");
-    for (command, flag) in [("host", "--relay-token"), ("relay", "--token")] {
+    for (command, flag) in [
+        ("host", "--relay-token"),
+        ("relay", "--token"),
+        ("setup-text", "--relay-token"),
+    ] {
         let said = help(&[command, "--help"]);
         assert!(said.contains(flag), "{said}");
         assert!(said.contains("process list"), "{said}");
@@ -219,11 +233,23 @@ fn help_says_where_secrets_show_and_what_exit_codes_mean() {
     }
     let relay = help(&["relay", "--help"]);
     assert!(relay.contains("--max-connections") && relay.contains("reverse proxy"));
+    let setup = help(&["setup-text", "--help"]);
+    for says in [
+        "REACHSHELL_RELAY",
+        "secret",
+        "--output",
+        "reachshell-setup.txt",
+        "UTF-16",
+        "let them read it",
+        "125",
+    ] {
+        assert!(setup.contains(says), "{says}: {setup}");
+    }
     let connect = help(&["connect", "--help"]);
     assert!(connect.contains("process list") && connect.contains("history"));
     assert!(connect.contains("standard input"));
     let exec = help(&["exec", "--help"]);
-    for says in ["124", "125", "quoting", "byte for byte"] {
+    for says in ["124", "125", "quoting", "byte for byte", "del \"%~f0\""] {
         assert!(exec.contains(says), "{says}: {exec}");
     }
 }
@@ -1174,6 +1200,11 @@ fn invariant_7_no_role_writes_a_library_log() {
     // Ends what it writes, so that all of it can be read.
     drop(relay);
     for line in relay_wrote.recv_timeout(PATIENCE).unwrap().lines() {
+        // First, so that no message below shows a token.
+        assert!(
+            !line.contains(TOKEN) && !line.contains("Bearer"),
+            "the relay wrote a token"
+        );
         // Its own events, `info` and above, and the warnings of the program.
         assert!(
             ["INFO ", "WARN ", "ERROR ", "reachshell: "]
@@ -1181,7 +1212,6 @@ fn invariant_7_no_role_writes_a_library_log() {
                 .any(|start| line.starts_with(start)),
             "the relay wrote: {line}"
         );
-        assert!(!line.contains(TOKEN) && !line.contains("Bearer"), "{line}");
     }
 }
 
@@ -1505,7 +1535,7 @@ fn the_new_commands_are_known_to_the_command_line_check() {
     let Some(world) = World::new() else {
         return;
     };
-    for command in ["push", "pull", "info", "sessions"] {
+    for command in ["push", "pull", "info", "sessions", "setup-text"] {
         let output = world.run(&[command, "--no-such-flag"]);
         assert_own_failure(&output, &format!("see `reachshell {command} --help`"));
     }
@@ -2293,4 +2323,244 @@ fn invariant_10_a_command_of_lower_integrity_is_refused_and_told_why() {
         printed(&world.run(&["sessions"])),
         format!("{name}  active")
     );
+}
+
+/// Stands for an access token in the tests of `setup-text`. No assertion there
+/// prints what it compares, so that no token is in the log of a test run.
+const SETUP_TOKEN: &str = "not-a-real-token";
+const SETUP_RELAY: &str = "wss://relay.example/ws";
+
+/// What `setup-text` is to print for [`SETUP_RELAY`].
+fn setup_line(token: Option<&str>) -> Vec<u8> {
+    let setup = RelaySetup {
+        relay: RelayUrl::parse(SETUP_RELAY).unwrap(),
+        access_token: token.map(|token| AccessToken::parse(token).unwrap()),
+    };
+    format!("{}\n", *setup.encode()).into_bytes()
+}
+
+/// Neither the token nor the finished text is in what was said.
+fn assert_tells_no_secret(output: &Output) {
+    let said = text(&output.stderr);
+    assert!(
+        !said.contains(SETUP_TOKEN),
+        "the token is on standard error"
+    );
+    assert!(
+        !said.contains("rss1."),
+        "the setup text is on standard error"
+    );
+}
+
+/// Exit 0, and on standard output exactly the text for [`SETUP_RELAY`].
+fn assert_printed(output: &Output, token: Option<&str>) {
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert!(
+        output.stdout == setup_line(token),
+        "standard output is not the setup text and one newline"
+    );
+}
+
+#[test]
+fn setup_text_prints_one_line_that_decodes_to_what_was_given() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let relay = ["setup-text", "--relay", SETUP_RELAY];
+    let output = world.run(&[&relay[..], &["--relay-token", SETUP_TOKEN]].concat());
+    assert_printed(&output, Some(SETUP_TOKEN));
+    let decoded = RelaySetup::decode(&text(&output.stdout)).unwrap();
+    assert_eq!(decoded.relay.as_str(), SETUP_RELAY);
+    assert!(
+        decoded.access_token == Some(AccessToken::parse(SETUP_TOKEN).unwrap()),
+        "the text does not carry the token that was given"
+    );
+    assert_printed(&world.run(&relay), None);
+}
+
+#[test]
+fn setup_text_takes_the_token_from_the_variable() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut command = world.command(&["setup-text"]);
+    command
+        .env("REACHSHELL_RELAY", SETUP_RELAY)
+        .env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN);
+    assert_printed(&finish(command, b"", PATIENCE), Some(SETUP_TOKEN));
+}
+
+/// Whoever redirects a text into a full disk must not take it for written.
+#[test]
+fn setup_text_that_cannot_be_printed_is_125() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut command = world.command(&["setup-text", "--relay", SETUP_RELAY]);
+    command
+        .env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN)
+        .stdout(writer)
+        .stderr(Stdio::piped());
+    let child = spawn(&mut command);
+    drop(command);
+    let output = child.wait_with_output().unwrap();
+    assert_own_failure(&output, "the setup text cannot be written");
+    assert_tells_no_secret(&output);
+}
+
+#[test]
+fn output_writes_a_new_file_without_a_mark() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = world.dir.path().join("reachshell-setup.txt");
+    // A shell that takes no permission away, so that the mode of the file is
+    // the program's doing and not that of whoever runs the test.
+    #[cfg(unix)]
+    let mut command = {
+        let mut shell = Command::new("sh");
+        shell.args(["-c", "umask 0; exec \"$@\"", "sh", BINARY]);
+        shell
+    };
+    #[cfg(windows)]
+    let mut command = world.command(&[]);
+    command
+        .args(["setup-text", "--relay", SETUP_RELAY, "--output"])
+        .arg(&file)
+        .env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN);
+    let output = finish(command, b"", PATIENCE);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(output.stdout.is_empty(), "standard output is not empty");
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    assert!(
+        std::fs::read(&file).unwrap() == setup_line(Some(SETUP_TOKEN)),
+        "the file is not the setup text and one newline"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+}
+
+/// `setup-text --output` to `file`, with a token.
+fn setup_text_into(world: &World, file: &Path) -> Output {
+    let mut command = world.command(&["setup-text", "--relay", SETUP_RELAY, "--output"]);
+    command.arg(file).env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN);
+    finish(command, b"", PATIENCE)
+}
+
+#[test]
+fn output_refuses_a_file_that_is_there() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = world.dir.path().join("taken");
+    std::fs::write(&file, b"as it was").unwrap();
+    let output = setup_text_into(&world, &file);
+    assert_own_failure(&output, "cannot be made");
+    assert_eq!(std::fs::read(&file).unwrap(), b"as it was");
+
+    let nowhere = world.dir.path().join("no-such-directory/file");
+    assert_own_failure(&setup_text_into(&world, &nowhere), "cannot be made");
+    assert!(!nowhere.parent().unwrap().exists());
+}
+
+/// Whoever can put a link where the file is to be made chooses neither where
+/// the token goes nor what is overwritten.
+#[cfg(unix)]
+#[test]
+fn output_does_not_follow_a_link() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let target = world.dir.path().join("target");
+    let link = world.dir.path().join("link");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert_own_failure(&setup_text_into(&world, &link), "cannot be made");
+    assert!(!target.exists(), "the link was followed");
+}
+
+/// A file that holds half a text is not left behind, where it would also stand
+/// in the way of the next try. The shell takes away the room for it.
+#[cfg(unix)]
+#[test]
+fn output_that_cannot_be_written_leaves_no_file() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let file = world.dir.path().join("no-room");
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$@\"", "sh", BINARY])
+        .args(["setup-text", "--relay", SETUP_RELAY, "--output"])
+        .arg(&file)
+        .env("REACHSHELL_RELAY_TOKEN", SETUP_TOKEN);
+    let output = finish(shell, b"", PATIENCE);
+    assert_own_failure(&output, "cannot be written");
+    assert_tells_no_secret(&output);
+    assert!(!file.exists(), "a file was left behind");
+}
+
+#[test]
+fn a_wrong_address_is_125_and_repeats_nothing_typed() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    for address in [
+        "ws://typed.example",
+        "https://typed.example",
+        "wss://typed@relay",
+    ] {
+        let args = ["setup-text", "--relay", address, "--relay-token"];
+        let output = world.run(&[&args[..], &[SETUP_TOKEN]].concat());
+        assert_own_failure(&output, "relay address");
+        let said = text(&output.stderr);
+        assert!(!said.contains("typed"), "the address is repeated");
+        assert!(!said.contains(SETUP_TOKEN), "the token is repeated");
+    }
+    assert_own_failure(&world.run(&["setup-text"]), "REACHSHELL_RELAY");
+    // What the parser of the command line refuses, before any check of ours.
+    let twice = ["setup-text", "--relay", "typed", "--relay", "typed"];
+    let output = world.run(&twice);
+    assert_own_failure(&output, "--help");
+    assert!(
+        !text(&output.stderr).contains("typed"),
+        "the address is repeated"
+    );
+}
+
+#[test]
+fn the_token_is_in_no_error() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    // A space makes it no token, and both halves must stay unsaid.
+    let wrong = "half-one half-two";
+    let file = world.dir.path().join("taken");
+    std::fs::write(&file, b"").unwrap();
+    let file = file.to_str().unwrap();
+    let relay = ["setup-text", "--relay", SETUP_RELAY];
+    let refused = |more: &[&str], variable: Option<&str>, says: &str| {
+        let mut command = world.command(&[&relay[..], more].concat());
+        if let Some(token) = variable {
+            command.env("REACHSHELL_RELAY_TOKEN", token);
+        }
+        let output = finish(command, b"", PATIENCE);
+        assert_own_failure(&output, says);
+        let said = text(&output.stderr);
+        assert!(!said.contains("rss1."), "a setup text is in an error");
+        for secret in ["half-one", "half-two", SETUP_TOKEN] {
+            assert!(!said.contains(secret), "a token is in an error: {more:?}");
+        }
+    };
+    refused(&["--relay-token", wrong], None, "REACHSHELL_RELAY_TOKEN");
+    refused(&[], Some(wrong), "REACHSHELL_RELAY_TOKEN");
+    refused(&["--output", file], Some(SETUP_TOKEN), "cannot be made");
+    refused(&["--relay-token", "half-one", "half-two"], None, "--help");
+    refused(&["--relay-tokn=half-one"], None, "--help");
 }

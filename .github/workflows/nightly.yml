@@ -25,6 +25,9 @@ jobs:
           - request_header
           - helper_label
           - ended_note
+          - shown_text
+          - setup_text
+          - access_list
     # libFuzzer is at home on Linux.
     runs-on: ubuntu-latest
     timeout-minutes: 60
@@ -85,7 +88,11 @@ jobs:
           - reach-host
           - reach-client
           - reach-term
+          - reach-text
+          - reach-app
           - reachshell
+          # Not `reach-gui`: it would not fit into the time of a job
+          # (docs/engineering/testing.md, "Limits of the runners").
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:

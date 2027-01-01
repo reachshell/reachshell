@@ -5,7 +5,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
 )]
 
 use std::path::Path;
@@ -347,11 +348,18 @@ async fn stranger_with_session_id_only_cannot_authenticate_and_costs_at_most_fiv
     assert_eq!(rig.no_stream().await, TunnelError::NoHost);
 }
 
+/// Another code: the last digit is one higher, and 0 after 9.
+fn last_digit_changed(code: VerificationCode) -> VerificationCode {
+    let mut digits = code.to_string();
+    let last = digits.pop().unwrap().to_digit(10).unwrap();
+    format!("{digits}{}", (last + 1) % 10).parse().unwrap()
+}
+
 #[tokio::test]
-async fn leaked_invite_attacker_needs_the_pick() {
-    // What the host person can be made to choose without the attacker's code:
-    // one of the decoys, or the code the real helper does not have.
-    for told_a_decoy in [true, false] {
+async fn leaked_invite_attacker_needs_the_code() {
+    // What the host person can type without the attacker's code: one that is a
+    // digit off, or one that has nothing to do with it.
+    for one_digit_off in [true, false] {
         let mut rig = Rig::start().await;
         let stream = rig.tunnel().await;
         let attacker = within(
@@ -364,23 +372,18 @@ async fn leaked_invite_attacker_needs_the_pick() {
         // The real helper finds nobody, and so has no code to tell.
         assert_eq!(rig.tunnel_once().await.err(), Some(TunnelError::NoHost));
 
-        let candidates = rig.approval_request().await;
-        assert_eq!(
-            candidates.iter().filter(|c| **c == attacker.code()).count(),
-            1
-        );
-        let pick = if told_a_decoy {
-            candidates
-                .into_iter()
-                .find(|candidate| *candidate != attacker.code())
-                .unwrap()
+        rig.approval_request().await;
+        let near = last_digit_changed(attacker.code());
+        let typed = if one_digit_off {
+            near
         } else {
             (0..)
                 .map(|n| format!("{n:06}").parse::<VerificationCode>().unwrap())
-                .find(|other| !candidates.contains(other))
+                .find(|other| ![attacker.code(), near].contains(other))
                 .unwrap()
         };
-        rig.handle.decide(Decision::Pick(pick)).await;
+        assert_ne!(typed, attacker.code());
+        rig.handle.decide(Decision::Code(typed)).await;
 
         // The end follows, and the invite is gone: nothing else first.
         loop {
@@ -390,7 +393,7 @@ async fn leaked_invite_attacker_needs_the_pick() {
                     break;
                 }
                 HostEvent::SessionEnded { .. } => {}
-                other => panic!("the wrong pick was followed by {other:?}"),
+                other => panic!("the wrong code was followed by {other:?}"),
             }
         }
         let refused = within("the refusal", attacker.approved(&rig.helper_logs()))
@@ -399,6 +402,52 @@ async fn leaked_invite_attacker_needs_the_pick() {
         assert!(refused.is_some(), "the attacker got a session");
         assert_eq!(rig.no_stream().await, TunnelError::NoHost);
     }
+}
+
+/// What a refused helper is told: every message of the host up to its goodbye,
+/// the answer to a channel open that waited for the decision among them, and
+/// what the helper's own program makes of a refusal.
+async fn told_after(decision: fn(VerificationCode) -> Decision) -> (Vec<Vec<u8>>, String) {
+    let mut rig = Rig::start().await;
+    let mut raw = rig.raw().await;
+    within("the key", raw.prove_key(LABEL)).await.unwrap();
+    let password = rig.password(code());
+    let admitted = within("the secret", raw.password(LABEL, &password)).await;
+    assert_eq!(admitted.unwrap(), AuthReply::Success);
+    // The host holds this one until its person has decided. Its answer to the
+    // ping says that it has the open and has not answered it.
+    raw.open_session(0).await.unwrap();
+    rig.approval_request().await;
+    raw.ping().await.unwrap();
+    let meanwhile = within("an answer", raw.message()).await;
+    assert!(matches!(meanwhile, SshMessage::Pong), "{meanwhile:?}");
+    rig.handle.decide(decision(code())).await;
+    let said = within("the goodbye", raw.until_goodbye()).await.unwrap();
+
+    let mut rig = Rig::start().await;
+    let helper = rig.helper().await;
+    rig.approval_request().await;
+    rig.handle.decide(decision(helper.code())).await;
+    let error = within("the refusal", helper.approved(&rig.helper_logs()))
+        .await
+        .err()
+        .expect("no session");
+    (said, format!("{error:?}: {error}"))
+}
+
+#[tokio::test]
+async fn a_wrong_code_and_a_denial_look_the_same_to_the_helper() {
+    let wrong = told_after(|code| Decision::Code(last_digit_changed(code))).await;
+    let denied = told_after(|_| Decision::Deny).await;
+    assert_eq!(wrong, denied);
+    // The waiting open of channel 0 is refused (92), "administratively
+    // prohibited" (1), in russh's own words, and then one goodbye: "by
+    // application" (11), with an empty text and language.
+    let mut refused = vec![92, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 27];
+    refused.extend(b"Administratively prohibited\0\0\0\x02en");
+    let goodbye = [1, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(wrong.0, [refused, goodbye.to_vec()]);
+    assert_eq!(wrong.1, "Refused: the host did not approve the session");
 }
 
 #[tokio::test]
@@ -474,8 +523,8 @@ async fn cut_at(rig: &mut Rig, cut: Cut) -> Vec<u32> {
     if cut == Cut::WhilePending {
         return Vec::new();
     }
-    rig.handle.decide(Decision::Pick(code())).await;
-    assert!(matches!(rig.event().await, HostEvent::SessionActive));
+    rig.handle.decide(Decision::Code(code())).await;
+    assert!(matches!(rig.event().await, HostEvent::SessionActive { .. }));
     let theirs = loop {
         match within("the channel", raw.message()).await {
             SshMessage::Opened { theirs, .. } => break theirs,

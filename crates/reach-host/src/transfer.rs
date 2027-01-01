@@ -26,6 +26,7 @@
 
 use std::collections::VecDeque;
 use std::future::ready;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use bytes::Bytes;
@@ -36,10 +37,9 @@ use reach_proto::limits::{
     TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, PullHeader, PushHeader, REPLACED_LINE};
-use reach_transfer::{Credit, Incoming, Outgoing, resolve};
+use reach_transfer::{Credit, Incoming, Outgoing, blocking, resolve};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
-use tokio::task::spawn_blocking;
 use tokio::time::timeout;
 
 use crate::events::HostEvent;
@@ -321,7 +321,7 @@ pub(crate) async fn on_disk<T: Send + 'static>(
             step()
         }
     };
-    match timeout(TRANSFER_IDLE_LIMIT, spawn_blocking(step)).await {
+    match timeout(TRANSFER_IDLE_LIMIT, blocking(step)).await {
         Ok(ended) => ended.unwrap_or(Err(Failure::Io)),
         Err(_) => Err(Failure::Stalled),
     }
@@ -343,6 +343,12 @@ async fn moving<T>(wire: &mut Wire, step: impl Future<Output = T>) -> Result<T, 
 pub(crate) enum Transfer {
     Push(PushHeader, Arc<Intake>),
     Pull(PullHeader, Arc<Permits>),
+}
+
+/// The path that the helper's `named` means: a relative one starts where commands do.
+fn place_of(named: &str) -> Result<PathBuf, Failure> {
+    let base = working_directory().map_err(|_| Failure::Io)?;
+    Ok(resolve(&base, named))
 }
 
 impl Transfer {
@@ -463,7 +469,10 @@ impl Commands {
             .await;
     }
 
-    /// Hands something of a running transfer to the connection.
+    /// Hands something of a running transfer to the connection: all of it, or on
+    /// a failure nothing. It is one message in a queue, and giving up the wait
+    /// for a place in the queue takes the message back. The record of a pull
+    /// relies on that, see [`send_file`](Self::send_file).
     async fn hand_on(&self, wire: &mut Wire, bytes: Bytes) -> Result<(), Failure> {
         let (handle, channel) = (wire.handle.clone(), wire.channel);
         let progress = wire.progress.clone();
@@ -497,8 +506,7 @@ impl Commands {
         } = header;
         // The record and the event of the start may have taken a while.
         moving(wire, ready(())).await?;
-        let mut incoming =
-            on_disk(move || Incoming::create(&resolve(&working_directory(), &path), force)).await?;
+        let mut incoming = on_disk(move || Incoming::create(&place_of(&path)?, force)).await?;
         let arrived = loop {
             // In here nothing fails with the file in hand.
             let (bytes, block) = match moving(wire, intake.next()).await {
@@ -547,7 +555,7 @@ impl Commands {
             }
         };
         // Without a limit: given up, it could still give the file its name.
-        let replaced = spawn_blocking(move || incoming.commit(size, &sha256))
+        let replaced = blocking(move || incoming.commit(size, &sha256))
             .await
             .unwrap_or(Err(Failure::Io))?;
         Ok(if replaced {
@@ -558,6 +566,10 @@ impl Commands {
     }
 
     /// A pull: size, content and hash.
+    ///
+    /// `moved` has every block the connection took, and no other: never less
+    /// than what left this computer. It can be more if the connection ends,
+    /// since what it took may then not have gone out, or not have arrived.
     async fn send_file(
         &self,
         header: PullHeader,
@@ -568,8 +580,7 @@ impl Commands {
         let path = header.path;
         // As in `receive`.
         moving(wire, ready(())).await?;
-        let mut outgoing =
-            on_disk(move || Outgoing::open(&resolve(&working_directory(), &path))).await?;
+        let mut outgoing = on_disk(move || Outgoing::open(&place_of(&path)?)).await?;
         let size = outgoing.size();
         permits.opened(size)?;
         self.hand_on(wire, Bytes::copy_from_slice(&size.to_be_bytes()))

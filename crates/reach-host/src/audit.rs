@@ -2,12 +2,13 @@
 //! threads, and after one failure nothing more is written.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
+use reach_transfer::blocking;
 
 /// Where the time of records and file names comes from.
 pub(crate) type Clock = Arc<dyn Fn() -> SystemTime + Send + Sync>;
@@ -19,6 +20,7 @@ pub(crate) struct AuditFailed;
 pub(crate) struct AuditLog {
     /// `None` once the log is closed or a write has failed.
     writer: Mutex<Option<AuditWriter>>,
+    path: PathBuf,
     clock: Clock,
     /// Records that can still be written, for the tests of a failing disk.
     #[cfg(test)]
@@ -36,15 +38,20 @@ impl AuditLog {
         let session = session.to_string();
         let prefix: String = session.chars().take(8).collect();
         let path = dir.join(format!("{}-{prefix}-host.jsonl", utc_stamp(clock())));
-        let writer = tokio::task::spawn_blocking(move || AuditWriter::create(&path))
-            .await
-            .map_err(io::Error::other)??;
+        let file = path.clone();
+        let writer = blocking(move || AuditWriter::create(&file)).await??;
         Ok(Arc::new(Self {
             writer: Mutex::new(Some(writer)),
+            path,
             clock,
             #[cfg(test)]
             left: std::sync::atomic::AtomicUsize::new(usize::MAX),
         }))
+    }
+
+    /// Where the log is.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
     }
 
     /// Lets only `records` more appends succeed.
@@ -57,7 +64,7 @@ impl AuditLog {
     /// Returns once the record is on disk.
     pub(crate) async fn append(self: &Arc<Self>, record: Record) -> Result<(), AuditFailed> {
         let log = self.clone();
-        tokio::task::spawn_blocking(move || log.write(&record, false))
+        blocking(move || log.write(&record, false))
             .await
             .unwrap_or(Err(AuditFailed))
     }
@@ -69,7 +76,7 @@ impl AuditLog {
         let record = Record::SessionClosed {
             reason: reason.to_owned(),
         };
-        let written = tokio::task::spawn_blocking(move || log.write(&record, true)).await;
+        let written = blocking(move || log.write(&record, true)).await;
         let written = written.unwrap_or(Err(AuditFailed));
         if written.is_err() {
             tracing::error!("the audit log could not be closed");

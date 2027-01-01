@@ -758,12 +758,26 @@ async fn elevation_is_what_the_system_says() {
     assert_eq!(reach_host::is_elevated(), elevated, "{}", output.text());
 }
 
+/// A host that is not elevated gives commands its environment as it is: who could
+/// put a program in the working directory has its rights already.
+#[cfg(windows)]
+#[tokio::test]
+async fn only_an_elevated_host_keeps_the_working_directory_out_of_the_search() {
+    const VARIABLE: &str = "NoDefaultCurrentDirectoryInExePath";
+    assert_eq!(std::env::var_os(VARIABLE), None, "of the test's own host");
+    let text = format!("@if defined {VARIABLE} (echo set) else echo not set\r\n");
+    let output = run(Shell::Cmd, &text).await;
+    let set = output.text().trim() == "set";
+    assert_eq!(set, reach_host::is_elevated(), "{}", output.text());
+}
+
 /// Windows: the directory of the command files lies under the user's local
 /// application data, whose access list the threat model relies on.
 #[cfg(windows)]
 fn assert_in_the_profile(dir: &Path) {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let base = local.join("reachshell").join("run").canonicalize().unwrap();
+    let base = local.join("reachshell").join("run");
+    let base = base.canonicalize().unwrap();
     let dir = dir.canonicalize().unwrap();
     assert!(dir.starts_with(&base), "{}", dir.display());
 }
@@ -945,10 +959,19 @@ async fn a_command_has_no_controlling_terminal() {
     );
 }
 
+/// Of a host that is not elevated. No variable moves the folder of an elevated one, so
+/// this would be in the real profile of whoever runs the test. That it is not moved is
+/// shown by `invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment`,
+/// and where the files go that no other variable is asked for, on every runner, by
+/// `command_files_go_inside_the_profile_or_nowhere`, both beside the code.
 #[cfg(windows)]
 #[tokio::test]
 async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT";
+    if reach_host::is_elevated() {
+        eprintln!("SKIPPED: this process is elevated");
+        return;
+    }
     if let Ok(case) = std::env::var(CHILD) {
         if case == "temp" {
             // The real place, under the `LOCALAPPDATA` the test gave this run.
@@ -1007,28 +1030,26 @@ async fn a_command_does_not_inherit_the_relay_token() {
     if std::env::var_os(CHILD).is_some() {
         assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
         for &shell in shells() {
-            let list = match shell {
-                Shell::Cmd => "set",
-                Shell::Powershell | Shell::Pwsh => {
-                    "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"
-                }
-                Shell::Sh | Shell::Bash => "env",
-            };
-            let output = run(shell, list).await;
+            let output = run(shell, list_of_variables(shell)).await;
             assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
             let said = output.text();
+            assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
             // The rest of the environment is there.
             assert!(said.contains(CHILD), "{shell}: {said}");
-            assert!(!said.contains("sekret-relay-token"), "{shell}: {said}");
         }
         return;
     }
+    let variables = [(CHILD, "1"), (TOKEN, "sekret-relay-token")];
+    run_again("a_command_does_not_inherit_the_relay_token", &variables).await;
+}
+
+/// The same test in a process of its own, a host program with these variables.
+async fn run_again(test: &str, variables: &[(&str, &str)]) {
     let output = tokio::time::timeout(
         PATIENCE,
         tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_command_does_not_inherit_the_relay_token"])
-            .env(CHILD, "1")
-            .env(TOKEN, "sekret-relay-token")
+            .args(["--exact", test])
+            .envs(variables.iter().copied())
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -1042,4 +1063,81 @@ async fn a_command_does_not_inherit_the_relay_token() {
         "{said}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // What it left out, and why.
+    std::io::Write::write_all(&mut std::io::stderr(), &output.stderr).unwrap();
+}
+
+/// A command gets the environment of the host program, elevated or not, also what
+/// tells a shell or a runtime to load something. Only the relay token is kept from it.
+/// On Windows `bash` and `sh` are asked too, where the host finds them.
+#[tokio::test]
+async fn a_command_gets_the_environment_of_the_host_as_it_is() {
+    const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT_CHILD";
+    const TOKEN: &str = "REACHSHELL_RELAY_TOKEN";
+    // Each is of a kind that makes a shell load code, with a value by which it
+    // loads nothing, so that every shell starts.
+    const GIVEN: [(&str, &str); 7] = [
+        (CHILD, "1"),
+        ("COR_PROFILER", "given-1"),
+        ("CORECLR_PROFILER", "given-2"),
+        ("COMPlus_Given", "given-3"),
+        ("DOTNET_Given", "given-4"),
+        ("BASH_ENV", "no-such-file-5"),
+        ("ENV", "no-such-file-6"),
+    ];
+    if std::env::var_os(CHILD).is_none() {
+        let mut variables = GIVEN.to_vec();
+        variables.push((TOKEN, "sekret-relay-token"));
+        run_again(
+            "a_command_gets_the_environment_of_the_host_as_it_is",
+            &variables,
+        )
+        .await;
+        return;
+    }
+    assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
+    let of_git: &[Shell] = if cfg!(windows) {
+        &[Shell::Bash, Shell::Sh]
+    } else {
+        &[]
+    };
+    for &shell in shells().iter().chain(of_git) {
+        let output = run(shell, list_of_variables(shell)).await;
+        if of_git.contains(&shell)
+            && matches!(
+                output.exit,
+                Err(RunError::ShellNotFound(_) | RunError::ShellOutOfReach(_))
+            )
+        {
+            say(&format!("SKIPPED: {shell} is not here\n"));
+            continue;
+        }
+        assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
+        say(&format!("the environment in {shell}: checked\n"));
+        let said = output.text();
+        for (name, value) in GIVEN {
+            let line = format!("{name}={value}");
+            assert!(
+                said.lines().any(|said| said == line),
+                "{shell}, {line}: {said}"
+            );
+        }
+        assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
+    }
+}
+
+/// Past the test harness, which keeps what a test that passed has printed.
+fn say(line: &str) {
+    std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
+}
+
+/// The command by which `shell` prints its environment, `name=value` in a line.
+fn list_of_variables(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Cmd => "@set\r\n",
+        Shell::Powershell | Shell::Pwsh => {
+            "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }\n"
+        }
+        Shell::Sh | Shell::Bash => "env\n",
+    }
 }

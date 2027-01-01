@@ -3,3 +3,16 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+# The error of such a task quotes what a panic in it said, which can be a helper's
+# text or a secret. `reach_transfer::blocking` runs the step and drops that error.
+# Where nothing takes the error, an `expect` says so. Tests are allowed it. These are
+# all the ways of tokio 1.55 to such a task but those of its two `Builder`s of
+# tasks, which exist only in a build with `tokio_unstable`. This is none.
+disallowed-methods = [
+    { path = "tokio::task::spawn_blocking", reason = "its error quotes a panic: use reach_transfer::blocking" },
+    { path = "tokio::task::JoinSet::spawn_blocking", reason = "its error quotes a panic: use reach_transfer::blocking" },
+    { path = "tokio::runtime::Handle::spawn_blocking", reason = "its error quotes a panic: use reach_transfer::blocking" },
+    { path = "tokio::runtime::Runtime::spawn_blocking", reason = "its error quotes a panic: use reach_transfer::blocking" },
+    { path = "tokio::runtime::LocalRuntime::spawn_blocking", reason = "its error quotes a panic: use reach_transfer::blocking" },
+    { path = "tokio::task::JoinSet::spawn_blocking_on", reason = "its error quotes a panic: use reach_transfer::blocking" },
+]

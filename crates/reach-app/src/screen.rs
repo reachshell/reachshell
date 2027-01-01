@@ -1,0 +1,469 @@
+//! What each screen of the app shows.
+//!
+//! Text of foreign origin is a [`Shown`]; everything else is a sentence of the
+//! program or a value it made itself.
+
+use std::path::Path;
+use std::time::Duration;
+
+use reach_proto::setup::RelaySetup;
+use reach_text::{Shown, shown_line};
+use zeroize::Zeroizing;
+
+use crate::Text;
+use crate::model::path;
+
+/// The relay a host would use, as far as a screen may know it: no field can
+/// hold the access token.
+#[derive(Clone, Debug)]
+pub struct Relay {
+    /// Its host and port.
+    pub host_and_port: Shown,
+    /// Whether the setup text carries an access token.
+    pub has_token: bool,
+    /// Where the setup text came from.
+    pub source: Source,
+}
+
+/// What a screen may know of the relay in this setup text.
+#[must_use]
+pub fn relay_of(setup: &RelaySetup, source: Source) -> Relay {
+    Relay {
+        host_and_port: shown_line(setup.relay.authority()),
+        has_token: setup.access_token.is_some(),
+        source,
+    }
+}
+
+impl Relay {
+    /// What stands beside it: whether there is an access token.
+    #[must_use]
+    pub fn access(&self) -> Text {
+        if self.has_token {
+            Text::WithToken
+        } else {
+            Text::WithoutToken
+        }
+    }
+}
+
+/// Where the setup text in force came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Source {
+    /// It was pasted once and stored.
+    Stored,
+    /// It is in the file beside the program.
+    BesideProgram,
+}
+
+impl Source {
+    /// What stands beside the relay.
+    #[must_use]
+    pub fn text(self) -> Text {
+        match self {
+            Self::Stored => Text::FromSetupText,
+            Self::BesideProgram => Text::FromBesideProgram,
+        }
+    }
+}
+
+/// The file with a setup text that a [`Problem`] is of.
+#[derive(Clone, Debug)]
+pub enum SettingsFile {
+    /// The one the app stored, with its path.
+    Stored(Shown),
+    /// The one beside the program. Drawn as [`Text::BesideUnusable`].
+    BesideProgram,
+}
+
+/// What went wrong with the settings, drawn from top to bottom.
+#[derive(Clone, Debug)]
+pub struct Problem {
+    /// The file that cannot be used. None if it is of none, or the sentence names it.
+    pub of: Option<SettingsFile>,
+    /// What there is to say.
+    pub sentence: Text,
+    /// What belongs to it, on rows of its own: what the system said, as a rule.
+    pub rows: Vec<Shown>,
+}
+
+/// The one screen the window shows.
+///
+/// `Debug` leaves out the invite and the digits that were typed.
+#[derive(Clone, Debug)]
+pub enum Screen {
+    /// There is no usable setup text, and so no relay to start a host with.
+    Setup(SetupScreen),
+    /// The settings, which are reached only while there is no host.
+    Settings(SettingsScreen),
+    /// "What would you like to do?"
+    Start(StartScreen),
+    /// The host is being started and has said nothing yet.
+    Starting,
+    /// The invite, or why there is none yet.
+    Invite(InviteScreen),
+    /// A helper signed in and waits for the host person.
+    Approval(ApprovalScreen),
+    /// A session is active.
+    Live(LiveScreen),
+    /// The window is to close, and waits for the host to be closed.
+    Closing,
+    /// The host is over, however far it got.
+    Ended(EndedScreen),
+    /// The app is open already, in another window.
+    AlreadyOpen,
+}
+
+/// Setup. What is typed or pasted is not here: the window hands it on with
+/// [`Action::PasteSetup`](crate::Action::PasteSetup), and the model keeps none.
+#[derive(Clone, Debug)]
+pub struct SetupScreen {
+    /// Why the setup text that is there, or the one that was pasted last, cannot be
+    /// used, or what could not be done with it.
+    pub problems: Vec<Problem>,
+    /// Whether another one is in force, which this one is to replace. Then there is
+    /// a way back.
+    pub replacing: bool,
+}
+
+/// The settings.
+#[derive(Clone, Debug)]
+pub struct SettingsScreen {
+    /// The relay a host would use.
+    pub relay: Option<Relay>,
+    /// What there is to say of the file beside the program, whether or not it is
+    /// the one in force.
+    pub beside: Vec<Problem>,
+    /// Where the audit logs are, on a row of its own.
+    pub log_folder: Shown,
+    /// Whether its path was copied just now.
+    pub folder_copied: bool,
+    /// The version of the app.
+    pub version: &'static str,
+    /// Whether a session ends if the window should draw and does not. The settings
+    /// have to say it if not.
+    pub frames_watched: bool,
+    /// How far "Set up command line" is. Some of it is a panel in the place of
+    /// everything else.
+    pub command_line: CommandLine,
+    /// What went wrong.
+    pub problems: Vec<Problem>,
+}
+
+/// "Set up command line": puts the program that came with the app where a terminal
+/// finds it, and takes it away again.
+#[derive(Clone, Debug)]
+pub enum CommandLine {
+    /// The program is not beside the app. The button is there, disabled, with the
+    /// reason.
+    NotShipped,
+    /// It is not offered, and nothing is said of it: the app runs elevated, so that it
+    /// would write with rights that this does not need, or for another user. Also where
+    /// the system does not say where this user's files are.
+    Elevated,
+    /// The buttons in the settings. [`offered`](Self::offered) makes it.
+    Offered {
+        /// The program that came with the app.
+        shipped: Shown,
+        /// Where the copy goes.
+        target: Shown,
+        /// Whether something is there.
+        replaces: bool,
+        /// Whether what this sets up is there, or a part of it.
+        set_up_already: bool,
+    },
+    /// A panel: what will happen. Nothing did yet.
+    Asking {
+        /// The program that came with the app.
+        shipped: Shown,
+        /// Where the copy goes.
+        target: Shown,
+        /// Whether what is there is replaced.
+        replaces: bool,
+        /// What else is changed, or that nothing is.
+        changes: Text,
+    },
+    /// A panel: what is there is not what came with the app. It is there still.
+    AskingToRemoveOther {
+        /// Where.
+        target: Shown,
+    },
+    /// A panel: it is set up.
+    Done {
+        /// What was done. None if nothing was copied.
+        done: Option<Text>,
+        /// What the person adds to a file of their shell, if the terminal does not find
+        /// the program. The app changes no such file.
+        line_to_add: Option<&'static str>,
+        /// What is left to do, above the line if there is one.
+        note: Option<Text>,
+        /// Whether the line was copied just now.
+        copied: bool,
+    },
+    /// A panel: it is gone.
+    Removed,
+    /// A panel: what could not be done, and what the system said.
+    Failed(Note),
+}
+
+impl CommandLine {
+    /// Offers to copy `shipped` to `target`.
+    #[must_use]
+    pub fn offered(shipped: &Path, target: &Path, replaces: bool, set_up_already: bool) -> Self {
+        Self::Offered {
+            shipped: path(shipped),
+            target: path(target),
+            replaces,
+            set_up_already,
+        }
+    }
+
+    /// Whether it stands in the place of the settings, with controls of its own.
+    #[must_use]
+    pub fn is_panel(&self) -> bool {
+        !matches!(
+            self,
+            Self::NotShipped | Self::Elevated | Self::Offered { .. }
+        )
+    }
+}
+
+/// How a terminal comes to look in the folder of the copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchPath {
+    /// The app adds the folder to the search path that the system keeps for the user:
+    /// Windows.
+    Changed,
+    /// The person adds a line to a file of their shell, if it is needed.
+    ByHand {
+        /// The line.
+        line: &'static str,
+        /// Which file, as a sentence above it.
+        note: Text,
+    },
+}
+
+/// Start.
+#[derive(Clone, Debug)]
+pub struct StartScreen {
+    /// The relay a host would use.
+    pub relay: Relay,
+    /// Whether the app, and so every command, has administrator rights.
+    pub elevated: bool,
+    /// What went wrong: with a setup text whose disk answered only when the person had
+    /// come here, or with a restart as administrator.
+    pub problems: Vec<Problem>,
+}
+
+/// The time before a helper connects.
+#[derive(Clone, Debug)]
+pub struct InviteScreen {
+    /// The relay's host and port, for a widget of their own.
+    pub relay: Shown,
+    /// How far the invite is.
+    pub state: InviteState,
+    /// What the host found when it started.
+    pub notes: Vec<Note>,
+    /// Whether the invite was copied a moment ago.
+    pub copied: bool,
+}
+
+/// How far the invite is.
+#[derive(Clone)]
+pub enum InviteState {
+    /// The host is taking its place at the relay.
+    Connecting,
+    /// The relay cannot be used, for this reason. The host goes on trying for as
+    /// long as this is the state, so [`Text::StillTrying`] belongs beside it:
+    /// when it stops, it says `RelayFailed`, which ends this screen.
+    Unreachable(Text),
+    /// The invite can be handed on.
+    Ready {
+        /// The invite. A secret until it is spent.
+        invite: Zeroizing<String>,
+        /// How long it stays usable.
+        left: Duration,
+        /// Why the relay cannot be used at the moment. As with
+        /// [`Unreachable`](Self::Unreachable), the host goes on trying.
+        relay_trouble: Option<Text>,
+    },
+}
+
+impl std::fmt::Debug for InviteState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Connecting => f.write_str("Connecting"),
+            Self::Unreachable(why) => f.debug_tuple("Unreachable").field(why).finish(),
+            Self::Ready {
+                left,
+                relay_trouble,
+                ..
+            } => f
+                .debug_struct("Ready")
+                .field("left", left)
+                .field("relay_trouble", relay_trouble)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// A helper waits for an answer.
+#[derive(Clone)]
+pub struct ApprovalScreen {
+    /// What the helper calls itself, for a widget of its own with
+    /// [`Text::NotVerified`] beside it.
+    pub label: Shown,
+    /// The whole fingerprint of the device key. A plain text because the host
+    /// core computes it: `SHA256:` and base64, so it holds nothing that could
+    /// steer a screen. A helper cannot write it, but it can try keys until it
+    /// likes some of its characters, a code of six digits among them (threat 24).
+    pub device: String,
+    /// Whether commands will have administrator rights.
+    pub elevated: bool,
+    /// What the code boxes hold, at most six, each 0 to 9. Wiped on drop, in
+    /// every copy.
+    pub digits: Zeroizing<Vec<u8>>,
+    /// How long there is to answer.
+    pub left: Duration,
+    /// Whether the code boxes take keys yet.
+    pub takes_keys: bool,
+}
+
+impl std::fmt::Debug for ApprovalScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The typed code is, as a rule, the real one.
+        f.debug_struct("ApprovalScreen")
+            .field("label", &self.label)
+            .field("device", &self.device)
+            .field("elevated", &self.elevated)
+            .field("digits", &self.digits.len())
+            .field("left", &self.left)
+            .field("takes_keys", &self.takes_keys)
+            .finish()
+    }
+}
+
+/// The live view without its rows, which are in [`App::view`](crate::App::view).
+#[derive(Clone, Debug)]
+pub struct LiveScreen {
+    /// What the helper calls itself, as on the approval.
+    pub label: Shown,
+    /// How long the session has been active.
+    pub since: Duration,
+    /// The commands so far.
+    pub commands: u64,
+    /// The files so far that went over whole, either way, as the summary counts them.
+    /// One that is on its way or failed has its row.
+    pub files: u64,
+    /// Whether the host was told to disconnect.
+    pub disconnecting: bool,
+    /// The path of the audit log of this session, on a row of its own.
+    pub audit_log: Option<Shown>,
+    /// Where the folder of the audit logs is, once it could not be shown, or from
+    /// the begin if the app does not open it.
+    pub folder: Option<Note>,
+    /// Whether the path of the folder was copied just now.
+    pub folder_copied: bool,
+}
+
+/// The end: of a session, of an attempt that came to none, or of the wait for a
+/// host that does not close.
+#[derive(Clone, Debug)]
+pub struct EndedScreen {
+    /// [`Text::EndedHeading`], [`Text::NoSessionHeading`] or
+    /// [`Text::NotClosedHeading`].
+    pub heading: Text,
+    /// Why, in one sentence.
+    pub sentence: Text,
+    /// A second sentence below it: what is wrong with the relay.
+    pub reason: Option<Text>,
+    /// What belongs to the sentence, on rows of its own.
+    pub detail: Vec<Shown>,
+    /// [`Text::NobodyHasAccess`] or [`Text::NobodyHadAccess`]. None as long as it
+    /// is not known that the host is over: then nothing on the screen may say so.
+    pub access: Option<Text>,
+    /// The session, if one became active.
+    pub summary: Option<Summary>,
+    /// Why "New invite" stays disabled: [`Text::NoOtherInvite`], once the app has
+    /// failed. It has a line of its own, apart from [`sentence`](Self::sentence)
+    /// and [`reason`](Self::reason): it is not why the host ended.
+    pub no_other_invite: Option<Text>,
+    /// Whether another setup text would help.
+    pub offers_settings: bool,
+    /// Where the folder of the audit logs is, once it could not be shown, or from
+    /// the begin if the app does not open it.
+    pub folder: Option<Note>,
+    /// Whether the path of the folder was copied just now.
+    pub folder_copied: bool,
+}
+
+/// What there was in a session.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Summary {
+    /// What the helper calls itself, for a widget of its own with
+    /// [`Text::NotVerified`] beside it.
+    pub label: Shown,
+    /// How long it was active.
+    pub duration: Duration,
+    /// The commands.
+    pub commands: u64,
+    /// Those of them that did not end by themselves.
+    pub stopped: u64,
+    /// The files sent whole from this computer.
+    pub sent: u64,
+    /// The files that were being sent and did not go over whole. Some or all of
+    /// their content may have left this computer.
+    pub broken_off: u64,
+    /// The files received whole.
+    pub received: u64,
+    /// The path of its audit log, on a row of its own.
+    pub audit_log: Option<Shown>,
+}
+
+/// A sentence of the program with foreign text on rows of its own below it.
+#[derive(Clone, Debug)]
+pub struct Note {
+    /// The sentence.
+    pub sentence: Text,
+    /// The rows.
+    pub rows: Vec<Shown>,
+}
+
+/// The title of the window: one of three, and never anything foreign.
+#[must_use]
+pub fn title(screen: &Screen) -> Text {
+    match screen {
+        Screen::Approval(_) => Text::TitleRequest,
+        Screen::Live(_) => Text::TitleSession,
+        Screen::Setup(_)
+        | Screen::Settings(_)
+        | Screen::Start(_)
+        | Screen::Starting
+        | Screen::Invite(_)
+        | Screen::Closing
+        | Screen::Ended(_)
+        | Screen::AlreadyOpen => Text::Title,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use reach_proto::ids::{AccessToken, RelayUrl};
+
+    use super::*;
+
+    #[test]
+    fn a_screen_learns_where_the_relay_is_and_nothing_of_the_token() {
+        let url = "wss://relay.example:8443/a/path";
+        let setup = |token: Option<&str>| RelaySetup {
+            relay: RelayUrl::parse(url).unwrap(),
+            access_token: token.map(|token| AccessToken::parse(token).unwrap()),
+        };
+        let relay = relay_of(&setup(Some("a-token-of-a-test")), Source::BesideProgram);
+        assert_eq!(relay.host_and_port.as_str(), "relay.example:8443");
+        assert!(relay.has_token);
+        assert_eq!(relay.source, Source::BesideProgram);
+        assert!(!format!("{relay:?}").contains("a-token"));
+        assert!(!relay_of(&setup(None), Source::Stored).has_token);
+    }
+}

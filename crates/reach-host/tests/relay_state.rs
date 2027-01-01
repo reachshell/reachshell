@@ -11,10 +11,12 @@ use std::time::Duration;
 
 use reach_host::{
     Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle, SpendReason,
+    Trouble,
 };
 use reach_proto::ids::RelayUrl;
 use reach_proto::limits::{
-    EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL, MAX_CONFLICTS_BEFORE_PLACE,
+    AUTH_TIMEOUT, EVENT_CHANNEL_CAPACITY, EVENT_SEND_TIMEOUT, INVITE_TTL,
+    MAX_CONFLICTS_BEFORE_PLACE,
 };
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
@@ -120,7 +122,7 @@ impl Rig {
 }
 
 fn unavailable(why: &str) -> ConnectorError {
-    ConnectorError::Unavailable(why.to_owned())
+    ConnectorError::Unavailable(Trouble::Other, why.to_owned())
 }
 
 #[tokio::test(start_paused = true)]
@@ -278,6 +280,36 @@ async fn a_conflict_after_a_place_was_had_is_tried_again() {
     rig.unreachable(&ConnectorError::Conflict).await;
     rig.registers(Ok(())).await;
     assert!(matches!(rig.event().await, HostEvent::RelayRestored));
+}
+
+/// While a connection has not signed in, the relay is not asked for the next
+/// place, so nothing it would answer is met then. Once the connection is gone it
+/// is asked, and an answer that is final ends the host in so many words: it never
+/// says "unreachable" of a relay it no longer tries.
+#[tokio::test(start_paused = true)]
+async fn a_final_answer_beside_a_connection_not_signed_in_is_met_after_it_and_said() {
+    for error in [ConnectorError::Unauthorized, ConnectorError::Closed] {
+        let mut rig = Rig::new().await;
+        rig.registers(Ok(())).await;
+        rig.invite().await;
+        let (helper, stream) = tokio::io::duplex(4096);
+        rig.streams.send(Ok(stream)).await.unwrap();
+        rig.registers(Err(error.clone())).await;
+        rig.nothing_for(AUTH_TIMEOUT / 2).await;
+        let waiting = rig.registrations.max_capacity() - rig.registrations.capacity();
+        assert_eq!(waiting, 1, "the relay was asked beside the connection");
+        drop(helper);
+        match rig.event().await {
+            HostEvent::RelayFailed { error: told } => assert_eq!(told, error),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            rig.event().await,
+            HostEvent::InviteSpent {
+                reason: SpendReason::HostClosed
+            }
+        ));
+    }
 }
 
 /// Nobody is served whom nobody was invited for: a front end that does not take

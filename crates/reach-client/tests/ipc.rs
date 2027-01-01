@@ -4,7 +4,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
 )]
 
 use std::path::{Path, PathBuf};
@@ -193,14 +194,14 @@ impl Rig {
             next(&mut self.events).await,
             HostEvent::ApprovalRequested { .. }
         ));
-        self.handle.decide(Decision::Pick(code)).await;
+        self.handle.decide(Decision::Code(code)).await;
         assert_eq!(
             all(sockets, name, Request::Wait).await,
             vec![Reply::Approved]
         );
         assert!(matches!(
             next(&mut self.events).await,
-            HostEvent::SessionActive
+            HostEvent::SessionActive { .. }
         ));
     }
 
@@ -610,11 +611,11 @@ async fn status_wait_exec_disconnect_round_trip() {
         let sockets = sockets.clone();
         async move { all(&sockets, "one", Request::Wait).await }
     });
-    rig.handle.decide(Decision::Pick(code)).await;
+    rig.handle.decide(Decision::Code(code)).await;
     assert_eq!(waiting.await.unwrap(), vec![Reply::Approved]);
     assert!(matches!(
         next(&mut rig.events).await,
-        HostEvent::SessionActive
+        HostEvent::SessionActive { .. }
     ));
     assert!(matches!(
         all(&sockets, "one", Request::Status).await[..],
@@ -809,7 +810,7 @@ async fn a_shutdown_ends_an_active_session_on_the_host() {
         next(&mut rig.events).await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code)).await;
+    rig.handle.decide(Decision::Code(code)).await;
     assert_eq!(
         all(&sockets, "one", Request::Wait).await,
         vec![Reply::Approved]
@@ -966,7 +967,12 @@ async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
         let early = timeout(MAX_COMMAND_TIMEOUT, replies.next()).await;
         assert!(early.is_err(), "{early:?}");
     }
-    // The connection closing is the end of it.
+    // The connection closing is the end of it. From here on in real time: a
+    // process that another test forks at this moment holds a copy of the other
+    // end until it executes its program, and the client hears of the closing
+    // only then. A paused clock would not wait for that: with nothing else to
+    // do it jumps to the end of the patience.
+    tokio::time::resume();
     let mut replies = sockets
         .request("one", push(&file, "there", false))
         .await

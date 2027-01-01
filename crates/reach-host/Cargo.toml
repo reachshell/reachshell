@@ -39,7 +39,8 @@ process-wrap = { workspace = true }
 # `std` for the test that captures the diagnostic log.
 tracing = { workspace = true, features = ["std"] }
 reach-relay = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
+# `rt-multi-thread` for tests that hold a thread of the runtime.
+tokio = { workspace = true, features = ["macros", "rt", "rt-multi-thread", "test-util"] }
 
 # Pseudo-terminals, for the test that commands have no controlling terminal.
 [target.'cfg(unix)'.dev-dependencies]

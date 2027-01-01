@@ -100,7 +100,7 @@ async fn both_audit_logs_verify_and_agree_per_command() {
     else {
         panic!("a log starts with the opening");
     };
-    assert_eq!(*verification_code, code.to_string());
+    assert!(*verification_code == code.to_string(), "another code");
     let found = compare(&helper, &host).unwrap();
     assert_eq!((found.differences, found.notes), (vec![], vec![]));
 }

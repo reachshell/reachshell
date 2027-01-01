@@ -21,6 +21,8 @@ reach-client = { path = "../crates/reach-client" }
 reach-host = { path = "../crates/reach-host" }
 reach-proto = { path = "../crates/reach-proto" }
 reach-relay = { path = "../crates/reach-relay" }
+reach-text = { path = "../crates/reach-text" }
+reach-transfer = { path = "../crates/reach-transfer" }
 sha2 = "0.11"
 tokio-tungstenite = { version = "0.30", default-features = false }
 
@@ -101,6 +103,27 @@ bench = false
 [[bin]]
 name = "ended_note"
 path = "fuzz_targets/ended_note.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "shown_text"
+path = "fuzz_targets/shown_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "setup_text"
+path = "fuzz_targets/setup_text.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "access_list"
+path = "fuzz_targets/access_list.rs"
 test = false
 doc = false
 bench = false

@@ -29,7 +29,7 @@ use std::time::{Duration, Instant};
 
 use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_LEFT_COMMAND_FILES};
 
-use super::platform::{OperatingSystem as _, Os};
+use super::platform::{OperatingSystem, Os};
 
 /// How the name of a run directory begins; [`RANDOM_LEN`] letters and digits
 /// follow.
@@ -65,13 +65,17 @@ pub(super) struct RunDir {
     /// The lock file, held until the directory is gone. None on a file system
     /// that cannot lock.
     lock: Option<(File, PathBuf)>,
+    /// Goes last: the parent stays where it is until all else is gone.
+    _parent: Parent,
 }
+
+type Parent = <Os as OperatingSystem>::Parent;
 
 impl RunDir {
     /// A new directory in `parent`, locked if the file system can.
-    /// `parent` has been
-    /// [prepared](super::platform::OperatingSystem::prepare_parent).
-    pub(super) fn create(parent: &Path, try_lock: TryLock) -> io::Result<Self> {
+    /// `parent` and `held` are what
+    /// [preparing](super::platform::OperatingSystem::prepare_parent) it gave.
+    pub(super) fn create(parent: &Path, held: Parent, try_lock: TryLock) -> io::Result<Self> {
         let (path, lock) = match lock_in(parent, try_lock)? {
             // The lock's name without its ending.
             Locked::Held(file, path) => (path.with_extension(""), Some((file, path))),
@@ -79,13 +83,17 @@ impl RunDir {
                 (parent.join(format!("{UNLOCKED_PREFIX}{random}")), None)
             }
         };
-        if let Err(error) = Os::create_run_dir(&path) {
+        if let Err(error) = Os::create_run_dir(&held, &path) {
             if let Some((_, lock_path)) = &lock {
                 let _ = fs::remove_file(lock_path);
             }
             return Err(error);
         }
-        Ok(Self { path, lock })
+        Ok(Self {
+            path,
+            lock,
+            _parent: held,
+        })
     }
 
     pub(super) fn is_locked(&self) -> bool {
@@ -1036,6 +1044,8 @@ mod lock_tests {
     fn parent() -> (tempfile::TempDir, PathBuf) {
         let temp = tempfile::tempdir().expect("a directory");
         let parent = temp.path().join("command_files");
+        // By the name that the runner will use.
+        let (parent, _) = Os::prepare_parent(&parent).expect("a parent");
         drop(Runner::in_directory(&parent).expect("a runner"));
         fs::create_dir(parent.join(STALE)).expect("a stale directory");
         fs::write(parent.join(format!("{STALE}.lock")), "").expect("its lock");
@@ -1064,6 +1074,38 @@ mod lock_tests {
         let of = |errno: Errno| never_locks(&io::Error::from_raw_os_error(errno.raw_os_error()));
         assert!(of(Errno::NOTSUP) && of(Errno::OPNOTSUPP) && of(Errno::NOSYS));
         assert!(!of(Errno::NOLCK) && !of(Errno::INTR) && !of(Errno::IO));
+    }
+
+    /// Hosts that start at the same moment do not clear away each other's
+    /// directory while it is being made, and none counts what another is just
+    /// removing as left behind.
+    ///
+    /// They get far more time than [`CLEAN_UP_LIMIT`]. That limit is for the
+    /// person who starts a host: whatever was planted holds the start up no longer
+    /// than that. It says nothing about hosts beside each other, and where the file
+    /// system is busy with other things one of eight can take longer over a listing,
+    /// which then is reported as time that was over. Here only an entry that stays, or an
+    /// error that does not pass, is a failure. That the time ends a clean-up is what
+    /// `nothing_is_cleared_once_the_time_is_up` and the two beside it show.
+    #[test]
+    fn runners_that_start_together_all_start() {
+        const ENOUGH: Duration = Duration::from_secs(60);
+        let temp = tempfile::tempdir().expect("a directory");
+        let parent = temp.path().join("command_files");
+        drop(Runner::in_directory(&parent).expect("a runner"));
+        thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    for _ in 0..300 {
+                        let runner = Runner::open_within(&parent, File::try_lock, ENOUGH);
+                        let runner = runner.expect("it starts");
+                        assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
+                        assert_eq!(runner.not_cleared(), None);
+                    }
+                });
+            }
+        });
+        assert_eq!(names(&parent), Vec::<String>::new());
     }
 
     /// Without locks nobody can tell what is left behind, so nothing is removed.

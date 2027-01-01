@@ -186,11 +186,10 @@ mod tests {
             // A whole key pair, the seed first.
             format!("{}{}", HEXLOWER.encode(&seed), "ab".repeat(32)),
         ];
-        for text in &written {
-            assert_eq!(
-                find_private_key([text.as_str()], &public),
-                Some(text.as_str()),
-                "{text}"
+        for (n, text) in written.iter().enumerate() {
+            assert!(
+                find_private_key([text.as_str()], &public) == Some(text.as_str()),
+                "way {n} is not found"
             );
         }
     }

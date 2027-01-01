@@ -1,13 +1,12 @@
 use std::borrow::Cow;
-use std::ffi::c_void;
 use std::fs::{File, Metadata, OpenOptions};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::ptr::{NonNull, null_mut};
+use std::ptr::null_mut;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -18,25 +17,19 @@ use interprocess::os::windows::named_pipe::local_socket::tokio::Listener as Loca
 use interprocess::os::windows::named_pipe::pipe_mode::Bytes;
 use interprocess::os::windows::named_pipe::tokio::{DuplexPipeStream, PipeListener as Instances};
 use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+use reach_transfer::windows::{Allocated, label_of, own_level};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::time::sleep;
 use widestring::{U16CStr, U16CString};
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
+use windows_sys::Win32::Foundation::ERROR_SUCCESS;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, GetSecurityInfo, SE_KERNEL_OBJECT,
 };
-use windows_sys::Win32::Security::{
-    ACL, GetTokenInformation, LABEL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-    PSECURITY_DESCRIPTOR, PSID, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenIntegrityLevel,
-};
+use windows_sys::Win32::Security::{OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows_sys::Win32::System::Pipes::DisconnectNamedPipe;
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
-use super::{
-    Label, label_is_own, labels_in, level_in_answer, only_label, pipe_descriptor, pipe_is_elevated,
-    pipe_owner_is_trusted,
-};
+use super::{label_is_own, pipe_descriptor, pipe_is_elevated, pipe_owner_is_trusted};
 use crate::ipc::{IpcError, validate_name};
 
 /// Creates the directory, and any parent that is missing. A new one inherits
@@ -95,9 +88,6 @@ const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `READ_CONTROL`: only to ask an object for its owner and label.
 const READ_CONTROL: u32 = 0x0002_0000;
-/// Room for a label in the information of a token, in 8-byte words: a pointer,
-/// the attributes and a SID, which has at most 68 bytes.
-const TOKEN_LABEL_WORDS: usize = 16;
 const ERROR_ACCESS_DENIED: i32 = 5;
 const ERROR_PIPE_BUSY: i32 = 231;
 /// Pause while every instance of a pipe is taken, and the first one after a
@@ -126,17 +116,6 @@ fn own_sid() -> Result<String, IpcError> {
         .ok_or_else(|| io::Error::other("the current user has no SID").into())
 }
 
-/// Memory the system allocated for the caller.
-struct Allocated(*mut c_void);
-
-impl Drop for Allocated {
-    fn drop(&mut self) {
-        // SAFETY: the pointer came from a call that hands out memory for
-        // `LocalFree`, and nothing that borrows it outlives this value.
-        unsafe { LocalFree(self.0) };
-    }
-}
-
 /// The SID that owns the object behind an open handle, as `S-1-...`.
 ///
 /// The object itself is asked, not whoever serves it now: its owner was set
@@ -163,7 +142,9 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     }
     // `owner` points into the descriptor, which lives to the end of this
     // function.
-    let _descriptor = Allocated(descriptor);
+    // SAFETY: the call succeeded, and its descriptor is one to free with
+    // `LocalFree`.
+    let _descriptor = unsafe { Allocated::new(descriptor) };
     if owner.is_null() {
         return Err(io::Error::other("the object has no owner"));
     }
@@ -173,7 +154,9 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     if unsafe { ConvertSidToStringSidW(owner, &mut text) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let _text = Allocated(text.cast());
+    // SAFETY: the call succeeded, and its text is one to free with `LocalFree`. Only
+    // a copy of it is given back.
+    let _text = unsafe { Allocated::new(text.cast()) };
     if text.is_null() {
         return Err(io::Error::other("the owner has no text"));
     }
@@ -181,108 +164,6 @@ fn owner_of(object: BorrowedHandle<'_>) -> io::Result<String> {
     // NUL-terminated string on success; it is allocated until `_text` is dropped,
     // after the copy is made.
     Ok(unsafe { U16CStr::from_ptr_str(text) }.to_string_lossy())
-}
-
-/// The integrity level in a token that was opened to query it.
-fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
-    let mut room = [0_u64; TOKEN_LABEL_WORDS];
-    let size = u32::try_from(size_of_val(&room)).map_err(io::Error::other)?;
-    let mut used = 0;
-    // SAFETY: the handle is open for as long as it is borrowed, `size` is the
-    // size of `room` in bytes, and both out pointers are to locals.
-    let read = unsafe {
-        GetTokenInformation(
-            token.as_raw_handle(),
-            TokenIntegrityLevel,
-            room.as_mut_ptr().cast(),
-            size,
-            &mut used,
-        )
-    };
-    if read == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let used = usize::try_from(used).map_err(io::Error::other)?;
-    if used < size_of::<TOKEN_MANDATORY_LABEL>() {
-        return Err(io::Error::other("the system says too little of a token"));
-    }
-    const { assert!(size_of::<TOKEN_MANDATORY_LABEL>() <= TOKEN_LABEL_WORDS * 8) };
-    let start = room.as_ptr();
-    // SAFETY: `room` is at least as large as this structure, as is checked above
-    // when this is compiled, wholly initialised and, as 8-byte words, aligned for
-    // it. It is plain data, for which every pattern of bits is a value.
-    let label = unsafe { start.cast::<TOKEN_MANDATORY_LABEL>().read() };
-    // The SID is behind it in `room`. Its pointer is not followed, but tells where.
-    let bytes: Vec<u8> = room.iter().flat_map(|word| word.to_ne_bytes()).collect();
-    level_in_answer(&bytes, used, start.addr(), label.Label.Sid.addr())
-}
-
-/// The integrity level of this process.
-fn own_level() -> io::Result<u32> {
-    let mut token = null_mut();
-    // SAFETY: the handle of the current process is always valid and is not
-    // closed; the out pointer is to a local.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if token.is_null() {
-        return Err(io::Error::other("the token of this process has no handle"));
-    }
-    // SAFETY: the call above succeeded and set this handle, which is not null;
-    // nothing else owns it.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    level_in(token.as_handle())
-}
-
-/// The integrity label of the object behind an open handle; `None` if it has
-/// none of its own, which Windows treats as Medium, or more than one.
-fn label_of(object: BorrowedHandle<'_>) -> io::Result<Option<Label>> {
-    Ok(only_label(&labels_of(object)?))
-}
-
-/// All integrity labels that apply to the object behind an open handle, as far
-/// as Windows gives them back.
-fn labels_of(object: BorrowedHandle<'_>) -> io::Result<Vec<Label>> {
-    let mut list: *mut ACL = null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-    // SAFETY: the handle is open for as long as it is borrowed. The two out
-    // pointers are to locals; the parts not asked for may be null.
-    let status = unsafe {
-        GetSecurityInfo(
-            object.as_raw_handle(),
-            SE_KERNEL_OBJECT,
-            LABEL_SECURITY_INFORMATION,
-            null_mut(),
-            null_mut(),
-            null_mut(),
-            &mut list,
-            &mut descriptor,
-        )
-    };
-    if status != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(status.cast_signed()));
-    }
-    // `list` points into the descriptor, which lives to the end of this function.
-    let _descriptor = Allocated(descriptor);
-    // Without a list there is no label.
-    let Some(list) = NonNull::new(list) else {
-        return Ok(Vec::new());
-    };
-    // SAFETY: `list` is not null, as was just checked, and the descriptor it points
-    // into has not been freed. Taken from Windows, and not checked: a list that a
-    // successful `GetSecurityInfo` returns is a valid one, of which all `AclSize`
-    // bytes, the header included, are allocated and initialised within the
-    // descriptor. Its alignment is not relied on.
-    let header = unsafe { list.read_unaligned() };
-    let size = usize::from(header.AclSize);
-    if size < size_of::<ACL>() {
-        return Err(io::Error::other("the pipe's access list is malformed"));
-    }
-    // SAFETY: as above: that all `size` bytes are there is taken from Windows. Bytes
-    // need no alignment, and nothing writes to them or frees them while the slice
-    // is used.
-    let bytes = unsafe { std::slice::from_raw_parts(list.cast::<u8>().as_ptr(), size) };
-    labels_in(bytes)
 }
 
 /// What has to happen to a pipe before its handle is closed.
@@ -614,16 +495,20 @@ impl Listener {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
 
+    use std::os::windows::io::FromRawHandle;
     use std::ptr::null;
 
+    use reach_transfer::windows::labels_of;
     use tokio::net::windows::named_pipe::ServerOptions;
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{
         DuplicateTokenEx, GetLengthSid, SID_AND_ATTRIBUTES, SecurityImpersonation,
         SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
-        TokenImpersonation,
+        TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TokenImpersonation, TokenIntegrityLevel,
     };
-    use windows_sys::Win32::System::Threading::SetThreadToken;
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, OpenProcessToken, SetThreadToken,
+    };
 
     use super::*;
 
@@ -689,7 +574,9 @@ mod tests {
         // local.
         let read = unsafe { ConvertStringSidToSidW(text.as_ptr(), &mut sid) };
         assert_ne!(read, 0, "{}", io::Error::last_os_error());
-        let _sid = Allocated(sid);
+        // SAFETY: the call above gave the SID out to be freed with `LocalFree`; it is
+        // used in this function only.
+        let _sid = unsafe { Allocated::new(sid) };
         let label = TOKEN_MANDATORY_LABEL {
             Label: SID_AND_ATTRIBUTES {
                 Sid: sid,
@@ -717,6 +604,7 @@ mod tests {
     }
 
     /// What a client with the level `level` gets at the pipe of session `name`.
+    #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
     async fn open_with(place: &Place, name: &str, level: u32) -> Result<(), IpcError> {
         let sid = own_sid().unwrap();
         let path = format!("{PIPES}{}{name}", place.prefix(&sid));

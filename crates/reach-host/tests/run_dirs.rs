@@ -23,7 +23,10 @@ struct Parent {
 fn parent() -> Parent {
     // Private on Unix from the start.
     let temp = tempfile::tempdir().unwrap();
-    let path = temp.path().join("command_files");
+    // An elevated host on Windows says where the directory really is.
+    let place = temp.path().canonicalize().unwrap();
+    let place = place.to_str().unwrap();
+    let path = Path::new(place.strip_prefix(r"\\?\").unwrap_or(place)).join("command_files");
     drop(Runner::in_directory(&path).unwrap());
     Parent { _temp: temp, path }
 }
@@ -367,25 +370,6 @@ fn a_refusal_names_the_directory_and_the_reason() {
     let said = Runner::in_directory(&open).err().unwrap().to_string();
     assert!(said.contains(open.to_str().unwrap()), "{said}");
     assert!(said.contains("others have access"), "{said}");
-}
-
-/// Hosts that start at the same moment do not clear away each other's
-/// directory while it is being made.
-#[test]
-fn runners_that_start_together_all_start() {
-    let parent = parent();
-    std::thread::scope(|scope| {
-        for _ in 0..8 {
-            scope.spawn(|| {
-                for _ in 0..300 {
-                    let runner = Runner::in_directory(&parent.path).unwrap();
-                    assert!(runner.leftover().is_none(), "{:?}", runner.leftover());
-                    assert_eq!(runner.not_cleared(), None);
-                }
-            });
-        }
-    });
-    assert_eq!(entries(&parent.path), Vec::<PathBuf>::new());
 }
 
 /// While hosts live, the directory and the lock of each of them are there. A

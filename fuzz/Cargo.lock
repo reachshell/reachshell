@@ -1063,6 +1063,8 @@ dependencies = [
  "reach-host",
  "reach-proto",
  "reach-relay",
+ "reach-text",
+ "reach-transfer",
  "sha2",
  "tokio-tungstenite",
 ]
@@ -1118,6 +1120,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "reach-text"
+version = "0.1.0"
+
+[[package]]
 name = "reach-transfer"
 version = "0.1.0"
 dependencies = [
@@ -1125,6 +1131,7 @@ dependencies = [
  "rustix",
  "sha2",
  "tempfile",
+ "tokio",
  "windows-sys 0.101.0",
 ]
 

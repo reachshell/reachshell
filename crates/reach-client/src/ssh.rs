@@ -52,6 +52,7 @@ use reach_proto::limits::{
     OPEN_ANSWER_LIMIT, SHUTDOWN_TIMEOUT,
 };
 use reach_proto::transfer::{Request, encode_request};
+use reach_transfer::blocking;
 use reach_tunnel::{ReadAhead, TunnelError};
 use russh::client::{self, AuthResult, Config, DisconnectReason, Msg};
 use russh::keys::{Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
@@ -540,9 +541,8 @@ impl PendingSession {
         let PendingSession { link, code, opened } = self;
         // Before the wait, so that a hopeless folder costs no approval.
         let directory = audit_dir.to_owned();
-        tokio::task::spawn_blocking(move || reach_audit::prepare_directory(&directory))
+        blocking(move || reach_audit::prepare_directory(&directory))
             .await
-            .map_err(std::io::Error::other)
             .and_then(|prepared| prepared)
             .map_err(ConnectError::AuditLog)?;
 

@@ -25,6 +25,7 @@ mod exec;
 mod host;
 mod info;
 mod invite_state;
+mod last_words;
 mod platform;
 mod policy;
 mod progress;
@@ -39,10 +40,13 @@ pub use connector::{Connector, ConnectorError, RelayConnector};
 pub use events::{EndReason, HostEvent, HostEvents, MAX_EVENT_BACKLOG_BYTES};
 pub use host::{Host, HostHandle};
 pub use invite_state::{InviteState, SpendReason};
+pub use last_words::{say_on_standard_error, say_where_it_panicked};
 pub use platform::{
-    SystemDirectories, prepare_chosen_directory, prepare_system_directory, system_directories,
+    SystemDirectories, config_dir, prepare_chosen_directory, prepare_system_directory, state_dir,
+    system_directories,
 };
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
+pub use reach_tunnel::Trouble;
 pub use runner::{Chunk, CommandSpec, Leftover, RunError, Runner, is_elevated};
 pub use ssh::server_config;
 

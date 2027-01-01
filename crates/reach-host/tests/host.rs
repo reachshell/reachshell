@@ -23,7 +23,7 @@ use common::{
 };
 use data_encoding::BASE64;
 use reach_audit::{Exit, Record, Side};
-use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReason};
+use reach_host::{ConnectorError, Decision, EndReason, Host, HostEvent, SpendReason, Trouble};
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
@@ -285,7 +285,7 @@ async fn audit_log_verifies_and_has_expected_records() {
             assert_eq!(*host_key, rig.invite.host_key.to_string());
             assert!(device_key.starts_with("SHA256:"));
             assert_eq!(helper_label, USER);
-            assert_eq!(verification_code, common::CODE);
+            assert!(verification_code == common::CODE, "another code");
             assert_eq!(relay, "ws://127.0.0.1:1");
             // The host knows its own rights, unlike the helper.
             assert_eq!(*elevated, Some(reach_host::is_elevated()));
@@ -360,6 +360,129 @@ async fn invariant_6_disconnect_kills_running_command_and_spends_invite() {
         })
     );
     timeout(PATIENCE, client).await.unwrap().ok();
+}
+
+/// A shell that starts a process that starts a process. All three say on
+/// standard error which they are: nothing else writes there.
+const FAMILY: &str = if WINDOWS {
+    r#"$ProgressPreference = 'SilentlyContinue'
+$inner = '$ProgressPreference = "SilentlyContinue"
+$g = Start-Process ping.exe -ArgumentList "-n","90","127.0.0.1" -WindowStyle Hidden -PassThru
+[Console]::Error.WriteLine("pid:$($g.Id)")
+Start-Sleep 60'
+$encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($inner))
+$c = Start-Process powershell.exe -ArgumentList '-NoProfile','-OutputFormat','Text','-EncodedCommand',$encoded -NoNewWindow -PassThru
+[Console]::Error.WriteLine("pid:$($c.Id)")
+[Console]::Error.WriteLine("pid:$PID")
+Start-Sleep 60
+"#
+} else {
+    "sh -c 'sleep 60 & echo pid:$! >&2; wait' &\necho pid:$! >&2\necho pid:$$ >&2\nwait\n"
+};
+
+/// Starts [`FAMILY`] and waits until its three processes run.
+async fn start_family(client: &common::Client) -> (russh::Channel<russh::client::Msg>, Vec<u32>) {
+    let header = header_for(1, native("sh", "powershell"), 600);
+    let mut channel = start(client, &header, FAMILY.as_bytes()).await;
+    let mut reply = Reply::default();
+    let pids = timeout(PATIENCE, async {
+        loop {
+            let said = String::from_utf8_lossy(&reply.stderr);
+            let pids: Vec<u32> = said
+                .split_inclusive('\n')
+                .filter(|line| line.ends_with('\n'))
+                .filter_map(|line| line.trim().strip_prefix("pid:")?.parse().ok())
+                .collect();
+            if pids.len() == 3 {
+                return pids;
+            }
+            reply.take(channel.wait().await.expect("the channel stays open"));
+        }
+    })
+    .await
+    .expect("a report of the processes");
+    assert!(pids.iter().all(|&pid| alive(pid)), "{pids:?}");
+    (channel, pids)
+}
+
+/// Security invariant 6. The window calls this from its own thread, from its
+/// panic hook and when the process exits: whatever else the program is doing,
+/// the call itself kills. Here the one thread of the runtime stands still until
+/// everything is gone, so that no task of the host core can have done it.
+#[tokio::test]
+async fn disconnect_now_kills_without_a_runtime() {
+    let mut rig = Rig::new().await;
+    let client = rig.session().await;
+    let (_channel, pids) = start_family(&client).await;
+
+    let handle = rig.handle.clone();
+    std::thread::spawn(move || handle.disconnect_now())
+        .join()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while let Some(pid) = pids.iter().find(|&&pid| alive(pid)) {
+        assert!(Instant::now() < deadline, "process {pid} is still alive");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    // The runtime goes on, and the session ends in order: recorded, with why.
+    rig.ends_with(EndReason::HostDisconnected, SpendReason::SessionEnded)
+        .await;
+    let records = rig.records();
+    assert!(matches!(
+        finished(&records, 1),
+        Record::CommandFinished {
+            exit: Exit::Killed,
+            ..
+        }
+    ));
+    assert_eq!(
+        records.last(),
+        Some(&Record::SessionClosed {
+            reason: "host disconnected".to_owned()
+        })
+    );
+}
+
+#[tokio::test]
+async fn disconnect_now_twice_is_once() {
+    let mut rig = Rig::new().await;
+    let _client = rig.session().await;
+    let other = rig.handle.clone();
+    let other = std::thread::spawn(move || other.disconnect_now());
+    rig.handle.disconnect_now();
+    other.join().unwrap();
+    // One end, one spent invite, and nothing after them.
+    rig.ends_with(EndReason::HostDisconnected, SpendReason::SessionEnded)
+        .await;
+    // A host that has closed takes it too.
+    rig.handle.disconnect_now();
+    let closed = |record: &&Record| matches!(record, Record::SessionClosed { .. });
+    assert_eq!(rig.records().iter().filter(closed).count(), 1);
+}
+
+/// The window shows it and opens its folder.
+#[tokio::test]
+async fn the_session_says_where_its_audit_log_is() {
+    let mut rig = Rig::new().await;
+    let mut client = rig.client().await;
+    assert!(sign_in(&mut client, rig.secret()).await);
+    assert!(matches!(
+        rig.event().await,
+        HostEvent::ApprovalRequested { .. }
+    ));
+    rig.handle.decide(Decision::Code(code())).await;
+    let HostEvent::SessionActive {
+        audit_log: Some(path),
+    } = rig.event().await
+    else {
+        panic!("expected an active session with a log");
+    };
+    assert!(path.is_file(), "{}", path.display());
+    assert_eq!(path.parent(), Some(&*rig.audit.path().join("logs")));
+    let name = path.file_name().unwrap().to_str().unwrap();
+    assert!(name.ends_with("-host.jsonl"), "{name}");
+    assert_eq!(path, rig.log_path());
 }
 
 #[tokio::test]
@@ -551,8 +674,8 @@ async fn second_connection_while_pending_is_refused() {
     ));
     let mut second = rig.client().await;
     assert!(!sign_in(&mut second, rig.secret()).await);
-    rig.handle.decide(Decision::Pick(code())).await;
-    assert!(matches!(rig.event().await, HostEvent::SessionActive));
+    rig.handle.decide(Decision::Code(code())).await;
+    assert!(matches!(rig.event().await, HostEvent::SessionActive { .. }));
 }
 
 #[tokio::test]
@@ -1250,7 +1373,7 @@ async fn an_unavailable_relay_is_tried_again() {
     let rig = Rig::new().await;
     let began = tokio::time::Instant::now();
     for _ in 0..10 {
-        let error = ConnectorError::Unavailable("no network".to_owned());
+        let error = ConnectorError::Unavailable(Trouble::Other, "no network".to_owned());
         rig.connector.send(Err(error)).await.unwrap();
     }
     let stream = rig.dial().await;
@@ -1272,7 +1395,7 @@ async fn an_unavailable_relay_is_tried_again() {
 #[tokio::test(start_paused = true)]
 async fn a_conflict_after_a_lost_connection_is_tried_again() {
     let mut rig = Rig::new().await;
-    let lost = ConnectorError::Unavailable("the connection was lost".to_owned());
+    let lost = ConnectorError::Unavailable(Trouble::Other, "the connection was lost".to_owned());
     for error in [lost, ConnectorError::Conflict] {
         rig.connector.send(Err(error)).await.unwrap();
     }
@@ -1582,7 +1705,7 @@ async fn a_session_whose_log_cannot_be_opened_does_not_become_active() {
         rig.event().await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
         .await;
     assert!(client.channel_open_session().await.is_err());
@@ -1604,7 +1727,7 @@ async fn a_session_whose_log_others_could_replace_by_then_does_not_become_active
         rig.event().await,
         HostEvent::ApprovalRequested { .. }
     ));
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     rig.ends_with(EndReason::AuditFailed, SpendReason::SessionEnded)
         .await;
     assert_eq!(std::fs::read_dir(&logs).unwrap().count(), 0);
@@ -1720,8 +1843,11 @@ async fn a_session_through_the_relay() {
         next(&mut events).await,
         HostEvent::ApprovalRequested { .. }
     ));
-    handle.decide(Decision::Pick(code())).await;
-    assert!(matches!(next(&mut events).await, HostEvent::SessionActive));
+    handle.decide(Decision::Code(code())).await;
+    assert!(matches!(
+        next(&mut events).await,
+        HostEvent::SessionActive { .. }
+    ));
     // The relay answers the host's further registrations with a conflict,
     // which must not end the session. The wait covers the first ones.
     sleep(Duration::from_secs(1)).await;

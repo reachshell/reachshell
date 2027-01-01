@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use data_encoding::{BASE64, BASE64_NOPAD, BASE64URL, BASE64URL_NOPAD, HEXLOWER, HEXUPPER};
+use data_encoding::BASE64URL_NOPAD;
 #[cfg(windows)]
 use futures_util::StreamExt;
 #[cfg(windows)]
@@ -22,9 +22,9 @@ use reach_client::ipc::LocalSockets;
 use reach_client::ipc::frame::Request;
 use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
-    AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, SshMessage, Terminal,
-    beside_files, content, everything_in, exec, find_private_key, logs, native, process,
-    push_header, start_relay, whole, with_hostile_host, within,
+    AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, Secret, SshMessage,
+    Terminal, beside_files, content, everything_in, exec, find_private_key, logs, native, process,
+    push_header, read_all, spellings, start_relay, whole, with_hostile_host, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -162,8 +162,8 @@ async fn invariant_1_exec_for_an_unconfirmed_channel_runs_nothing() {
     assert_eq!(until_pong(&mut raw).await, [], "the host answered a guess");
 
     // The host is still there, and the same packets work once approved.
-    rig.handle.decide(Decision::Pick(code())).await;
-    assert!(matches!(rig.event().await, HostEvent::SessionActive));
+    rig.handle.decide(Decision::Code(code())).await;
+    assert!(matches!(rig.event().await, HostEvent::SessionActive { .. }));
     let theirs = match within("the channel", raw.message()).await {
         SshMessage::Opened { channel: 0, theirs } => theirs,
         other => panic!("expected the held channel, got {other:?}"),
@@ -503,59 +503,6 @@ async fn invariant_6_session_end_kills_all_processes() {
     }
 }
 
-/// The ways bytes could show in a text.
-fn spellings(bytes: &[u8]) -> Vec<String> {
-    let list = |hex: bool| {
-        bytes
-            .iter()
-            .map(|byte| {
-                if hex {
-                    format!("{byte:x}")
-                } else {
-                    byte.to_string()
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut all = vec![
-        BASE64.encode(bytes),
-        BASE64_NOPAD.encode(bytes),
-        BASE64URL.encode(bytes),
-        BASE64URL_NOPAD.encode(bytes),
-        HEXLOWER.encode(bytes),
-        HEXUPPER.encode(bytes),
-        list(false),
-        list(true),
-        // As `Debug` of a byte string shows it.
-        bytes.escape_ascii().to_string(),
-    ];
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        all.push(text.to_owned());
-    }
-    all
-}
-
-struct Secret {
-    name: &'static str,
-    spellings: Vec<String>,
-}
-
-impl Secret {
-    fn found_in(&self, text: &str) -> bool {
-        self.spellings
-            .iter()
-            .any(|spelling| text.contains(spelling))
-    }
-}
-
-fn read_all(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect()
-}
-
 fn described(errors: &mut Vec<String>, error: impl std::fmt::Display + std::fmt::Debug) {
     errors.push(format!("{error} | {error:?}"));
 }
@@ -715,27 +662,38 @@ async fn invariant_7_no_secret_in_any_log() {
         );
     }
 
+    // No message from here on shows the text that was searched: it would put
+    // what was found into the log of the test run.
+
     // Our diagnostic log, every level: no secret, no token, no code, nothing
     // of a command or its output.
     for line in lines.iter().filter(|line| line.is_ours()) {
-        for secret in never.iter().chain([&token]) {
+        for entry in never.iter().chain([&token]) {
             assert!(
-                !secret.found_in(&line.text),
-                "{} is in the log: {line:?}",
-                secret.name
+                !entry.found_in(&line.text),
+                "{} is in the log, in a line of {}",
+                entry.name,
+                line.target
             );
         }
-        for data in ["marker-in", &verification.to_string().replace(' ', "")] {
+        for (name, data) in [
+            ("a command or its output", "marker-in"),
+            (
+                "the verification code",
+                &verification.to_string().replace(' ', ""),
+            ),
+        ] {
             assert!(
                 !line.text.contains(data),
-                "{data:?} is in the log: {line:?}"
+                "{name} is in the log, in a line of {}",
+                line.target
             );
         }
     }
     // Error messages, as a person or an agent would see them.
-    for error in &errors {
-        for secret in never.iter().chain([&token]) {
-            assert!(!secret.found_in(error), "{} is in: {error}", secret.name);
+    for (n, error) in errors.iter().enumerate() {
+        for entry in never.iter().chain([&token]) {
+            assert!(!entry.found_in(error), "{} is in error {n}", entry.name);
         }
     }
     // Both audit logs: the code and the commands belong there, secrets not.
@@ -743,16 +701,12 @@ async fn invariant_7_no_secret_in_any_log() {
     audit.append(&mut read_all(&rig.helper_logs()));
     assert_eq!(audit.len(), 2);
     for log in &audit {
-        assert!(log.contains(&verification.to_string()), "{log}");
-        assert!(log.contains("marker-in-output"), "{log}");
-        assert!(log.contains("marker-in-path"), "{log}");
-        assert!(!log.contains("marker-in-content"), "{log}");
-        for secret in never.iter().chain([&token]) {
-            assert!(
-                !secret.found_in(log),
-                "{} is in an audit log: {log}",
-                secret.name
-            );
+        assert!(log.contains(&verification.to_string()), "no code");
+        assert!(log.contains("marker-in-output"), "no output");
+        assert!(log.contains("marker-in-path"), "no path");
+        assert!(!log.contains("marker-in-content"), "content of a file");
+        for entry in never.iter().chain([&token]) {
+            assert!(!entry.found_in(log), "{} is in an audit log", entry.name);
         }
     }
     // The libraries' lines, which no executable role writes anywhere: the host
@@ -761,11 +715,12 @@ async fn invariant_7_no_secret_in_any_log() {
     // none of them. The access token is in exactly one kind: tungstenite writes
     // the request it sends, headers and all, at trace level (threat 25).
     for line in lines.iter().filter(|line| !line.is_ours()) {
-        for secret in &never {
+        for entry in &never {
             assert!(
-                !secret.found_in(&line.text),
-                "{} is in a library's log: {line:?}",
-                secret.name
+                !entry.found_in(&line.text),
+                "{} is in a library's log, in a line of {}",
+                entry.name,
+                line.target
             );
         }
         let the_request = line.target == "tungstenite::handshake::client"
@@ -773,7 +728,8 @@ async fn invariant_7_no_secret_in_any_log() {
             && line.text.starts_with("TRACE Request: ");
         assert!(
             the_request || !token.found_in(&line.text),
-            "the access token is in a library's log: {line:?}"
+            "the access token is in a library's log, in a line of {}",
+            line.target
         );
     }
 
@@ -783,9 +739,10 @@ async fn invariant_7_no_secret_in_any_log() {
         .map(|line| line.text.as_str())
         .chain(errors.iter().map(String::as_str))
         .chain(audit.iter().map(String::as_str));
-    if let Some(text) = find_private_key(everything, &rig.invite.host_key) {
-        panic!("the host's private key is in: {text}");
-    }
+    assert!(
+        find_private_key(everything, &rig.invite.host_key).is_none(),
+        "the host's private key is in a log or an error"
+    );
 }
 
 /// The names of everything `reach-relay` ships with.

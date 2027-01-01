@@ -12,27 +12,30 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use reach_host::{Host, HostConfig, HostEvent, HostEvents};
-use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_term::{CLOSE_TIMEOUT, Events, check_terminal, require_width, run as front_end};
 use tokio::io::BufReader;
 use tokio::task::unconstrained;
 use tokio::time::timeout;
 
-use crate::cli::{HostArgs, RELAY_TOKEN};
+use crate::cli::HostArgs;
 use crate::platform::Signals;
 use crate::{output, paths};
 
-const NO_WINDOW: &str = "The windowed host arrives in a later version; use --no-gui.";
+const NO_WINDOW: &str =
+    "For a window, start the app, reachshell-app; for this terminal, use --no-gui.";
 const NOT_CLOSED: &str = "the host did not close in time; check that nothing the helper started \
 is still running";
 /// The exit code of a host that will not start.
 const WILL_NOT_START: u8 = 2;
 
 pub(crate) fn run(args: HostArgs) -> ExitCode {
+    // Only what is written changes: the panic unwinds, which ends the host.
+    std::panic::set_hook(Box::new(reach_host::say_where_it_panicked));
     if !args.no_gui {
         eprint_line(NO_WINDOW);
         return ExitCode::from(WILL_NOT_START);
     }
+    let says_where = paths::host_says_where(args.audit_dir.is_some());
     let config = match configure(args) {
         Ok(config) => config,
         Err(why) => {
@@ -40,8 +43,7 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
             return ExitCode::from(WILL_NOT_START);
         }
     };
-    // Not where this person would look for it.
-    if reach_host::system_directories().is_some() {
+    if says_where {
         let kept = config.audit_dir.display();
         output::say(format_args!(
             "The audit log of this host is kept in {kept}."
@@ -102,15 +104,7 @@ fn configure(args: HostArgs) -> Result<HostConfig, String> {
     check_terminal().map_err(|error| error.to_string())?;
     let columns = terminal_size::terminal_size().map(|(width, _)| width.0);
     require_width(columns).map_err(|error| error.to_string())?;
-    let relay = args
-        .relay
-        .ok_or("name the relay with --relay or in REACHSHELL_RELAY")?;
-    let relay = RelayUrl::parse(&relay).map_err(|error| error.to_string())?;
-    let access_token = args
-        .relay_token
-        .map(|token| AccessToken::parse(token.expose()))
-        .transpose()
-        .map_err(|error| format!("{error} (--relay-token, {RELAY_TOKEN})"))?;
+    let (relay, access_token) = args.relay.resolve()?;
     let audit_dir = paths::host_audit_dir(args.audit_dir)
         .map_err(|error| format!("the folder for the audit log cannot be used: {error}"))?;
     Ok(HostConfig {
@@ -203,6 +197,40 @@ fn eprint_line(line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set for the program that the test below starts: this test program once more.
+    const PANICS: &str = "TEST_PANICS_AS_A_HOST";
+
+    /// In a program of its own, since what is set for a panic is set for all of it.
+    #[test]
+    fn a_panic_says_where_it_was_and_not_what_it_said() {
+        if std::env::var_os(PANICS).is_some() {
+            let relay = crate::cli::RelayChoice {
+                relay: None,
+                relay_token: None,
+            };
+            // It refuses, and is what comes before every host.
+            let _ = run(HostArgs {
+                no_gui: false,
+                relay,
+                audit_dir: None,
+            });
+            panic!("a panic that quotes foreign-text-or-a-secret");
+        }
+        let test = "cmd::host::tests::a_panic_says_where_it_was_and_not_what_it_said";
+        let ended = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(PANICS, "1")
+            .env("RUST_BACKTRACE", "full")
+            .output()
+            .unwrap();
+        assert!(!ended.status.success(), "it did not panic");
+        let said = [ended.stdout, ended.stderr].concat();
+        let said = String::from_utf8_lossy(&said);
+        assert!(said.contains("panicked at"), "{said}");
+        assert!(said.contains("host.rs:"), "{said}");
+        assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
+    }
 
     #[test]
     fn a_host_that_did_not_close_in_time_is_never_silent() {

@@ -10,10 +10,12 @@
 
 #[path = "../../tests/common/mod.rs"]
 mod common;
+mod disconnect;
 mod slow_disk;
 
 use crate::HostEvents;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, UNIX_EPOCH};
@@ -122,8 +124,11 @@ impl Rig {
             self.event().await,
             HostEvent::ApprovalRequested { .. }
         ));
-        self.handle.decide(Decision::Pick(code())).await;
-        assert!(matches!(self.event().await, HostEvent::SessionActive));
+        self.handle.decide(Decision::Code(code())).await;
+        assert!(matches!(
+            self.event().await,
+            HostEvent::SessionActive { .. }
+        ));
         client
     }
 
@@ -195,7 +200,7 @@ async fn a_log_that_cannot_be_made_is_reported_with_the_reason() {
     std::fs::remove_dir(&folder).unwrap();
     let expected = std::fs::read_dir(&folder).unwrap_err().raw_os_error();
     let expected = std::io::Error::from_raw_os_error(expected.unwrap()).to_string();
-    rig.handle.decide(Decision::Pick(code())).await;
+    rig.handle.decide(Decision::Code(code())).await;
     match rig.event().await {
         HostEvent::AuditLogUnavailable { reason } => assert_eq!(reason, expected),
         other => panic!("expected the reason, got {other:?}"),
@@ -360,10 +365,10 @@ async fn an_end_that_cannot_be_recorded_still_reaches_a_helper_that_lags() {
 
 /// Everything this crate and the others of the workspace log, at every level.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<String>>);
+pub(crate) struct Captured(Arc<Mutex<String>>);
 
 impl Captured {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.0.lock().unwrap().clone()
     }
 }
@@ -451,21 +456,31 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
 
     let log = captured.text();
     for expected in ["helper authenticated", "session approved", "session ended"] {
-        assert!(log.contains(expected), "nothing captured: {log}");
+        assert!(log.contains(expected), "{expected:?} was not captured");
     }
     let invite = rig.invite.as_str();
-    let mut forbidden = vec![
-        invite.to_owned(),
-        invite.trim_start_matches("rs1.").to_owned(),
-        common::CODE.to_owned(),
-        TOKEN.to_owned(),
-        "marker-in".to_owned(),
-        "not a header".to_owned(),
+    let forbidden = [
+        ("the invite", vec![invite.to_owned()]),
+        (
+            "the invite without its prefix",
+            vec![invite.trim_start_matches("rs1.").to_owned()],
+        ),
+        ("the verification code", vec![common::CODE.to_owned()]),
+        ("the relay token", vec![TOKEN.to_owned()]),
+        ("a command or its output", vec!["marker-in".to_owned()]),
+        ("a refused header", vec!["not a header".to_owned()]),
+        ("the one-time secret", spellings(&SECRET)),
+        ("the host key", spellings(&HOST_KEY)),
     ];
-    forbidden.extend(spellings(&SECRET));
-    forbidden.extend(spellings(&HOST_KEY));
-    for secret in forbidden {
-        assert!(!log.contains(&secret), "{secret:?} is in the log:\n{log}");
+    // Says which and in which spelling, and shows neither it nor the log: the
+    // output of a failed test is a log too.
+    for (name, spellings) in forbidden {
+        for (n, spelling) in spellings.iter().enumerate() {
+            assert!(
+                !log.contains(spelling),
+                "{name} is in the log, spelling {n}"
+            );
+        }
     }
 }
 
@@ -474,7 +489,10 @@ async fn invariant_7_secrets_never_reach_diagnostic_logs() {
 #[tokio::test]
 async fn leftovers_that_stay_are_announced_and_do_not_stop_the_start() {
     let temp = tempfile::tempdir().unwrap();
-    let parent = temp.path().join("command_files");
+    // An elevated host on Windows says where the directory really is.
+    let place = temp.path().canonicalize().unwrap();
+    let place = place.to_str().unwrap();
+    let parent = Path::new(place.strip_prefix(r"\\?\").unwrap_or(place)).join("command_files");
     // A directory in a run directory is left as it is, by every account.
     let stuck = parent.join("run-aaaaaaaaaaaaaaaa").join("planted");
     // Private from the start, as the host insists on Unix.

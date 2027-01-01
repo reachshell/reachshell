@@ -13,6 +13,7 @@ bytes = { workspace = true }
 reach-audit = { workspace = true }
 reach-host = { workspace = true }
 reach-proto = { workspace = true }
+reach-text = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
 
 [dev-dependencies]

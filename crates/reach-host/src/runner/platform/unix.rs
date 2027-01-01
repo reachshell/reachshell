@@ -15,7 +15,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::signal::unix::SignalKind;
 
-use super::super::shell;
+use super::super::{RunError, shell};
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
 use crate::platform::{
     SystemDirectories, prepare_system_directory, private_directory, system_directories,
@@ -53,14 +53,16 @@ impl OperatingSystem for Os {
         Shell::Sh
     }
 
-    fn executable(shell: Shell) -> Option<PathBuf> {
+    fn executable(shell: Shell) -> Result<PathBuf, RunError> {
         let name = match shell {
             Shell::Sh => "sh",
             Shell::Bash => "bash",
             Shell::Pwsh => "pwsh",
-            Shell::Powershell | Shell::Cmd => return None,
+            Shell::Powershell | Shell::Cmd => return Err(RunError::ShellNotFound(shell)),
         };
-        shell::find_on_path(name, std::env::var_os("PATH").as_deref(), is_program)
+        shell::candidates_on_path(name, std::env::var_os("PATH").as_deref())
+            .find(|file| is_program(file))
+            .ok_or(RunError::ShellNotFound(shell))
     }
 
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command> {
@@ -69,9 +71,17 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
-    fn default_parent() -> io::Result<PathBuf> {
+    fn added_environment(_elevated: bool) -> &'static [(&'static str, &'static str)] {
+        &[]
+    }
+
+    /// Nobody but this user can move it.
+    type Parent = ();
+
+    fn default_parent() -> io::Result<(PathBuf, ())> {
         if let Some(system) = system_directories() {
-            return prepare_system_directory(Path::new(root_base(system)), "command_files");
+            let parent = prepare_system_directory(Path::new(root_base(system)), "command_files")?;
+            return Self::prepare_parent(&parent);
         }
         // Absolute, because the shell starts in another directory.
         let absolute = |path: Option<PathBuf>| path.filter(|path| path.is_absolute());
@@ -81,14 +91,15 @@ impl OperatingSystem for Os {
             absolute(std::env::home_dir()),
         )?;
         Self::prepare_parent(&own)?;
-        Ok(own.join("command_files"))
+        Self::prepare_parent(&own.join("command_files"))
     }
 
-    fn prepare_parent(parent: &Path) -> io::Result<()> {
-        private_directory(parent)
+    fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, ())> {
+        private_directory(parent)?;
+        Ok((parent.to_owned(), ()))
     }
 
-    fn create_run_dir(path: &Path) -> io::Result<()> {
+    fn create_run_dir((): &(), path: &Path) -> io::Result<()> {
         DirBuilder::new().mode(0o700).create(path)
     }
 
@@ -112,8 +123,21 @@ impl OperatingSystem for Os {
         false
     }
 
+    fn hold(_path: &Path, _content: &[u8]) -> io::Result<Option<File>> {
+        Ok(None)
+    }
+
+    fn is_in_use(_error: &io::Error) -> bool {
+        // Nothing is held here.
+        false
+    }
+
     fn is_elevated() -> bool {
         rustix::process::geteuid().is_root()
+    }
+
+    fn named_home(_elevated: bool) -> Option<io::Result<PathBuf>> {
+        None
     }
 
     fn release() -> Option<String> {

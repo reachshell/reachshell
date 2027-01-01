@@ -6,13 +6,18 @@
 //! directories of its own where that person says. Root's files are in
 //! directories of the system. The one place it can be told is the host's
 //! `--audit-dir`, which has to be root's alone all the way down.
+//!
+//! An elevated host on Windows is told its one place, that of its audit logs, by
+//! `--audit-dir` alone too: a program of the same user without administrator rights
+//! can set the variables of the next elevated one. A helper there reads them.
 
 use std::io;
 use std::path::PathBuf;
 
 use reach_client::ipc::{IpcError, LocalSockets};
 use reach_host::{
-    SystemDirectories, prepare_chosen_directory, prepare_system_directory, system_directories,
+    SystemDirectories, config_dir, is_elevated, prepare_chosen_directory, prepare_system_directory,
+    state_dir, system_directories,
 };
 
 use crate::platform;
@@ -47,16 +52,20 @@ enum Source {
 }
 
 /// The audit directory of a host: root's takes no place from the environment,
-/// only from its command line.
+/// only from its command line. So does an elevated one on Windows, whose variables any
+/// program of the user can have set; its own place is in the user's profile.
 fn host_audit_source(
     root: Option<SystemDirectories>,
+    elevated: bool,
     flag: Option<PathBuf>,
     env: Option<PathBuf>,
 ) -> Source {
     match (flag, root) {
         (Some(chosen), _) => Source::Chosen(chosen),
         (None, Some(system)) => Source::System(system.state.into()),
-        (None, None) => env.map_or(Source::User, Source::Chosen),
+        (None, None) => env
+            .filter(|_| !elevated)
+            .map_or(Source::User, Source::Chosen),
     }
 }
 
@@ -116,7 +125,7 @@ pub(crate) fn device_key() -> io::Result<PathBuf> {
     match helper_source(system, set(DEVICE_KEY)) {
         Source::Chosen(path) => Ok(path),
         Source::System(state) => Ok(prepare_system_directory(&state, "keys")?.join("device_key")),
-        Source::User => platform::config_dir()
+        Source::User => config_dir()
             .map(|dir| dir.join("reachshell").join("device_key"))
             .ok_or_else(unknown),
     }
@@ -127,7 +136,7 @@ fn audit_at(source: Source) -> io::Result<PathBuf> {
         Source::Chosen(directory) => chosen(directory),
         Source::System(state) => prepare_system_directory(&state, "audit"),
         // `reachshell/audit` in the per-user state directory.
-        Source::User => platform::state_dir()
+        Source::User => state_dir()
             .map(|dir| dir.join("reachshell").join("audit"))
             .ok_or_else(unknown),
     }
@@ -139,10 +148,22 @@ pub(crate) fn audit_dir() -> io::Result<PathBuf> {
     audit_at(helper_source(system, set(AUDIT_DIR)))
 }
 
+/// Whether a host says where its log is: that is not where this person would look for
+/// it. `named` is whether its command line names the directory.
+pub(crate) fn host_says_where(named: bool) -> bool {
+    let root = system_directories().is_some();
+    says_where(root, is_elevated(), named, set(AUDIT_DIR).is_some())
+}
+
+fn says_where(root: bool, elevated: bool, named: bool, is_set: bool) -> bool {
+    root || (elevated && !named && is_set)
+}
+
 /// Where a host's audit logs go; `flag` is what its command line names.
 pub(crate) fn host_audit_dir(flag: Option<PathBuf>) -> io::Result<PathBuf> {
     audit_at(host_audit_source(
         system_directories(),
+        is_elevated(),
         flag,
         set(AUDIT_DIR),
     ))
@@ -167,22 +188,51 @@ mod tests {
     fn roots_host_takes_no_place_from_the_environment() {
         let env = dir("/home/anna/audit");
         assert_eq!(
-            host_audit_source(Some(SYSTEM), None, env.clone()),
+            host_audit_source(Some(SYSTEM), true, None, env.clone()),
             Source::System(PathBuf::from("/system/state"))
         );
         assert_eq!(
-            host_audit_source(Some(SYSTEM), dir("/srv/logs"), env.clone()),
+            host_audit_source(Some(SYSTEM), true, dir("/srv/logs"), env.clone()),
             Source::Chosen(PathBuf::from("/srv/logs"))
         );
         assert_eq!(
-            host_audit_source(None, None, env.clone()),
+            host_audit_source(None, false, None, env.clone()),
             Source::Chosen(PathBuf::from("/home/anna/audit"))
         );
         assert_eq!(
-            host_audit_source(None, dir("/srv/logs"), env),
+            host_audit_source(None, false, dir("/srv/logs"), env),
             Source::Chosen(PathBuf::from("/srv/logs"))
         );
-        assert_eq!(host_audit_source(None, None, None), Source::User);
+        assert_eq!(host_audit_source(None, false, None, None), Source::User);
+    }
+
+    /// Windows: a program without administrator rights can have set the variable for
+    /// the next elevated program of its user, and would choose where the log goes.
+    #[test]
+    fn an_elevated_host_takes_no_place_from_the_environment() {
+        let env = dir("/planted/audit");
+        let of = |flag| host_audit_source(None, true, flag, env.clone());
+        assert_eq!(of(None), Source::User);
+        assert_eq!(
+            of(dir("/srv/logs")),
+            Source::Chosen(PathBuf::from("/srv/logs"))
+        );
+    }
+
+    #[test]
+    fn a_host_says_where_its_log_is_if_it_passed_over_the_variable() {
+        // Root, whatever was asked for: nobody would look there.
+        for (named, is_set) in [(false, false), (false, true), (true, true)] {
+            assert!(says_where(true, true, named, is_set));
+        }
+        assert!(says_where(false, true, false, true));
+        for (elevated, named, is_set) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+        ] {
+            assert!(!says_where(false, elevated, named, is_set));
+        }
     }
 
     /// A helper has no flags for its places, and `sudo -E` keeps the caller's

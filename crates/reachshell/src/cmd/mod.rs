@@ -9,6 +9,7 @@ mod host;
 mod info;
 mod relay;
 mod sessions;
+mod setup_text;
 mod transfer;
 mod wait;
 
@@ -28,7 +29,7 @@ pub(crate) fn run(command: Command) -> ExitCode {
     // Said by the commands a person or an agent runs, which have places.
     let has_places = !matches!(
         command,
-        Command::Relay(_) | Command::Audit(_) | Command::SessionDaemon(_)
+        Command::Relay(_) | Command::SetupText(_) | Command::Audit(_) | Command::SessionDaemon(_)
     );
     if has_places && let Some(note) = paths::not_read() {
         output::complain(note);
@@ -36,6 +37,7 @@ pub(crate) fn run(command: Command) -> ExitCode {
     match command {
         Command::Host(args) => host::run(args),
         Command::Relay(args) => relay::run(args),
+        Command::SetupText(args) => setup_text::run(args),
         Command::Connect(args) => connect::run(&args),
         Command::Wait(session) => wait::run(&session),
         Command::Exec(args) => exec::run(args),

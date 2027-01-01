@@ -77,6 +77,49 @@ enum Step {
     Sync,
 }
 
+/// The `PATH` leads to a disk that stands still, where a command that names no shell has
+/// it looked for. The session goes on meanwhile, and ends without waiting for it.
+#[tokio::test]
+async fn looking_for_the_usual_shell_holds_nothing_up() {
+    let disk = Disk::new();
+    let mut rig = Rig::new(None).await;
+    let client = rig.session().await;
+    disk.stand_still_at_the_next_step();
+    let channel = client.channel_open_session().await.unwrap();
+    let header = br#"{"seq":1,"shell":null,"timeout_secs":60}"#;
+    channel.exec(true, &header[..]).await.unwrap();
+    channel.data(&b"exit 0"[..]).await.unwrap();
+    channel.eof().await.unwrap();
+    come_to("the look that stands still", || {
+        disk.stands.try_recv().is_ok()
+    })
+    .await;
+    // One that names its shell is not held up.
+    let mut other = client.channel_open_session().await.unwrap();
+    let shell = crate::Runner::default_shell();
+    let header = format!(r#"{{"seq":2,"shell":"{shell}","timeout_secs":60}}"#);
+    other.exec(true, header).await.unwrap();
+    other.data(&b"exit 7"[..]).await.unwrap();
+    other.eof().await.unwrap();
+    let status = async {
+        loop {
+            match other.wait().await.expect("the channel stays open") {
+                russh::ChannelMsg::ExitStatus { exit_status } => break exit_status,
+                _ => continue,
+            }
+        }
+    };
+    assert_eq!(tokio::time::timeout(PATIENCE, status).await, Ok(7));
+
+    rig.handle.disconnect_now();
+    // Not even for as long as an end waits for what is still being recorded.
+    let closed = tokio::time::timeout(SESSION_END_TIMEOUT / 2, rig.handle.closed()).await;
+    assert!(closed.is_ok(), "it waits for the disk");
+    let started = |record: &Record| matches!(record, Record::CommandStarted { seq: 1, .. });
+    assert!(!rig.records().iter().any(started), "it was not started");
+    disk.go_on.send(()).unwrap();
+}
+
 /// The disk stands still under a push, and the helper leaves. The session ends
 /// all the same once the time for recording is over, long before the limit of a
 /// step on the disk, and the host core stops with that step still not back. The

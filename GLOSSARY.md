@@ -22,18 +22,26 @@ _Avoid_: bot, AI, assistant
 The publicly reachable server that passes encrypted bytes between host and helper and can read none of them.
 _Avoid_: server, broker, backend, cloud
 
+**App**:
+The program with a window, which a person starts by double-click; `reachshell` is the command-line program.
+_Avoid_: host app, GUI, client, desktop
+
 ### Connecting
 
 **Invite**:
 The single-use text code the host creates and hands to the helper; it carries everything the helper needs to reach and authenticate this one host.
 _Avoid_: token, session code, ID, password, link
 
+**Setup text**:
+The text a helper hands to a host person once, which tells the app which relay to use and carries the relay's access token; it gives nobody access to the host.
+_Avoid_: configuration, key, token, activation code
+
 **Device key**:
 The long-lived key pair that identifies one helper installation.
 _Avoid_: user key, account, identity
 
 **Verification code**:
-A six-digit number the helper's program draws at random for one connection, which the helper tells the host person over a channel they already trust and the host person enters (in a window: picks out) to give approval.
+A six-digit number the helper's program draws at random for one connection, which the helper tells the host person over a channel they already trust and the host person enters to give approval.
 _Avoid_: SAS, PIN, fingerprint, checksum
 
 **Approval**:
@@ -69,6 +77,18 @@ _Avoid_: upload, download, copy
 **Live view**:
 What the host person sees during a session: every command, its output, and every transfer, as they happen.
 _Avoid_: monitor, console, terminal
+
+**Frame watch**:
+What ends a session in the app when its window should be drawing the live view and does not. A window that is minimised or covered owes nothing.
+_Avoid_: watchdog, heartbeat, timeout
+
+**Terminal mode**:
+The way to be a host without the app: the command-line program shows the live view in the terminal it was started in.
+_Avoid_: headless mode, console mode, CLI host
+
+**Command file**:
+The file on the host that holds the text of one command while it runs, and from which the shell reads it.
+_Avoid_: temporary file, batch file
 
 **Audit log**:
 The tamper-evident record of one session that each side keeps locally.

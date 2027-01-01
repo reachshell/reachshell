@@ -11,7 +11,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use proptest::prelude::*;
 use reach_audit::{Exit, TransferResult};
-use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason};
+use reach_host::{ConnectorError, EndReason, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
 use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::transfer::{Direction, Failure};
@@ -60,7 +60,6 @@ fn request(label: &str, elevated: bool) -> HostEvent {
     HostEvent::ApprovalRequested {
         label: label.to_owned(),
         device: DeviceKeyFingerprint([7; 32]),
-        candidates: ["111111", "222222", "333333"].map(|c| c.parse().unwrap()),
         elevated,
     }
 }
@@ -169,6 +168,27 @@ fn invariant_5_a_character_that_is_drawn_empty_is_shown() {
     for empty in ['\u{16fe4}', '\u{1d159}'] {
         let shown = plain(&render(&command(&format!("rm{empty}x"))));
         assert_eq!(shown, "Command 1 (sh):\n> rm\u{fffd}x\n", "{empty:?}");
+    }
+}
+
+/// A font draws these as a box, as nothing or as anything: private use, a
+/// noncharacter, one that Unicode has not assigned, the object replacement
+/// character and a format character.
+#[test]
+fn invariant_5_a_character_without_a_fixed_look_is_shown() {
+    for odd in [
+        '\u{e000}',
+        '\u{f0000}',
+        '\u{fdd0}',
+        '\u{ffff}',
+        '\u{378}',
+        '\u{fffc}',
+        '\u{600}',
+    ] {
+        let shown = plain(&render(&command(&format!("rm{odd}x"))));
+        assert_eq!(shown, "Command 1 (sh):\n> rm\u{fffd}x\n", "{odd:?}");
+        let shown = plain(&render(&output(format!("a{odd}b").as_bytes())));
+        assert_eq!(shown, "Command 1:\n    a\u{fffd}b\n", "{odd:?}");
     }
 }
 
@@ -435,7 +455,7 @@ fn every_reason_has_a_sentence_of_its_own() {
         ConnectorError::Unauthorized,
         ConnectorError::Conflict,
         ConnectorError::Closed,
-        ConnectorError::Unavailable("no\x1b[2Jroute".to_owned()),
+        ConnectorError::Unavailable(Trouble::Other, "no\x1b[2Jroute".to_owned()),
     ]
     .map(|error| HostEvent::RelayFailed { error });
     let mut seen = Vec::new();
@@ -460,16 +480,13 @@ fn the_invite_follows_the_warning() {
     });
     let warning = shown.find("Only continue if you know the person").unwrap();
     let invite = shown.find("\nreach1-abcdef\n").unwrap();
-    assert!(warning < invite, "{shown}");
-    assert!(shown.contains("15 minutes"), "{shown}");
+    assert!(warning < invite);
+    assert!(shown.contains("15 minutes"));
 }
 
 #[test]
-fn an_approval_request_shows_who_asks_and_never_the_codes() {
+fn an_approval_request_shows_who_asks() {
     let shown = render(&request("anna@laptop", false));
-    for code in ["111111", "222222", "333333"] {
-        assert!(!shown.contains(code), "{shown}");
-    }
     assert!(shown.contains("\"\u{2068}anna@laptop\u{2069}\" (not verified)\n"));
     assert!(shown.contains("SHA256:"));
     assert!(shown.contains("Output from this computer will be sent to an AI service."));
@@ -759,7 +776,7 @@ fn the_state_of_the_relay_is_said_in_one_line_each() {
         "Connecting to the relay relay.example:444. The invite is shown once it is reached.\n"
     );
     let unreachable = render(&HostEvent::RelayUnreachable {
-        error: ConnectorError::Unavailable("no\x1b[2Jroute".to_owned()),
+        error: ConnectorError::Unavailable(Trouble::Other, "no\x1b[2Jroute".to_owned()),
     });
     assert_eq!(unreachable.lines().count(), 1, "{unreachable:?}");
     assert!(unreachable.contains("Still trying"), "{unreachable}");

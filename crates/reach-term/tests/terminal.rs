@@ -4,22 +4,22 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
 )]
 
 use std::io;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use bytes::Bytes;
 use reach_audit::TransferResult;
 use reach_client::{Chunk, DeviceKey, PendingSession, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvent, HostEvents, HostHandle};
-use reach_proto::code::VerificationCode;
 use reach_proto::exec::Shell;
-use reach_proto::ids::RelayUrl;
+use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN};
+use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 use reach_term::{CLOSE_TIMEOUT, Events, TERMINAL_STALL_TIMEOUT, VIEW_DEADLINE, run};
 use tempfile::TempDir;
@@ -42,26 +42,18 @@ impl Connector for Streams {
     }
 }
 
-/// The host's events, noting the codes that must never be shown.
+/// The host's events, handing on the invite.
 struct Tapped {
     events: HostEvents,
-    candidates: Arc<Mutex<Vec<String>>>,
     invite: Option<oneshot::Sender<Invite>>,
 }
 
 impl Events for Tapped {
     async fn next_event(&mut self) -> Option<HostEvent> {
         let event = self.events.recv().await?;
-        match &event {
-            HostEvent::ApprovalRequested { candidates, .. } => {
-                let codes = candidates.iter().map(VerificationCode::to_string);
-                self.candidates.lock().unwrap().extend(codes);
-            }
-            HostEvent::InviteReady { invite, .. } => {
-                let told = self.invite.take().unwrap();
-                told.send(Invite::decode(invite).unwrap()).ok().unwrap();
-            }
-            _ => {}
+        if let HostEvent::InviteReady { invite, .. } = &event {
+            let told = self.invite.take().unwrap();
+            told.send(Invite::decode(invite).unwrap()).ok().unwrap();
         }
         Some(event)
     }
@@ -77,7 +69,6 @@ struct Rig {
     front_end: JoinHandle<io::Result<()>>,
     connector: mpsc::Sender<DuplexStream>,
     invite: oneshot::Receiver<Invite>,
-    candidates: Arc<Mutex<Vec<String>>>,
     dir: TempDir,
 }
 
@@ -98,10 +89,8 @@ impl Rig {
         let (connector, streams) = mpsc::channel(4);
         let (handle, events) = Host::start_with(config, Streams(streams)).await.unwrap();
         let (told, invite) = oneshot::channel();
-        let candidates = Arc::default();
         let events = Tapped {
             events,
-            candidates: Arc::clone(&candidates),
             invite: Some(told),
         };
         let (keyboard, input) = tokio::io::duplex(64 * 1024);
@@ -127,7 +116,6 @@ impl Rig {
             front_end,
             connector,
             invite,
-            candidates,
             dir,
         }
     }
@@ -154,9 +142,9 @@ impl Rig {
             let mut buffer = [0; 4096];
             let read = timeout(PATIENCE, self.screen.read(&mut buffer))
                 .await
-                .unwrap_or_else(|_| panic!("no {wanted:?} in {:?}", self.text()))
+                .unwrap_or_else(|_| panic!("no {wanted:?} in {:?}", quiet(&self.text())))
                 .unwrap();
-            assert!(read > 0, "no {wanted:?} in {:?}", self.text());
+            assert!(read > 0, "no {wanted:?} in {:?}", quiet(&self.text()));
             self.shown.extend_from_slice(&buffer[..read]);
         }
     }
@@ -191,6 +179,87 @@ impl Rig {
 /// What the screen says, without the isolates around untrusted text.
 fn plain(shown: &[u8]) -> String {
     String::from_utf8_lossy(shown).replace(['\u{2068}', '\u{2069}'], "")
+}
+
+/// What was on a screen, for the message of a failed test, which is a log too:
+/// an invite, a setup text, a token of these tests and a code are each only
+/// named. After an invite or a setup text that is not whole nothing is shown.
+fn quiet(screen: &str) -> String {
+    let mut quiet = String::new();
+    for word in screen.split_inclusive(char::is_whitespace) {
+        let end = word.trim_end().len();
+        let (said, blank) = word.split_at(end);
+        // `rss1.` holds no `rs1.`.
+        let secret = ["rs1.", "rss1."].iter().find_map(|start| said.find(start));
+        if let Some(at) = secret {
+            quiet.push_str(&said[..at]);
+            quiet.push_str("<an invite or setup text>");
+            // Broken by the end of a line, most likely: what follows is of it too,
+            // and how far nobody can tell.
+            let text = &said[at..];
+            if Invite::decode(text).is_err() && RelaySetup::decode(text).is_err() {
+                quiet.push_str(" <and the rest, as it was not whole>");
+                break;
+            }
+        } else if said
+            .split(|c: char| !c.is_ascii_digit())
+            .any(|digits| digits.len() == 6)
+        {
+            quiet.push_str("<a code>");
+        } else {
+            quiet.push_str(said);
+        }
+        quiet.push_str(blank);
+    }
+    quiet
+}
+
+/// An invite and a setup text, whole.
+fn pasted() -> [String; 2] {
+    let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
+    let invite = Invite {
+        relay: relay.clone(),
+        access_token: None,
+        session_id: SessionId::from_bytes([1; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([3; 32]),
+    };
+    let setup = RelaySetup {
+        relay,
+        access_token: None,
+    };
+    [invite.encode().to_string(), setup.encode().to_string()]
+}
+
+#[test]
+fn a_failed_test_shows_no_secret_of_the_screen() {
+    let [invite, setup] = pasted();
+    assert_eq!(
+        quiet(&format!(
+            "It works once:\n {invite}\n\"{setup}\" 48392 483921 1234567 end"
+        )),
+        "It works once:\n <an invite or setup text>\n\"<an invite or setup text> 48392 \
+         <a code> 1234567 end"
+    );
+    // Ordinary text stays as it is, sizes and short numbers too.
+    let ordinary = "Connected to rs1 at 10.0.0.1:443,\n  12345 of 1234567 bytes\n";
+    assert_eq!(quiet(ordinary), ordinary);
+}
+
+/// A narrow screen, or one that was not read to the end, shows a part of one.
+#[test]
+fn a_failed_test_shows_nothing_after_a_secret_that_is_not_whole() {
+    for whole in pasted() {
+        for at in ["rss1.".len(), whole.len() / 2, whole.len() - 1] {
+            let (first, rest) = whole.split_at(at);
+            for between in ["\n", "\n  ", " "] {
+                assert_eq!(
+                    quiet(&format!("Give this:\n{first}{between}{rest}\nend")),
+                    "Give this:\n<an invite or setup text> <and the rest, as it was not whole>"
+                );
+            }
+        }
+    }
 }
 
 async fn refused(pending: PendingSession, rig: &Rig) {
@@ -244,7 +313,7 @@ async fn the_events_of_a_host_reach_the_screen() {
             .await
             .unwrap()
             .unwrap();
-        assert!(got > 0, "no invite in {:?}", plain(&shown));
+        assert!(got > 0, "the screen ended without an invite");
     }
     handle.disconnect().await;
     timeout(PATIENCE, front_end)
@@ -255,7 +324,7 @@ async fn the_events_of_a_host_reach_the_screen() {
 }
 
 #[tokio::test]
-async fn typed_code_becomes_pick_and_deny_becomes_deny() {
+async fn the_typed_code_approves_and_deny_or_a_wrong_code_refuses() {
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
     let code = pending.code().to_string();
@@ -273,15 +342,27 @@ async fn typed_code_becomes_pick_and_deny_becomes_deny() {
     let (exit, ()) = tokio::join!(run, drain);
     exit.unwrap();
     rig.shows("(command 1 ended with exit code 0)", 1).await;
-    assert!(rig.text().contains("\n> echo hello\n"), "{}", rig.text());
-    assert!(rig.text().contains("\n    hello\n"), "{}", rig.text());
+    assert!(
+        rig.text().contains("\n> echo hello\n"),
+        "{}",
+        quiet(&rig.text())
+    );
+    assert!(
+        rig.text().contains("\n    hello\n"),
+        "{}",
+        quiet(&rig.text())
+    );
 
     // What is typed during the session decides and disconnects nothing.
     rig.types("deny").await;
     session.disconnect().await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("The helper ended the session."), "{shown}");
+    assert!(
+        shown.contains("The helper ended the session."),
+        "{}",
+        quiet(&shown)
+    );
 
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
@@ -290,7 +371,11 @@ async fn typed_code_becomes_pick_and_deny_becomes_deny() {
     refused(pending, &rig).await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("You refused the helper."), "{shown}");
+    assert!(
+        shown.contains("You refused the helper."),
+        "{}",
+        quiet(&shown)
+    );
 
     let mut rig = Rig::new().await;
     let pending = rig.helper().await;
@@ -304,7 +389,11 @@ async fn typed_code_becomes_pick_and_deny_becomes_deny() {
     refused(pending, &rig).await;
     let (result, shown) = rig.finished().await;
     result.unwrap();
-    assert!(shown.contains("The code did not match."), "{shown}");
+    assert!(
+        shown.contains("The code did not match."),
+        "{}",
+        quiet(&shown)
+    );
 }
 
 #[tokio::test]
@@ -324,6 +413,8 @@ async fn garbage_input_reprompts_without_deciding() {
     rig.keyboard.write_all(b"\xff\xfe\n").await.unwrap();
     rig.shows(REPROMPT, garbage.len() + 1).await;
     assert!(!rig.text().contains("77777") && !rig.text().contains("12345"));
+    // Nobody has typed the code yet, so it is nowhere on the screen.
+    assert!(!rig.text().contains(&code), "the code is on the screen");
     // Still pending: the right code approves.
     rig.types(&code).await;
     let session = timeout(PATIENCE, pending.approved(&rig.dir.path().join("helper")))
@@ -331,23 +422,6 @@ async fn garbage_input_reprompts_without_deciding() {
         .unwrap()
         .unwrap();
     session.disconnect().await;
-    rig.finished().await.0.unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn candidates_are_never_printed() {
-    let mut rig = Rig::new().await;
-    let pending = rig.helper().await;
-    rig.shows(PROMPT, 1).await;
-    rig.types("what are they?").await;
-    rig.shows(REPROMPT, 1).await;
-    let candidates = rig.candidates.lock().unwrap().clone();
-    assert_eq!(candidates.len(), 3);
-    for code in &candidates {
-        assert!(!rig.text().contains(code), "{}", rig.text());
-    }
-    drop(pending);
-    rig.handle.disconnect().await;
     rig.finished().await.0.unwrap();
 }
 
@@ -369,7 +443,8 @@ async fn interrupt_disconnects() {
     result.unwrap();
     assert!(
         shown.contains("This computer ended the session."),
-        "{shown}"
+        "{}",
+        quiet(&shown)
     );
 }
 

@@ -213,14 +213,17 @@ impl Host {
     /// An authenticated connection whose approval request has arrived.
     async fn pending(&self) -> Conn {
         let mut conn = self.authenticated().await;
-        conn.candidates().await;
+        conn.approval_request().await;
         conn
     }
 
     async fn active(&self) -> Conn {
         let mut conn = self.pending().await;
-        conn.decide(Decision::Pick(code())).await;
-        assert!(matches!(conn.event().await, HostEvent::SessionActive));
+        conn.decide(Decision::Code(code())).await;
+        assert!(matches!(
+            conn.event().await,
+            HostEvent::SessionActive { .. }
+        ));
         conn
     }
 
@@ -237,9 +240,9 @@ impl Conn {
             .expect("an event")
     }
 
-    async fn candidates(&mut self) -> [VerificationCode; 3] {
+    async fn approval_request(&mut self) {
         match self.event().await {
-            HostEvent::ApprovalRequested { candidates, .. } => candidates,
+            HostEvent::ApprovalRequested { .. } => {}
             other => panic!("expected an approval request, got {other:?}"),
         }
     }
@@ -278,9 +281,11 @@ impl Conn {
     }
 }
 
-/// The decoy that a host person could pick by mistake.
-fn decoy(candidates: [VerificationCode; 3]) -> VerificationCode {
-    candidates.into_iter().find(|c| *c != code()).unwrap()
+/// The helper's code with one digit mistyped.
+fn wrong_code() -> VerificationCode {
+    let wrong = "483920".parse().unwrap();
+    assert_ne!(wrong, code());
+    wrong
 }
 
 #[tokio::test(start_paused = true)]
@@ -289,7 +294,7 @@ async fn channel_open_waits_for_approval() {
     let conn = host.pending().await;
     let mut open = Box::pin(conn.client.channel_open_session());
     assert!(timeout(SOON, &mut open).await.is_err(), "answered early");
-    conn.decisions.send(Decision::Pick(code())).await.unwrap();
+    conn.decisions.send(Decision::Code(code())).await.unwrap();
     timeout(SOON, open).await.unwrap().unwrap();
 }
 
@@ -323,11 +328,10 @@ async fn invariant_1_no_channel_before_approval() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn wrong_pick_closes_and_spends() {
+async fn wrong_code_closes_and_spends() {
     let host = Host::new();
-    let mut conn = host.authenticated().await;
-    let candidates = conn.candidates().await;
-    conn.decide(Decision::Pick(decoy(candidates))).await;
+    let mut conn = host.pending().await;
+    conn.decide(Decision::Code(wrong_code())).await;
     conn.ends_with(Some(SpendReason::WrongCode), EndReason::HostDisconnected)
         .await;
     assert_eq!(host.spent(), Some(SpendReason::WrongCode));
@@ -368,38 +372,39 @@ async fn approval_times_out_after_five_minutes() {
     conn.assert_closed_by_host().await;
 }
 
+/// Without `..`: a field that hands the front end a code to show would not
+/// compile here.
 #[tokio::test]
-async fn candidates_contain_the_helpers_code_once() {
+async fn the_request_carries_no_code() {
     let host = Host::new();
     let mut conn = host.authenticated().await;
-    match conn.event().await {
-        HostEvent::ApprovalRequested {
-            label,
-            candidates,
-            elevated,
-            ..
-        } => {
-            let [a, b, c] = candidates;
-            assert!(a != b && b != c && a != c);
-            assert_eq!(candidates.iter().filter(|x| **x == code()).count(), 1);
-            assert_eq!(label, USER);
-            assert!(elevated, "passed through");
-        }
-        other => panic!("{other:?}"),
-    }
+    let event = conn.event().await;
+    let HostEvent::ApprovalRequested {
+        label,
+        device: _,
+        elevated,
+    } = event
+    else {
+        panic!("expected an approval request, got {event:?}");
+    };
+    assert_eq!(label, USER);
+    assert!(elevated, "passed through");
 }
 
 #[tokio::test(start_paused = true)]
 async fn event_order_is_approval_then_active() {
     let host = Host::new();
     let mut conn = host.authenticated().await;
-    conn.candidates().await;
+    conn.approval_request().await;
     assert!(
         timeout(SOON, conn.events.recv()).await.is_err(),
         "one approval request and nothing else"
     );
-    conn.decide(Decision::Pick(code())).await;
-    assert!(matches!(conn.event().await, HostEvent::SessionActive));
+    conn.decide(Decision::Code(code())).await;
+    assert!(matches!(
+        conn.event().await,
+        HostEvent::SessionActive { .. }
+    ));
     conn.client
         .disconnect(russh::Disconnect::ByApplication, "", "")
         .await
@@ -451,7 +456,7 @@ async fn the_helper_leaving_while_pending_voids_the_request() {
             "{ended:?}, not {reason:?}"
         );
         // Too late: there is nothing to approve.
-        let _ = decisions.send(Decision::Pick(code())).await;
+        let _ = decisions.send(Decision::Code(code())).await;
         assert!(events.recv().await.is_none());
         assert_eq!(server.await.unwrap().unwrap(), reason);
         assert_eq!(host.spent(), Some(SpendReason::SessionEnded));
@@ -472,19 +477,22 @@ async fn invariant_4_a_connection_dropped_after_sign_in_spends_the_invite() {
 
 #[tokio::test(start_paused = true)]
 async fn a_decision_sent_before_the_request_is_ignored() {
-    for early in [Decision::Deny, Decision::Pick(code())] {
+    for early in [Decision::Deny, Decision::Code(code())] {
         let host = Host::new();
         let mut conn = host.connect().await;
         prove(&mut conn.client).await;
         conn.decide(early).await;
         assert!(sign_in(&mut conn.client, SECRET).await);
-        conn.candidates().await;
+        conn.approval_request().await;
         assert!(
             timeout(SOON, conn.events.recv()).await.is_err(),
             "{early:?} was kept for later"
         );
-        conn.decide(Decision::Pick(code())).await;
-        assert!(matches!(conn.event().await, HostEvent::SessionActive));
+        conn.decide(Decision::Code(code())).await;
+        assert!(matches!(
+            conn.event().await,
+            HostEvent::SessionActive { .. }
+        ));
     }
 }
 
@@ -493,7 +501,7 @@ async fn a_decision_after_approval_is_ignored() {
     let host = Host::new();
     let mut conn = host.active().await;
     conn.decide(Decision::Deny).await;
-    conn.decide(Decision::Pick(code())).await;
+    conn.decide(Decision::Code(code())).await;
     assert!(timeout(SOON, conn.events.recv()).await.is_err());
     assert!(!conn.client.is_closed());
     conn.client.channel_open_session().await.unwrap();
@@ -510,7 +518,7 @@ async fn only_one_channel_open_is_held_while_pending() {
         .await
         .expect("the second is refused at once");
     assert!(matches!(second, Err(russh::Error::ChannelOpenFailure(_))));
-    conn.decisions.send(Decision::Pick(code())).await.unwrap();
+    conn.decisions.send(Decision::Code(code())).await.unwrap();
     first.await.unwrap();
     // The bound on pending opens is gone with the approval.
     conn.client.channel_open_session().await.unwrap();
@@ -542,8 +550,11 @@ async fn only_session_channels_up_to_the_limit_and_nothing_else() {
     let host = Host::new();
     let mut conn = host.pending().await;
     other_channels_and_forwarding_are_refused(&conn.client).await;
-    conn.decide(Decision::Pick(code())).await;
-    assert!(matches!(conn.event().await, HostEvent::SessionActive));
+    conn.decide(Decision::Code(code())).await;
+    assert!(matches!(
+        conn.event().await,
+        HostEvent::SessionActive { .. }
+    ));
     let mut channels = Vec::new();
     for _ in 0..MAX_CONCURRENT_COMMANDS {
         channels.push(conn.client.channel_open_session().await.unwrap());
@@ -593,8 +604,11 @@ async fn strangers_cannot_change_the_invite_during_a_session() {
     let mut conn = host.pending().await;
     for approve in [false, true] {
         if approve {
-            conn.decide(Decision::Pick(code())).await;
-            assert!(matches!(conn.event().await, HostEvent::SessionActive));
+            conn.decide(Decision::Code(code())).await;
+            assert!(matches!(
+                conn.event().await,
+                HostEvent::SessionActive { .. }
+            ));
         }
         for _ in 0..2 {
             let mut stranger = host.connect().await;
@@ -613,7 +627,9 @@ async fn an_event_channel_that_is_not_drained_ends_the_connection() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, mut received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (_decisions, taken) = mpsc::channel(1);
     let server = host.serve(far, events, taken);
     let (mut client, goodbye) = connect(near).await;
@@ -634,7 +650,7 @@ async fn an_event_channel_that_is_not_drained_ends_the_connection() {
     // The front end comes back: it is told that the session is over.
     assert!(matches!(
         received.recv().await,
-        Some(HostEvent::SessionActive)
+        Some(HostEvent::SessionActive { .. })
     ));
     assert!(matches!(
         received.recv().await,
@@ -651,7 +667,9 @@ async fn an_event_channel_that_never_drains_does_not_keep_the_host_waiting() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, _received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (_decisions, taken) = mpsc::channel(1);
     let server = host.serve(far, events, taken);
     let (mut client, _goodbye) = connect(near).await;
@@ -693,7 +711,9 @@ async fn a_decision_sent_before_the_request_is_delivered_does_not_approve() {
     let host = Host::new();
     let (near, far) = tokio::io::duplex(64 * 1024);
     let (events, mut received) = mpsc::channel(1);
-    events.try_send(HostEvent::SessionActive).unwrap();
+    events
+        .try_send(HostEvent::SessionActive { audit_log: None })
+        .unwrap();
     let (decisions, taken) = mpsc::channel(1);
     let _server = host.serve(far, events, taken);
     let (mut client, _goodbye) = connect(near).await;
@@ -701,12 +721,12 @@ async fn a_decision_sent_before_the_request_is_delivered_does_not_approve() {
     assert!(sign_in(&mut client, SECRET).await);
     // The host is now waiting for room for its request.
     sleep(SOON).await;
-    decisions.send(Decision::Pick(code())).await.unwrap();
+    decisions.send(Decision::Code(code())).await.unwrap();
     sleep(SOON).await;
     // Room appears: the dummy goes, the request arrives.
     assert!(matches!(
         received.recv().await,
-        Some(HostEvent::SessionActive)
+        Some(HostEvent::SessionActive { .. })
     ));
     assert!(matches!(
         received.recv().await,
@@ -771,7 +791,7 @@ async fn relayed(host: &Host, capacity: usize) -> (Conn, watch::Sender<bool>) {
     let mut conn = host.connect_over(near, far).await;
     prove(&mut conn.client).await;
     assert!(sign_in(&mut conn.client, SECRET).await);
-    conn.candidates().await;
+    conn.approval_request().await;
     (conn, silence)
 }
 

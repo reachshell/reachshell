@@ -4,7 +4,8 @@
     clippy::unwrap_used,
     clippy::expect_used,
     clippy::panic,
-    clippy::indexing_slicing
+    clippy::indexing_slicing,
+    clippy::disallowed_methods
 )]
 
 mod common;
@@ -422,9 +423,9 @@ async fn a_push_before_approval_writes_nothing() {
         assert!(early.is_err(), "answered before approval: {early:?}");
         assert_eq!(names(dir.path()), [""; 0]);
         if approved {
-            rig.handle.decide(Decision::Pick(code())).await;
+            rig.handle.decide(Decision::Code(code())).await;
             // The next event: nothing of the push was shown before it.
-            assert!(matches!(rig.event().await, HostEvent::SessionActive));
+            assert!(matches!(rig.event().await, HostEvent::SessionActive { .. }));
             assert_eq!(pushed.await.unwrap().exit, Some(0));
             assert_eq!(std::fs::read(&target).unwrap(), b"new");
         } else {
@@ -1043,6 +1044,74 @@ async fn a_pull_the_connection_does_not_take_ends_the_session() {
         .await;
     let ended = recorded(&rig.records(), 1).1;
     assert_eq!(ended.result, TransferResult::Failed(Failure::Stalled));
+}
+
+/// How a helper breaks off a pull.
+#[derive(Debug, Clone, Copy)]
+enum BreakOff {
+    Signal,
+    WrongAnswer,
+    Silence,
+}
+
+/// The record never has less than the helper got. The transfer fails here while
+/// a block waits for the connection, which takes nothing then: that block must
+/// not go out afterwards without being counted. Everything that was counted
+/// still arrives, so here the two are the same.
+#[tokio::test]
+async fn a_failed_pull_is_recorded_with_all_that_the_helper_got() {
+    for how in [BreakOff::Signal, BreakOff::WrongAnswer, BreakOff::Silence] {
+        let mut rig = Rig::new().await;
+        let stream = rig.dial().await;
+        // Less than a block, so that the queue of the connection fills up.
+        let mut client = handshake_with_window(stream, rig.invite.host_key, 32 * 1024)
+            .await
+            .unwrap();
+        assert!(sign_in(&mut client, rig.secret()).await);
+        rig.approve().await;
+        let dir = directory();
+        let source = dir.path().join("source");
+        let sent = content(40 * TRANSFER_BLOCK);
+        std::fs::write(&source, &sent).unwrap();
+        let mut channel = open(&client, pull_header(1, &source)).await;
+        let mut reply = Reply::default();
+        until(&mut channel, &mut reply, |reply| reply.stdout.len() >= 8).await;
+        // Until the next block has to wait. Were this too short, less would be
+        // tested and nothing would fail.
+        sleep(STALL).await;
+        let failure = match how {
+            BreakOff::Signal => {
+                channel.signal(russh::Sig::TERM).await.unwrap();
+                // The end is seen while the block still waits.
+                sleep(STALL).await;
+                Failure::Mismatch
+            }
+            BreakOff::WrongAnswer => {
+                channel.data(&b"!"[..]).await.unwrap();
+                Failure::Mismatch
+            }
+            // Reads everything and acknowledges nothing.
+            BreakOff::Silence => Failure::Stalled,
+        };
+        if matches!(how, BreakOff::Silence) {
+            until(&mut channel, &mut reply, |reply| {
+                reply.stdout.len() == 8 + 16 * TRANSFER_BLOCK
+            })
+            .await;
+            all_handled(&client).await;
+            tokio::time::pause();
+            tokio::time::advance(TRANSFER_IDLE_LIMIT + Duration::from_secs(1)).await;
+            tokio::time::resume();
+        }
+        until(&mut channel, &mut reply, |reply| reply.closed).await;
+        assert_failed(&reply, failure);
+        let got = &reply.stdout[8..];
+        assert!(*got == sent[..got.len()]);
+        let ended = failed(failure, got);
+        assert_eq!(shown(&mut rig, 1).await.1, ended, "{how:?}");
+        let records = end(rig, client).await;
+        assert_eq!(recorded(&records, 1).1, ended, "{how:?}");
+    }
 }
 
 /// A helper that closes the channel of a pull, or signals, ends it.

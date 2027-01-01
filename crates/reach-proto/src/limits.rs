@@ -68,6 +68,9 @@ pub const MAX_CONCURRENT_COMMANDS: usize = 8;
 /// Longest invite, in characters, after removing what chat programs add.
 pub const MAX_INVITE_LEN: usize = 2048;
 
+/// Longest setup text, in characters, after removing what chat programs add.
+pub const MAX_SETUP_TEXT_LEN: usize = 1024;
+
 /// Longest relay URL, in bytes.
 pub const MAX_RELAY_URL_LEN: usize = 512;
 
@@ -187,7 +190,7 @@ pub const READ_AHEAD_LIMIT: usize = 4 * 1024 * 1024;
 pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest line with which the host refuses a request, in bytes with its newline.
-/// The longest there is has 66; the rest is room for hosts of later versions.
+/// The longest there is has 135; the rest is room for hosts of later versions.
 pub const MAX_REFUSAL_LEN: usize = 256;
 
 /// Most commands of one session the host refuses; one more ends the session.
@@ -325,6 +328,7 @@ mod tests {
         assert_eq!(APPROVAL_TIMEOUT, minutes(5));
         assert_eq!(MAX_COMMAND_TIMEOUT, minutes(24 * 60));
         assert_eq!(MAX_COMMAND_LEN, MIB);
+        assert_eq!(MAX_SETUP_TEXT_LEN, KIB);
         assert_eq!(MAX_WS_MESSAGE, 64 * KIB);
         assert_eq!(CHANNEL_WINDOW, 256 * 1024);
         assert_eq!(READ_AHEAD_LIMIT, 4 * MIB);

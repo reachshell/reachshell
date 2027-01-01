@@ -2,7 +2,7 @@
 //! to, the arguments before its path, and the search on the `PATH`.
 
 use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use reach_proto::exec::Shell;
 
@@ -49,22 +49,24 @@ pub(super) fn arguments(shell: Shell) -> &'static [&'static str] {
     }
 }
 
-/// The first runnable file called `name` in an absolute directory of `path`.
-/// Relative and empty entries, which mean the current directory, are skipped.
-pub(super) fn find_on_path(
+/// Where a program called `name` can be: in each absolute directory of `path`, in
+/// that order. Relative and empty entries, which mean the current directory, are
+/// skipped.
+pub(super) fn candidates_on_path(
     name: &str,
     path: Option<&OsStr>,
-    runnable: impl Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+) -> impl Iterator<Item = PathBuf> {
     let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    std::env::split_paths(path?)
+    path.into_iter()
+        .flat_map(std::env::split_paths)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join(&file))
-        .find(|candidate| runnable(candidate))
+        .map(move |dir| dir.join(&file))
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     #[test]
@@ -82,12 +84,13 @@ mod tests {
     fn the_search_skips_the_current_directory() {
         let absolute = std::env::temp_dir();
         let path = std::env::join_paths([Path::new(""), Path::new("."), &absolute]).unwrap();
-        let found = find_on_path("sh", Some(&path), |_| true).unwrap();
-        assert_eq!(found.parent(), Some(absolute.as_path()));
+        let found: Vec<_> = candidates_on_path("sh", Some(&path)).collect();
+        let name = format!("sh{}", std::env::consts::EXE_SUFFIX);
+        assert_eq!(found, [absolute.join(name)]);
 
         let relative = std::env::join_paths([Path::new("."), Path::new("bin")]).unwrap();
-        assert_eq!(find_on_path("sh", Some(&relative), |_| true), None);
-        assert_eq!(find_on_path("sh", None, |_| true), None);
+        assert_eq!(candidates_on_path("sh", Some(&relative)).count(), 0);
+        assert_eq!(candidates_on_path("sh", None).count(), 0);
     }
 
     /// What the command text says is all that runs: no profile and no start-up

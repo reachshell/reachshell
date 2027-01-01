@@ -79,7 +79,7 @@ pub(crate) struct Admitted {
     pub(crate) device: DeviceKeyFingerprint,
     /// What it calls itself: untrusted, for display only.
     pub(crate) label: String,
-    /// The code the host person has to pick.
+    /// The code the host person has to type.
     pub(crate) code: VerificationCode,
 }
 
