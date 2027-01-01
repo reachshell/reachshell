@@ -276,8 +276,9 @@ impl Store {
     ///
     /// # Errors
     ///
-    /// It is none, or it could not be written: then the one before is as it was.
-    /// The error does not quote the text.
+    /// It is none, or it could not be written: then this changes nothing, and
+    /// what another writer or "Forget" did meanwhile stands. The error does not
+    /// quote the text.
     pub fn store(&self, text: &str) -> io::Result<RelaySetup> {
         let setup = RelaySetup::decode(text)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
@@ -343,7 +344,7 @@ impl Store {
         Ok(file)
     }
 
-    /// The second: it takes the name, or the one before stays and this says why.
+    /// The second: it takes the name, or changes nothing and says why.
     pub(crate) fn put_in_place(&self, file: NamedTempFile, name: &str) -> io::Result<()> {
         let directory = self.directory.as_ref().ok_or(io::ErrorKind::NotFound)?;
         // What is not kept removes itself.

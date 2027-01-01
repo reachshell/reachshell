@@ -4,7 +4,8 @@
 #
 #   packaging/check-archive.sh <directory> <commit> <target> <program or other file>...
 #
-# It says everything that is wrong, not only the first.
+# It says everything that is wrong, not only the first; after a name with a setup text in it
+# it says no more.
 set -euo pipefail
 export LC_ALL=C
 
@@ -30,6 +31,12 @@ should="$(
   done | sort -u
 )"
 is="$(find . -mindepth 1 | sed 's|^\./||' | sort)"
+# First of all, and the end if it is so: everything below may print a name, and the log
+# of the run is public.
+if grep -qE 'rss?1\.[A-Za-z0-9_-]{8}' <<< "$is"; then
+  fail 'a name has a setup text or an invite in it'
+  exit "$wrong"
+fi
 echo "$is"
 # Nothing else: above all no reachshell-setup.txt, which can hold the access token of a
 # relay and which the app would take its relay from.
@@ -60,19 +67,18 @@ for file in LICENSE*; do
     || fail "README.txt does not name $file"
 done
 if grep -nE '@[A-Z_]+@' README.txt; then fail 'README.txt has a place that nobody filled in'; fi
-# In no file and no name. Only the programs, which know how such texts begin, and the
-# icon are left out. The log of the run is public, so it gets the name of the file and
-# not what is in it.
+# In no file, as in no name above. Only the programs, which know how such texts begin, and
+# the icon are left out. The log gets the name of the file and not what is in it.
 found="$(
   find . -type f ! -name reachshell ! -name reachshell-app ! -name '*.exe' ! -name '*.icns' \
     -exec grep -alE 'rss?1\.[A-Za-z0-9_-]{8}' {} ';' || true
 )"
 [ -z "$found" ] || fail "there is a setup text or an invite in: $found"
-if grep -qE 'rss?1\.[A-Za-z0-9_-]{8}' <<< "$is"; then fail 'a name has a setup text or an invite in it'; fi
 grep -qF 'SIL OPEN FONT LICENSE' LICENSES-OTHERS.txt \
   || [[ " $* " != *reachshell-app* ]] || fail 'the licence of the fonts is missing'
 
-if [ -f SHA256SUMS ]; then
+# Not where there is such a text: it may be in the list, whose names this prints.
+if [ -f SHA256SUMS ] && [ -z "$found" ]; then
   sha256sum -c SHA256SUMS || fail 'SHA256SUMS does not hold'
   # `sha256sum -c` says nothing of a file that is not in the list.
   listed="$(sed -E 's/^[0-9a-f]{64} [ *]//; s|^\./||' SHA256SUMS | sort)"
