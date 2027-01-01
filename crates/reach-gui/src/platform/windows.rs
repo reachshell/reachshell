@@ -163,9 +163,12 @@ fn shell_execute(launch: &Launch) -> io::Result<()> {
     let _com = Com::begin()?;
     // SAFETY: `asked` is a whole structure that says its own size, and may be written
     // to. Each text in it is null or ends with a zero, and lives until the end of this
-    // function, past the call, and so does the open key. The mask names none of the
-    // fields that are left at zero. The call gives back no handle to close, since the
-    // mask does not ask for one.
+    // function, past the call, and so does the open key. Of the fields that are left at
+    // zero the mask names one: `SEE_MASK_CLASSKEY` (3) contains the bit of
+    // `SEE_MASK_CLASSNAME` (1), which stands for `lpClass`. That is right here, since with
+    // both bits Windows takes the key and not the name, as it documents, so a null there
+    // is not read. The call gives back no handle to close, since the mask does not ask
+    // for one.
     if unsafe { ShellExecuteExW(&raw mut asked) } == 0 {
         return Err(io::Error::last_os_error());
     }
@@ -1029,8 +1032,17 @@ mod tests {
     /// Keys of a test below `HKEY_CURRENT_USER`, which go after it, each by its name and
     /// only if nothing else is in it. They are kept in memory only: if the test is killed,
     /// they are gone after the next sign-in.
+    ///
+    /// A test that panics takes them away too. What can be left then, or after a kill, is
+    /// below `HKCU\Software\Classes`: `exefile`, or `.exe` and `reachshell-test-<number>`,
+    /// each but `.exe` with `shell\runas\command` in it. While they are there, programs
+    /// that this user starts as administrator are not what they seem. A key that does not
+    /// go is named on standard error with the command that removes it
+    /// ([`how_to_remove`]); after a kill it is `reg delete "HKCU\Software\Classes\<key>" /f`
+    /// for each of the three that is there. None was there before the test, which refuses
+    /// to begin then.
     #[derive(Default)]
-    struct Planted(Vec<Vec<u16>>);
+    struct Planted(Vec<(String, Vec<u16>)>);
 
     impl Planted {
         /// Makes the key, and refuses one that is there: it would be somebody's own.
@@ -1058,16 +1070,14 @@ mod tests {
             // SAFETY: the call above made this handle, and nothing uses it after this.
             unsafe { RegCloseKey(key) };
             assert_eq!(came, REG_CREATED_NEW_KEY, "HKCU\\{name} was there before");
-            self.0.push(wide);
+            self.0.push((name.to_owned(), wide));
         }
 
         /// Sets the default value of the key that was made last.
         #[allow(unsafe_code)]
         fn says(&self, value: &str) {
-            let (key, value) = (
-                self.0.last().unwrap(),
-                with_zero(OsStr::new(value)).unwrap(),
-            );
+            let (_, key) = self.0.last().unwrap();
+            let value = with_zero(OsStr::new(value)).unwrap();
             let bytes = u32::try_from(size_of_val(&*value)).unwrap();
             // SAFETY: the name of the key ends with a zero, and null is the name of the
             // default value. All live past the call, which reads `bytes` of the value, as
@@ -1092,23 +1102,63 @@ mod tests {
             }
             self.says(command);
         }
+
+        /// Removes the keys, the last one first, since one with another in it stays. Gives
+        /// the names of those that are left, which can be tried again.
+        #[allow(unsafe_code)]
+        fn take_away(&mut self) -> Vec<String> {
+            self.0.reverse();
+            self.0.retain(|(_, key)| {
+                // SAFETY: the name ends with a zero and lives past the call.
+                let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
+                result != ERROR_SUCCESS
+            });
+            self.0.reverse();
+            self.0.iter().map(|(name, _)| name.clone()).collect()
+        }
     }
 
     impl Drop for Planted {
-        #[allow(unsafe_code)]
         fn drop(&mut self) {
-            let mut left = 0;
-            for key in self.0.iter().rev() {
-                // SAFETY: the name ends with a zero and lives past the call.
-                let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
-                left += usize::from(result != ERROR_SUCCESS);
+            if self.0.is_empty() {
+                return;
             }
+            let left = self.take_away();
             tell_of_classes();
-            assert!(
-                std::thread::panicking() || left == 0,
-                "{left} keys are left"
-            );
+            if left.is_empty() {
+                return;
+            }
+            let said = how_to_remove(&left);
+            // A second panic would end all tests and say less.
+            assert!(std::thread::panicking(), "{said}");
+            let _ = io::Write::write_all(&mut io::stderr(), said.as_bytes());
         }
+    }
+
+    /// For whoever ran the test.
+    fn how_to_remove(left: &[String]) -> String {
+        let mut said = String::from(
+            "Keys of this test are left in the registry. They go with the next sign-out, or by:\n",
+        );
+        for name in left {
+            said.push_str(&format!("  reg delete \"HKCU\\{name}\" /f\n"));
+        }
+        said
+    }
+
+    /// Here because another key is in it.
+    #[test]
+    fn a_planted_key_that_stays_is_named_with_the_way_to_remove_it() {
+        let name = format!(r"Software\reachshell-test-{}-left", std::process::id());
+        let (mut outer, mut inner) = (Planted::default(), Planted::default());
+        outer.key(&name);
+        inner.key(&format!(r"{name}\inner"));
+        let left = outer.take_away();
+        assert!(inner.take_away().is_empty());
+        assert!(outer.take_away().is_empty());
+        assert_eq!(left, [name.as_str()]);
+        let command = format!("reg delete \"HKCU\\{name}\" /f\n");
+        assert!(how_to_remove(&left).ends_with(&command));
     }
 
     /// Has the shell look at the classes again, in this process too.
