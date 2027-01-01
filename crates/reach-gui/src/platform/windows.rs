@@ -410,16 +410,32 @@ fn write_path(key: UserKey, value: &[u16], kind: u32) -> io::Result<()> {
 fn tell_of_environment() {
     /// Milliseconds for each window.
     const AT_MOST: u32 = 1000;
-    let what: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
-    // SAFETY: the text ends with a zero and lives until the call returns, which is when
-    // every window has read it or had its time; for a message of the system's Windows
-    // itself carries it to the other programs. Null says that no answer is asked for.
+    /// What changed, and a zero. In the program itself: a window of the app can still be
+    /// reading it when the call has given up on that window.
+    static WHAT: [u16; 12] = [
+        b'E' as u16,
+        b'n' as u16,
+        b'v' as u16,
+        b'i' as u16,
+        b'r' as u16,
+        b'o' as u16,
+        b'n' as u16,
+        b'm' as u16,
+        b'e' as u16,
+        b'n' as u16,
+        b't' as u16,
+        0,
+    ];
+    // SAFETY: the text ends with a zero, is never written to, and is there for as long
+    // as the program runs, however late a window of it reads the message. To windows of
+    // other programs Windows itself carries the text. Null says that no answer is asked
+    // for.
     unsafe {
         SendMessageTimeoutW(
             HWND_BROADCAST,
             WM_SETTINGCHANGE,
             0,
-            what.as_ptr() as LPARAM,
+            WHAT.as_ptr() as LPARAM,
             SMTO_ABORTIFHUNG,
             AT_MOST,
             ptr::null_mut(),
