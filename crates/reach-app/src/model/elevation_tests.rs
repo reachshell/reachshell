@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::tests::{at_start, nothing, offer, on_every_screen, start};
+use super::tests::{at_start, nothing, offer, on_every_screen, opens_settings, start};
 use super::*;
 
 const SAID: &str = "The system cannot find the file specified. (os error 2)";
@@ -92,7 +92,7 @@ fn nothing_is_started_while_the_prompt_is_there() {
     nothing(&app.action(Action::GetHelp, now));
     nothing(&app.action(Action::RestartElevated, now));
     // Nor by the way over the settings.
-    nothing(&app.action(Action::OpenSettings, now));
+    opens_settings(&mut app, now);
     assert_eq!(offer(&app, Control::ReplaceSetup), Some(false));
     nothing(&app.action(Action::LeaveSettings, now));
     nothing(&app.action(Action::GetHelp, now));
@@ -176,7 +176,7 @@ fn an_answer_that_comes_on_the_settings_is_not_lost() {
     let now = Instant::now();
     let on_settings = |answer| {
         let mut app = asked(now);
-        nothing(&app.action(Action::OpenSettings, now));
+        opens_settings(&mut app, now);
         nothing(&app.report(Report::Elevation(answer), now));
         app
     };
@@ -193,7 +193,7 @@ fn an_answer_that_comes_on_the_settings_is_not_lost() {
     assert_eq!(said(problems), [Text::RestartFailed]);
     assert_eq!(problems[0].rows[0].as_str(), SAID);
     // Once.
-    nothing(&app.action(Action::OpenSettings, now));
+    opens_settings(&mut app, now);
     nothing(&app.action(Action::LeaveSettings, now));
     assert!(at_start_screen(&app).problems.is_empty());
 
@@ -203,7 +203,7 @@ fn an_answer_that_comes_on_the_settings_is_not_lost() {
     assert_eq!(offer(&app, Control::GetHelp), Some(true));
 
     let mut app = asked(now);
-    nothing(&app.action(Action::OpenSettings, now));
+    opens_settings(&mut app, now);
     let effects = app.report(Report::Elevation(Elevation::Started), now);
     assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
 }

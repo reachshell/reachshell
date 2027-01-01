@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use super::tests::{at_start, nothing, offer, on_every_screen, start};
+use super::tests::{at_start, nothing, offer, on_every_screen, opens_settings, start};
 use super::*;
 
 const SAID: &str = "Access is denied. (os error 5)";
@@ -29,8 +29,14 @@ fn settings_with(command_line: CommandLine, now: Instant) -> App {
 }
 
 fn settings_of(start: Start, now: Instant) -> App {
+    let elevated = start.elevated;
     let mut app = App::new(start, now);
-    nothing(&app.action(Action::OpenSettings, now));
+    if elevated {
+        // There is nothing to look at for it.
+        nothing(&app.action(Action::OpenSettings, now));
+    } else {
+        opens_settings(&mut app, now);
+    }
     app
 }
 
@@ -53,7 +59,10 @@ fn setting_up(start: Start, now: Instant) -> App {
     nothing(&app.action(Action::SetUpCommandLine, now));
     let effects = app.action(Action::ConfirmSetUp, now);
     assert!(
-        matches!(effects[..], [Effect::SetUpCommandLine]),
+        matches!(
+            effects[..],
+            [Effect::SetUpCommandLine { may_replace: false }]
+        ),
         "{effects:?}"
     );
     app
@@ -97,7 +106,10 @@ fn nothing_happens_before_the_panel_is_confirmed() {
     nothing(&app.action(Action::SetUpCommandLine, now));
     let effects = app.action(Action::ConfirmSetUp, now);
     assert!(
-        matches!(effects[..], [Effect::SetUpCommandLine]),
+        matches!(
+            effects[..],
+            [Effect::SetUpCommandLine { may_replace: false }]
+        ),
         "{effects:?}"
     );
     // Once.
@@ -347,7 +359,10 @@ fn a_file_that_came_since_is_asked_about() {
     );
     let effects = app.action(Action::ConfirmSetUp, now);
     assert!(
-        matches!(effects[..], [Effect::SetUpCommandLine]),
+        matches!(
+            effects[..],
+            [Effect::SetUpCommandLine { may_replace: true }]
+        ),
         "{effects:?}"
     );
 
@@ -387,6 +402,48 @@ fn the_settings_follow_what_was_found() {
         matches!(asks, CommandLine::Asking { replaces: true, .. }),
         "{asks:?}"
     );
+}
+
+/// Opening them asks for a look, and what comes of it is there at once. A panel stays.
+#[test]
+fn the_settings_look_again_when_they_are_opened() {
+    let now = Instant::now();
+    let mut app = settings_with(offered(true, true), now);
+    for (found, can_remove) in [
+        (offered(false, false), None),
+        (offered(true, false), Some(true)),
+        (CommandLine::NotShipped, None),
+        (offered(false, false), None),
+    ] {
+        app.action(Action::LeaveSettings, now);
+        opens_settings(&mut app, now);
+        let revision = app.revision();
+        let can_set_up = matches!(found, CommandLine::Offered { .. });
+        nothing(&app.report(Report::CommandLineIs(found), now));
+        assert_eq!(offer(&app, Control::RemoveCommandLine), can_remove);
+        assert_eq!(offer(&app, Control::SetUpCommandLine), Some(can_set_up));
+        assert!(app.revision() > revision, "the window is not told");
+    }
+}
+
+/// A look can take its time on a slow disk, and the person be at the panel by then. A file
+/// that it finds is not what they agreed to have replaced.
+#[test]
+fn only_what_the_panel_said_may_be_replaced() {
+    let now = Instant::now();
+    for said in [false, true] {
+        let mut app = settings_with(offered(said, false), now);
+        nothing(&app.action(Action::SetUpCommandLine, now));
+        nothing(&app.report(Report::CommandLineIs(offered(!said, false)), now));
+        assert!(
+            matches!(command_line(&app), CommandLine::Asking { replaces, .. } if *replaces == said)
+        );
+        let effects = app.action(Action::ConfirmSetUp, now);
+        assert!(
+            matches!(effects[..], [Effect::SetUpCommandLine { may_replace }] if may_replace == said),
+            "{effects:?}"
+        );
+    }
 }
 
 #[test]

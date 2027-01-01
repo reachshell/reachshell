@@ -1400,7 +1400,7 @@ proptest! {
                         prop_assert!(!host && asked.is_none() && can_start);
                         asked = Some("forget");
                     }
-                    Effect::SetUpCommandLine => {
+                    Effect::SetUpCommandLine { .. } => {
                         prop_assert!(!host && asked.is_none());
                         asked = Some("set up");
                     }

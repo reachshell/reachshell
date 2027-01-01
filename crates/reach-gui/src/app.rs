@@ -123,7 +123,8 @@ impl Window {
                 Effect::StoreLanguage(_)
                 | Effect::StoreSetup(_)
                 | Effect::ForgetSetup
-                | Effect::SetUpCommandLine
+                | Effect::LookAtCommandLine
+                | Effect::SetUpCommandLine { .. }
                 | Effect::RemoveCommandLine { .. } => {
                     keeps(effect, &self.settings);
                 }
@@ -147,7 +148,8 @@ pub(crate) fn keeps(effect: Effect, settings: &Settings) {
         Effect::StoreLanguage(language) => Keep::Language(language),
         Effect::StoreSetup(text) => Keep::Setup(text),
         Effect::ForgetSetup => Keep::NoSetup,
-        Effect::SetUpCommandLine => Keep::CommandLine,
+        Effect::LookAtCommandLine => Keep::ALookAtCommandLine,
+        Effect::SetUpCommandLine { may_replace } => Keep::CommandLine { may_replace },
         Effect::RemoveCommandLine { although_other } => Keep::NoCommandLine { although_other },
         _ => return,
     });

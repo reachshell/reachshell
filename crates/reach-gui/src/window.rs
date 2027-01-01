@@ -75,7 +75,8 @@ pub(crate) fn commands_for(
             | Effect::StoreSetup(_)
             | Effect::ForgetSetup
             | Effect::RestartElevated
-            | Effect::SetUpCommandLine
+            | Effect::LookAtCommandLine
+            | Effect::SetUpCommandLine { .. }
             | Effect::RemoveCommandLine { .. }
             | Effect::CopyText(_) => {}
         }

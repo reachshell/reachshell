@@ -16,9 +16,6 @@ pub(crate) struct Places {
     /// None if the app may not touch them, or the system does not say where this user's
     /// files are.
     places: Option<(PathBuf, PathBuf)>,
-    /// Whether something was at the target at the last look, which is what the person
-    /// was told.
-    is_known: bool,
     /// Where the search path of this user is.
     key: UserKey,
 }
@@ -31,7 +28,6 @@ impl Places {
         let shipped = app_dir.map(platform::shipped_program);
         Self {
             places: shipped.zip(platform::command_line_target()),
-            is_known: false,
             key: UserKey::ENVIRONMENT,
         }
     }
@@ -47,13 +43,12 @@ impl Places {
     pub(crate) fn of_a_test(shipped: PathBuf, target: PathBuf, key: UserKey) -> Self {
         Self {
             places: Some((shipped, target)),
-            is_known: false,
             key,
         }
     }
 
-    /// What there is now. It reads no file, for it runs before there is a window.
-    pub(crate) fn look(&mut self) -> CommandLine {
+    /// What there is now. It reads no file, for it runs before there is a window too.
+    pub(crate) fn look(&self) -> CommandLine {
         let Some((shipped, target)) = &self.places else {
             return CommandLine::Elevated;
         };
@@ -62,7 +57,7 @@ impl Places {
         }
         let there = target.symlink_metadata().ok();
         let there = there.filter(|_| !is_itself(shipped, target));
-        self.is_known = there.is_some();
+        let is_there = there.is_some();
         let length = |file: std::fs::Metadata| file.is_file().then_some(file.len());
         let ours = shipped.metadata().ok().and_then(length);
         let is_set_up = there.and_then(length).is_some_and(|it| Some(it) == ours);
@@ -70,17 +65,19 @@ impl Places {
             let folder = target.parent();
             folder.is_some_and(|folder| platform::is_in_search_path(self.key, folder))
         };
-        CommandLine::offered(shipped, target, self.is_known, is_set_up || is_found())
+        CommandLine::offered(shipped, target, is_there, is_set_up || is_found())
     }
 
     /// The copy, and then the search path, of which it is known by then that it can be
     /// changed: else nothing is written. If the system refuses it all the same, the copy
     /// is there, and this can be done again.
-    pub(crate) fn set_up(&self) -> io::Result<SetUp> {
+    ///
+    /// `may_replace` is whether the person was told that something is at the target.
+    pub(crate) fn set_up(&self, may_replace: bool) -> io::Result<SetUp> {
         let (shipped, target) = self.allowed()?;
         let folder = folder_of(target)?;
         platform::can_add_to_search_path(self.key, folder)?;
-        let done = set_up(shipped, target, self.is_known)?;
+        let done = set_up(shipped, target, may_replace)?;
         if done != SetUp::FileCame {
             platform::add_to_search_path(self.key, folder)?;
         }
@@ -254,7 +251,7 @@ mod tests {
     }
 
     /// Whether something would be replaced, and whether it is set up.
-    fn look(places: &mut Places) -> (bool, bool) {
+    fn look(places: &Places) -> (bool, bool) {
         match places.look() {
             CommandLine::Offered {
                 replaces,
@@ -267,14 +264,14 @@ mod tests {
 
     #[test]
     fn a_look_says_what_is_there() {
-        let mut rig = rig("look");
-        assert_eq!(look(&mut rig.places), (false, false));
-        rig.places.set_up().unwrap();
-        assert_eq!(look(&mut rig.places), (true, true));
+        let rig = rig("look");
+        assert_eq!(look(&rig.places), (false, false));
+        rig.places.set_up(false).unwrap();
+        assert_eq!(look(&rig.places), (true, true));
         assert_eq!(rig.places.remove(false).unwrap(), Removed::Gone);
-        assert_eq!(look(&mut rig.places), (false, false));
+        assert_eq!(look(&rig.places), (false, false));
         std::fs::write(&rig.target, "another").unwrap();
-        assert_eq!(look(&mut rig.places), (true, false));
+        assert_eq!(look(&rig.places), (true, false));
         std::fs::remove_file(&rig.shipped).unwrap();
         assert!(matches!(rig.places.look(), CommandLine::NotShipped));
     }
@@ -282,32 +279,32 @@ mod tests {
     /// An entry that stayed when somebody deleted the copy can be taken out still.
     #[test]
     fn what_is_left_in_the_search_path_can_be_removed() {
-        let mut rig = rig("entry");
-        rig.places.set_up().unwrap();
+        let rig = rig("entry");
+        rig.places.set_up(false).unwrap();
         std::fs::remove_file(&rig.target).unwrap();
         // Only Windows has an entry of the app's.
-        assert_eq!(look(&mut rig.places), (false, cfg!(windows)));
+        assert_eq!(look(&rig.places), (false, cfg!(windows)));
         let folder = rig.target.parent().unwrap();
         assert_eq!(rig.places.remove(false).unwrap(), Removed::Gone);
         assert!(!platform::is_in_search_path(rig.key.0, folder));
-        assert_eq!(look(&mut rig.places), (false, false));
+        assert_eq!(look(&rig.places), (false, false));
     }
 
     /// The panel said nothing of a file there. It came since.
     #[test]
     fn what_the_person_was_not_told_of_is_not_replaced() {
-        let mut rig = rig("told");
-        assert_eq!(look(&mut rig.places), (false, false));
+        let rig = rig("told");
+        assert_eq!(look(&rig.places), (false, false));
         std::fs::create_dir(rig.target.parent().unwrap()).unwrap();
         std::fs::write(&rig.target, "another").unwrap();
-        assert_eq!(rig.places.set_up().unwrap(), SetUp::FileCame);
+        assert_eq!(rig.places.set_up(false).unwrap(), SetUp::FileCame);
         assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "another");
         let folder = rig.target.parent().unwrap();
         assert_eq!(folder.read_dir().unwrap().count(), 1, "the copy is left");
         assert!(!platform::is_in_search_path(rig.key.0, folder));
         // The next panel says so, and then it may be.
-        assert_eq!(look(&mut rig.places), (true, false));
-        rig.places.set_up().unwrap();
+        assert_eq!(look(&rig.places), (true, false));
+        rig.places.set_up(true).unwrap();
         assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "ours");
     }
 
@@ -344,7 +341,7 @@ mod tests {
     fn leaves_nothing(rig: &Rig, folder: &Path) {
         let (shipped, target) = (rig.shipped.clone(), folder.join("reachshell"));
         let places = Places::of_a_test(shipped, target, rig.key.0);
-        let told = places.set_up();
+        let told = places.set_up(false);
         assert!(!folder.exists(), "{}: {told:?}", folder.display());
         told.unwrap_err();
     }
@@ -399,7 +396,7 @@ mod tests {
     #[test]
     fn a_search_path_that_cannot_be_read_keeps_the_copy() {
         let rig = rig("unread");
-        rig.places.set_up().unwrap();
+        rig.places.set_up(false).unwrap();
         rig.key.has_no_text();
         for although_other in [false, true] {
             rig.places.remove(although_other).unwrap_err();
@@ -411,9 +408,9 @@ mod tests {
     #[test]
     fn an_elevated_app_has_no_places() {
         let here = std::env::current_exe().unwrap();
-        let mut places = Places::of(here.parent(), true);
+        let places = Places::of(here.parent(), true);
         assert!(matches!(places.look(), CommandLine::Elevated));
-        for refused in [places.set_up().err(), places.remove(true).err()] {
+        for refused in [places.set_up(false).err(), places.remove(true).err()] {
             let kind = refused.map(|error| error.kind());
             assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
         }
@@ -423,9 +420,9 @@ mod tests {
     #[test]
     fn an_app_that_is_at_the_target_has_nothing_to_copy_or_remove() {
         let rig = rig("itself");
-        let mut places = Places::of_a_test(rig.shipped.clone(), rig.shipped.clone(), rig.key.0);
-        assert_eq!(look(&mut places), (false, false));
-        assert_eq!(places.set_up().unwrap(), SetUp::WasThere);
+        let places = Places::of_a_test(rig.shipped.clone(), rig.shipped.clone(), rig.key.0);
+        assert_eq!(look(&places), (false, false));
+        assert_eq!(places.set_up(false).unwrap(), SetUp::WasThere);
         let folder = rig.shipped.parent().unwrap();
         let is_found = platform::is_in_search_path(rig.key.0, folder);
         assert_eq!(is_found, cfg!(windows), "its folder");

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::setup::RelaySetup;
 
-use super::tests::{at_end, at_start, invite_ready, nothing, offer, on_every_screen, start};
+use super::tests::{
+    at_end, at_start, invite_ready, nothing, offer, on_every_screen, opens_settings, start,
+};
 use super::*;
 use crate::screen::{Problem, SettingsFile, SettingsScreen, Source, relay_of};
 
@@ -45,7 +47,7 @@ fn relay_from(source: Source) -> SetupAtStart {
 
 fn at_settings(now: Instant) -> App {
     let mut app = at_start(now);
-    nothing(&app.action(Action::OpenSettings, now));
+    opens_settings(&mut app, now);
     app
 }
 
@@ -637,7 +639,7 @@ fn a_disk_that_does_not_answer_holds_nobody() {
         }
         assert_eq!(offer(&app, Control::GetHelp), Some(false));
         assert_eq!(offer(&app, Control::Settings), Some(true));
-        nothing(&app.action(Action::OpenSettings, now));
+        opens_settings(&mut app, now);
         settings(&app);
         gives_none(&mut app);
         let effects = app.action(Action::SetLanguage(Language::De), now);

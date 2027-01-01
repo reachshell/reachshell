@@ -103,6 +103,32 @@ fn a_panel_that_asks_again_has_just_come_too() {
     }
 }
 
+/// A late look finds something else than the settings show. What it takes away or brings
+/// back moves the controls above, and nobody's hand is there by then.
+#[test]
+fn settings_that_a_look_has_changed_have_just_come_too() {
+    let now = Instant::now();
+    for language in LANGUAGES {
+        let words = |text: Text| text.in_language(language);
+        for [before, after] in [
+            [offered(), CommandLine::NotShipped],
+            [CommandLine::NotShipped, offered()],
+        ] {
+            let mut window = Window::quick(settings_that_found(language, before));
+            window.happens(|app, _| {
+                app.report(Report::CommandLineIs(after), now);
+            });
+            window.harness.step();
+            let at = window.control(words(Text::ReplaceSetup)).rect.center();
+            window.tap(at);
+            are(&window.actions(), &[]);
+            window.pass(0.6);
+            window.tap(at);
+            are(&window.actions(), &[Action::ReplaceSetup]);
+        }
+    }
+}
+
 /// Of what the person did so far, this was the last.
 fn are_last(window: &mut Window, expected: &[Action]) {
     let actions = window.actions();

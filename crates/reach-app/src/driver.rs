@@ -354,7 +354,8 @@ impl Shared {
                     | Effect::StoreSetup(_)
                     | Effect::ForgetSetup
                     | Effect::RestartElevated
-                    | Effect::SetUpCommandLine
+                    | Effect::LookAtCommandLine
+                    | Effect::SetUpCommandLine { .. }
                     | Effect::RemoveCommandLine { .. }
                     | Effect::Exit => model.for_window.keep(effect),
                 }

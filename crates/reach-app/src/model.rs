@@ -374,9 +374,16 @@ pub enum Effect {
     /// Ask the system to start the app as administrator, which asks the person.
     /// Answered with [`Report::Elevation`], and until then no host can be started.
     RestartElevated,
+    /// Look what there is of the command-line program. Answered with
+    /// [`Report::CommandLineIs`], for which nothing waits.
+    LookAtCommandLine,
     /// Copy the command-line program to its place, and have terminals find it. Answered
     /// with [`Report::CommandLineSetUp`], and until then no host can be started.
-    SetUpCommandLine,
+    SetUpCommandLine {
+        /// Whether a file that is there may be replaced: the panel said so, which the
+        /// person agreed to. What was found since does not count.
+        may_replace: bool,
+    },
     /// Take it away again. Answered with [`Report::CommandLineRemoved`], as above.
     RemoveCommandLine {
         /// Also if the file there is not the one that came with the app. The person said
@@ -465,8 +472,8 @@ pub enum Report {
     /// again, if it goes on.
     Elevation(Elevation),
     /// What there is of the command-line program now, as in [`Start::command_line`].
-    /// Comes before each of the next two: whoever carried it out has looked again, also
-    /// if it failed.
+    /// The answer to [`Effect::LookAtCommandLine`]. Comes before each of the next two as
+    /// well: whoever carried it out has looked again, also if it failed.
     CommandLineIs(CommandLine),
     /// Whether the command line was set up.
     CommandLineSetUp(Result<SetUp, String>),
@@ -1041,7 +1048,11 @@ impl App {
             }
             Action::OpenSettings => {
                 self.show_settings();
-                Vec::new()
+                if self.start.elevated {
+                    return Vec::new();
+                }
+                // It can have been removed or come by another hand since the last look.
+                vec![Effect::LookAtCommandLine]
             }
             Action::LeaveSettings => {
                 let is_within = match &self.screen {
@@ -1072,8 +1083,15 @@ impl App {
                 Vec::new()
             }
             Action::ConfirmSetUp => {
+                let may_replace = matches!(
+                    &self.screen,
+                    Screen::Settings(SettingsScreen {
+                        command_line: CommandLine::Asking { replaces: true, .. },
+                        ..
+                    })
+                );
                 self.asks_the_disk(Order::SetUp, now);
-                vec![Effect::SetUpCommandLine]
+                vec![Effect::SetUpCommandLine { may_replace }]
             }
             Action::RemoveCommandLine | Action::ConfirmRemove => {
                 let although_other = action == Action::ConfirmRemove;
@@ -1273,8 +1291,16 @@ impl App {
             }
             Report::Elevation(elevation) => self.elevation(elevation),
             Report::CommandLineIs(now) => {
-                if !self.start.elevated {
-                    self.start.command_line = now;
+                if self.start.elevated {
+                    return Vec::new();
+                }
+                self.start.command_line = now.clone();
+                // A panel stays: it is what the person is reading, or an answer.
+                if let Screen::Settings(settings) = &mut self.screen
+                    && !settings.command_line.is_panel()
+                {
+                    settings.command_line = now;
+                    self.raise();
                 }
                 Vec::new()
             }
@@ -2171,6 +2197,16 @@ pub(crate) mod tests {
     #[track_caller]
     pub(crate) fn nothing(effects: &[Effect]) {
         assert!(effects.is_empty(), "{effects:?}");
+    }
+
+    /// Opens the settings, which ask for a look at the command line and for nothing else.
+    #[track_caller]
+    pub(crate) fn opens_settings(app: &mut App, now: Instant) {
+        let effects = app.action(Action::OpenSettings, now);
+        assert!(
+            matches!(effects[..], [Effect::LookAtCommandLine]),
+            "{effects:?}"
+        );
     }
 
     #[track_caller]

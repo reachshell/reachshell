@@ -118,7 +118,7 @@ fn open() -> Over {
     let log_folder = log_folder(reach_host::state_dir());
     let system = sys_locale::get_locale();
     let app_dir = program.as_deref().and_then(Path::parent);
-    let mut places = Places::of(app_dir, reach_host::is_elevated());
+    let places = Places::of(app_dir, reach_host::is_elevated());
     let command_line = places.look();
     let (app, setup) = first(
         &store,

@@ -505,9 +505,9 @@ fn name(screen: &Screen) -> &'static str {
     match screen {
         Screen::Setup(_) => "setup",
         Screen::Settings(settings) => match settings.command_line {
-            CommandLine::NotShipped | CommandLine::Elevated | CommandLine::Offered { .. } => {
-                "settings"
-            }
+            CommandLine::Elevated | CommandLine::Offered { .. } => "settings",
+            // With a sentence more, for which other controls move. A look can bring it.
+            CommandLine::NotShipped => "settings without a command line",
             CommandLine::Asking {
                 replaces: false, ..
             } => "set up the command line",

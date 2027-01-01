@@ -1,5 +1,5 @@
-//! Carries out what the app keeps on the disk, on a thread of its own: a disk can
-//! take its time, and "Disconnect" cannot. One thread and not one for each order,
+//! Carries out what the app keeps on the disk or wants to know of it, on a thread of its
+//! own: a disk can take its time, and "Disconnect" cannot. One thread and not one for each order,
 //! so that of two the later one stays.
 
 use std::io;
@@ -16,13 +16,25 @@ pub(crate) enum Keep {
     Language(Language),
     Setup(Zeroizing<String>),
     NoSetup,
-    CommandLine,
-    NoCommandLine { although_other: bool },
+    /// Nothing is kept: the app is told what there is.
+    ALookAtCommandLine,
+    CommandLine {
+        may_replace: bool,
+    },
+    NoCommandLine {
+        although_other: bool,
+    },
 }
 
 impl Keep {
-    fn is_language(&self) -> bool {
-        matches!(self, Self::Language(_))
+    /// Whether this makes one needless that waits before it: the language that was chosen
+    /// last counts, and the last look sees what one before it would have.
+    fn takes_the_place_of(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::Language(_), Self::Language(_))
+                | (Self::ALookAtCommandLine, Self::ALookAtCommandLine)
+        )
     }
 }
 
@@ -43,8 +55,8 @@ struct Desk {
 
 #[derive(Default)]
 struct Waiting {
-    /// At most one for the language, the newest, and one other: of those the app gives
-    /// none before the answer to the last.
+    /// At most one for the language and one look, the newest, and one other: of those the
+    /// app gives none before the answer to the last.
     orders: Vec<Keep>,
     /// Whether the thread is at one that it took.
     is_busy: bool,
@@ -88,10 +100,10 @@ impl Settings {
     /// # Errors
     ///
     /// The system gives no thread. Nobody would answer the app then.
-    pub(crate) fn new(store: Store, driver: Driver, mut places: Places) -> io::Result<Self> {
+    pub(crate) fn new(store: Store, driver: Driver, places: Places) -> io::Result<Self> {
         let drives = driver.clone();
         Self::over(driver, move |what| {
-            carry_out(&store, &drives, &mut places, what)
+            carry_out(&store, &drives, &places, what)
         })
     }
 
@@ -113,13 +125,11 @@ impl Settings {
         Ok(Self(Arc::new(Hand(desk))))
     }
 
-    /// Has this kept, without waiting for it. A language takes the place of one that
-    /// still waits, for whose answer nobody does. Everything else has its turn.
+    /// Has this kept, without waiting for it. A language or a look takes the place of one
+    /// that still waits, for whose answer nobody does. Everything else has its turn.
     pub(crate) fn keep(&self, what: Keep) {
         let mut waiting = self.0.0.waiting();
-        waiting
-            .orders
-            .retain(|one| !(one.is_language() && what.is_language()));
+        waiting.orders.retain(|one| !what.takes_the_place_of(one));
         waiting.orders.push(what);
         drop(waiting);
         self.0.0.changed.notify_all();
@@ -139,7 +149,7 @@ impl Settings {
     }
 }
 
-fn carry_out(store: &Store, driver: &Driver, places: &mut Places, what: Keep) -> Report {
+fn carry_out(store: &Store, driver: &Driver, places: &Places, what: Keep) -> Report {
     let words = |error: io::Error| error.to_string();
     match what {
         Keep::Language(language) => {
@@ -166,8 +176,9 @@ fn carry_out(store: &Store, driver: &Driver, places: &mut Places, what: Keep) ->
                 beside,
             }
         }
-        Keep::CommandLine => {
-            let done = places.set_up().map_err(words);
+        Keep::ALookAtCommandLine => Report::CommandLineIs(places.look()),
+        Keep::CommandLine { may_replace } => {
+            let done = places.set_up(may_replace).map_err(words);
             driver.report(Report::CommandLineIs(places.look()));
             Report::CommandLineSetUp(done)
         }
@@ -185,7 +196,7 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    use reach_app::{Action, App, CommandLine, Found, Frame, Screen, Text};
+    use reach_app::{Action, App, CommandLine, Control, Found, Frame, Screen, Text};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
@@ -385,6 +396,28 @@ mod tests {
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [Language::De]);
     }
 
+    /// A disk that hangs while the settings are opened again and again gets one look for it.
+    #[tokio::test]
+    async fn looks_that_wait_do_not_pile_up() {
+        let rig = Rig::new(Store::new(None, None));
+        let (goes_on, waits) = channel::<()>();
+        let (tell, told) = channel();
+        let settings = Settings::over(rig.driver.clone(), move |what| {
+            tell.send(matches!(what, Keep::ALookAtCommandLine)).unwrap();
+            let _ = waits.recv_timeout(PATIENCE);
+            Report::LanguageStored(Ok(()))
+        })
+        .unwrap();
+        settings.keep(Keep::CommandLine { may_replace: false });
+        assert_eq!(told.recv_timeout(PATIENCE), Ok(false));
+        for _ in 0..50 {
+            settings.keep(Keep::ALookAtCommandLine);
+        }
+        drop(goes_on);
+        assert!(settings.finish(PATIENCE));
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [true]);
+    }
+
     /// A switch of the language does not cost what was pasted, nor does anything else.
     #[tokio::test]
     async fn a_language_does_not_take_the_place_of_a_setup_text() {
@@ -392,7 +425,7 @@ mod tests {
         let (goes_on, waits) = channel::<()>();
         let (tell, told) = channel();
         let settings = Settings::over(rig.driver.clone(), move |what| {
-            tell.send(what.is_language()).unwrap();
+            tell.send(matches!(what, Keep::Language(_))).unwrap();
             let _ = waits.recv_timeout(PATIENCE);
             Report::LanguageStored(Ok(()))
         })
@@ -400,7 +433,7 @@ mod tests {
         settings.keep(Keep::Language(Language::En));
         assert_eq!(told.recv_timeout(PATIENCE), Ok(true));
         settings.keep(Keep::Setup(setup().encode()));
-        settings.keep(Keep::CommandLine);
+        settings.keep(Keep::CommandLine { may_replace: false });
         settings.keep(Keep::Language(Language::De));
         drop(goes_on);
         assert!(settings.finish(PATIENCE));
@@ -415,7 +448,7 @@ mod tests {
         let target = place.path().join("bin").join("reachshell");
         std::fs::write(&shipped, "ours").unwrap();
         let key = OwnKey::new("thread");
-        let mut places = Places::of_a_test(shipped, target.clone(), key.0);
+        let places = Places::of_a_test(shipped, target.clone(), key.0);
         let app = settings_that_found(Language::En, places.look());
         let mut rig = Rig::over(app, Store::new(None, None), places);
         let panel = |is_so: fn(&CommandLine) -> bool| move |screen: &Screen| matches!(screen, Screen::Settings(one) if is_so(&one.command_line));
@@ -456,6 +489,37 @@ mod tests {
             )
         });
         rig.until("fresh look", nothing).await;
+    }
+
+    /// Somebody removed the copy by hand while the app was open.
+    #[tokio::test]
+    async fn the_settings_say_what_is_there_when_they_are_opened() {
+        let place = tempfile::tempdir().unwrap();
+        let (shipped, target) = (place.path().join("ours"), place.path().join("there"));
+        std::fs::write(&shipped, "ours").unwrap();
+        std::fs::write(&target, "ours").unwrap();
+        let key = OwnKey::new("again");
+        let places = Places::of_a_test(shipped, target.clone(), key.0);
+        let app = settings_that_found(Language::En, places.look());
+        let mut rig = Rig::over(app, Store::new(None, None), places);
+        let can_remove = |rig: &Rig| {
+            let offers = rig.driver.frame(0..0).offers;
+            offers
+                .iter()
+                .any(|one| one.control == Control::RemoveCommandLine)
+        };
+        assert!(can_remove(&rig));
+        rig.does(Action::LeaveSettings);
+        std::fs::remove_file(&target).unwrap();
+        rig.does(Action::OpenSettings);
+        assert!(rig.settings.finish(PATIENCE));
+        assert!(!can_remove(&rig), "nothing is there");
+        // And the other way.
+        rig.does(Action::LeaveSettings);
+        std::fs::write(&target, "another").unwrap();
+        rig.does(Action::OpenSettings);
+        assert!(rig.settings.finish(PATIENCE));
+        assert!(can_remove(&rig));
     }
 
     #[tokio::test]
