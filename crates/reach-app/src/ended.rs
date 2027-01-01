@@ -1,7 +1,7 @@
 //! What the host person reads when a session or an attempt is over.
 //!
 //! Every sentence here has to be true in each case that leads to it: "Nobody has
-//! access to this computer any more." is what a person relies on.
+//! access to this computer through reachshell any more." is what a person relies on.
 
 use std::error::Error as _;
 use std::path::Path;
