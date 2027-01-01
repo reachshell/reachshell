@@ -1042,12 +1042,17 @@ async fn a_command_does_not_inherit_the_relay_token() {
         }
         return;
     }
+    let variables = [(CHILD, "1"), (TOKEN, "sekret-relay-token")];
+    run_again("a_command_does_not_inherit_the_relay_token", &variables).await;
+}
+
+/// The same test in a process of its own, a host program with these variables.
+async fn run_again(test: &str, variables: &[(&str, &str)]) {
     let output = tokio::time::timeout(
         PATIENCE,
         tokio::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "a_command_does_not_inherit_the_relay_token"])
-            .env(CHILD, "1")
-            .env(TOKEN, "sekret-relay-token")
+            .args(["--exact", test])
+            .envs(variables.iter().copied())
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
             .output(),
@@ -1061,4 +1066,45 @@ async fn a_command_does_not_inherit_the_relay_token() {
         "{said}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Only an elevated host on Windows keeps variables that load code from its
+/// shells, see `tests/elevated.rs`. For one that is not elevated, who can set them
+/// has its rights already, and the person may need them.
+#[tokio::test]
+async fn a_host_that_is_not_elevated_passes_its_environment_on() {
+    const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT_CHILD";
+    // For the shell every system has: `pwsh` would look for the file.
+    const PLANTED: [(&str, &str); 7] = [
+        (CHILD, "1"),
+        ("COR_PROFILER", "given-1"),
+        ("CORECLR_PROFILER", "given-2"),
+        ("COMPlus_Given", "given-3"),
+        ("DOTNET_STARTUP_HOOKS", "given-4"),
+        ("BASH_ENV", "given-5"),
+        ("ENV", "given-6"),
+    ];
+    if cfg!(windows) && reach_host::is_elevated() {
+        eprintln!("SKIPPED: this process is elevated");
+        return;
+    }
+    if std::env::var_os(CHILD).is_none() {
+        run_again(
+            "a_host_that_is_not_elevated_passes_its_environment_on",
+            &PLANTED,
+        )
+        .await;
+        return;
+    }
+    let list = native(
+        "env\n",
+        "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }\n",
+    );
+    let output = run(NATIVE, list).await;
+    assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)));
+    let said = output.text();
+    for (name, value) in PLANTED {
+        let line = format!("{name}={value}");
+        assert!(said.lines().any(|said| said == line), "{line}: {said}");
+    }
 }

@@ -14,7 +14,7 @@
 
 **Scope:** Milestone 3 only. Not in this plan: "Give help" in the window, installers, signing, a public download, screen-reader support, a tray icon or any hidden mode, a terminal fallback inside the app.
 
-**Awaiting the user's yes** (each marked **Proposed** where it stands): Task 26 (part D of the hardening), and the fallback for Wayland in Task 1.
+**Awaiting the user's yes** (marked **Proposed** where it stands): the fallback for Wayland in Task 1. Task 26 (part D of the hardening) was proposed too; the user decided for it on 2026-12-29.
 
 ## Global Constraints
 
@@ -1022,9 +1022,9 @@ Design: part C, approved by the user; then invariant 11 and the documents of A, 
 - [ ] **Step 4:** Run: pass. Guards seen red: `out_of_reach` returning `true` always; `find_shell` returning the unresolved path.
 - [ ] **Step 5: Documents.** ADR 0016 with the four options not taken, and which installations an elevated host no longer uses. Threat 19: the gaps closed, the tests by name, what Step 0 of Task 23 found about a mapping, and what remains as the design lists it; the sentence "nothing here hardens either" goes. Invariant 11 in the threat model, its test in `testing.md`'s invariant row. Overview, "Commands": the folder of an elevated Windows host, held and read back, where shells and the system directory come from. Commit `fix(reach-host): shells from places the system names, and only safe ones for an elevated host`.
 
-### Task 26: **Proposed, awaiting the user's yes** — an elevated host's shells start without the variables that load code
+### Task 26: An elevated host's shells start without the variables that load code
 
-Design: part D. It changes the runner's rule that a command gets the host program's environment unchanged, so it is not started without the user's yes. Nothing else rests on it: if the answer is no, this task is dropped, the variables stay in threat 19's "what remains" as Task 25 wrote them, and no other task changes.
+Design: part D, **decided by the user on 2026-12-29**. It changes the runner's rule that a command gets the host program's environment unchanged, for an elevated Windows host and for the variables listed here and no others. No other task rests on it.
 
 **Files:**
 - Modify: `crates/reach-host/src/runner/{mod.rs,shell.rs}`, `docs/architecture/{overview.md,threat-model.md}`, `docs/adr/0016-command-files-of-an-elevated-host.md`
