@@ -1,6 +1,6 @@
 # reachshell — the helper's side of the app: giving help from a window
 
-Date: 2027-01-01 · Status: approach and screens decided by the maintainer on 2027-01-01 ("Decided by the maintainer" below); revised the same day after a builder's check against the code, and again with the maintainer's answers to the open points and approval of the sentences; the author's calls and the sentences new in revision 2 wait for the maintainer's review · Builds on: [milestone 3, the app](2026-12-29-reachshell-m3-host-app-design.md), whose rules for the window hold here too unless this document says otherwise.
+Date: 2027-01-01 · Status: approach and screens decided by the maintainer on 2027-01-01 ("Decided by the maintainer" below); revised the same day after a builder's check against the code, and again with the maintainer's answers to the open points and approval of the sentences; the design as a whole and the sentences new in revision 2 approved by the maintainer on 2027-01-01 · Builds on: [milestone 3, the app](2026-12-29-reachshell-m3-host-app-design.md), whose rules for the window hold here too unless this document says otherwise.
 
 Vocabulary: [GLOSSARY.md](../../../GLOSSARY.md). Shape today: [architecture overview](../../architecture/overview.md). Attacks and defences: [threat model](../../architecture/threat-model.md). The work starts from `main` at `5db7977`.
 
@@ -668,7 +668,9 @@ With the code, in the same change, except ADR 0019, which comes with this docume
 
 Session names, paths and relay names stand in widgets or pieces of their own, as today, except in the sentence for the agent and in "Connected · session {name}": the closed set of values a sentence takes gets the session name, whose characters are checked.
 
-### New in revision 2, for approval
+### New in revision 2
+
+**Approved by the maintainer on 2027-01-01** as they stand here; they are not reworded.
 
 None of the approved sentences had to change. Existing sentences of the host's side that are used unchanged: "The address of the relay was not found. …", "There is no connection to the relay. …", "The relay has too many connections at the moment.", "The relay cannot be used at the moment." The other three of that kind tell the reader to ask the person who helps, so a helper gets their own.
 
@@ -696,7 +698,7 @@ None of the approved sentences had to change. Existing sentences of the host's s
 
 ## Open points for the maintainer
 
-1. **The sentences new in revision 2**, in the table above. Everything else that was open is decided (35 to 40).
+None. The sentences new in revision 2 and the design as a whole were approved on 2027-01-01; everything else that was open is decided (35 to 40).
 
 ## Order of work
 
