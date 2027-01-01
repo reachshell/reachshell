@@ -432,12 +432,15 @@ async fn starts_every_shell_with_planted_variables() {
         println!("\n{WENT}{shell} ran");
         let found: Vec<&str> = said.lines().filter(|line| line.contains(PLANTED)).collect();
         // The rest of the environment is there, and what an elevated host adds.
-        let upper = said.to_ascii_uppercase();
-        let rest = ["PATH=", "KEPT-VALUE", "NODEFAULTCURRENTDIRECTORYINEXEPATH="];
-        let missing: Vec<&str> = rest
+        let names = names_in(&said);
+        let rest = ["PATH", "ENVIRONMENT", "NODEFAULTCURRENTDIRECTORYINEXEPATH"];
+        let mut missing: Vec<&str> = rest
             .into_iter()
-            .filter(|part| !upper.contains(part))
+            .filter(|name| !names.iter().any(|there| there == name))
             .collect();
+        if !said.contains("kept-value") {
+            missing.push("kept-value");
+        }
         if ended != Exit::Code(0) || !found.is_empty() || !missing.is_empty() {
             wrong.push(format!(
                 "{shell}: {ended:?}, {found:?}, without {missing:?}"
@@ -445,6 +448,26 @@ async fn starts_every_shell_with_planted_variables() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The whole names of the variables that a shell listed, in capitals. The end of
+/// one name can be another, so that a look for `PATH=` in the text finds more.
+fn names_in(said: &str) -> Vec<String> {
+    let name = |line: &str| {
+        // The words before it are those of `bash`, and of `bash` as `sh`.
+        let line = line.strip_prefix("declare -x ").unwrap_or(line);
+        let line = line.strip_prefix("export ").unwrap_or(line);
+        Some(line.split_once('=')?.0.to_ascii_uppercase())
+    };
+    said.lines().filter_map(name).collect()
+}
+
+#[test]
+fn a_name_is_not_found_in_a_longer_one() {
+    for before in ["", "declare -x ", "export "] {
+        let said = format!("{before}Path=a=b\r\n{before}NoDefaultInExePath=1\r\nno name\r\n");
+        assert_eq!(names_in(&said), ["PATH", "NODEFAULTINEXEPATH"]);
+    }
 }
 
 /// A program that is not elevated can set variables for its user, and an elevated
@@ -542,36 +565,54 @@ async fn starts_a_shell_from_odd_names() {
     let Some(folder) = std::env::var_os(PLANTED_VARIABLES).map(PathBuf::from) else {
         return;
     };
-    let given: Vec<String> = std::env::vars_os()
+    let mut given: Vec<String> = std::env::vars_os()
         .map(|(_, value)| value.to_string_lossy().into_owned())
         .filter(|value| value.starts_with(PLANTED) || value.starts_with("kept-"))
         .collect();
     println!("\n{WENT}given {given:?}");
-    // Three spellings of one name, each by itself.
-    for value in ["planted-1", "planted-2", "planted-3", "kept-3"] {
-        assert!(given.iter().any(|given| given == value), "{value}");
-    }
+    // Every one that has a value, also the three spellings of one name. One that
+    // did not arrive is one of which nothing below says anything.
+    given.sort();
+    let planted = (1..=8).map(|n| format!("{PLANTED}{n}"));
+    let kept = (1..=3).map(|n| format!("kept-{n}"));
+    assert_eq!(given, kept.chain(planted.clone()).collect::<Vec<_>>());
     // Windows does not take the long s for an s when it compares names, so this
     // one is none that the runtime reads.
     assert_eq!(std::env::var_os("COMPLUS_Kept"), None);
 
-    // What a shell gets if nothing is removed but a variable that is not there.
+    // The control: the same list shows each of them in a shell that gets all there
+    // is. So one that it does not show below was removed, and not dropped by
+    // Windows or by the shell.
     let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
-    let plain = Command::new(system.join("cmd.exe"))
-        .args(["/D", "/C", "set"])
-        .env_remove("REACH_HOST_NO_SUCH_VARIABLE")
-        .output()
-        .unwrap();
-    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
-    assert!(plain.to_ascii_uppercase().contains("BASH_ENV=PLANTED-"));
+    let lists = |change: fn(&mut Command)| {
+        let mut shell = Command::new(system.join("cmd.exe"));
+        shell.args(["/D", "/C", "set"]);
+        change(&mut shell);
+        String::from_utf8_lossy(&shell.output().unwrap().stdout).into_owned()
+    };
+    let plain = lists(|_| {});
+    let dropped: Vec<String> = planted
+        .clone()
+        .filter(|value| !plain.contains(value.as_str()))
+        .collect();
+    assert!(dropped.is_empty(), "{dropped:?}: {plain}");
+    // If only a variable is removed that is not there. The standard library then
+    // makes the list anew, with one of the three spellings.
+    let anew = lists(|shell| {
+        shell.env_remove("REACH_HOST_NO_SUCH_VARIABLE");
+    });
+    let shown: Vec<String> = planted
+        .filter(|value| anew.contains(value.as_str()))
+        .collect();
+    assert_eq!(shown.len(), 6, "{shown:?}: {anew}");
 
     let runner = Runner::in_directory(&folder.join("files")).unwrap();
     let (ended, said) = said_by(&runner, Shell::Cmd, "@set\r\n").await.unwrap();
     assert_eq!(ended, Exit::Code(0), "{said}");
     let found: Vec<&str> = said.lines().filter(|line| line.contains(PLANTED)).collect();
     assert!(found.is_empty(), "{found:#?}");
-    for kept in given.iter().filter(|value| value.starts_with("kept-")) {
-        assert!(said.contains(kept.as_str()), "{kept}: {said}");
+    for kept in ["kept-1", "kept-2", "kept-3"] {
+        assert!(said.contains(kept), "{kept}: {said}");
     }
 }
 
