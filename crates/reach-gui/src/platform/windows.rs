@@ -350,7 +350,9 @@ pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
     while buffer.last() == Some(&0) {
         buffer.pop();
     }
-    Ok((String::from_utf16_lossy(&buffer), kind))
+    let path = String::from_utf16(&buffer).ok();
+    let path = path.filter(|path| !path.contains('\0'));
+    Ok((path.ok_or_else(|| error(ERROR_BAD_ENVIRONMENT))?, kind))
 }
 
 /// Writes it, as a value of this type, and tells the programs that run if it is the one
