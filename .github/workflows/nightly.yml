@@ -166,7 +166,7 @@ jobs:
             echo "::group::round $round"
             cargo test --workspace --locked
             echo "::endgroup::"
-          done
+          done 2>&1 | tee -a "$RUNNER_TEMP/tests.log"
       - name: Five times with every core busy
         shell: bash
         run: |
@@ -181,4 +181,13 @@ jobs:
             echo "::group::busy round $round"
             cargo test --workspace --locked
             echo "::endgroup::"
-          done
+          done 2>&1 | tee -a "$RUNNER_TEMP/tests.log"
+      - name: Keep the test output of the project's own Mac
+        # Also of a run that ran out of time: a test that hangs is in there. It
+        # is as public as the log of the job.
+        if: (failure() || cancelled()) && runner.environment == 'self-hosted'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-output-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tests.log
+          retention-days: 14

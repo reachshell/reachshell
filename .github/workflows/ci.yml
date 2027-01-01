@@ -52,7 +52,22 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
+        if: runner.environment != 'self-hosted'
         run: cargo test --workspace --locked
+      - name: Test on the project's own Mac
+        # The same, with the output in a file as well, for the step after it.
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: cargo test --workspace --locked 2>&1 | tee "$RUNNER_TEMP/tests.log"
+      - name: Keep the test output of the project's own Mac
+        # Also of a run that ran out of time: a test that hangs is in there. It
+        # is as public as the log of the job.
+        if: (failure() || cancelled()) && runner.environment == 'self-hosted'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-output-macos-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tests.log
+          retention-days: 14
       - name: Test as root
         # The named tests only, built as the runner's user and run by `sudo`.
         # They make their own HOME and remove what they leave in /var/lib and
