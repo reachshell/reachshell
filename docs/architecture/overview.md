@@ -390,29 +390,37 @@ This is what is built into the program. Nothing depends on `reachshell` or `reac
 
 Tests cross these lines, as development dependencies only: the tests of `reach-client` play a host with parts of `reach-host`, those of `reach-term` and `reach-app` drive them with `reach-client`, those of `reach-gui` bring the app to its screens with events of `reach-host` and types of `reach-proto`, and end whole programs with the relay, helper and process checks of `reach-e2e`, those of `reach-host` and `reach-tunnel` run a `reach-relay`, and `reach-e2e` and the fuzz workspace take what they need of all of them.
 
-Platform-specific code sits in a `platform` module inside the crate that needs it, with one file per operating system; the one for the system is chosen when the crate is built, and the rest of the crate sees the same names whichever it is. In the runner of `reach-host` those names are a trait that each file implements; in `reach-transfer`, `reach-client`, `reach-audit` and the rest of `reach-host` each file has types and functions of the same names, which the module re-exports.
+Platform-specific code sits in a `platform` module inside the crate that needs it, with one file per operating system; the one for the system is chosen when the crate is built, and the rest of the crate sees the same names whichever it is. In the runner of `reach-host` those names are traits that each file implements; in `reach-transfer`, `reach-client`, `reach-audit`, `reach-app`, `reach-gui`, `reachshell` and the rest of `reach-host` each file has types and functions of the same names, which the module re-exports. In `reach-tunnel` and `reach-relay`, where only a few lines differ, the module is a single file.
 
 ## Repository layout
 
 ```
 AGENTS.md                 working agreement for agents and contributors
 GLOSSARY.md               the project's vocabulary
+CONTRIBUTING.md           before a first pull request; CLA.md and CLA-SIGNERS.md
 Cargo.toml                workspace, shared lints, shared dependency versions
 rust-toolchain.toml       pinned toolchain
+clippy.toml               what the lints allow in tests, and the calls they refuse
 deny.toml                 cargo-deny policy
+.cargo/                   mutants.toml, what the nightly mutation run leaves out
+.github/                  workflows (every push, nightly, pre-release, CLA), Dependabot
+assets/                   the logo and the icons of the app
+packaging/                what goes into the pre-release downloads beside the
+                          programs, and the scripts that check the downloads
 crates/                   see above
 fuzz/                     cargo-fuzz targets (a workspace of its own)
 docs/
   architecture/           overview.md (this file), threat-model.md
   adr/                    decision records
   engineering/            rust-guidelines.md, testing.md
+  images/                 the pictures in the README
   superpowers/specs/      dated design documents
   superpowers/plans/      dated implementation plans
 ```
 
 ## Seams for later
 
-- **Paired devices:** authentication in `reach-host` asks one policy object "is this device key allowed, and is approval required?". v1 has a single policy (any key with the right one-time secret; approval required).
+- **Paired devices:** authentication in `reach-host` asks one policy object "is this device key allowed?". v1 has a single policy (any key with the right one-time secret). The policy has no say in approval, which is asked for in every session; a device that needs none would be a decision of its own.
 - **MCP:** a second front end in `reachshell` over `reach-client`, beside the CLI.
 - **Verified names:** attestations attached to a device key, shown in the approval dialog and written to the audit log.
 - **Managed server:** accounts, single sign-on, administration UI and installer arrive later as a control plane in its own crates. `reach-relay` stays the data plane and gains no knowledge of users; it consults one admission-policy trait (v1: optional access token) that the control plane will implement.

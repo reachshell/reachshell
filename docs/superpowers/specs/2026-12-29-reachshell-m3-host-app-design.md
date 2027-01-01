@@ -638,6 +638,8 @@ Tests named `as_elevated_…`, and the test of invariant 11, follow the rule for
 
 - **Wayland:** if no signal there tells "not asked to draw" from "hung", the app runs through X11 on Linux if that gives one; if neither does, the frame watch is off on that system and the documents and Settings say so.
 
+> **Note of 2027-01-01:** no work waits for that confirmation. The fallback was not built.
+
 ## Tests
 
 By the layers of [testing.md](../../engineering/testing.md). The window is thin over a model that is fully tested; a few tests of the drawn window close the gap between the two.
