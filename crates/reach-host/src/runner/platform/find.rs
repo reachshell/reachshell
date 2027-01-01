@@ -2,6 +2,7 @@
 //! system, and compiled for the tests of every system.
 
 use std::ffi::OsStr;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use reach_proto::exec::Shell;
@@ -27,17 +28,46 @@ pub(super) enum Found {
     Missing,
 }
 
+/// The program folders, as the system gave them.
+pub(super) fn known_programs(asked: io::Result<Vec<PathBuf>>) -> Vec<PathBuf> {
+    asked.unwrap_or_else(|error| {
+        tracing::warn!(%error, "no program folders: an elevated host finds no shell on the PATH");
+        Vec::new()
+    })
+}
+
+/// The folders directly below a program folder that programs without administrator
+/// rights can fill. Packages (MSIX) are installed for one user and by that user,
+/// into the first; the second has what a package lets its user change.
+const OF_PACKAGES: [&str; 2] = ["WindowsApps", "ModifiableWindowsApps"];
+
 /// Whether an elevated host may run the shell at `resolved`, a path without a link
 /// or junction in it: only under one of the program folders, which programs
-/// without administrator rights cannot write. The Windows directory is none of
-/// them, because it has folders that every user can write.
+/// without administrator rights cannot write, and not in one [`OF_PACKAGES`]. The
+/// Windows directory is none of them, because it has folders that every user can
+/// write.
 ///
-/// Compared name by name and exactly: both sides are as the system spells them, so
-/// no other case, short name or dot at the end is left in them.
+/// Compared name by name: both sides are as the system spells them, so no short
+/// name, no dot at the end and no junction is left in them. Where a folder has to
+/// be a program folder the case counts too; where it must not be one of packages
+/// neither the case does nor a stream named after it.
 fn out_of_reach(resolved: &Path, programs: &[PathBuf]) -> bool {
-    !programs
+    let of_packages = |below: &Path| {
+        let first = below.components().next();
+        first.is_none_or(|first| {
+            let first = first.as_os_str().to_string_lossy();
+            let name = first.split(':').next().unwrap_or_default();
+            OF_PACKAGES
+                .iter()
+                .any(|folder| name.eq_ignore_ascii_case(folder))
+        })
+    };
+    // Each one it is under, should one lie in another.
+    let mut below = programs
         .iter()
-        .any(|folder| resolved != folder && resolved.starts_with(folder))
+        .filter_map(|folder| resolved.strip_prefix(folder).ok())
+        .peekable();
+    below.peek().is_none() || below.any(of_packages)
 }
 
 /// The shell of commands that name none.
@@ -61,6 +91,17 @@ pub(super) fn find_shell(
     places: &Places,
     elevated: bool,
 ) -> Found {
+    search(shell, path, places, elevated, |file| file.canonicalize())
+}
+
+/// [`find_shell`] with what resolves the file that was found.
+fn search(
+    shell: Shell,
+    path: Option<&OsStr>,
+    places: &Places,
+    elevated: bool,
+    resolve: impl Fn(&Path) -> io::Result<PathBuf>,
+) -> Found {
     let in_system = |file: PathBuf| {
         if file.is_absolute() && file.is_file() {
             Found::Shell(file)
@@ -81,7 +122,12 @@ pub(super) fn find_shell(
     let system = places.system.canonicalize().ok();
     let mut seen = false;
     for file in candidates_on_path(name, path).filter(|file| file.is_file()) {
-        let resolved = file.canonicalize().ok();
+        let resolved = resolve(&file).ok();
+        if elevated && resolved.is_none() {
+            // Nobody can say where it is, so not that it is safe.
+            seen = true;
+            continue;
+        }
         // A `bash` in the system directory starts the Windows Subsystem for Linux,
         // which cannot read a `C:\` path and runs outside the job.
         if is_bash
@@ -264,6 +310,133 @@ mod tests {
         let path = OsString::from(dir(&installed));
         let found = find_shell(Shell::Pwsh, Some(&path), &none, true);
         assert_eq!(found, Found::OutOfReach, "without a program folder");
+    }
+
+    /// Any user can have a package installed, and some packages let the user change
+    /// what is in them.
+    #[test]
+    fn the_folders_of_packages_do_not_count() {
+        for folder in ["WindowsApps", "windowsapps", "ModifiableWindowsApps"] {
+            let computer = Computer::new();
+            let package = computer.has(&["Program Files", folder, "Name_1.0_x64__0"], "pwsh");
+            let find = |path: &[&Path]| computer.find(Shell::Pwsh, path, true);
+            assert_eq!(find(&[dir(&package)]), Found::OutOfReach, "{folder}");
+            assert_eq!(computer.default(&[dir(&package)], true), Shell::Powershell);
+            // By a way that does not have the name in it.
+            let junction = computer.folder(&["Program Files", "Shell"]);
+            link(&junction, dir(&package));
+            assert_eq!(find(&[&junction]), Found::OutOfReach, "{folder}");
+            // The search goes on, and who is not elevated has it as before.
+            let installed = computer.has(&["Program Files", "Real"], "pwsh");
+            let path = [dir(&package), dir(&installed)];
+            assert_eq!(find(&path), Found::Shell(installed.clone()));
+            let found = computer.find(Shell::Pwsh, &path, false);
+            assert_eq!(found, Found::Shell(package.clone()));
+        }
+    }
+
+    #[test]
+    fn the_folders_of_packages_are_told_by_their_names() {
+        let programs = [PathBuf::from("/Programs")];
+        let out = |path: &str| out_of_reach(Path::new(path), &programs);
+        for path in [
+            "/Programs/WindowsApps/a/pwsh",
+            "/Programs/WINDOWSAPPS/a/pwsh",
+            "/Programs/WindowsApps::$INDEX_ALLOCATION/a/pwsh",
+            "/Programs/modifiablewindowsapps/a/pwsh",
+            "/Programs",
+            "/programs/a/pwsh",
+        ] {
+            assert!(out(path), "{path}");
+        }
+        assert!(!out("/Programs/a/pwsh"));
+        assert!(!out("/Programs/a/WindowsApps/pwsh"));
+    }
+
+    /// Directly below a program folder that is, and by the whole name.
+    #[test]
+    fn a_folder_called_like_that_of_packages_elsewhere_counts() {
+        let computer = Computer::new();
+        for folder in [
+            &["Program Files", "Shell", "WindowsApps"][..],
+            &["Program Files", "WindowsApps2"],
+        ] {
+            let installed = computer.has(folder, "pwsh");
+            let found = computer.find(Shell::Pwsh, &[dir(&installed)], true);
+            assert_eq!(found, Found::Shell(installed.clone()));
+        }
+    }
+
+    /// Names that Windows takes for the folder of packages and that are not its name.
+    #[cfg(windows)]
+    #[test]
+    fn another_spelling_of_the_folder_of_packages_does_not_count() {
+        let computer = Computer::new();
+        let package = computer.has(&["Program Files", "WindowsApps", "Package"], "pwsh");
+        let programs = computer.folder(&["Program Files"]);
+        let script = computer.folder(&["short.cmd"]);
+        fs::write(&script, "@for %%f in (\"%~1\") do @echo %%~snxf\r\n").unwrap();
+        let short = std::process::Command::new(&script)
+            .arg(programs.join("WindowsApps"))
+            .output()
+            .unwrap();
+        let short = String::from_utf8(short.stdout).unwrap().trim().to_owned();
+        assert!(!short.is_empty());
+        // The same as the long one where the volume has no short names.
+        for (name, is_it) in [
+            (short.as_str(), true),
+            ("WINDOWSAPPS", true),
+            ("WindowsApps.", true),
+            ("WindowsApps ", false),
+            ("WindowsApps::$INDEX_ALLOCATION", false),
+        ] {
+            let folder = programs.join(name).join("Package");
+            let found = computer.find(Shell::Pwsh, &[&folder], true);
+            assert!(!matches!(found, Found::Shell(_)), "{name:?}: {found:?}");
+            if is_it {
+                assert_eq!(found, Found::OutOfReach, "{name:?}");
+            }
+        }
+        let verbatim = dir(&package).canonicalize().unwrap();
+        let found = computer.find(Shell::Pwsh, &[&verbatim], true);
+        assert_eq!(found, Found::OutOfReach);
+    }
+
+    /// As the alias of a package can be: a file that is there and leads nowhere that
+    /// the system would name.
+    #[test]
+    fn a_shell_that_cannot_be_resolved_is_out_of_reach() {
+        let computer = Computer::new();
+        for (shell, name) in [
+            (Shell::Pwsh, "pwsh"),
+            (Shell::Bash, "bash"),
+            (Shell::Sh, "sh"),
+        ] {
+            let alias = computer.has(&["Program Files", "Alias"], name);
+            let path = OsString::from(dir(&alias));
+            let found = |elevated| {
+                let fails = |_: &Path| Err(io::ErrorKind::PermissionDenied.into());
+                search(shell, Some(&path), &computer.places, elevated, fails)
+            };
+            assert_eq!(found(true), Found::OutOfReach, "{shell}");
+            let before = if shell == Shell::Pwsh {
+                Found::Shell(alias.clone())
+            } else {
+                Found::Missing
+            };
+            assert_eq!(found(false), before, "{shell}");
+        }
+    }
+
+    #[test]
+    fn why_there_are_no_program_folders_is_in_the_diagnostic_log() {
+        let captured = crate::host::tests::Captured::default();
+        let folders = tracing::subscriber::with_default(captured.clone(), || {
+            known_programs(Err(io::Error::other("the cause")))
+        });
+        assert!(folders.is_empty());
+        let said = captured.text();
+        assert!(said.contains("the cause"), "{said}");
     }
 
     #[test]

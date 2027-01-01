@@ -124,10 +124,13 @@ pub fn system_directory() -> io::Result<PathBuf> {
     }
 }
 
-/// The folders for programs that are installed for every user, which only
-/// administrators can write, as the system itself names them and without a link or
+/// The folders for programs that are installed for every user, as the system itself names them and without a link or
 /// junction: `\\?\C:\Program Files` and, for programs of 32 bits, `\\?\C:\Program
 /// Files (x86)`. Never from the environment.
+///
+/// As Windows sets them up, only administrators can write there; but not all that is
+/// below them comes from one: in `WindowsApps` are the packages that a user without
+/// administrator rights installed.
 ///
 /// One that this system does not have, or that cannot be resolved, is left out.
 ///

@@ -232,8 +232,7 @@ fn places() -> Option<&'static Places> {
     let ask = || {
         Some(Places {
             system: system_directory().ok()?,
-            // Without one an elevated host passes over every shell on the `PATH`.
-            programs: program_folders().unwrap_or_default(),
+            programs: find::known_programs(program_folders()),
         })
     };
     PLACES.get_or_init(ask).as_ref()

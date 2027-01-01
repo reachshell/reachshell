@@ -365,10 +365,10 @@ async fn an_end_that_cannot_be_recorded_still_reaches_a_helper_that_lags() {
 
 /// Everything this crate and the others of the workspace log, at every level.
 #[derive(Clone, Default)]
-struct Captured(Arc<Mutex<String>>);
+pub(crate) struct Captured(Arc<Mutex<String>>);
 
 impl Captured {
-    fn text(&self) -> String {
+    pub(crate) fn text(&self) -> String {
         self.0.lock().unwrap().clone()
     }
 }
