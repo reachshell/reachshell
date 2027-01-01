@@ -13,7 +13,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reach_host::{Ends, Host, HostConfig, HostEvent, HostEvents, HostHandle, caught};
+use reach_host::{Ends, HookHandle, Host, HostConfig, HostEvent, HostEvents, HostHandle, caught};
+use reach_proto::limits::CLEAN_UP_LIMIT;
 use reach_term::{CLOSE_TIMEOUT, Events, check_terminal, require_width, run as front_end};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::task::unconstrained;
@@ -55,8 +56,9 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
     on_a_runtime(serve(config))
 }
 
-/// The host of this program, for its panic hook.
-static HOST: OnceLock<HostHandle> = OnceLock::new();
+/// The host of this program, for its panic hook. It must not keep the host: nothing
+/// drops a static, and the directory of the command files would stay.
+static HOST: OnceLock<HookHandle> = OnceLock::new();
 /// Whether there was a panic that ends the host.
 static PANICKED: AtomicBool = AtomicBool::new(false);
 
@@ -75,9 +77,9 @@ fn catches_panics() {
 }
 
 /// The words can take a second, and a helper's command would go on for as long.
-fn disconnects_and_says(host: Option<&HostHandle>, say: impl FnOnce()) {
+fn disconnects_and_says(host: Option<&HookHandle>, say: impl FnOnce()) {
     if let Some(host) = host {
-        host.disconnect_now();
+        host.fail_now();
     }
     say();
 }
@@ -94,7 +96,13 @@ fn on_a_runtime(host: impl Future<Output = ExitCode>) -> ExitCode {
     let code = runtime.block_on(host);
     // A read of the keyboard cannot be cancelled, and dropping the runtime
     // would wait for it.
-    runtime.shutdown_background();
+    if PANICKED.load(Ordering::SeqCst) {
+        // What a panic left of the host can still be on its way out, and with the
+        // last of it the directory of the command files.
+        runtime.shutdown_timeout(CLEAN_UP_LIMIT);
+    } else {
+        runtime.shutdown_background();
+    }
     code
 }
 
@@ -187,7 +195,7 @@ async fn attend(
     interrupt: impl Future<Output = ()>,
 ) -> ExitCode {
     // There is one in a program.
-    let _ = HOST.set(handle.clone());
+    let _ = HOST.set(handle.for_a_panic_hook());
     let mut reached = Reached::default();
     // Caught here and not by the runtime, which would wait for the keyboard.
     let ran = caught(front_end(
@@ -215,7 +223,7 @@ async fn attend(
     let failed = handle.has_failed() || PANICKED.load(Ordering::SeqCst);
     let ran = ran.ok().filter(|_| !failed);
     let (code, why) = report(ran, reached.served(), closed_at_return, closed);
-    let code = if handle.a_request_failed() {
+    let code = if handle.had_a_panic() {
         // The screen has said why, or what else ended the session.
         code.max(1)
     } else {

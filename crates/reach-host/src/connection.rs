@@ -351,9 +351,22 @@ where
         stop: &mut link.stop,
         setup: link.session.as_deref(),
     };
-    let outcome = front_end
+    let mut outcome = front_end
         .run(&mut connection, admission, session, &mut running)
         .await;
+
+    // A panic hook ends the session by the same way as the person, and what the panic
+    // took along can look like a front end that stopped.
+    if matches!(
+        outcome.end,
+        EndReason::HostDisconnected | EndReason::HostClosed
+    ) && link
+        .session
+        .as_ref()
+        .is_some_and(|setup| setup.failed.is_set())
+    {
+        outcome.end = EndReason::HostFailed;
+    }
 
     // Shut the gate and record why before the connection is driven any further:
     // the handler spends the invite too when it goes, and the first reason stays.
@@ -382,7 +395,6 @@ where
         tracing::warn!("commands did not finish in time and are abandoned");
         running.tasks.shutdown().await;
     }
-    let mut outcome = outcome;
     let mut reason = reason_text(outcome.end).to_owned();
     if outcome.end == EndReason::HostFailed
         && let Some(under) = link.session.as_ref().and_then(|setup| setup.failed.under())

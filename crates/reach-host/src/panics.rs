@@ -126,8 +126,9 @@ pub fn what_this_panic_ends() -> Ends {
     Ends::Session
 }
 
-/// Whether the task of a request panicked, and under what: `command 2`. That is not
-/// known of one that was lost, or had no record yet. The first stays.
+/// Whether there was a panic that ends the session, and under what: `command 2`. That
+/// is known only of the task of a request, if it had a record with no end yet and was
+/// not lost. The first stays.
 #[derive(Clone, Default)]
 pub(crate) struct Failed(Arc<OnceLock<Option<String>>>);
 

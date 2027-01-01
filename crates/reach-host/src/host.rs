@@ -19,7 +19,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, SessionId};
@@ -75,7 +75,43 @@ pub struct HostHandle {
     planted: Planted,
 }
 
+/// A panic hook's hold on a running host. It does not keep the host, nor the
+/// directory of its command files, which goes with the last [`HostHandle`].
+pub struct HookHandle {
+    runner: Weak<Runner>,
+    stop: Weak<watch::Sender<bool>>,
+    failed: Failed,
+}
+
+impl HookHandle {
+    /// The host failed: [`HostHandle::disconnect_now`], and the reason in the audit
+    /// log and in the last event is that, not that somebody ended it. Does nothing
+    /// for a host that is gone.
+    pub fn fail_now(&self) {
+        let Some(runner) = self.runner.upgrade() else {
+            return;
+        };
+        runner.kill_all();
+        // Before the session hears that it is to end.
+        self.failed.set(None);
+        if let Some(stop) = self.stop.upgrade() {
+            stop.send_replace(true);
+        }
+        runner.wait_for_starts();
+    }
+}
+
 impl HostHandle {
+    /// For the panic hook of a program that lives on until the host has ended.
+    #[must_use]
+    pub fn for_a_panic_hook(&self) -> HookHandle {
+        HookHandle {
+            runner: Arc::downgrade(&self.runner),
+            stop: Arc::downgrade(&self.stop),
+            failed: self.failed.clone(),
+        }
+    }
+
     /// The command tasks that exist, for the tests of their bound.
     #[doc(hidden)]
     #[must_use]
@@ -132,10 +168,10 @@ impl HostHandle {
         self.runner.wait_for_starts();
     }
 
-    /// Whether the task of a request panicked, whatever else the end of the session
-    /// has as its reason.
+    /// Whether the task of a request panicked, or [`HookHandle::fail_now`] said that
+    /// something else did, whatever the end of the session has as its reason.
     #[must_use]
-    pub fn a_request_failed(&self) -> bool {
+    pub fn had_a_panic(&self) -> bool {
         self.failed.is_set()
     }
 
@@ -328,6 +364,9 @@ pub(crate) async fn launch<C: Connector>(
     tokio::spawn(async move {
         let served = caught(core.serve(connector, text, taken)).await;
         owned.kill_all();
+        // Before the word: the directory of the command files goes with the last of
+        // these, and the program can end at once then.
+        drop(owned);
         // Dropped without a word it says that the host core failed.
         if served.is_ok() {
             finished.send_replace(true);

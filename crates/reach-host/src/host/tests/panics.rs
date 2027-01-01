@@ -204,12 +204,12 @@ async fn a_task_that_is_lost_ends_the_session() {
     let _channel = start(&client, &header(1, 60), b"exit 0").await;
     let events = to_the_end(&mut rig).await;
     assert_the_host_failed(&events, &rig.records(), "");
-    assert!(rig.handle.a_request_failed());
+    assert!(rig.handle.had_a_panic());
 }
 
 /// The line is one of its own, also after output that ended without a new line.
 /// What is kept of much output does not reach to it; the last record of the
-/// session names the command then, as always.
+/// session names the command all the same.
 #[tokio::test]
 async fn the_log_says_that_the_host_failed_whatever_the_command_wrote() {
     for size in [3, 2 * 1024 * 1024] {
@@ -271,11 +271,11 @@ async fn a_request_that_failed_is_known_also_if_the_log_fails_after_it() {
     // The session and the start of the command, not its end.
     let mut rig = Rig::new(Some(2)).await;
     let client = rig.session().await;
-    assert!(!rig.handle.a_request_failed());
+    assert!(!rig.handle.had_a_panic());
     rig.handle.plant_a_panic(PanicAt::Work);
     let _channel = start(&client, &header(1, 60), b"echo spoken").await;
     assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
-    assert!(rig.handle.a_request_failed());
+    assert!(rig.handle.had_a_panic());
 }
 
 /// The step owned what it broke: that transfer fails, with a record of it, and the
@@ -299,7 +299,7 @@ async fn a_panic_in_a_step_on_the_disk_fails_only_that_step() {
 
     let mut channel = start(&client, &header(2, 60), b"exit 0").await;
     assert_eq!(reply(&mut channel).await.exit, Some(0));
-    assert!(!rig.handle.a_request_failed());
+    assert!(!rig.handle.had_a_panic());
     rig.handle.disconnect().await;
     assert_eq!(rig.ended().await.0, EndReason::HostDisconnected);
     let io = TransferResult::Failed(Failure::Io);

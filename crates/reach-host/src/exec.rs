@@ -114,7 +114,7 @@ refusals! {
 /// What the record of a command and the live view have at the end of its standard
 /// error if the host failed under it. The format of the log has no field for that.
 /// The log keeps only the start of much output, and then not this line; the last
-/// record of the session always names the command. The helper does not get the line:
+/// record of the session names the command, if nothing else ended it first. The helper does not get the line:
 /// it could lack output that the log has, and the two would differ.
 const HOST_FAILED: &str = "reachshell: the host failed and ended the session\n";
 

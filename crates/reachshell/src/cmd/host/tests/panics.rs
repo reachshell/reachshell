@@ -16,7 +16,7 @@ use reach_host::{Connector, ConnectorError, Decision};
 use reach_proto::ids::RelayUrl;
 use reach_proto::invite::Invite;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncRead, DuplexStream, ReadBuf};
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::*;
@@ -32,22 +32,65 @@ const PATIENCE: Duration = Duration::from_secs(60);
 /// What the text of a command has for the screen to panic at.
 const FALLS: &str = "the-screen-falls";
 
-/// One stream to the host, and then none until the panic, if that is its part.
+/// One stream to the host, and then none until the panic, if that is its part. The
+/// panic is in the host core, or in the connection that the next stream makes.
 struct Streams {
     near: mpsc::Receiver<DuplexStream>,
     falls: Option<oneshot::Receiver<()>>,
+    is_beside: bool,
+}
+
+/// A stream, or none, for a connection that panics at the first read.
+struct Stream(Option<DuplexStream>);
+
+impl Stream {
+    fn inner(self: Pin<&mut Self>) -> Pin<&mut DuplexStream> {
+        let inner = self.get_mut().0.as_mut();
+        Pin::new(inner.expect("a panic that quotes foreign-text-or-a-secret"))
+    }
+}
+
+impl AsyncRead for Stream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        taken: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        self.inner().poll_read(cx, taken)
+    }
+}
+
+impl AsyncWrite for Stream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        self.inner().poll_write(cx, bytes)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner().poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.inner().poll_shutdown(cx)
+    }
 }
 
 impl Connector for Streams {
-    type Stream = DuplexStream;
+    type Stream = Stream;
 
-    async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
+    async fn next(&mut self) -> Result<Stream, ConnectorError> {
         if let Some(stream) = self.near.recv().await {
-            return Ok(stream);
+            return Ok(Stream(Some(stream)));
         }
         if let Some(falls) = self.falls.take()
             && falls.await.is_ok()
         {
+            if self.is_beside {
+                return Ok(Stream(None));
+            }
             panic!("a panic that quotes foreign-text-or-a-secret");
         }
         std::future::pending().await
@@ -157,7 +200,9 @@ async fn helper(
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         match place.as_str() {
-            "core" => falls.send(()).unwrap(),
+            "core" | "beside" => falls.send(()).unwrap(),
+            #[cfg(debug_assertions)]
+            "task" => host.plant_a_panic(reach_host::PanicAt::Outside),
             #[cfg(debug_assertions)] // No other build can plant one.
             "request" => host.plant_a_panic(reach_host::PanicAt::Work),
             #[cfg(debug_assertions)]
@@ -205,14 +250,20 @@ fn the_program_with_a_host_that_panics() {
         let (fall, falls) = oneshot::channel();
         let connector = Streams {
             near,
-            falls: (place == "core").then_some(falls),
+            falls: ["core", "beside"]
+                .contains(&place.as_str())
+                .then_some(falls),
+            is_beside: place == "beside",
         };
         let (handle, events) = Host::start_with(config, connector).await.unwrap();
         let screen = Screen::default();
         let shown = screen.clone();
-        tokio::spawn(helper(handle.clone(), shown, streams, fall, place, folder));
+        let helper = tokio::spawn(helper(handle.clone(), shown, streams, fall, place, folder));
         let keyboard = BufReader::new(tokio::io::stdin());
-        attend(handle, events, keyboard, screen, std::future::pending()).await
+        let code = attend(handle, events, keyboard, screen, std::future::pending()).await;
+        // It has a hold on the host too, until its session is over.
+        let _ = timeout(PATIENCE / 6, helper).await;
+        code
     });
     let code = if code == ExitCode::SUCCESS { 0 } else { 1 };
     std::process::exit(code);
@@ -256,6 +307,27 @@ fn panics_in(place: &str) -> (Option<ExitStatus>, String) {
         assert!(Instant::now() < end, "{place}: process {pid} is left");
         std::thread::sleep(Duration::from_millis(20));
     }
+    // The directory of the commands goes with the host. After a panic of the host
+    // core Windows can be at the end of a command still.
+    if place != "core" || cfg!(unix) {
+        let left = std::fs::read_dir(folder.path().join("command_files")).unwrap();
+        let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+        assert!(left.is_empty(), "{place}: {left:?}");
+    }
+    let mut logs = std::fs::read_dir(folder.path().join("host")).unwrap();
+    let log = std::fs::read_to_string(logs.next().unwrap().unwrap().path()).unwrap();
+    let last = log.lines().last().unwrap();
+    let reason = match place {
+        "core" => None,
+        "request" => Some("the host failed under command 2"),
+        "disk" => Some("host disconnected"),
+        _ => Some("the host failed"),
+    };
+    match reason {
+        Some(reason) => assert!(last.contains(&format!("\"{reason}\"")), "{place}: {last}"),
+        // It is not closed.
+        None => assert!(!log.contains("session_closed"), "{place}: {last}"),
+    }
     let said = std::fs::read_to_string(said).unwrap();
     assert!(said.contains("panicked at"), "{place}: {said}");
     assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
@@ -280,6 +352,25 @@ fn invariant_6_a_panic_of_the_front_end_ends_the_commands_and_the_program() {
 #[test]
 fn invariant_6_a_panic_of_the_host_core_ends_the_commands_and_is_said() {
     let (status, said) = panics_in("core");
+    let status = status.expect("the program hangs");
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(said.contains(PROGRAM_FAILED), "{said}");
+}
+
+/// A connection beside the one of the session, which the host only refuses.
+#[test]
+fn a_panic_in_a_connection_beside_the_session_ends_the_host() {
+    let (status, said) = panics_in("beside");
+    let status = status.expect("the program hangs");
+    assert_eq!(status.code(), Some(1), "{said}");
+    assert!(said.contains(PROGRAM_FAILED), "{said}");
+}
+
+/// The task of a request, outside of what looks after it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_task_that_is_lost_ends_the_host() {
+    let (status, said) = panics_in("task");
     let status = status.expect("the program hangs");
     assert_eq!(status.code(), Some(1), "{said}");
     assert!(said.contains(PROGRAM_FAILED), "{said}");
@@ -317,11 +408,18 @@ async fn invariant_5_a_panic_disconnects_before_it_says_anything() {
         command_files: Some(folder.path().join("command_files")),
     };
     let (_streams, near) = mpsc::channel(1);
-    let (host, _events) = Host::start_with(config, Streams { near, falls: None })
-        .await
-        .unwrap();
+    let (host, _events) = Host::start_with(
+        config,
+        Streams {
+            near,
+            falls: None,
+            is_beside: false,
+        },
+    )
+    .await
+    .unwrap();
     let (goes_on, waits) = std::sync::mpsc::channel::<()>();
-    let panics = host.clone();
+    let panics = host.for_a_panic_hook();
     std::thread::spawn(move || {
         disconnects_and_says(Some(&panics), || {
             // Words that nobody takes.
