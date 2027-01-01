@@ -2,6 +2,7 @@
 //! executable `reachshell-app` is [`run`] and nothing else.
 
 mod app;
+mod command_line;
 mod draw;
 mod life;
 mod platform;
@@ -276,10 +277,11 @@ fn drive(
 /// (docs/engineering/testing.md).
 #[doc(hidden)]
 pub mod testing {
-    use std::path::PathBuf;
+    use std::io;
+    use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use reach_app::{App, Driver, Hosts, SetupAtStart, Source, relay_of};
+    use reach_app::{App, Driver, Hosts, Removed, SetupAtStart, Source, relay_of};
     use reach_proto::setup::RelaySetup;
 
     /// The driver of the app at this relay, over the hosts that `hosts` gives for
@@ -312,6 +314,29 @@ pub mod testing {
     /// As the app does it, in its first statement.
     pub fn search_system_libraries_only() {
         crate::platform::search_system_libraries_only();
+    }
+
+    /// Copies the program at `shipped` to `target`, as "Set up command line" does. The
+    /// search path stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// It could not be done. What was there is there still.
+    pub fn set_up_command_line(shipped: &Path, target: &Path) -> io::Result<()> {
+        crate::command_line::set_up(shipped, target)
+    }
+
+    /// Removes it, as "Remove command line" does. The search path stays as it is.
+    ///
+    /// # Errors
+    ///
+    /// It could not be looked at or removed.
+    pub fn remove_command_line(
+        shipped: &Path,
+        target: &Path,
+        although_other: bool,
+    ) -> io::Result<Removed> {
+        crate::command_line::remove(shipped, target, although_other)
     }
 
     /// How the app sets up its renderer, printed.

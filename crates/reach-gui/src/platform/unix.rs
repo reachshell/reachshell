@@ -1,9 +1,9 @@
 //! macOS and Linux.
 
-use std::fs::{DirBuilder, File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::future::poll_fn;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
@@ -111,6 +111,11 @@ impl EndSignals {
 /// Creates the directory, and any parent that is missing, for its owner only.
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Lets everybody start this file, and its owner alone change it.
+pub(crate) fn make_program(file: &File) -> io::Result<()> {
+    file.set_permissions(Permissions::from_mode(0o755))
 }
 
 /// Opens a regular file to lock it, and no link to one, and makes it if it is

@@ -350,6 +350,15 @@ pub enum Elevation {
     Failed(String),
 }
 
+/// What came of taking the command-line program away.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Removed {
+    /// Nothing is there any more.
+    Gone,
+    /// What is there is not what came with the app. Nothing was changed.
+    OtherContent,
+}
+
 /// What came of an effect that was carried out outside. A text in it is what the
 /// system said.
 #[derive(Debug)]

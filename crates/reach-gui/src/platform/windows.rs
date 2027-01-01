@@ -228,6 +228,16 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// Nothing to do: what can be started is said by its name, and who may change it by the
+/// access list that it has from its folder.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn make_program(_file: &File) -> io::Result<()> {
+    Ok(())
+}
+
 /// Opens a regular file to lock it, and no link to one, and makes it if it is
 /// missing. Nothing is ever in it.
 pub(crate) fn open_lock(path: &Path) -> io::Result<File> {

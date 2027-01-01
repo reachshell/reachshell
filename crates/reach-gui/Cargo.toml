@@ -56,6 +56,8 @@ reach-host = { workspace = true }
 reach-proto = { workspace = true }
 # The runtime that the driver and its host run on.
 tokio = { workspace = true, features = ["net", "rt-multi-thread", "sync", "time"] }
+# The copy of the command-line program is written beside its place and renamed onto it.
+tempfile = { workspace = true }
 # The language the system names, for an app that has not been told one.
 sys-locale = { workspace = true }
 zeroize = { workspace = true }
@@ -98,7 +100,6 @@ libc = { workspace = true }
 # the app ends. Test-only packages; nothing of the app depends on them.
 reach-client = { workspace = true }
 reach-e2e = { path = "../reach-e2e" }
-tempfile = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "process", "test-util"] }
 
 [target.'cfg(windows)'.dev-dependencies]

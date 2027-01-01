@@ -35,7 +35,7 @@ mod unix;
 #[cfg(unix)]
 pub(crate) use unix::{
     at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
-    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
+    make_program, native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
     search_system_libraries_only, show_folder, shows_folder,
 };
 
@@ -44,7 +44,7 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
     at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
-    native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
+    make_program, native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
     search_system_libraries_only, show_folder, shows_folder,
 };
 
