@@ -15,8 +15,9 @@ What it does
 
 You start reachshell-app and give the person who helps you an invite. Once you
 have typed the code that this person tells you, their AI agent can run commands
-on your computer. The window shows each command and what came of it. "Disconnect"
-or closing the window ends it at any time.
+on your computer and copy files to it and from it. The window shows each command
+and what came of it, and each file. "Disconnect" or closing the window ends it at
+any time.
 
 Do this only with a person you know, and only if you asked for help. Nobody
 serious calls you and asks you to start this program.
@@ -66,10 +67,16 @@ At its first start the program asks for a setup text. The person who helps you
 sends you one. It starts with rss1. and says which relay to use. Copy it, press
 "Paste from clipboard", then "Continue".
 
-For the person who helps: you make it with the command-line program. With a relay
-at the made-up address wss://relay.example:
+For the person who helps: you make it with the command-line program, in a terminal
+in this folder. With a relay at the made-up address wss://relay.example:
 
-    reachshell setup-text --relay wss://relay.example
+  Windows  command-line\reachshell.exe setup-text --relay wss://relay.example
+  macOS    reachshell.app/Contents/MacOS/reachshell setup-text --relay wss://relay.example
+  Linux    ./reachshell setup-text --relay wss://relay.example
+
+Once the app on your own computer has a setup text, "Set up command line" in its
+settings puts reachshell where a terminal finds it. The commands below are written
+as they are then; until then put the longer name from above in its place.
 
 If the relay asks for an access token, put it into the environment variable
 REACHSHELL_RELAY_TOKEN before. The setup text then has the token in it: give it

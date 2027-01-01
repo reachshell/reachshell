@@ -22,7 +22,13 @@ TeamViewer and AnyDesk let one person help another at their computer. reachshell
 There is no release yet, and until there is one that is signed (milestone 4) there is no public download. Every change to `main` is built for Windows (x64), Linux (x64) and macOS (Apple silicon and Intel), and the helper passes a build on to the person they help:
 
 1. **Download it:** **Actions → [Pre-release, pushes to `main`](https://github.com/reachshell/reachshell/actions/workflows/prerelease.yml?query=branch%3Amain+event%3Apush) → latest successful run → Artifacts**. Take it from no other run: a pull request, also one from somebody's copy of this repository with a branch of the same name, can have a run there too. The page of the right one says "Triggered via push" and `main`, and its commit, which is also in the name of the download, is in the [history of `main`](https://github.com/reachshell/reachshell/commits/main). This needs a GitHub login, and a build is kept for 30 days. `reachshell-app-<commit>-<target>` has the app with the command-line program beside it; `reachshell-<commit>-<target>` has the command-line program alone. GitHub packs the app's archive into a `.zip` once more: what you pass on is the archive inside.
-2. **Make a setup text** for your relay, here at a made-up address: `reachshell setup-text --relay wss://relay.example`. If the relay asks for an access token, put it into `REACHSHELL_RELAY_TOKEN` first; the setup text then has it in it, so only the person you help may get it.
+2. **Make a setup text** for your relay, here at a made-up address, with the command-line program from your copy of the archive, in a terminal in its folder:
+
+   - Windows: `command-line\reachshell.exe setup-text --relay wss://relay.example`
+   - macOS: `reachshell.app/Contents/MacOS/reachshell setup-text --relay wss://relay.example`
+   - Linux: `./reachshell setup-text --relay wss://relay.example`
+
+   Once your own app has a setup text, "Set up command line" in its settings puts `reachshell` where a terminal finds it. If the relay asks for an access token, put it into `REACHSHELL_RELAY_TOKEN` first; the setup text then has it in it, so only the person you help may get it.
 3. **Send the archive and the setup text** to that person, in a way they know is you. Instead of the text you can put a file beside the app in your copy, made with `--output reachshell-setup.txt`; the `README.txt` in the archive says where.
 
 These builds are **not signed**, so Windows and macOS warn about them; the `README.txt` in each download says what they say and how to start the program anyway. The status note above applies to them in full.
@@ -41,4 +47,4 @@ This tool hands out remote command execution, so flaws matter. Please report vul
 
 ## Licence
 
-Apache-2.0. See [LICENSE](LICENSE). A table in `reach-text` is derived from data of the Unicode Character Database, under the [Unicode licence](crates/reach-text/LICENSE-UNICODE). Each download has the licences of what is built into its programs.
+Apache-2.0. See [LICENSE](LICENSE). A table in `reach-text` is derived from data of the Unicode Character Database, under the [Unicode licence](crates/reach-text/LICENSE-UNICODE). Each download has the licence texts that the packages built into its programs bring; of one that brings none it has the name and which licence it is under.
