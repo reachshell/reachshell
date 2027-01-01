@@ -472,26 +472,16 @@ fn as_elevated_an_elevated_host_starts_its_shells_without_the_variables_that_loa
         .env("ENVIRONMENT", "kept-value")
         .output()
         .unwrap();
-    let said = String::from_utf8_lossy(&output.stdout);
-    assert!(
-        output.status.success() && said.contains("1 passed"),
-        "{said}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    // Past the capture, so that the log of CI says which shells were there.
-    for line in said.lines().filter(|line| line.starts_with(WENT)) {
-        std::io::stderr()
-            .write_all(format!("{line}\n").as_bytes())
-            .unwrap();
-    }
+    assert_it_passed(&output);
 }
 
 /// Starts the program it is given with variables that no usual call passes on and
 /// any program can: names that differ only in case, entries without a name or
-/// without a value, and a name that is no text.
+/// without a value, and a name that is no text. What Windows starts no program
+/// with is left out and said.
 const WITH_ODD_NAMES: &str = r#"param([string]$program)
 Add-Type -TypeDefinition @'
-using System; using System.Collections; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
+using System; using System.Collections; using System.Collections.Generic; using System.ComponentModel; using System.Runtime.InteropServices; using System.Text;
 public static class Odd {
   [StructLayout(LayoutKind.Sequential)] struct Startup { public int Size; public IntPtr Reserved, Desktop, Title; public int X, Y, Width, Height, Columns, Rows, Fill, Flags; public short Show, More; public IntPtr MoreData, In, Out, Error; }
   [StructLayout(LayoutKind.Sequential)] struct Started { public IntPtr Process, Thread; public int ProcessId, ThreadId; }
@@ -499,14 +489,10 @@ public static class Odd {
   [DllImport("kernel32")] static extern uint WaitForSingleObject(IntPtr handle, uint milliseconds);
   [DllImport("kernel32")] static extern bool GetExitCodeProcess(IntPtr process, out int code);
   [DllImport("kernel32", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool CreateProcessW(string program, StringBuilder line, IntPtr a, IntPtr b, bool inherit, uint flags, IntPtr variables, string directory, ref Startup startup, out Started started);
-  public static int Start(string program) {
+  // The exit code, or null and the error if it was not started.
+  static int? Run(string program, string arguments, List<string> entries, out int error) {
     StringBuilder block = new StringBuilder();
-    foreach (string entry in new string[] {
-      "BASH_ENV=planted-1", "Bash_Env=planted-2", "bash_env=planted-3", "cOr_Profiler=planted-4",
-      "DOTNET_\uD800=planted-5", "DOTNET_=planted-6", "COR_ =planted-7", "DOTNET_\u00E9 %&=planted-8",
-      "BASH_ENV", "=", "==", "=empty", "=COR_PROFILER=1",
-      "COMPLU\u017F_Kept=kept-1", "\uD800=kept-2", "XBASH_ENV=kept-3" })
-      block.Append(entry).Append('\0');
+    foreach (string entry in entries) block.Append(entry).Append('\0');
     foreach (DictionaryEntry entry in Environment.GetEnvironmentVariables())
       block.Append(entry.Key).Append('=').Append(entry.Value).Append('\0');
     Startup startup = new Startup();
@@ -514,13 +500,35 @@ public static class Odd {
     startup.Flags = 0x100;
     startup.In = GetStdHandle(-10); startup.Out = GetStdHandle(-11); startup.Error = GetStdHandle(-12);
     Started started;
-    StringBuilder line = new StringBuilder("\"" + program + "\" --exact starts_a_shell_from_odd_names --ignored --nocapture");
-    if (!CreateProcessW(program, line, IntPtr.Zero, IntPtr.Zero, true, 0x400, Marshal.StringToHGlobalUni(block.ToString()), null, ref startup, out started))
-      throw new Win32Exception(Marshal.GetLastWin32Error());
+    StringBuilder line = new StringBuilder("\"" + program + "\" " + arguments);
+    bool ran = CreateProcessW(program, line, IntPtr.Zero, IntPtr.Zero, true, 0x400, Marshal.StringToHGlobalUni(block.ToString()), null, ref startup, out started);
+    error = Marshal.GetLastWin32Error();
+    if (!ran) return null;
     WaitForSingleObject(started.Process, 0xFFFFFFFF);
     int code;
     if (!GetExitCodeProcess(started.Process, out code)) throw new Exception("no exit code");
     return code;
+  }
+  public static int Start(string program) {
+    string cmd = Environment.SystemDirectory + "\\cmd.exe";
+    List<string> taken = new List<string>();
+    int error;
+    if (Run(cmd, "/d /c exit 0", taken, out error) == null) throw new Win32Exception(error);
+    foreach (string entry in new string[] {
+      "BASH_ENV=planted-1", "Bash_Env=planted-2", "bash_env=planted-3", "cOr_Profiler=planted-4",
+      "DOTNET_\uD800=planted-5", "DOTNET_=planted-6", "COR_ =planted-7", "DOTNET_\u00E9 %&=planted-8",
+      "BASH_ENV", "=", "==", "=empty", "=COR_PROFILER=1",
+      "COMPLU\u017F_Kept=kept-1", "\uD800=kept-2", "XBASH_ENV=kept-3" }) {
+      taken.Add(entry);
+      if (Run(cmd, "/d /c exit 0", taken, out error) != null) continue;
+      taken.RemoveAt(taken.Count - 1);
+      StringBuilder said = new StringBuilder("went: Windows starts nothing with \"");
+      foreach (char c in entry) said.Append(c < 128 ? c.ToString() : "\\u" + ((int)c).ToString("X4"));
+      Console.WriteLine(said.Append("\": error ").Append(error));
+    }
+    int? code = Run(program, "--exact starts_a_shell_from_odd_names --ignored --nocapture", taken, out error);
+    if (code == null) throw new Win32Exception(error);
+    return code.Value;
   }
 }
 '@
@@ -534,21 +542,36 @@ async fn starts_a_shell_from_odd_names() {
     let Some(folder) = std::env::var_os(PLANTED_VARIABLES).map(PathBuf::from) else {
         return;
     };
-    // They arrived as they were made.
-    let planted = std::env::vars_os()
-        .filter(|(_, value)| value.to_string_lossy().starts_with(PLANTED))
-        .count();
-    assert_eq!(planted, 8);
+    let given: Vec<String> = std::env::vars_os()
+        .map(|(_, value)| value.to_string_lossy().into_owned())
+        .filter(|value| value.starts_with(PLANTED) || value.starts_with("kept-"))
+        .collect();
+    println!("\n{WENT}given {given:?}");
+    // Three spellings of one name, each by itself.
+    for value in ["planted-1", "planted-2", "planted-3", "kept-3"] {
+        assert!(given.iter().any(|given| given == value), "{value}");
+    }
     // Windows does not take the long s for an s when it compares names, so this
     // one is none that the runtime reads.
     assert_eq!(std::env::var_os("COMPLUS_Kept"), None);
+
+    // What a shell gets if nothing is removed but a variable that is not there.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+    let plain = Command::new(system.join("cmd.exe"))
+        .args(["/D", "/C", "set"])
+        .env_remove("REACH_HOST_NO_SUCH_VARIABLE")
+        .output()
+        .unwrap();
+    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert!(plain.to_ascii_uppercase().contains("BASH_ENV=PLANTED-"));
+
     let runner = Runner::in_directory(&folder.join("files")).unwrap();
     let (ended, said) = said_by(&runner, Shell::Cmd, "@set\r\n").await.unwrap();
     assert_eq!(ended, Exit::Code(0), "{said}");
     let found: Vec<&str> = said.lines().filter(|line| line.contains(PLANTED)).collect();
     assert!(found.is_empty(), "{found:#?}");
-    for kept in ["kept-1", "kept-2", "kept-3"] {
-        assert!(said.contains(kept), "{kept}: {said}");
+    for kept in given.iter().filter(|value| value.starts_with("kept-")) {
+        assert!(said.contains(kept.as_str()), "{kept}: {said}");
     }
 }
 
@@ -567,10 +590,21 @@ fn as_elevated_odd_names_do_not_bring_a_variable_past_the_removal() {
         .env(PLANTED_VARIABLES, temp.path())
         .output()
         .unwrap();
+    assert_it_passed(&output);
+}
+
+/// That the test in another process did, and says what it said of how it went,
+/// past the capture, so that the log of CI has it.
+fn assert_it_passed(output: &std::process::Output) {
     let said = String::from_utf8_lossy(&output.stdout);
     assert!(
         output.status.success() && said.contains("1 passed"),
         "{said}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    for line in said.lines().filter(|line| line.starts_with(WENT)) {
+        std::io::stderr()
+            .write_all(format!("{line}\n").as_bytes())
+            .unwrap();
+    }
 }
