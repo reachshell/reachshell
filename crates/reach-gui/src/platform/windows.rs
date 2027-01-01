@@ -31,12 +31,13 @@ use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ, RRF_NOEXPAND,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegDeleteKeyValueW, RegGetValueW,
+    RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::UI::Shell::{
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+    SEE_MASK_CLASSKEY, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     HWND_BROADCAST, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG, SW_HIDE,
@@ -109,8 +110,8 @@ pub(crate) fn can_elevate() -> bool {
     true
 }
 
-/// Has the system start this, and waits until it did or the person has said no: for
-/// a thread of its own, which has no windows.
+/// Has the system start this program, and waits until it did or the person has said no:
+/// for a thread of its own, which has no windows.
 pub(crate) fn launch(launch: &Launch) -> Elevation {
     match shell_execute(launch) {
         Ok(()) => Elevation::Started,
@@ -139,12 +140,14 @@ fn shell_execute(launch: &Launch) -> io::Result<()> {
     let directory = directory.map(with_zero).transpose()?;
     // Null says that there is none.
     let pointer = |text: &Option<Vec<u16>>| text.as_ref().map_or(ptr::null(), |text| text.as_ptr());
+    let class = Class::of_this_computer("exefile")?;
     let mut asked = SHELLEXECUTEINFOW {
         cbSize: u32::try_from(size_of::<SHELLEXECUTEINFOW>()).map_err(io::Error::other)?,
         // This thread has no message loop and ends after the call, and so may the
         // program. An error is for the screen of the app and not for a box of the
-        // system's; the prompt comes all the same.
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        // system's; the prompt comes all the same. And what the verb does is not looked
+        // up by the ending of the file, but in the class given here.
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_CLASSKEY,
         lpVerb: verb.as_ptr(),
         lpFile: file.as_ptr(),
         lpParameters: pointer(&parameters),
@@ -154,17 +157,54 @@ fn shell_execute(launch: &Launch) -> io::Result<()> {
         } else {
             SW_SHOWNORMAL
         },
+        hkeyClass: class.0,
         ..Default::default()
     };
     let _com = Com::begin()?;
     // SAFETY: `asked` is a whole structure that says its own size, and may be written
     // to. Each text in it is null or ends with a zero, and lives until the end of this
-    // function, past the call. The mask names none of the fields that are left at zero.
-    // The call gives back no handle to close, since the mask does not ask for one.
+    // function, past the call, and so does the open key. The mask names none of the
+    // fields that are left at zero. The call gives back no handle to close, since the
+    // mask does not ask for one.
     if unsafe { ShellExecuteExW(&raw mut asked) } == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// What this computer does with the files of a class for each verb, open to read. That
+/// of programs is `exefile`.
+///
+/// Windows would look it up in `HKEY_CLASSES_ROOT`, where what the user's own registry
+/// says comes before it. A program without administrator rights can write that, and then
+/// `runas` starts what it wrote in the place of the app. Below `HKEY_LOCAL_MACHINE` only
+/// an administrator writes. So a key that does not open is a failure, and never a reason
+/// to ask the usual way.
+struct Class(HKEY);
+
+impl Class {
+    #[allow(unsafe_code)]
+    fn of_this_computer(class: &str) -> io::Result<Self> {
+        let name = with_zero(OsStr::new(&format!(r"Software\Classes\{class}")))?;
+        let mut key = ptr::null_mut();
+        // SAFETY: the name ends with a zero. It and the place for the key live past the
+        // call, which keeps neither.
+        let result =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, name.as_ptr(), 0, KEY_READ, &raw mut key) };
+        if result != ERROR_SUCCESS {
+            return Err(error(result));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for Class {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: `of_this_computer` opened this key, and it is closed here only, when
+        // nothing has it any more.
+        unsafe { RegCloseKey(self.0) };
+    }
 }
 
 /// A text as Windows reads it: up to the first zero. So one with a zero in it is
@@ -740,8 +780,7 @@ mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
     use windows_sys::Win32::System::Registry::{
-        KEY_READ, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
-        RegDeleteKeyW,
+        REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, REG_SZ, RegCreateKeyExW, RegDeleteKeyW,
     };
     use windows_sys::Win32::UI::Shell::{
         SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
@@ -1120,6 +1159,16 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         writes_where_it_is("runas", Some(&mark));
+    }
+
+    /// The restart fails then, with these words.
+    #[test]
+    fn a_class_that_this_computer_does_not_have_does_not_open() {
+        assert!(Class::of_this_computer("exefile").is_ok());
+        let class = format!("reachshell-test-{}", std::process::id());
+        let refused = Class::of_this_computer(&class).err().expect("it opened");
+        // ERROR_FILE_NOT_FOUND.
+        assert_eq!(refused.raw_os_error(), Some(2));
     }
 
     /// Any program of the user can write there what `runas` does for a program.

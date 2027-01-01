@@ -22,8 +22,7 @@ pub(crate) struct Launch {
 /// Has this program started as administrator, and hands it nothing of the app's own. It
 /// is the same for every user and every relay: what came from here, a program without
 /// the rights could have chosen, and on a command line the relay's token would be there
-/// to read. With no directory given, Windows documents that the caller's current one is
-/// used; whether an elevated start replaces it was not tried.
+/// to read. With no directory given, Windows uses the caller's current one.
 pub(crate) fn elevated_launch(program: &Path) -> Launch {
     Launch {
         verb: "runas",
