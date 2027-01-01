@@ -37,8 +37,13 @@
 //! host's user, and the environment is that of the host program: a support session
 //! is about that person's machine as they have set it up. Two things differ. The
 //! relay token is not in it, and an elevated host on Windows adds a variable by
-//! which programs in the working directory are not found by their bare names;
-//! programs that are not elevated can put some there.
+//! which `cmd` and `CreateProcess` do not find programs in the working directory
+//! by their bare names; programs that are not elevated can put some there.
+//! `ShellExecute` still finds them (threat 19).
+//!
+//! Shells are found on the `PATH`, but `cmd` and `powershell` in the system
+//! directory. An elevated host on Windows starts only a shell that programs which
+//! are not elevated cannot change; see `platform`.
 
 mod platform;
 mod run_dir;
@@ -122,6 +127,10 @@ pub enum RunError {
     /// The shell is not installed, or does not exist on this system.
     #[error("the shell {0} is not available on this computer")]
     ShellNotFound(Shell),
+    /// An elevated host on Windows does not start a shell that programs without
+    /// administrator rights can change.
+    #[error("the shell {0} is installed where programs without administrator rights can change it")]
+    ShellOutOfReach(Shell),
     /// The shell could not be started.
     #[error("the shell could not be started")]
     Spawn(#[source] io::Error),
@@ -151,7 +160,7 @@ pub fn is_elevated() -> bool {
     Os::is_elevated()
 }
 
-/// The shells a command can name on this computer.
+/// The shells a command can name on this computer: those that would be started.
 pub(crate) fn shells() -> Vec<Shell> {
     [
         Shell::Sh,
@@ -161,7 +170,7 @@ pub(crate) fn shells() -> Vec<Shell> {
         Shell::Cmd,
     ]
     .into_iter()
-    .filter(|&shell| Os::executable(shell).is_some())
+    .filter(|&shell| Os::executable(shell).is_ok())
     .collect()
 }
 
@@ -341,7 +350,8 @@ impl Runner {
     }
 
     /// The shell of commands that name none: on Windows `pwsh` if it is on the
-    /// `PATH` and `powershell` otherwise, elsewhere `sh`.
+    /// `PATH`, for an elevated host in a program folder, and `powershell`
+    /// otherwise; elsewhere `sh`.
     pub fn default_shell() -> Shell {
         Os::default_shell()
     }
@@ -443,7 +453,7 @@ impl Runner {
         out: mpsc::Sender<Chunk>,
         script: &mut Option<Script>,
     ) -> Result<Exit, RunError> {
-        let program = Os::executable(shell).ok_or(RunError::ShellNotFound(shell))?;
+        let program = Os::executable(shell)?;
         let script = script.insert(self.write_script(shell, text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
         command

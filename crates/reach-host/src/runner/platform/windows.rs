@@ -2,7 +2,7 @@
 //! host program. No process may break away from it.
 
 use std::any::Any;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
@@ -10,6 +10,7 @@ use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsHandle as _;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::process::ExitStatus;
+use std::sync::OnceLock;
 
 use process_wrap::tokio::{
     ChildWrapper, CommandWrap, CreationFlags, JobObject, JobObjectChild, JobObjectHandle,
@@ -19,7 +20,7 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_transfer::windows::{
     Label, NO_READ_UP, NO_WRITE_UP, create_dir_in, create_labelled_dir, hold_dir, label_of,
-    own_level, resolved_path,
+    own_level, program_folders, resolved_path, system_directory,
 };
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
@@ -30,7 +31,8 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// neither write nor remove or rename it.
 const FILE_SHARE_READ: u32 = 0x0000_0001;
 
-use super::super::shell;
+use super::super::{RunError, shell};
+use super::find::{self, Found, Places, find_shell};
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
 
 /// The process creation flag that gives a child a console of its own, without a
@@ -67,26 +69,29 @@ pub(in super::super) struct Os;
 
 impl OperatingSystem for Os {
     fn default_shell() -> Shell {
-        if Self::executable(Shell::Pwsh).is_some() {
-            Shell::Pwsh
-        } else {
-            Shell::Powershell
-        }
+        let path = std::env::var_os("PATH");
+        places().map_or(Shell::Powershell, |places| {
+            find::default_shell(path.as_deref(), places, Self::is_elevated())
+        })
     }
 
-    fn executable(shell: Shell) -> Option<PathBuf> {
-        find_shell(
-            shell,
-            std::env::var_os("PATH").as_deref(),
-            std::env::var_os("SystemRoot").map(PathBuf::from).as_deref(),
-        )
+    fn executable(shell: Shell) -> Result<PathBuf, RunError> {
+        let path = std::env::var_os("PATH");
+        let places = places().ok_or(RunError::ShellNotFound(shell))?;
+        match find_shell(shell, path.as_deref(), places, Self::is_elevated()) {
+            Found::Shell(file) => Ok(file),
+            Found::OutOfReach => Err(RunError::ShellOutOfReach(shell)),
+            Found::Missing => Err(RunError::ShellNotFound(shell)),
+        }
     }
 
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command> {
         // `cmd` answers such a path with an exit code of its own, and the others
         // take it for one below the current directory.
         if matches!(shell, Shell::Cmd | Shell::Bash | Shell::Sh) && is_verbatim(script) {
-            return Err(io::Error::other(if same_in_plain_form(script).is_some() {
+            return Err(io::Error::other(if !is_on_a_drive(script) {
+                "this shell cannot run a script from a folder that is not on a drive with a letter"
+            } else if same_in_plain_form(script).is_some() {
                 "this shell cannot run a script from a path that long"
             } else {
                 "this shell would look for its script in another directory; a name in the path of \
@@ -220,34 +225,18 @@ impl OperatingSystem for Os {
     }
 }
 
-/// The absolute path of the shell, searched for on `path`, or in the system
-/// directory under `system_root`.
-fn find_shell(shell: Shell, path: Option<&OsStr>, system_root: Option<&Path>) -> Option<PathBuf> {
-    let system32 = system_root?.join("System32");
-    // The two shells of the system are taken from the system directory only, so
-    // that no file planted on the `PATH` can stand in for them.
-    let system = |relative: &str| {
-        let file = system32.join(relative);
-        (file.is_absolute() && file.is_file()).then_some(file)
+/// Asked of the system once: nothing changes them while a host runs. None if it does
+/// not name its own directory, and then there is no shell.
+fn places() -> Option<&'static Places> {
+    static PLACES: OnceLock<Option<Places>> = OnceLock::new();
+    let ask = || {
+        Some(Places {
+            system: system_directory().ok()?,
+            // Without one an elevated host passes over every shell on the `PATH`.
+            programs: program_folders().unwrap_or_default(),
+        })
     };
-    let name = match shell {
-        Shell::Cmd => return system("cmd.exe"),
-        Shell::Powershell => return system(r"WindowsPowerShell\v1.0\powershell.exe"),
-        Shell::Pwsh => return shell::find_on_path("pwsh", path, Path::is_file),
-        Shell::Sh => "sh",
-        Shell::Bash => "bash",
-    };
-    // A `bash` in the system directory starts the Windows Subsystem for Linux,
-    // which cannot read a `C:\` path and runs outside the job.
-    let system32 = system32.canonicalize().ok();
-    shell::find_on_path(name, path, |file| {
-        file.is_file()
-            && file.canonicalize().is_ok_and(|file| {
-                !system32
-                    .as_deref()
-                    .is_some_and(|system32| file.starts_with(system32))
-            })
-    })
+    PLACES.get_or_init(ask).as_ref()
 }
 
 /// `%USERPROFILE%`, resolved, so that what is compared with it can be too.
@@ -378,6 +367,11 @@ fn is_verbatim(path: &Path) -> bool {
     matches!(path.components().next(), Some(Component::Prefix(prefix)) if prefix.kind().is_verbatim())
 }
 
+/// Whether the path begins with `\\?\C:\`, and not with a share or a volume.
+fn is_on_a_drive(path: &Path) -> bool {
+    matches!(path.components().next(), Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::VerbatimDisk(_)))
+}
+
 /// `C:\…` for a resolved folder `\\?\C:\…`, which `cmd`, `bash` and `sh` do not
 /// take. None where the plain form would not mean the same, or gets too long for
 /// them with what is named in the folder.
@@ -388,11 +382,8 @@ fn plain(resolved: &Path) -> Option<PathBuf> {
 }
 
 /// `C:\…` for `\\?\C:\…`, however long, unless it would not mean the same.
-fn same_in_plain_form(resolved: &Path) -> Option<PathBuf> {
-    let Some(Component::Prefix(prefix)) = resolved.components().next() else {
-        return None;
-    };
-    if !matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+pub(super) fn same_in_plain_form(resolved: &Path) -> Option<PathBuf> {
+    if !is_on_a_drive(resolved) {
         return None;
     }
     let units: Vec<u16> = resolved.as_os_str().encode_wide().skip(4).collect();
@@ -483,22 +474,55 @@ mod tests {
         std::fs::write(path, "").unwrap();
     }
 
+    /// Runs itself again with the variables that name the Windows directory.
     #[test]
-    fn the_bash_of_the_system_directory_is_skipped() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("Windows");
-        let system32 = root.join("System32");
-        let other = dir.path().join("git");
-        for (shell, name) in [(Shell::Bash, "bash.exe"), (Shell::Sh, "sh.exe")] {
-            file(&system32.join(name));
-            let only_system = std::env::join_paths([&system32]).unwrap();
-            assert_eq!(find_shell(shell, Some(&only_system), Some(&root)), None);
-            file(&other.join(name));
-            let both = std::env::join_paths([&system32, &other]).unwrap();
-            assert_eq!(
-                find_shell(shell, Some(&both), Some(&root)),
-                Some(other.join(name))
-            );
+    fn the_system_directory_is_not_taken_from_the_environment() {
+        const REAL: &str = "REACH_HOST_TEST_SYSTEM_DIRECTORY";
+        let shells = [
+            (Shell::Cmd, "cmd.exe"),
+            (Shell::Powershell, r"WindowsPowerShell\v1.0\powershell.exe"),
+        ];
+        if let Some(real) = std::env::var_os(REAL) {
+            for (shell, name) in shells {
+                let found = Os::executable(shell).unwrap().canonicalize().unwrap();
+                let real = Path::new(&real).join(name).canonicalize().unwrap();
+                assert_eq!(found, real);
+            }
+            return;
+        }
+        let real = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let planted = tempfile::tempdir().unwrap();
+        for (_, name) in shells {
+            file(&planted.path().join("System32").join(name));
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "runner::platform::windows::tests::the_system_directory_is_not_taken_from_the_environment",
+            ])
+            .env(REAL, real)
+            .env("SystemRoot", planted.path())
+            .env("windir", planted.path())
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{output:?}"
+        );
+    }
+
+    #[test]
+    fn why_a_path_has_no_plain_form_is_said_as_it_is() {
+        for folder in [
+            r"\\?\UNC\server\share",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}",
+        ] {
+            let script = Path::new(folder).join("command.cmd");
+            let refused = Os::shell_command(Shell::Cmd, Path::new("cmd"), &script);
+            let said = refused.err().unwrap().to_string();
+            assert!(said.contains("not on a drive with a letter"), "{said}");
+            assert!(!said.contains("dot") && !said.contains("long"), "{said}");
         }
     }
 

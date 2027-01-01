@@ -9,6 +9,10 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
+use super::RunError;
+
+#[cfg(any(windows, test))]
+mod find;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
@@ -26,9 +30,16 @@ pub(super) trait OperatingSystem {
     /// The shell of commands that name none.
     fn default_shell() -> Shell;
 
-    /// The absolute path of the shell, if this system has it. Never looks in
-    /// the current directory.
-    fn executable(shell: Shell) -> Option<PathBuf>;
+    /// The absolute path of the shell. Never looks in the current directory.
+    ///
+    /// Windows, elevated: only a shell that programs without administrator rights
+    /// cannot change, by its path without a link or junction.
+    ///
+    /// # Errors
+    ///
+    /// [`RunError::ShellNotFound`] if this system has none, and
+    /// [`RunError::ShellOutOfReach`] if it has, but none such.
+    fn executable(shell: Shell) -> Result<PathBuf, RunError>;
 
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;

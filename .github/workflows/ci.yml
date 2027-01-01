@@ -80,7 +80,7 @@ jobs:
           REQUIRE_ELEVATED_TESTS: 1
         run: |
           trap 'rm -f elevated.log' EXIT
-          cargo test --workspace --tests --locked as_elevated_ 2>&1 | tee elevated.log
+          cargo test --workspace --tests --locked -- as_elevated_ invariant_11_ 2>&1 | tee elevated.log
           # From the summaries: the line of a test can have one of another in it.
           passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' elevated.log)
           checked=$(grep -o 'as elevated: checked' elevated.log | wc -l)

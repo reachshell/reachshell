@@ -190,7 +190,7 @@ pub const READ_AHEAD_LIMIT: usize = 4 * 1024 * 1024;
 pub const HELPER_NOTICE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Longest line with which the host refuses a request, in bytes with its newline.
-/// The longest there is has 66; the rest is room for hosts of later versions.
+/// The longest there is has 135; the rest is room for hosts of later versions.
 pub const MAX_REFUSAL_LEN: usize = 256;
 
 /// Most commands of one session the host refuses; one more ends the session.

@@ -15,7 +15,7 @@ use rustix::process::{Pid, Signal, WaitId, WaitIdOptions};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 use tokio::signal::unix::SignalKind;
 
-use super::super::shell;
+use super::super::{RunError, shell};
 use super::{Group, OperatingSystem, Spawned, missing_pipe};
 use crate::platform::{
     SystemDirectories, prepare_system_directory, private_directory, system_directories,
@@ -53,14 +53,16 @@ impl OperatingSystem for Os {
         Shell::Sh
     }
 
-    fn executable(shell: Shell) -> Option<PathBuf> {
+    fn executable(shell: Shell) -> Result<PathBuf, RunError> {
         let name = match shell {
             Shell::Sh => "sh",
             Shell::Bash => "bash",
             Shell::Pwsh => "pwsh",
-            Shell::Powershell | Shell::Cmd => return None,
+            Shell::Powershell | Shell::Cmd => return Err(RunError::ShellNotFound(shell)),
         };
-        shell::find_on_path(name, std::env::var_os("PATH").as_deref(), is_program)
+        shell::candidates_on_path(name, std::env::var_os("PATH").as_deref())
+            .find(|file| is_program(file))
+            .ok_or(RunError::ShellNotFound(shell))
     }
 
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command> {

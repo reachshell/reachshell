@@ -97,6 +97,7 @@ refusals! {
     AuditFailed => "reachshell: the host cannot write its audit log\n",
     NulByte => "reachshell: the command contains a NUL byte\n",
     ShellNotFound => "reachshell: that shell is not available on the host\n",
+    ShellOutOfReach => "reachshell: this shell is installed where programs without administrator rights can change it; the host runs with administrator rights\n",
     NotStarted => "reachshell: the host could not run the command\n",
     NoLiveView => "reachshell: the host cannot show the command\n",
     Busy => "reachshell: too many commands at once\n",
@@ -108,6 +109,7 @@ impl Refusal {
     fn of(error: &RunError) -> Self {
         match error {
             RunError::ShellNotFound(_) => Self::ShellNotFound,
+            RunError::ShellOutOfReach(_) => Self::ShellOutOfReach,
             RunError::NulByte => Self::NulByte,
             RunError::TooLong => Self::TooLong,
             RunError::Spawn(_) | RunError::Closed | RunError::Io(_) | RunError::CommandFiles(_) => {
