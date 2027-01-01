@@ -49,31 +49,6 @@ pub(super) fn arguments(shell: Shell) -> &'static [&'static str] {
     }
 }
 
-/// What the names of the variables begin with by which the .NET runtimes, and so
-/// both PowerShells, are told what to load: profilers, start-up hooks and more
-/// switches than a list would keep up with.
-const OF_DOTNET: [&str; 4] = ["COR_", "CORECLR_", "COMPlus_", "DOTNET_"];
-
-/// The variables that name a file `bash` and `sh` run first.
-const OF_BASH: [&str; 2] = ["BASH_ENV", "ENV"];
-
-/// Whether an elevated Windows host keeps this variable from the shells it starts:
-/// by it a program that is not elevated would have its own code run in the shell.
-///
-/// Compared without regard to the case of the letters `a` to `z`, which are all
-/// that these names have; any name is taken, also one that is no text.
-pub(super) fn loads_code(name: &OsStr) -> bool {
-    let name = name.as_encoded_bytes();
-    let begins_with = |start: &str| {
-        name.get(..start.len())
-            .is_some_and(|begin| begin.eq_ignore_ascii_case(start.as_bytes()))
-    };
-    OF_DOTNET.into_iter().any(begins_with)
-        || OF_BASH
-            .iter()
-            .any(|whole| name.eq_ignore_ascii_case(whole.as_bytes()))
-}
-
 /// Where a program called `name` can be: in each absolute directory of `path`, in
 /// that order. Relative and empty entries, which mean the current directory, are
 /// skipped.
@@ -102,50 +77,6 @@ mod tests {
         );
         for shell in [Shell::Sh, Shell::Bash, Shell::Pwsh, Shell::Cmd] {
             assert_eq!(file_content(shell, "é\r\n"), b"\xc3\xa9\r\n", "{shell}");
-        }
-    }
-
-    #[test]
-    fn the_variables_that_load_code_are_these() {
-        for name in [
-            "COR_PROFILER",
-            "cor_profiler_path",
-            "CORECLR_PROFILER_PATH_64",
-            "COMPlus_ReadyToRun",
-            "COMPLUS_Version",
-            "DOTNET_STARTUP_HOOKS",
-            "DOTNET_ROOT",
-            "dotnet_root(x86)",
-            "DOTNET_",
-            "DOTNET_é",
-            "COR_ ",
-            "BASH_ENV",
-            "Bash_Env",
-            "ENV",
-            "env",
-        ] {
-            assert!(loads_code(OsStr::new(name)), "{name:?}");
-        }
-        for name in [
-            "PATH",
-            "ENVIRONMENT",
-            "CORPUS",
-            "PSModulePath",
-            "USERPROFILE",
-            "COR",
-            "DOTNET",
-            "XBASH_ENV",
-            "BASH_ENV ",
-            "",
-            "=",
-            "=C:",
-            "=COR_PROFILER",
-            "é",
-            "CORé",
-            "COMPLU\u{17f}_ReadyToRun",
-            "NoDefaultCurrentDirectoryInExePath",
-        ] {
-            assert!(!loads_code(OsStr::new(name)), "{name:?}");
         }
     }
 

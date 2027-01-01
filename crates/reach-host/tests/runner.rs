@@ -1030,14 +1030,7 @@ async fn a_command_does_not_inherit_the_relay_token() {
     if std::env::var_os(CHILD).is_some() {
         assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
         for &shell in shells() {
-            let list = match shell {
-                Shell::Cmd => "set",
-                Shell::Powershell | Shell::Pwsh => {
-                    "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }"
-                }
-                Shell::Sh | Shell::Bash => "env",
-            };
-            let output = run(shell, list).await;
+            let output = run(shell, list_of_variables(shell)).await;
             assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
             let said = output.text();
             assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
@@ -1072,45 +1065,57 @@ async fn run_again(test: &str, variables: &[(&str, &str)]) {
     );
 }
 
-/// Only an elevated host on Windows keeps variables that load code from its
-/// shells, see `tests/elevated.rs`. For one that is not elevated, who can set them
-/// has its rights already, and the person may need them.
+/// A command behaves as if the person had typed it in a terminal of their own:
+/// it gets the environment of the host program, elevated or not, also what tells a
+/// shell or a runtime to load something. Only the relay token is kept from it.
 #[tokio::test]
-async fn a_host_that_is_not_elevated_passes_its_environment_on() {
+async fn a_command_gets_the_environment_of_the_host_as_it_is() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT_CHILD";
-    // For the shell every system has: `pwsh` would look for the file.
-    const PLANTED: [(&str, &str); 7] = [
+    const TOKEN: &str = "REACHSHELL_RELAY_TOKEN";
+    // Each is of a kind that makes a shell load code, with a value by which it
+    // loads nothing, so that every shell starts.
+    const GIVEN: [(&str, &str); 7] = [
         (CHILD, "1"),
         ("COR_PROFILER", "given-1"),
         ("CORECLR_PROFILER", "given-2"),
         ("COMPlus_Given", "given-3"),
-        ("DOTNET_STARTUP_HOOKS", "given-4"),
-        ("BASH_ENV", "given-5"),
-        ("ENV", "given-6"),
+        ("DOTNET_Given", "given-4"),
+        ("BASH_ENV", "no-such-file-5"),
+        ("ENV", "no-such-file-6"),
     ];
-    if cfg!(windows) && reach_host::is_elevated() {
-        // Past the capture of the test runner.
-        let said = b"SKIPPED: this process is elevated\n";
-        std::io::Write::write_all(&mut std::io::stderr(), said).unwrap();
-        return;
-    }
     if std::env::var_os(CHILD).is_none() {
+        let mut variables = GIVEN.to_vec();
+        variables.push((TOKEN, "sekret-relay-token"));
         run_again(
-            "a_host_that_is_not_elevated_passes_its_environment_on",
-            &PLANTED,
+            "a_command_gets_the_environment_of_the_host_as_it_is",
+            &variables,
         )
         .await;
         return;
     }
-    let list = native(
-        "env\n",
-        "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }\n",
-    );
-    let output = run(NATIVE, list).await;
-    assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)));
-    let said = output.text();
-    for (name, value) in PLANTED {
-        let line = format!("{name}={value}");
-        assert!(said.lines().any(|said| said == line), "{line}: {said}");
+    assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
+    for &shell in shells() {
+        let output = run(shell, list_of_variables(shell)).await;
+        assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
+        let said = output.text();
+        for (name, value) in GIVEN {
+            let line = format!("{name}={value}");
+            assert!(
+                said.lines().any(|said| said == line),
+                "{shell}, {line}: {said}"
+            );
+        }
+        assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
+    }
+}
+
+/// The command by which `shell` prints its environment, `name=value` in a line.
+fn list_of_variables(shell: Shell) -> &'static str {
+    match shell {
+        Shell::Cmd => "@set\r\n",
+        Shell::Powershell | Shell::Pwsh => {
+            "Get-ChildItem env: | ForEach-Object { \"$($_.Name)=$($_.Value)\" }\n"
+        }
+        Shell::Sh | Shell::Bash => "env\n",
     }
 }

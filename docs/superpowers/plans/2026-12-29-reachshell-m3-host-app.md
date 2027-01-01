@@ -14,7 +14,7 @@
 
 **Scope:** Milestone 3 only. Not in this plan: "Give help" in the window, installers, signing, a public download, screen-reader support, a tray icon or any hidden mode, a terminal fallback inside the app.
 
-**Still to be confirmed by the maintainer** (marked **Proposed** where it stands): the fallback for Wayland in Task 1. It was not needed: the signal is there on GNOME, and the frame watch is on everywhere (ADR 0015, threat 28). Task 26 (part D of the hardening) was proposed too; the user decided for it on 2026-12-29.
+**Still to be confirmed by the maintainer** (marked **Proposed** where it stands): the fallback for Wayland in Task 1. It was not needed: the signal is there on GNOME, and the frame watch is on everywhere (ADR 0015, threat 28). Task 26 (part D of the hardening) was proposed too; the user decided for it on 2026-12-29, and on 2027-01-01 had it taken out again.
 
 ## Global Constraints
 
@@ -1024,6 +1024,8 @@ Design: part C, approved by the user; then invariant 11 and the documents of A, 
 
 ### Task 26: An elevated host's shells start without the variables that load code
 
+**Built, and taken out again on 2027-01-01 by decision of the maintainer** (ADR 0016): a command behaves as if the person had typed it in their own terminal. In the place of this task's tests stands `a_command_gets_the_environment_of_the_host_as_it_is`. What follows is the task as it was done.
+
 Design: part D, **decided by the user on 2026-12-29**. It changes the runner's rule that a command gets the host program's environment unchanged, for an elevated Windows host and for the variables listed here and no others. No other task rests on it.
 
 **Files:**
@@ -1252,9 +1254,9 @@ Facts:
 
   A logon over SSH is no stand-in for the prompt: it took `USERPROFILE`, `LOCALAPPDATA`, `windir` and `SystemRoot` from `HKCU\Environment`.
 - **What names the profile rightly** (observed). `GetUserProfileDirectoryW` did in every case. `SHGetKnownFolderPath` for the local application data followed `USERPROFILE` and the user's `User Shell Folders`.
-- **What `bash` still reads** (observed with Git for Windows 2.56.1.2, without the variables that SSH sets). `BASH_FUNC_ls%%` replaces `ls` in `bash` and `sh`, with `-c` and in a script file. `SHELLOPTS=xtrace` with a command in `PS4` runs that command (`-c`; a file was not tried). `LD_PRELOAD` is honoured by `bash`. `BASH_ENV` is read by both, with `-c` and a file; `ENV` by neither. `SSH_CLIENT` makes `bash -c` read `~/.bashrc`, and a script file not. Not in the decided list; proposed to the maintainer.
+- **What `bash` still reads** (observed with Git for Windows 2.56.1.2, without the variables that SSH sets). `BASH_FUNC_ls%%` replaces `ls` in `bash` and `sh`, with `-c` and in a script file. `SHELLOPTS=xtrace` with a command in `PS4` runs that command (`-c`; a file was not tried). `LD_PRELOAD` is honoured by `bash`. `BASH_ENV` is read by both, with `-c` and a file; `ENV` by neither. `SSH_CLIENT` makes `bash -c` read `~/.bashrc`, and a script file not. Left as they are, by decision.
 - **What an environment can hold** (observed in CI, `windows-latest`, runs 53074168285 and 53075613291). A program can be started with `BASH_ENV`, `Bash_Env` and `bash_env` side by side, and with a name that is no text. Windows starts nothing (error 87) with an entry that has no `=`, or none but at its beginning.
-- **The variables do what they are removed for** (observed there, before the removal). With `DOTNET_STARTUP_HOOKS` naming a file, `pwsh` tried to load it before the command; `bash` and `sh` ran the file of `BASH_ENV` or `ENV` before the command. (Both were set; on the VM only `BASH_ENV` did it.)
+- **The variables do what they were removed for** (observed there, before the removal, which was taken out again). With `DOTNET_STARTUP_HOOKS` naming a file, `pwsh` tried to load it before the command; `bash` and `sh` ran the file of `BASH_ENV` or `ENV` before the command. (Both were set; on the VM only `BASH_ENV` did it.)
 
 **After the final review** (2027-01-01; the same VM, source `8981036`, before the folder of an elevated host came from the profile that Windows names).
 
