@@ -63,5 +63,9 @@ tokio = { workspace = true, features = ["fs"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
+# A TLS server with a certificate that the test made, for the check of a relay.
+rcgen = { workspace = true }
 reach-host = { workspace = true }
+reach-relay = { workspace = true }
 tokio = { workspace = true, features = ["macros", "process", "rt", "test-util"] }
+tokio-rustls = { workspace = true }
