@@ -93,7 +93,11 @@ pub(crate) fn can_elevate() -> bool {
 
 /// Not built yet.
 pub(crate) fn launch(_launch: &Launch) -> Elevation {
-    Elevation::Failed(io::Error::from(io::ErrorKind::Unsupported).to_string())
+    not_started(&io::ErrorKind::Unsupported.into())
+}
+
+fn not_started(error: &io::Error) -> Elevation {
+    Elevation::Failed(error.to_string())
 }
 
 /// Nothing to do: every command is in a job that closes with the program, however
@@ -294,11 +298,16 @@ fn command(folder: &Path, elevated: bool) -> io::Result<Command> {
     Ok(command)
 }
 
-/// None of these opens Explorer.
+/// None of these opens Explorer, and none brings up a prompt: what starts a program
+/// with `runas` runs in an elevated process only, for which Windows does not ask.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsStr;
+    use std::time::{Duration, Instant};
+
+    /// Longest a test waits for another program.
+    const PATIENCE: Duration = Duration::from_secs(60);
 
     #[test]
     fn a_folder_is_shown_by_the_explorer_of_the_system_with_one_argument() {
@@ -343,10 +352,9 @@ mod tests {
         assert_eq!(shows_folder() == ShowsFolder::Yes, !is_elevated());
     }
 
-    /// Says that it did its checks, or that it did not, as those of `reach-host` do
-    /// (`tests/common/elevated.rs` there).
-    #[test]
-    fn as_elevated_no_folder_is_shown() {
+    /// Says that the test does its checks, or that it does not, as those of
+    /// `reach-host` do (`tests/common/elevated.rs` there).
+    fn is_checked() -> bool {
         let asked = std::env::var_os("REQUIRE_ELEVATED_TESTS").is_some();
         let elevated = is_elevated();
         assert!(elevated || !asked, "this process is not elevated");
@@ -356,7 +364,12 @@ mod tests {
             b"SKIPPED: this process is not elevated\n"
         };
         io::Write::write_all(&mut io::stderr(), said).unwrap();
-        if !elevated {
+        elevated
+    }
+
+    #[test]
+    fn as_elevated_no_folder_is_shown() {
+        if !is_checked() {
             return;
         }
         assert_eq!(shows_folder(), ShowsFolder::Elevated);
@@ -366,5 +379,92 @@ mod tests {
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
         let refused = command(folder.path(), is_elevated()).unwrap_err();
         assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+    }
+
+    /// Has `cmd` write the directory it was started in to a file there, and gives
+    /// what it wrote. The file has to come from the handed command line.
+    fn writes_where_it_is(verb: &'static str) -> String {
+        let place = tempfile::tempdir().unwrap();
+        // With a blank, and with letters of two bytes.
+        let directory = place.path().join("a näme");
+        std::fs::create_dir(&directory).unwrap();
+        let came = launch(&Launch {
+            verb,
+            file: windows_directory().unwrap().join(r"System32\cmd.exe"),
+            parameters: Some("/d /u /c cd> written & ren written there".to_owned()),
+            directory: Some(directory.clone()),
+        });
+        assert!(matches!(came, Elevation::Started), "{came:?}");
+        let end = Instant::now() + PATIENCE;
+        while !directory.join("there").is_file() {
+            assert!(Instant::now() < end, "it did not run");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let wrote = std::fs::read(directory.join("there")).unwrap();
+        let wide: Vec<u16> = wrote
+            .chunks(2)
+            .map(|two| u16::from_le_bytes([two[0], two[1]]))
+            .collect();
+        let wrote = String::from_utf16(&wide).unwrap();
+        assert!(wrote.trim_end().ends_with("a näme"), "{wrote}");
+        // It can still be in there, and nothing removes its directory then.
+        std::thread::sleep(Duration::from_millis(100));
+        wrote
+    }
+
+    #[test]
+    fn a_program_is_started_with_what_it_was_handed() {
+        writes_where_it_is("open");
+    }
+
+    #[test]
+    fn as_elevated_a_program_is_started_as_administrator() {
+        if !is_checked() {
+            return;
+        }
+        writes_where_it_is("runas");
+    }
+
+    #[test]
+    fn a_program_that_is_not_there_fails_with_the_words_of_the_system() {
+        let place = tempfile::tempdir().unwrap();
+        let gone = super::super::elevated_launch(&place.path().join("gone.exe"));
+        let Elevation::Failed(said) = launch(&gone) else {
+            panic!("no failure");
+        };
+        // ERROR_FILE_NOT_FOUND, in whatever language.
+        assert_eq!(said, io::Error::from_raw_os_error(2).to_string());
+    }
+
+    /// Windows reads a text up to its first zero, and would start something else.
+    #[test]
+    fn a_text_with_a_zero_in_it_starts_nothing() {
+        let cmd = windows_directory().unwrap().join(r"System32\cmd.exe");
+        let launch_of = |file: &Path, parameters: &str| Launch {
+            verb: "open",
+            file: file.to_owned(),
+            parameters: Some(parameters.to_owned()),
+            directory: None,
+        };
+        let mut longer = cmd.clone().into_os_string();
+        longer.push("\0.txt");
+        for refused in [
+            launch_of(Path::new(&longer), "/d /c exit"),
+            launch_of(&cmd, "/d /c exit\0 1"),
+        ] {
+            let came = launch(&refused);
+            assert!(matches!(came, Elevation::Failed(_)), "{came:?}");
+        }
+    }
+
+    #[test]
+    fn a_no_at_the_prompt_is_no_failure() {
+        let comes_to = |code| not_started(&io::Error::from_raw_os_error(code));
+        // ERROR_CANCELLED, ERROR_ACCESS_DENIED.
+        assert!(matches!(comes_to(1223), Elevation::Refused));
+        let Elevation::Failed(said) = comes_to(5) else {
+            panic!("no failure");
+        };
+        assert_eq!(said, io::Error::from_raw_os_error(5).to_string());
     }
 }
