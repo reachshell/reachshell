@@ -71,6 +71,8 @@ fn a_release_checks_for_overflow_as_the_fuzz_targets_do() {
             release.iter().any(|line| line == "overflow-checks = true"),
             "{manifest}: {release:?}"
         );
+        // A test can plant a panic in a host that has these.
+        assert!(!text.contains("debug-assertions"), "{manifest}");
         // A table for one package would take it out again.
         assert!(!text.contains("overflow-checks = false"), "{manifest}");
     }
