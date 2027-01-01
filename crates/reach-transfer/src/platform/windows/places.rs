@@ -1,5 +1,6 @@
 //! Directories by their handles: one that is held keeps its name and place, says
-//! where it is, and takes a new directory whatever its path means by then.
+//! where it is, and takes a new directory whatever its path means by then. And the
+//! directories that the system names.
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, OpenOptions};
@@ -8,7 +9,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
-use std::ptr::{null, null_mut};
+use std::ptr::{null, null_mut, slice_from_raw_parts};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
@@ -21,7 +22,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_READ,
     FILE_SHARE_WRITE, GetFinalPathNameByHandleW, SECURITY_IDENTIFICATION, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT,
+    SHGetKnownFolderPath,
+};
+use windows_sys::core::GUID;
 
 use super::is_one_name;
 
@@ -90,6 +98,97 @@ pub fn resolved_path(file: &File) -> io::Result<PathBuf> {
             _ => buffer.resize(length.saturating_add(1), 0),
         }
     }
+}
+
+/// The system directory, usually `C:\Windows\System32`, as the system itself names
+/// it. `SystemRoot` and `windir` say the same until a program of the user changes
+/// them.
+#[allow(unsafe_code)]
+pub fn system_directory() -> io::Result<PathBuf> {
+    // The call says if it is not enough.
+    let mut buffer = vec![0_u16; 260];
+    loop {
+        let room = u32::try_from(buffer.len()).map_err(io::Error::other)?;
+        // SAFETY: the pointer is to `room` writable values of the buffer, which
+        // nothing else uses during the call, and the call writes no more than that.
+        let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), room) };
+        if length == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // As with `GetFinalPathNameByHandleW`: the length, or the room it needs.
+        let length = usize::try_from(length).map_err(io::Error::other)?;
+        match buffer.get(..length) {
+            Some(path) if length < buffer.len() => return Ok(OsString::from_wide(path).into()),
+            _ => buffer.resize(length.saturating_add(1), 0),
+        }
+    }
+}
+
+/// The folders for programs that are installed for every user, which only
+/// administrators can write, as the system itself names them and without a link or
+/// junction: `\\?\C:\Program Files` and, for programs of 32 bits, `\\?\C:\Program
+/// Files (x86)`. Never from the environment.
+///
+/// One that this system does not have, or that cannot be resolved, is left out.
+///
+/// # Errors
+///
+/// None of them is there.
+pub fn program_folders() -> io::Result<Vec<PathBuf>> {
+    let mut folders = Vec::new();
+    for id in [
+        FOLDERID_ProgramFiles,
+        FOLDERID_ProgramFilesX64,
+        FOLDERID_ProgramFilesX86,
+    ] {
+        let Ok(folder) = known_folder(&id).and_then(std::fs::canonicalize) else {
+            continue;
+        };
+        if !folders.contains(&folder) {
+            folders.push(folder);
+        }
+    }
+    if folders.is_empty() {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    Ok(folders)
+}
+
+/// The text of `SHGetKnownFolderPath`, freed on drop.
+struct KnownPath(*mut u16);
+
+impl Drop for KnownPath {
+    #[allow(unsafe_code)]
+    fn drop(&mut self) {
+        // SAFETY: the pointer is the one the call gave, which is to be freed by
+        // this function whether or not it succeeded and may be null; it is freed
+        // only here.
+        unsafe { CoTaskMemFree(self.0.cast()) }
+    }
+}
+
+#[allow(unsafe_code)]
+fn known_folder(id: &GUID) -> io::Result<PathBuf> {
+    let flags = u32::try_from(KF_FLAG_DEFAULT).map_err(io::Error::other)?;
+    let mut path = KnownPath(null_mut());
+    // SAFETY: `id` is borrowed for the call, a null token means this user, and the
+    // out pointer is to a local.
+    let result = unsafe { SHGetKnownFolderPath(id, flags, null_mut(), &mut path.0) };
+    if result < 0 || path.0.is_null() {
+        return Err(io::Error::other(format!(
+            "a folder of the system is not known: {result:#x}"
+        )));
+    }
+    let mut length = 0_usize;
+    // SAFETY: on success the text ends in a NUL, and every value read here is the
+    // NUL or before it.
+    while unsafe { path.0.add(length).read() } != 0 {
+        length = length.saturating_add(1);
+    }
+    // SAFETY: these `length` values were just read. Nobody writes them, and they
+    // are not freed before `path` is dropped, after the last use of the slice.
+    let text = unsafe { &*slice_from_raw_parts(path.0.cast_const(), length) };
+    Ok(OsString::from_wide(text).into())
 }
 
 /// Creates the directory `name` in the directory `parent`, which is named by its
@@ -169,6 +268,52 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Runs itself again with every variable that names one of them changed.
+    #[test]
+    fn the_directories_of_the_system_are_not_taken_from_the_environment() {
+        const EXPECTED: &str = "REACH_TRANSFER_TEST_PLACES";
+        let said = || {
+            let mut said = system_directory().unwrap().display().to_string();
+            for folder in program_folders().unwrap() {
+                said = format!("{said}|{}", folder.display());
+            }
+            said
+        };
+        if let Some(expected) = std::env::var_os(EXPECTED) {
+            assert_eq!(said(), expected.to_str().unwrap());
+            return;
+        }
+        let all = said();
+        let real = PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32");
+        let canonical = |path: &Path| fs::canonicalize(path).unwrap();
+        assert_eq!(canonical(&system_directory().unwrap()), canonical(&real));
+        let programs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
+        assert!(program_folders().unwrap().contains(&canonical(&programs)));
+
+        let planted = tempfile::tempdir().unwrap();
+        fs::create_dir(planted.path().join("System32")).unwrap();
+        let mut again = std::process::Command::new(std::env::current_exe().unwrap());
+        again.args([
+            "--exact",
+            "platform::windows::places::tests::the_directories_of_the_system_are_not_taken_from_the_environment",
+        ]);
+        for name in [
+            "SystemRoot",
+            "windir",
+            "ProgramFiles",
+            "ProgramW6432",
+            "ProgramFiles(x86)",
+        ] {
+            again.env(name, planted.path());
+        }
+        let output = again.env(EXPECTED, all).output().unwrap();
+        let said = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && said.contains("1 passed"),
+            "{output:?}"
+        );
     }
 
     #[test]

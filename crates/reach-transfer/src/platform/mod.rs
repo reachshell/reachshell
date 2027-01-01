@@ -28,14 +28,14 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{Beside, Rights, Target, open_regular, take_rights};
 
-/// Integrity labels, and directories by their handles. Elsewhere than on Windows
+/// Integrity labels, directories by their handles, and those the system names. Elsewhere than on Windows
 /// it has only the data, for the tests of what decides by it.
 pub mod for_windows {
     pub use super::label::{Label, NO_READ_UP, NO_WRITE_UP};
     #[cfg(windows)]
     pub use super::windows::{
         Allocated, create_dir_in, create_labelled_dir, hold_dir, label_of, labels_of, own_level,
-        resolved_path,
+        program_folders, resolved_path, system_directory,
     };
 }
 
