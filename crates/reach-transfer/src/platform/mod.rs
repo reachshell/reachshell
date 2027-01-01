@@ -23,6 +23,8 @@ pub(crate) use unix::unsupported;
 #[cfg(unix)]
 pub(crate) use unix::{Beside, Rights, Target, is_unsupported, open_regular, take_rights};
 
+#[cfg(any(windows, test))]
+mod volume;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
@@ -34,8 +36,8 @@ pub mod for_windows {
     pub use super::label::{Label, NO_READ_UP, NO_WRITE_UP};
     #[cfg(windows)]
     pub use super::windows::{
-        Allocated, create_dir_in, create_labelled_dir, hold_dir, label_of, labels_of, own_level,
-        program_folders, resolved_path, system_directory,
+        Allocated, create_dir_in, create_labelled_dir, hold_dir, keeps_lower_levels_out, label_of,
+        labels_of, own_level, profile_directory, program_folders, resolved_path, system_directory,
     };
 }
 

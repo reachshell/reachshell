@@ -776,12 +776,7 @@ async fn only_an_elevated_host_keeps_the_working_directory_out_of_the_search() {
 #[cfg(windows)]
 fn assert_in_the_profile(dir: &Path) {
     let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").expect("LOCALAPPDATA"));
-    let folder = if reach_host::is_elevated() {
-        "run-elevated"
-    } else {
-        "run"
-    };
-    let base = local.join("reachshell").join(folder);
+    let base = local.join("reachshell").join("run");
     let base = base.canonicalize().unwrap();
     let dir = dir.canonicalize().unwrap();
     assert!(dir.starts_with(&base), "{}", dir.display());
@@ -964,10 +959,19 @@ async fn a_command_has_no_controlling_terminal() {
     );
 }
 
+/// Of a host that is not elevated. No variable moves the folder of an elevated one, so
+/// this would be in the real profile of whoever runs the test. That it is not moved is
+/// shown by `invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment`,
+/// and where the files go that no other variable is asked for, on every runner, by
+/// `command_files_go_inside_the_profile_or_nowhere`, both beside the code.
 #[cfg(windows)]
 #[tokio::test]
 async fn command_files_stay_in_the_profile_when_temp_is_redirected() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT";
+    if reach_host::is_elevated() {
+        eprintln!("SKIPPED: this process is elevated");
+        return;
+    }
     if let Ok(case) = std::env::var(CHILD) {
         if case == "temp" {
             // The real place, under the `LOCALAPPDATA` the test gave this run.

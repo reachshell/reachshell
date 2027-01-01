@@ -8,7 +8,7 @@ use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut, slice_from_raw_parts};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
@@ -16,22 +16,27 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FILE_CREATE, FILE_DIRECTORY_FILE, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
     NtCreateFile,
 };
-use windows_sys::Win32::Foundation::{OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING};
+use windows_sys::Win32::Foundation::{
+    ERROR_INSUFFICIENT_BUFFER, OBJ_CASE_INSENSITIVE, RtlNtStatusToDosError, UNICODE_STRING,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_READ, FILE_NAME_NORMALIZED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFinalPathNameByHandleW, SECURITY_IDENTIFICATION, VOLUME_NAME_DOS,
+    FILE_SHARE_WRITE, GetDriveTypeW, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    SECURITY_IDENTIFICATION, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::UI::Shell::{
-    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86, KF_FLAG_DEFAULT,
-    SHGetKnownFolderPath,
+    FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX64, FOLDERID_ProgramFilesX86,
+    GetUserProfileDirectoryW, KF_FLAG_DEFAULT, SHGetKnownFolderPath,
 };
 use windows_sys::core::GUID;
 
+use super::super::volume;
 use super::is_one_name;
+use super::label::own_token;
 
 /// `text` as the system takes it, with a NUL at its end. One within it would cut
 /// it short, and is refused.
@@ -97,6 +102,101 @@ pub fn resolved_path(file: &File) -> io::Result<PathBuf> {
             Some(path) if length < buffer.len() => return Ok(OsString::from_wide(path).into()),
             _ => buffer.resize(length.saturating_add(1), 0),
         }
+    }
+}
+
+/// Whether labels, and what is held, count where an open folder is: whether it is on a
+/// drive that is built into this computer, and with NTFS.
+///
+/// # Errors
+///
+/// The system does not say where it is, or with which file system.
+pub fn keeps_lower_levels_out(folder: &File) -> io::Result<bool> {
+    let resolved = resolved_path(folder)?;
+    let drive = match resolved.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::VerbatimDisk(letter) => Some(drive_type(letter)),
+            _ => None,
+        },
+        _ => None,
+    };
+    // Nobody else's computer is asked: what it says counts for nothing.
+    let file_system = match drive {
+        Some(_) => file_system(folder)?,
+        None => String::new(),
+    };
+    Ok(volume::keeps_lower_levels_out(drive, &file_system))
+}
+
+/// What kind of drive has this letter. One that is not there is a kind too.
+#[allow(unsafe_code)]
+fn drive_type(letter: u8) -> u32 {
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    // SAFETY: the text ends with a NUL, lives to the end of the call and is only read.
+    unsafe { GetDriveTypeW(root.as_ptr()) }
+}
+
+/// The name of the file system that an open file or directory is on.
+#[allow(unsafe_code)]
+fn file_system(file: &File) -> io::Result<String> {
+    // Longer than any name can be by the documentation, its NUL included.
+    let mut name = [0_u16; 261];
+    let room = u32::try_from(name.len()).map_err(io::Error::other)?;
+    // SAFETY: the handle is open for as long as the file is borrowed. The one pointer is
+    // to `room` writable values of a local, and the call writes no more than that. The
+    // parts that are not asked for may be null, with a length of 0 for the first.
+    let asked = unsafe {
+        GetVolumeInformationByHandleW(
+            file.as_raw_handle(),
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            room,
+        )
+    };
+    if asked == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let name = name.split(|unit| *unit == 0).next().unwrap_or_default();
+    Ok(String::from_utf16_lossy(name))
+}
+
+/// The profile of the user this process runs as, usually `C:\Users\<name>`, as the
+/// system itself names it. `USERPROFILE` says the same until a program of the user
+/// changes it.
+#[allow(unsafe_code)]
+pub fn profile_directory() -> io::Result<PathBuf> {
+    let token = own_token()?;
+    // The call says if it is not enough.
+    let mut buffer = vec![0_u16; 260];
+    loop {
+        let mut room = u32::try_from(buffer.len()).map_err(io::Error::other)?;
+        // SAFETY: the token is open until the end of this function, and was opened to
+        // query it, as the call asks. The pointer is to `room` writable values of the
+        // buffer, which nothing else uses during the call, and the call writes no more
+        // than that. `room` is a local.
+        let done = unsafe {
+            GetUserProfileDirectoryW(token.as_raw_handle(), buffer.as_mut_ptr(), &mut room)
+        };
+        if done != 0 {
+            // The path ends with a NUL. Where it ends is not taken from `room`.
+            let path = buffer.split(|unit| *unit == 0).next().unwrap_or_default();
+            if path.is_empty() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            return Ok(OsString::from_wide(path).into());
+        }
+        let error = io::Error::last_os_error();
+        let needed = usize::try_from(room).map_err(io::Error::other)?;
+        let is_short = error.raw_os_error() == Some(ERROR_INSUFFICIENT_BUFFER.cast_signed());
+        // Only ever to more room, so that this ends.
+        if !is_short || needed <= buffer.len() {
+            return Err(error);
+        }
+        buffer.resize(needed, 0);
     }
 }
 
@@ -298,6 +398,17 @@ mod tests {
         assert_eq!(each_once(asked.into_iter()).unwrap(), [one, two]);
     }
 
+    #[test]
+    fn where_a_folder_is_says_whether_lower_levels_are_kept_out() {
+        // The tests run on a drive that is built in.
+        let dir = tempfile::tempdir().unwrap();
+        let held = hold_dir(dir.path()).unwrap();
+        assert_eq!(file_system(&held).unwrap(), "NTFS");
+        assert!(keeps_lower_levels_out(&held).unwrap());
+        // `DRIVE_NO_ROOT_DIR`: no letter.
+        assert_eq!(drive_type(b'1'), 1);
+    }
+
     /// Runs itself again with every variable that names one of them changed.
     #[test]
     fn the_directories_of_the_system_are_not_taken_from_the_environment() {
@@ -307,6 +418,7 @@ mod tests {
             for folder in program_folders().unwrap() {
                 said = format!("{said}|{}", folder.display());
             }
+            said = format!("{said}|{}", profile_directory().unwrap().display());
             said
         };
         if let Some(expected) = std::env::var_os(EXPECTED) {
@@ -319,6 +431,12 @@ mod tests {
         assert_eq!(canonical(&system_directory().unwrap()), canonical(&real));
         let programs = PathBuf::from(std::env::var_os("ProgramFiles").unwrap());
         assert!(program_folders().unwrap().contains(&canonical(&programs)));
+
+        let profile = PathBuf::from(std::env::var_os("USERPROFILE").unwrap());
+        assert_eq!(
+            canonical(&profile_directory().unwrap()),
+            canonical(&profile)
+        );
 
         let planted = tempfile::tempdir().unwrap();
         fs::create_dir(planted.path().join("System32")).unwrap();
@@ -333,6 +451,9 @@ mod tests {
             "ProgramFiles",
             "ProgramW6432",
             "ProgramFiles(x86)",
+            "USERPROFILE",
+            "HOMEDRIVE",
+            "HOMEPATH",
         ] {
             again.env(name, planted.path());
         }

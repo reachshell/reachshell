@@ -86,9 +86,9 @@ fn level_in(token: BorrowedHandle<'_>) -> io::Result<u32> {
     level_in_answer(&bytes, used, start.addr(), label.Label.Sid.addr())
 }
 
-/// The integrity level of this process.
+/// The token of this process, to ask it.
 #[allow(unsafe_code)]
-pub fn own_level() -> io::Result<u32> {
+pub(super) fn own_token() -> io::Result<OwnedHandle> {
     let mut token = null_mut();
     // SAFETY: the handle of the current process is always valid and is not
     // closed; the out pointer is to a local.
@@ -100,8 +100,12 @@ pub fn own_level() -> io::Result<u32> {
     }
     // SAFETY: the call above succeeded and set this handle, which is not null;
     // nothing else owns it.
-    let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    level_in(token.as_handle())
+    Ok(unsafe { OwnedHandle::from_raw_handle(token) })
+}
+
+/// The integrity level of this process.
+pub fn own_level() -> io::Result<u32> {
+    level_in(own_token()?.as_handle())
 }
 
 /// The integrity label of the object behind an open handle; `None` if it has

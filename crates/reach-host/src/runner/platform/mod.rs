@@ -69,8 +69,9 @@ pub(super) trait OperatingSystem {
     ///
     /// Unix: `reachshell/command_files` under `$XDG_RUNTIME_DIR`, or under
     /// `~/.local/state` without it, as the local sockets of a helper are.
-    /// Windows: `%LOCALAPPDATA%\reachshell\run`, inside the user's profile, and
-    /// `run-elevated` beside it for an elevated host.
+    /// Windows: `%LOCALAPPDATA%\reachshell\run`, inside the user's profile. For an
+    /// elevated host `AppData\Local\reachshell\run-elevated` in the profile that
+    /// the system names: its variables are not its own.
     fn default_parent() -> io::Result<(PathBuf, Self::Parent)>;
 
     /// Creates the parent if need be, and gives back the path that everything
@@ -81,7 +82,7 @@ pub(super) trait OperatingSystem {
     ///
     /// Windows, elevated: programs of the same user that are not elevated are
     /// kept out as well, by an integrity label. The parent is created with it, or
-    /// is there and has it; no link; and held. The path is where the held
+    /// is there and has it; no link; on a built-in drive with NTFS; and held. The path is where the held
     /// directory really is, without a link or junction in it.
     fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, Self::Parent)>;
 

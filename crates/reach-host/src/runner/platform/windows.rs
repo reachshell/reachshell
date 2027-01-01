@@ -19,8 +19,9 @@ use process_wrap::tokio::{
 use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_transfer::windows::{
-    Label, NO_READ_UP, NO_WRITE_UP, create_dir_in, create_labelled_dir, hold_dir, label_of,
-    own_level, program_folders, resolved_path, system_directory,
+    Label, NO_READ_UP, NO_WRITE_UP, create_dir_in, create_labelled_dir, hold_dir,
+    keeps_lower_levels_out, label_of, own_level, profile_directory, program_folders, resolved_path,
+    system_directory,
 };
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
@@ -254,11 +255,21 @@ pub(in super::super) struct UserFolders {
 }
 
 impl UserFolders {
-    /// `%USERPROFILE%` and `%LOCALAPPDATA%`.
+    /// `%USERPROFILE%` and `%LOCALAPPDATA%`. For an elevated host neither: any program
+    /// of the user can set them for it. It asks the system for the profile, and takes
+    /// the folder that Windows makes there. Not the known folder of that name, which
+    /// the user's registry can send elsewhere.
     pub(in super::super) fn of(
         variable: impl Fn(&str) -> Option<OsString>,
-        _elevated: bool,
+        elevated: bool,
     ) -> io::Result<Self> {
+        if elevated {
+            let profile = profile_directory()?;
+            return Ok(Self {
+                local: profile.join("AppData").join("Local"),
+                profile: profile.canonicalize()?,
+            });
+        }
         Ok(Self {
             profile: directory(&variable, "USERPROFILE")?.canonicalize()?,
             local: directory(&variable, "LOCALAPPDATA")?,
@@ -343,6 +354,9 @@ fn own_label() -> io::Result<Label> {
 /// The folder of an elevated host, made with its label unless it is there, and
 /// the path by which it is used.
 ///
+/// It has to be on a built-in drive of this computer with NTFS. Elsewhere what is asked
+/// of the handle can be untrue: a server answers for a share as it likes.
+///
 /// Programs that are not elevated can write what is above it, so until it is held
 /// any of that can be exchanged, the folder too. Therefore it is held first, and
 /// all else is asked of the handle: whether it has the label, and where it is.
@@ -362,6 +376,12 @@ fn labelled_folder(
         _ => {}
     }
     let held = hold_dir(folder)?;
+    if !keeps_lower_levels_out(&held)? {
+        return Err(io::Error::other(
+            "it is not on a drive of this computer with NTFS, so other programs may be able to \
+             change what is in it",
+        ));
+    }
     if label_of(held.as_handle())? != Some(label) {
         return Err(io::Error::other(
             "it was not made by a host with administrator rights, so other programs may be \

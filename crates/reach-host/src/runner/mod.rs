@@ -259,8 +259,9 @@ impl Runner {
     /// The directories are in `reachshell/command_files`, under
     /// `$XDG_RUNTIME_DIR` or, without it, `~/.local/state` on Unix, and in
     /// `%LOCALAPPDATA%\reachshell\run` on Windows. An elevated host on Windows has
-    /// them in `run-elevated` beside that, which programs of the same user that
-    /// are not elevated can neither write nor read, and looks at nothing in `run`.
+    /// them in `AppData\Local\reachshell\run-elevated` in the profile that the system
+    /// names, whatever the variables say, which programs of the same user that are not
+    /// elevated can neither write nor read, and looks at nothing in `run`.
     ///
     /// # Errors
     ///

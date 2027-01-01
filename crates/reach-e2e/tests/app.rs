@@ -228,10 +228,15 @@ async fn a_relay_that_is_away_and_comes_back() {
 
 /// The hosts the app starts for real, and not those of this rig. They keep the
 /// files of commands in a place of the user, which only the environment moves, so
-/// the test runs itself again as a program of its own.
+/// the test runs itself again as a program of its own. Those of an elevated app on
+/// Windows nothing moves (invariant 11), and no test makes files in a real profile.
 #[tokio::test]
 async fn the_hosts_of_the_app_itself_hold_a_session() {
     const PLACE: &str = "REACH_E2E_PLACE_OF_ITS_OWN";
+    if cfg!(windows) && reach_host::is_elevated() {
+        eprintln!("SKIPPED: this process is elevated");
+        return;
+    }
     if std::env::var_os(PLACE).is_none() {
         // On Windows it has to be inside the profile.
         let place = match std::env::var_os("USERPROFILE") {

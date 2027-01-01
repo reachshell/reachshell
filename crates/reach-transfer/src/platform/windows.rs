@@ -80,7 +80,10 @@ mod label;
 mod places;
 
 pub use label::{Allocated, create_labelled_dir, label_of, labels_of, own_level};
-pub use places::{create_dir_in, hold_dir, program_folders, resolved_path, system_directory};
+pub use places::{
+    create_dir_in, hold_dir, keeps_lower_levels_out, profile_directory, program_folders,
+    resolved_path, system_directory,
+};
 
 /// Nothing: a file has the rights its directory hands down.
 pub(crate) type Rights = ();
