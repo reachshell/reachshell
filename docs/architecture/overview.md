@@ -4,12 +4,12 @@ Living document. It describes the intended shape; update it in the same change t
 
 ## The three roles
 
-One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and `reachshell-app`, the app: the same host core behind a window ([ADR 0012](../adr/0012-one-app-beside-the-command-line-program.md); milestone 3). The app gives help from its window and is set up there with a pasted setup text.
+One codebase, three roles, two executables: `reachshell` (command line: helper, relay, and the host's terminal mode) and `reachshell-app`, the app: the same host core behind a window ([ADR 0012](../adr/0012-one-app-beside-the-command-line-program.md); milestone 3). The app gets help: the host person has it in its window, and it is set up there with a pasted setup text.
 
 ```
    HELPER'S COMPUTER                 RELAY                    HOST'S COMPUTER
 ┌──────────────────────┐      ┌───────────────┐      ┌──────────────────────────┐
-│ agent (Claude/Codex) │      │               │      │  GUI / terminal mode     │
+│ agent (Claude/Codex) │      │               │      │  app / terminal mode     │
 │        │ shell tool  │      │  pairs two    │      │  invite · approval ·     │
 │        ▼             │      │  connections  │      │  live view · disconnect  │
 │ reachshell exec …    │      │  by session   │      │           ▲              │
@@ -261,6 +261,7 @@ One honest case is reported as a difference: a host that cannot write the *end* 
 
 What `compare` cannot tell, or does not check:
 
+- of a command or transfer that a log has only the start of, whether and how it ended: that is a note, and no log says why;
 - which of two logs that contradict each other is the false one, and anything that both leave out, such as a number neither has;
 - the host's exit of a command that the helper has as killed;
 - of such a command, and of one that both sides have as timed out: output in the host's log that goes on from what the helper has, everything behind the first 1 MiB of a stream, and the hashes of the output;

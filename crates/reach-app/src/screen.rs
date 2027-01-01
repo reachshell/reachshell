@@ -193,7 +193,7 @@ pub enum CommandLine {
         /// What the person adds to a file of their shell, if the terminal does not find
         /// the program. The app changes no such file.
         line_to_add: Option<&'static str>,
-        /// What stands above it.
+        /// What is left to do, above the line if there is one.
         note: Option<Text>,
         /// Whether the line was copied just now.
         copied: bool,

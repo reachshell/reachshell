@@ -12,6 +12,6 @@ The first design had a window on the host side only. There is now one app for bo
 
 ## Consequences
 
-- The app begins with a choice, although so far only one side of it is planned in detail.
+- The app is to begin with a choice of the two sides. So far only one is built, and Start offers "Get help" alone.
 - What decides what is on the screen is in a crate without a window toolkit (`reach-app`), so that it is tested without a display on every system.
 - The app has no terminal mode. Where it finds no desktop it names `reachshell host --no-gui` and ends.

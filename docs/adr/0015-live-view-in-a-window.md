@@ -14,5 +14,5 @@ Invariant 5 asks for a live view and a disconnect control, and a window can be m
 ## Consequences
 
 - A window that is reported away and then hangs is not noticed until it is asked to draw again.
-- The watch needs a signal from the system. Where one gives none the watch is off, and the app has to say so.
+- The watch needs a signal from the system. It is on everywhere and does not find out whether there is one: where there is none, a session can end because its window is away. All systems looked at give it, GNOME on Wayland among them (threat 28), so the way around that was planned for Wayland, to run through X11 or without the watch, was not needed.
 - A window that draws and whose picture does not reach the screen is not noticed.
