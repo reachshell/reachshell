@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::draw;
 use crate::life::{Ending, Restart};
-use crate::platform;
+use crate::platform::{self, NotDrawn};
 use crate::settings::{Keep, Settings};
 use crate::window::{
     FileManager, Signal, Turns, ask_for_the_next_frame, commands_for, opens_too_low,
@@ -147,9 +147,19 @@ impl Window {
     }
 }
 
-/// What is said if the window was opened and cannot be drawn in the loops of Windows.
-pub(crate) const NOT_KEPT_DRAWN: &str = "reachshell-app cannot draw its window while a menu of it \
-     is open. If one stays open during a session, the session ends.";
+/// What is said if the window was opened and cannot be drawn in a loop of Windows.
+fn sentence(missing: NotDrawn) -> &'static str {
+    match missing {
+        NotDrawn::InAMenu => {
+            "reachshell-app cannot draw its window while a menu of it is open. If one stays open \
+             during a session, the session ends."
+        }
+        NotDrawn::AtAHeldButton => {
+            "reachshell-app cannot draw its window while a button of its title bar is held. If one \
+             is held for long during a session, the session ends."
+        }
+    }
+}
 
 /// The window before the toolkit has made it. It is no app of the toolkit's yet, so that
 /// none can run without [`Self::made`].
@@ -161,17 +171,15 @@ impl Unmade {
     }
 
     /// Has the system draw the window also while the event loop of the toolkit stands. If
-    /// that fails, `say` gets a sentence for it and the window opens all the same: the
-    /// watch over its frames ends a session that it cannot show.
+    /// a part of that fails, `say` gets a sentence for it and the window opens all the
+    /// same: the watch over its frames ends a session that it cannot show.
     pub(crate) fn made(
         self,
         created: &eframe::CreationContext<'_>,
-        say: impl FnOnce(&'static str),
+        say: impl FnMut(&'static str),
     ) -> Box<dyn eframe::App> {
-        // The reason is text of the system's, and is not shown.
-        if platform::keep_drawing(created, self.0.turns.clone()).is_err() {
-            say(NOT_KEPT_DRAWN);
-        }
+        let missing = platform::keep_drawing(created, self.0.turns.clone());
+        missing.into_iter().map(sentence).for_each(say);
         Box::new(self.0)
     }
 

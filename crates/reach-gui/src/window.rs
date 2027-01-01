@@ -66,11 +66,14 @@ fn is_too_low(screen: Vec2) -> bool {
 /// [`commands_for`] in the first frame: by the work area, and else by the size of the
 /// screen. On Windows only: the other systems place a window themselves.
 pub(crate) fn opens_too_low(ctx: &egui::Context, frame: &eframe::Frame) -> bool {
-    let by_size = || {
-        let screen = ctx.input(|input| input.viewport().monitor_size);
-        cfg!(windows) && screen.is_some_and(is_too_low)
-    };
-    platform::is_all_in_sight(frame).map_or_else(by_size, |is_all| !is_all)
+    let screen = ctx.input(|input| input.viewport().monitor_size);
+    let screen = screen.filter(|_| cfg!(windows));
+    hides_a_part(platform::is_all_in_sight(frame), screen)
+}
+
+/// By what the system says of the work area, and else by the size of the screen.
+fn hides_a_part(is_all_in_sight: Option<bool>, screen: Option<Vec2>) -> bool {
+    is_all_in_sight.map_or_else(|| screen.is_some_and(is_too_low), |is_all| !is_all)
 }
 
 /// What the window is told, and the only source of it. It comes to the front if
@@ -498,6 +501,25 @@ mod tests {
             assert_eq!(maximises(true), is_low, "{width} x {height}");
             // Later its size is the person's business.
             assert!(!maximises(false), "{width} x {height}");
+        }
+    }
+
+    /// On a high screen with a high task bar, and on a low one with none.
+    #[test]
+    fn the_work_area_counts_and_the_size_of_the_screen_only_without_it() {
+        let (low, high) = (
+            Some(Vec2::new(1024.0, 640.0)),
+            Some(Vec2::new(1280.0, 800.0)),
+        );
+        for (is_all_in_sight, screen, hides) in [
+            (Some(true), low, false),
+            (Some(false), high, true),
+            (None, low, true),
+            (None, high, false),
+            (None, None, false),
+        ] {
+            let is_so = hides_a_part(is_all_in_sight, screen);
+            assert_eq!(is_so, hides, "{is_all_in_sight:?}, {screen:?}");
         }
     }
 

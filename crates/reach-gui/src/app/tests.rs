@@ -806,9 +806,13 @@ async fn a_window_that_windows_cannot_be_had_to_draw_is_said_and_opens_all_the_s
     let created = eframe::CreationContext::_new_kittest(egui::Context::default());
     let mut said = Vec::new();
     let _app = Unmade::new(window).made(&created, |line| said.push(line));
-    let sentence = "reachshell-app cannot draw its window while a menu of it is open. If one \
-                    stays open during a session, the session ends.";
-    let expected = if cfg!(windows) { &[sentence][..] } else { &[] };
+    let sentences = [
+        "reachshell-app cannot draw its window while a button of its title bar is held. If one is \
+         held for long during a session, the session ends.",
+        "reachshell-app cannot draw its window while a menu of it is open. If one stays open \
+         during a session, the session ends.",
+    ];
+    let expected = if cfg!(windows) { &sentences[..] } else { &[] };
     assert_eq!(said, expected);
 }
 

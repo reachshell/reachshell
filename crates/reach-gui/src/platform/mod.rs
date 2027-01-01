@@ -33,6 +33,19 @@ pub(crate) fn elevated_launch(program: &Path) -> Launch {
     }
 }
 
+/// Where the window cannot be had to be drawn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(
+    unix,
+    expect(dead_code, reason = "only Windows keeps the toolkit from drawing")
+)]
+pub(crate) enum NotDrawn {
+    /// While a menu of the window is open.
+    InAMenu,
+    /// While the mouse is held on a button of the title bar.
+    AtAHeldButton,
+}
+
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]

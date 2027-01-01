@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use reach_app::{Elevation, SearchPath, ShowsFolder, Text};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::Launch;
+use super::{Launch, NotDrawn};
 use crate::window::Turns;
 
 /// Nothing to do: neither system looks beside the program for a library that is
@@ -226,8 +226,8 @@ pub(crate) fn has_display() -> bool {
 pub(crate) fn keep_drawing(
     _created: &eframe::CreationContext<'_>,
     _turns: Arc<Turns>,
-) -> io::Result<()> {
-    Ok(())
+) -> Vec<NotDrawn> {
+    Vec::new()
 }
 
 /// Not asked: these systems place a window themselves.

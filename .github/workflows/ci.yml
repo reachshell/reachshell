@@ -104,6 +104,22 @@ jobs:
           checked=$(grep -o 'as elevated: checked' elevated.log | wc -l)
           echo "$passed tests, $checked did their checks"
           test "$passed" -gt 0 && test "$checked" -eq "$passed"
+      - name: Test with a real mouse
+        # The app itself, clicked on the desktop of GitHub's Windows runner. The
+        # tests skip themselves where nobody asks for them, since they take the
+        # mouse away from whoever sits there. One after the other: there is one
+        # mouse.
+        if: runner.os == 'Windows'
+        timeout-minutes: 10
+        shell: bash
+        env:
+          REQUIRE_REAL_MOUSE_TESTS: 1
+        run: |
+          trap 'rm -f mouse.log' EXIT
+          cargo test --locked -p reach-gui --test title_bar -- --nocapture --test-threads=1 2>&1 | tee mouse.log
+          passed=$(awk '/^test result: ok/ { n += $4 } END { print n + 0 }' mouse.log)
+          checked=$(grep -o 'with a real mouse: checked' mouse.log | wc -l)
+          test "$passed" -gt 0 && test "$checked" -eq "$passed"
       - name: Deny
         run: cargo deny --locked check
       - name: Deny (fuzz targets)
