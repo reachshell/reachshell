@@ -15,7 +15,7 @@ On Windows an elevated host has the same user as every other program of that per
 ## Consequences
 
 - An elevated host no longer uses a shell that was installed for one user or as a package: `pwsh` from the Microsoft Store or any other MSIX package, also one that an administrator provided for all users, whether the `PATH` names its alias in the user's profile or its folder in `WindowsApps`; a Git for Windows in the user's folder with its `bash` and `sh`; Scoop and the like. Not tried with the real installations. It passes over them, `info` does not list them, and a command that names one is refused with a line that says why. Without another `pwsh` the default is Windows PowerShell 5.1, with other syntax and another encoding.
-- A shell installed for all users in another place than the program folders is not used either. If Windows does not name the program folders, none on the `PATH` is used; the diagnostic log has the cause.
+- A shell installed for all users in another place than the program folders is not used either. If Windows does not name the program folders, none on the `PATH` is used. The line of the refusal, that the shell is installed where programs without administrator rights can change it, can then be untrue, and the host as it is shipped shows no cause: the cause goes to the diagnostic log, and the host writes none.
 - The Windows directory counts for nothing but the two shells of the system: it has folders that every user can write.
 - Whether an installer left a folder below a program folder open to every user is not looked at.
 - A host that is not elevated finds the shells it found before.

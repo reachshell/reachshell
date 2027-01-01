@@ -124,35 +124,45 @@ pub fn system_directory() -> io::Result<PathBuf> {
     }
 }
 
-/// The folders for programs that are installed for every user, as the system itself names them and without a link or
-/// junction: `\\?\C:\Program Files` and, for programs of 32 bits, `\\?\C:\Program
-/// Files (x86)`. Never from the environment.
+/// The folders for programs that are installed for every user, as the system itself
+/// names them and without a link or junction: `\\?\C:\Program Files` and, for
+/// programs of 32 bits, `\\?\C:\Program Files (x86)`. Never from the environment.
 ///
 /// As Windows sets them up, only administrators can write there; but not all that is
 /// below them comes from one: in `WindowsApps` are the packages that a user without
-/// administrator rights installed.
+/// administrator rights installed, and in `ModifiableWindowsApps` what some of them
+/// let their user change.
 ///
 /// One that this system does not have, or that cannot be resolved, is left out.
 ///
 /// # Errors
 ///
-/// None of them is there.
+/// None of them is there; says why of the last one.
 pub fn program_folders() -> io::Result<Vec<PathBuf>> {
+    each_once(
+        [
+            FOLDERID_ProgramFiles,
+            FOLDERID_ProgramFilesX64,
+            FOLDERID_ProgramFilesX86,
+        ]
+        .iter()
+        .map(|id| known_folder(id).and_then(std::fs::canonicalize)),
+    )
+}
+
+/// The folders that were found, or the last error if none was.
+fn each_once(asked: impl Iterator<Item = io::Result<PathBuf>>) -> io::Result<Vec<PathBuf>> {
     let mut folders = Vec::new();
-    for id in [
-        FOLDERID_ProgramFiles,
-        FOLDERID_ProgramFilesX64,
-        FOLDERID_ProgramFilesX86,
-    ] {
-        let Ok(folder) = known_folder(&id).and_then(std::fs::canonicalize) else {
-            continue;
-        };
-        if !folders.contains(&folder) {
-            folders.push(folder);
+    let mut last = io::Error::from(io::ErrorKind::NotFound);
+    for folder in asked {
+        match folder {
+            Ok(folder) if !folders.contains(&folder) => folders.push(folder),
+            Ok(_) => {}
+            Err(error) => last = error,
         }
     }
     if folders.is_empty() {
-        return Err(io::ErrorKind::NotFound.into());
+        return Err(last);
     }
     Ok(folders)
 }
@@ -271,6 +281,21 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn why_there_is_no_folder_is_the_error_of_the_last() {
+        let fails = |text: &str| Err(io::Error::other(text.to_owned()));
+        let none = each_once([fails("first"), fails("last")].into_iter());
+        assert_eq!(none.unwrap_err().to_string(), "last");
+        let [one, two] = ["one", "two"].map(PathBuf::from);
+        let asked = [
+            Ok(one.clone()),
+            fails("a"),
+            Ok(one.clone()),
+            Ok(two.clone()),
+        ];
+        assert_eq!(each_once(asked.into_iter()).unwrap(), [one, two]);
     }
 
     /// Runs itself again with every variable that names one of them changed.

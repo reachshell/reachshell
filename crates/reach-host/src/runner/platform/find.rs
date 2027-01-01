@@ -353,6 +353,18 @@ mod tests {
         assert!(!out("/Programs/a/WindowsApps/pwsh"));
     }
 
+    /// Should the system name one program folder below another, the outer one still
+    /// says what the inner one is.
+    #[test]
+    fn every_program_folder_that_a_path_is_under_is_looked_at() {
+        let [inner, outer] = ["/Programs/WindowsApps", "/Programs"].map(PathBuf::from);
+        let package = Path::new("/Programs/WindowsApps/a/pwsh");
+        for programs in [[inner.clone(), outer.clone()], [outer, inner]] {
+            assert!(out_of_reach(package, &programs), "{programs:?}");
+            assert!(!out_of_reach(Path::new("/Programs/a/pwsh"), &programs));
+        }
+    }
+
     /// Directly below a program folder that is, and by the whole name.
     #[test]
     fn a_folder_called_like_that_of_packages_elsewhere_counts() {
