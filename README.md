@@ -17,6 +17,21 @@ TeamViewer and AnyDesk let one person help another at their computer. reachshell
 - The host person sees every command and its output live, and ends the session with "Disconnect" or by closing the window. Both sides keep a tamper-evident audit log.
 - No accounts. Anyone can run their own relay; in this milestone it listens in plain WebSocket and belongs behind a TLS terminator. For monitoring, `GET /health` answers `200` with `ok` while the relay is up; it needs no access token.
 
+What the host person sees: the start, the approval with the helper's code, the live view of every command, and the end of the session.
+
+<table>
+  <tr>
+    <td><img src="docs/images/start.png" alt="The start screen of the app, with the control to get help"></td>
+    <td><img src="docs/images/approval.png" alt="The approval screen, with the helper's name and fingerprint and six boxes for the code"></td>
+  </tr>
+  <tr>
+    <td><img src="docs/images/live-view.png" alt="The live view during a session, with one command, its output and the control to disconnect"></td>
+    <td><img src="docs/images/ended.png" alt="The screen after the session has ended, with its duration, counts and the place of the log"></td>
+  </tr>
+</table>
+
+The pictures are from a Windows test machine at the state of milestone 3.
+
 ## Try a pre-release build
 
 There is no release yet, and until there is one that is signed (milestone 4) there is no public download. Every change to `main` is built for Windows (x64), Linux (x64) and macOS (Apple silicon and Intel), and the helper passes a build on to the person they help:
