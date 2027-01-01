@@ -421,7 +421,9 @@ fn gone(removed: io::Result<()>) -> io::Result<()> {
 
 /// Removes what this app left when it ended between the two steps of a write. If
 /// another one is between them at this moment, which takes a system that cannot
-/// lock, that one has its write fail and says so.
+/// lock, that one has its write fail and says so, or has its file in place already:
+/// on no system does this remove a file that has taken its name
+/// ([`platform::remove_leftover`]).
 fn remove_leftovers(directory: &Path, name: &str) -> io::Result<()> {
     let entries = match fs::read_dir(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),

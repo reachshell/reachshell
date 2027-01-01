@@ -9,7 +9,7 @@ use std::path::Path;
 
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE,
 };
 
 use crate::Unusable;
@@ -59,16 +59,19 @@ pub fn folder_of(program: &Path) -> Option<&Path> {
 }
 
 /// Removes a file that a write left beside the name it was for, or a link and not
-/// what it leads to.
+/// what it leads to. Only under this name: Windows removes the file that is open, so
+/// another writer that could rename it meanwhile would lose what it has just stored.
+/// That writer is refused instead, and if it was first this is.
 pub(crate) fn remove_leftover(path: &Path) -> io::Result<()> {
     opened_to_remove(path).map(drop)
 }
 
-/// The file at `path`, which is gone once this is closed.
+/// The file at `path`, which is gone once this is closed. Until then nobody can
+/// rename it or remove it: that takes `FILE_SHARE_DELETE`, which is left out.
 fn opened_to_remove(path: &Path) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(DELETE)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
