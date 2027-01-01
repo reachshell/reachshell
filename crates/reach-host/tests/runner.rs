@@ -1063,10 +1063,13 @@ async fn run_again(test: &str, variables: &[(&str, &str)]) {
         "{said}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    // What it left out, and why.
+    std::io::Write::write_all(&mut std::io::stderr(), &output.stderr).unwrap();
 }
 
 /// A command gets the environment of the host program, elevated or not, also what
 /// tells a shell or a runtime to load something. Only the relay token is kept from it.
+/// On Windows `bash` and `sh` are asked too, where the host finds them.
 #[tokio::test]
 async fn a_command_gets_the_environment_of_the_host_as_it_is() {
     const CHILD: &str = "REACHSHELL_TEST_ENVIRONMENT_CHILD";
@@ -1093,9 +1096,24 @@ async fn a_command_gets_the_environment_of_the_host_as_it_is() {
         return;
     }
     assert!(std::env::var_os(TOKEN).is_some(), "the host program has it");
-    for &shell in shells() {
+    let of_git: &[Shell] = if cfg!(windows) {
+        &[Shell::Bash, Shell::Sh]
+    } else {
+        &[]
+    };
+    for &shell in shells().iter().chain(of_git) {
         let output = run(shell, list_of_variables(shell)).await;
+        if of_git.contains(&shell)
+            && matches!(
+                output.exit,
+                Err(RunError::ShellNotFound(_) | RunError::ShellOutOfReach(_))
+            )
+        {
+            say(&format!("SKIPPED: {shell} is not here\n"));
+            continue;
+        }
         assert_eq!(output.exit.as_ref().ok(), Some(&Exit::Code(0)), "{shell}");
+        say(&format!("the environment in {shell}: checked\n"));
         let said = output.text();
         for (name, value) in GIVEN {
             let line = format!("{name}={value}");
@@ -1106,6 +1124,11 @@ async fn a_command_gets_the_environment_of_the_host_as_it_is() {
         }
         assert!(!said.contains("sekret-relay-token"), "{shell}: the token");
     }
+}
+
+/// Past the test harness, which keeps what a test that passed has printed.
+fn say(line: &str) {
+    std::io::Write::write_all(&mut std::io::stderr(), line.as_bytes()).unwrap();
 }
 
 /// The command by which `shell` prints its environment, `name=value` in a line.
