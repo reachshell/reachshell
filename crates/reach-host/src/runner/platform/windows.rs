@@ -224,8 +224,8 @@ impl OperatingSystem for Os {
         privilege::is_elevated().unwrap_or(true)
     }
 
-    fn named_home(_elevated: bool) -> Option<io::Result<PathBuf>> {
-        None
+    fn named_home(elevated: bool) -> Option<io::Result<PathBuf>> {
+        elevated.then(profile_directory)
     }
 
     fn release() -> Option<String> {
@@ -268,15 +268,13 @@ impl UserFolders {
         variable: impl Fn(&str) -> Option<OsString>,
         elevated: bool,
     ) -> io::Result<Self> {
-        if elevated {
-            let profile = profile_directory()?;
-            return Ok(Self {
-                local: profile.join("AppData").join("Local"),
-                profile: profile.canonicalize()?,
-            });
-        }
+        let profile = if elevated {
+            profile_directory()?
+        } else {
+            directory(&variable, "USERPROFILE")?
+        };
         Ok(Self {
-            profile: directory(&variable, "USERPROFILE")?.canonicalize()?,
+            profile: profile.canonicalize()?,
             local: local_application_data(&variable, elevated)?,
         })
     }
