@@ -1044,6 +1044,9 @@ mod tests {
     /// ([`how_to_remove`]); after a kill it is `reg delete "HKCU\Software\Classes\<key>" /f`
     /// for each of the three that is there. None was there before the test, which refuses
     /// to begin then.
+    ///
+    /// One test makes another, `HKCU\Software\reachshell-test-<number>-left` with `inner`
+    /// in it. That one changes nothing for any program, and goes in the same ways.
     #[derive(Default)]
     struct Planted(Vec<(String, Vec<u16>)>);
 
@@ -1138,12 +1141,18 @@ mod tests {
         }
     }
 
-    /// For whoever ran the test.
+    /// For whoever ran the test. A key goes with all that is in it, so only those are named
+    /// that are in none of the others.
     fn how_to_remove(left: &[String]) -> String {
         let mut said = String::from(
             "Keys of this test are left in the registry. They go with the next sign-out, or by:\n",
         );
-        for name in left {
+        let is_in = |name: &str, other: &str| {
+            let below = name.strip_prefix(other);
+            below.is_some_and(|below| below.starts_with('\\'))
+        };
+        let topmost = |name: &&String| !left.iter().any(|other| is_in(name, other));
+        for name in left.iter().filter(topmost) {
             said.push_str(&format!("  reg delete \"HKCU\\{name}\" /f\n"));
         }
         said
@@ -1162,6 +1171,23 @@ mod tests {
         assert_eq!(left, [name.as_str()]);
         let command = format!("reg delete \"HKCU\\{name}\" /f\n");
         assert!(how_to_remove(&left).ends_with(&command));
+    }
+
+    #[test]
+    fn only_the_topmost_key_that_is_left_is_named() {
+        let left = [
+            r"Software\Classes\one",
+            r"Software\Classes\one\shell",
+            r"Software\Classes\one\shell\runas",
+            r"Software\Classes\one-more",
+        ];
+        let said = how_to_remove(&left.map(str::to_owned));
+        let commands: Vec<_> = said.lines().skip(1).collect();
+        let expected = [
+            r#"  reg delete "HKCU\Software\Classes\one" /f"#,
+            r#"  reg delete "HKCU\Software\Classes\one-more" /f"#,
+        ];
+        assert_eq!(commands, expected);
     }
 
     /// Has the shell look at the classes again, in this process too.
