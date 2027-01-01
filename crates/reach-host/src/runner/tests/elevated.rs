@@ -334,7 +334,7 @@ fn as_elevated_a_folder_on_a_share_is_refused() {
     let refused = Runner::in_directory(&share.join("folder"));
     let refused = refused.err().expect("refused").to_string();
     assert!(
-        refused.contains("not on a drive of this computer with NTFS"),
+        refused.contains("not on a drive with NTFS that Windows reports as fixed"),
         "{refused}"
     );
 }

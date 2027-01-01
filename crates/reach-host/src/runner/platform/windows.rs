@@ -377,8 +377,8 @@ fn labelled_folder(
     let held = hold_dir(folder)?;
     if !keeps_lower_levels_out(&held)? {
         return Err(io::Error::other(
-            "it is not on a drive of this computer with NTFS, so other programs may be able to \
-             change what is in it",
+            "it is not on a drive with NTFS that Windows reports as fixed, so other programs \
+             may be able to change what is in it",
         ));
     }
     if label_of(held.as_handle())? != Some(label) {
