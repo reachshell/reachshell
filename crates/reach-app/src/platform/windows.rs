@@ -14,6 +14,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 use crate::Unusable;
 
+/// What the shells here act on in a quoted text, besides the quotes, the backtick and
+/// `$`. `cmd` puts a variable in for a name between two `%`, and PowerShell takes the
+/// typographic quotes for the plain ones. A backslash is no more than itself.
+pub(crate) const ALSO_ACTED_ON_BY_A_SHELL: &[char] = &[
+    '%', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}', '\u{201d}', '\u{201e}',
+];
+
 /// A regular file that is open to read.
 pub(crate) struct Opened {
     pub(crate) file: File,

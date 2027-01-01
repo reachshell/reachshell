@@ -9,6 +9,14 @@
 mod driver;
 mod ended;
 mod frame;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the screens of the helper's side are not there yet"
+    )
+)]
+mod helping;
 mod model;
 mod platform;
 mod screen;
@@ -21,6 +29,7 @@ mod watch;
 
 pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
+pub use helping::{NoSentence, SessionName};
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,
     KEYS_AFTER, Offer, Removed, Report, SetUp, SetupAtStart, ShowsFolder, Start,
@@ -43,3 +52,19 @@ pub use view::{
     VIEW_KEPT_BYTES, View,
 };
 pub use watch::{Presence, TICK_GAP, VIEW_DEADLINE};
+
+/// The address of the project's own relay, which the app suggests to a helper. It is
+/// used only if the helper takes it: nothing connects to it unasked.
+pub const PROJECT_RELAY: &str = "wss://relay.reachshell.dev";
+
+#[cfg(test)]
+mod tests {
+    use reach_proto::ids::RelayUrl;
+
+    #[test]
+    fn the_projects_relay_is_an_address_the_app_takes() {
+        assert_eq!(crate::PROJECT_RELAY, "wss://relay.reachshell.dev");
+        let relay = RelayUrl::parse(crate::PROJECT_RELAY).unwrap();
+        assert_eq!(relay.authority(), "relay.reachshell.dev");
+    }
+}
