@@ -108,7 +108,7 @@ where
 {
     let mut decisions = decisions;
     // Nothing stops this connection from outside but its front end.
-    let (_never, stop) = watch::channel(false);
+    let (_never, stop) = watch::channel(None);
     let link = Link {
         config,
         policy,
@@ -191,6 +191,15 @@ impl Setup {
     }
 }
 
+/// Why the host side disconnects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Stop {
+    /// The disconnect control, or the program ends.
+    Disconnected,
+    /// The front end could not show what happens.
+    Unseen,
+}
+
 /// One connection's surroundings.
 pub(crate) struct Link {
     pub(crate) config: Arc<Config>,
@@ -198,8 +207,8 @@ pub(crate) struct Link {
     pub(crate) invite: Arc<Mutex<InviteState>>,
     pub(crate) events: mpsc::Sender<HostEvent>,
     pub(crate) elevated: bool,
-    /// The host side disconnects: true, or the sender gone.
-    pub(crate) stop: watch::Receiver<bool>,
+    /// The host side disconnects: it says why, or the sender is gone.
+    pub(crate) stop: watch::Receiver<Option<Stop>>,
     /// Told when the connection has authenticated.
     pub(crate) admitted: Option<oneshot::Sender<()>>,
     /// `None` for a connection that runs no commands.
@@ -222,9 +231,9 @@ pub(crate) enum Ended {
 pub(crate) type Goodbye = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Resolves once the host side wants the connection to end.
-pub(crate) async fn stopped(stop: &mut watch::Receiver<bool>) {
+pub(crate) async fn stopped(stop: &mut watch::Receiver<Option<Stop>>) {
     // An error means that nobody is left who could keep it going.
-    let _ = stop.wait_for(|&stop| stop).await;
+    let _ = stop.wait_for(Option::is_some).await;
 }
 
 /// What the commands of a connection leave behind for its end.
@@ -298,7 +307,7 @@ where
     // A helper can be admitted in the same moment in which the connection ends
     // or the deadline passes. It still counts: its invite is claimed.
     let Some(admission) = admission.or_else(|| admitted.try_recv().ok()) else {
-        if *link.stop.borrow() || link.stop.has_changed().is_err() {
+        if link.stop.borrow().is_some() || link.stop.has_changed().is_err() {
             return Ok(Ended::Unadmitted(EndReason::HostDisconnected));
         }
         return match finished {
@@ -395,7 +404,8 @@ where
         tracing::warn!("commands did not finish in time and are abandoned");
         running.tasks.shutdown().await;
     }
-    let mut reason = reason_text(outcome.end).to_owned();
+    let stop = *link.stop.borrow();
+    let mut reason = reason_text(outcome.end, stop).to_owned();
     if outcome.end == EndReason::HostFailed
         && let Some(under) = link.session.as_ref().and_then(|setup| setup.failed.under())
     {
@@ -414,8 +424,11 @@ where
 }
 
 /// The reason as the audit log has it.
-fn reason_text(end: EndReason) -> &'static str {
+fn reason_text(end: EndReason, stop: Option<Stop>) -> &'static str {
     match end {
+        EndReason::HostDisconnected if stop == Some(Stop::Unseen) => {
+            "the front end could not show the session"
+        }
         EndReason::HostDisconnected => "host disconnected",
         EndReason::HelperDisconnected => "helper disconnected",
         EndReason::ConnectionLost => "connection lost",
@@ -465,7 +478,7 @@ impl Outcome {
 struct Session<'a> {
     gate: &'a Gate,
     elevated: bool,
-    stop: &'a mut watch::Receiver<bool>,
+    stop: &'a mut watch::Receiver<Option<Stop>>,
     setup: Option<&'a Setup>,
 }
 

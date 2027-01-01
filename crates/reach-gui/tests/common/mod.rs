@@ -23,13 +23,14 @@ pub async fn nobody_reads() -> (std::process::Stdio, tokio::net::unix::pipe::Rec
 /// the other systems, and the tests inside the crate.
 fn is_elsewhere(path: &Path) -> bool {
     let other = if cfg!(windows) {
-        "src/platform/unix.rs"
+        "src/platform/unix"
     } else {
-        "src/platform/windows.rs"
+        "src/platform/windows"
     };
     let is_test = |part: &std::ffi::OsStr| part == "tests" || part == "tests.rs";
     path.ends_with("src/main.rs")
-        || path.ends_with(other)
+        // The file, and the directory beside it.
+        || path.with_extension("").ends_with(other)
         || path.ends_with("src/draw/testing.rs")
         || path.iter().skip_while(|part| *part != "src").any(is_test)
 }

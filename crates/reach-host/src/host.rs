@@ -40,7 +40,7 @@ use zeroize::Zeroizing;
 use crate::approval::Decision;
 use crate::audit::Clock;
 use crate::config::HostConfig;
-use crate::connection::{Ended, Goodbye, HostError, Link, Setup, run_connection};
+use crate::connection::{Ended, Goodbye, HostError, Link, Setup, Stop, run_connection};
 use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
 use crate::events::{Backlog, HostEvent, HostEvents};
@@ -66,7 +66,7 @@ pub struct Host;
 #[derive(Clone)]
 pub struct HostHandle {
     decisions: mpsc::Sender<Decision>,
-    stop: Arc<watch::Sender<bool>>,
+    stop: Arc<watch::Sender<Option<Stop>>>,
     runner: Arc<Runner>,
     done: watch::Receiver<bool>,
     live_tasks: Arc<AtomicUsize>,
@@ -79,7 +79,7 @@ pub struct HostHandle {
 /// directory of its command files, which goes with the last [`HostHandle`].
 pub struct HookHandle {
     runner: Weak<Runner>,
-    stop: Weak<watch::Sender<bool>>,
+    stop: Weak<watch::Sender<Option<Stop>>>,
     failed: Failed,
 }
 
@@ -95,10 +95,19 @@ impl HookHandle {
         // Before the session hears that it is to end.
         self.failed.set(None);
         if let Some(stop) = self.stop.upgrade() {
-            stop.send_replace(true);
+            tell(&stop, Stop::Disconnected);
         }
         runner.wait_for_starts();
     }
+}
+
+/// The first cause counts.
+fn tell(stop: &watch::Sender<Option<Stop>>, why: Stop) {
+    stop.send_if_modified(|stop| {
+        let is_first = stop.is_none();
+        stop.get_or_insert(why);
+        is_first
+    });
 }
 
 impl HostHandle {
@@ -162,9 +171,20 @@ impl HostHandle {
     /// program that exits right after the call (threat 12 in the threat model);
     /// on Windows its job closes with the program.
     pub fn disconnect_now(&self) {
+        self.stop(Stop::Disconnected);
+    }
+
+    /// [`HostHandle::disconnect_now`] for a front end that finds that it cannot show
+    /// what happens. It does the same, and the audit log says that this was the cause,
+    /// unless the host was told to end before.
+    pub fn disconnect_unseen(&self) {
+        self.stop(Stop::Unseen);
+    }
+
+    fn stop(&self, why: Stop) {
         // The kill first: it must not wait for anything the host core is doing.
         self.runner.kill_all();
-        self.stop.send_replace(true);
+        tell(&self.stop, why);
         self.runner.wait_for_starts();
     }
 
@@ -334,7 +354,7 @@ pub(crate) async fn launch<C: Connector>(
 
     let (events, received) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let (decisions, taken) = mpsc::channel(DECISION_QUEUE);
-    let (stop, stopping) = watch::channel(false);
+    let (stop, stopping) = watch::channel(None);
     let (finished, done) = watch::channel(false);
     // The channel is new and empty.
     if let Some(directory) = runner.not_cleared() {
@@ -411,7 +431,7 @@ struct Core {
     policy: Arc<dyn AdmissionPolicy>,
     invite: Arc<Mutex<InviteState>>,
     events: mpsc::Sender<HostEvent>,
-    stop: watch::Receiver<bool>,
+    stop: watch::Receiver<Option<Stop>>,
     elevated: bool,
     setup: Arc<Setup>,
 }
@@ -548,7 +568,7 @@ impl Core {
                     if let Some(reason) = self.spent() {
                         break (reason, None);
                     }
-                    if *self.stop.borrow() || self.stop.has_changed().is_err() {
+                    if self.stop.borrow().is_some() || self.stop.has_changed().is_err() {
                         break (SpendReason::HostClosed, None);
                     }
                     admission = None;

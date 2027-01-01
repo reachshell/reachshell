@@ -2,10 +2,10 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
-use egui::ViewportCommand;
+use egui::{Vec2, ViewportCommand};
 use reach_app::{Action, Effect, Language, Presence, Report, Screen, Text};
 
 use crate::platform;
@@ -47,18 +47,52 @@ pub(crate) fn first_frame_commands() -> [ViewportCommand; 3] {
     ]
 }
 
+/// What the title bar and the lower border add to the height of a window, and how high
+/// the task bar is, in points: Windows 11 at 100 % (VM, 2027-01-01).
+const FRAME: f32 = 39.0;
+const TASK_BAR: f32 = 48.0;
+
+/// Whether a window of the usual size, which the toolkit puts in the middle of the whole
+/// screen, would have its bottom row, with its buttons, behind the task bar. For where the
+/// system does not say how much of the screen is free: this takes the task bar to be at
+/// the bottom and of its usual height.
+fn is_too_low(screen: Vec2) -> bool {
+    let [_, height] = WINDOW;
+    let bottom = (screen.y - height) / 2.0 + height + FRAME;
+    bottom > screen.y - TASK_BAR
+}
+
+/// Whether the window has opened where a part of it is not to be seen, for
+/// [`commands_for`] in the first frame: by the work area, and else by the size of the
+/// screen. On Windows only: the other systems place a window themselves.
+pub(crate) fn opens_too_low(ctx: &egui::Context, frame: &eframe::Frame) -> bool {
+    let screen = ctx.input(|input| input.viewport().monitor_size);
+    let screen = screen.filter(|_| cfg!(windows));
+    hides_a_part(platform::is_all_in_sight(frame), screen)
+}
+
+/// By what the system says of the work area, and else by the size of the screen.
+fn hides_a_part(is_all_in_sight: Option<bool>, screen: Option<Vec2>) -> bool {
+    is_all_in_sight.map_or_else(|| screen.is_some_and(is_too_low), |is_all| !is_all)
+}
+
 /// What the window is told, and the only source of it. It comes to the front if
 /// the model says so and at no other time, and nothing here hides or minimises it
-/// (invariant 5). `title` is given if it is another than before; it is a sentence
-/// of the program's, so no label can be in it.
+/// (invariant 5). If it opens `too_low` its first frame maximises it. `title` is given if
+/// it is another than before; it is a sentence of the program's, so no label can be in
+/// it.
 pub(crate) fn commands_for(
     effects: &[Effect],
     first_frame: bool,
+    too_low: bool,
     title: Option<(Text, Language)>,
 ) -> Vec<ViewportCommand> {
     let mut commands = Vec::new();
     if first_frame {
         commands.extend(first_frame_commands());
+        if too_low {
+            commands.push(ViewportCommand::Maximized(true));
+        }
     }
     for effect in effects {
         match effect {
@@ -189,10 +223,57 @@ impl Signal {
     }
 }
 
+/// The turns of the toolkit's event loop, as far as the app sees them. Windows can keep
+/// that loop from turning, with a menu of the window's for one, and the window is then
+/// drawn from outside it (`platform`).
+#[derive(Default)]
+pub(crate) struct Turns(Mutex<Option<Turn>>);
+
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only Windows keeps the toolkit from drawing")
+)]
+struct Turn {
+    at: Instant,
+    /// Whether the app has a host, whose window owes frames.
+    has_host: bool,
+}
+
+/// Longer than a live session goes without a turn: [`NEXT_FRAME`], and what the toolkit
+/// lets a late frame have. The other screens with a host ask for no frame by themselves,
+/// so on Windows they are drawn about this often although nothing is stuck.
+#[cfg(any(windows, test))]
+const STUCK: Duration = Duration::from_millis(1500);
+
+impl Turns {
+    /// For every `logic`, with the screen that it is on.
+    pub(crate) fn turned(&self, screen: &Screen, at: Instant) {
+        let has_host = match screen {
+            Screen::Starting
+            | Screen::Invite(_)
+            | Screen::Approval(_)
+            | Screen::Live(_)
+            | Screen::Closing => true,
+            Screen::Setup(_)
+            | Screen::Settings(_)
+            | Screen::Start(_)
+            | Screen::Ended(_)
+            | Screen::AlreadyOpen => false,
+        };
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Turn { at, has_host });
+    }
+
+    /// Whether a window that has to show a host was not run through for too long.
+    #[cfg(any(windows, test))]
+    pub(crate) fn are_stuck(&self, now: Instant) -> bool {
+        let last = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        last.as_ref()
+            .is_some_and(|turn| turn.has_host && now.saturating_duration_since(turn.at) >= STUCK)
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
-
     use super::*;
     use crate::draw::scripted::{ask, every_screen};
     use crate::draw::testing::LANGUAGES;
@@ -280,7 +361,7 @@ mod tests {
                 }
                 for effects in run {
                     let title = Some((reach_app::title(app.screen()), language));
-                    let mut commands = commands_for(&effects, first_frame, title);
+                    let mut commands = commands_for(&effects, first_frame, false, title);
                     commands.retain(|command| !matches!(command, ViewportCommand::Title(_)));
                     if first_frame {
                         let first: Vec<_> = commands.drain(..3).collect();
@@ -317,7 +398,7 @@ mod tests {
         for language in LANGUAGES {
             for (name, app) in every_screen(language) {
                 let title = reach_app::title(app.screen());
-                let commands = commands_for(&[], false, Some((title, language)));
+                let commands = commands_for(&[], false, false, Some((title, language)));
                 let [ViewportCommand::Title(said)] = &commands[..] else {
                     panic!("{name}: {commands:?}");
                 };
@@ -327,7 +408,7 @@ mod tests {
                 assert_eq!(title == Text::TitleSession, live, "{name}");
             }
         }
-        assert!(commands_for(&[], false, None).is_empty());
+        assert!(commands_for(&[], false, false, None).is_empty());
     }
 
     /// The thread that draws must not wait for another program, and an answer
@@ -394,6 +475,54 @@ mod tests {
         assert_ne!(asked.clamp_size_to_monitor_size, Some(false));
     }
 
+    /// The first three are 1280 x 800 as Windows shows it at 100, 125 and 150 %, where
+    /// a window of the usual size was measured (VM, 2027-01-01): at 100 % its bottom row
+    /// was free, at the others it was hidden.
+    #[test]
+    fn the_window_is_maximised_on_a_screen_that_would_hide_its_bottom_row() {
+        for (width, height, is_low) in [
+            (1280.0, 800.0, false),
+            (1024.0, 640.0, true),
+            (853.3, 533.3, true),
+            (1366.0, 768.0, true),
+            (1920.0, 1080.0, false),
+            (2560.0, 1440.0, false),
+        ] {
+            let too_low = is_too_low(Vec2::new(width, height));
+            let maximises = |first_frame| {
+                let commands = commands_for(&[], first_frame, too_low, None);
+                let maximises = commands.contains(&ViewportCommand::Maximized(true));
+                // Whatever else it is told, and in the end: it has to be seen first.
+                let shows = if first_frame { 3 } else { 0 };
+                assert_eq!(commands.len(), shows + usize::from(maximises));
+                assert!(!maximises || commands.ends_with(&[ViewportCommand::Maximized(true)]));
+                maximises
+            };
+            assert_eq!(maximises(true), is_low, "{width} x {height}");
+            // Later its size is the person's business.
+            assert!(!maximises(false), "{width} x {height}");
+        }
+    }
+
+    /// On a high screen with a high task bar, and on a low one with none.
+    #[test]
+    fn the_work_area_counts_and_the_size_of_the_screen_only_without_it() {
+        let (low, high) = (
+            Some(Vec2::new(1024.0, 640.0)),
+            Some(Vec2::new(1280.0, 800.0)),
+        );
+        for (is_all_in_sight, screen, hides) in [
+            (Some(true), low, false),
+            (Some(false), high, true),
+            (None, low, true),
+            (None, high, false),
+            (None, None, false),
+        ] {
+            let is_so = hides_a_part(is_all_in_sight, screen);
+            assert_eq!(is_so, hides, "{is_all_in_sight:?}, {screen:?}");
+        }
+    }
+
     /// Also in a window that the system does not draw, where only `logic` runs.
     #[test]
     fn a_live_session_asks_for_a_repaint_within_a_second() {
@@ -444,6 +573,32 @@ mod tests {
             assert!(matches!(back, Some(Action::Window(Presence::Asked))));
             assert_eq!(signal.presence(), Presence::Asked);
         }
+    }
+
+    /// Without a host the event loop rests until something happens, and nothing is owed.
+    #[test]
+    fn only_a_window_with_a_host_is_ever_stuck() {
+        let now = Instant::now();
+        assert!(!Turns::default().are_stuck(now + STUCK * 10));
+        for (name, app) in every_screen(Language::En) {
+            let turns = Turns::default();
+            turns.turned(app.screen(), now);
+            let has_host = matches!(
+                app.screen(),
+                Screen::Starting
+                    | Screen::Invite(_)
+                    | Screen::Approval(_)
+                    | Screen::Live(_)
+                    | Screen::Closing
+            );
+            // A live session asks for a frame this often, so it is not stuck by then.
+            assert!(!turns.are_stuck(now + NEXT_FRAME), "{name}");
+            assert_eq!(turns.are_stuck(now + STUCK), has_host, "{name}");
+            turns.turned(app.screen(), now + STUCK);
+            assert!(!turns.are_stuck(now + STUCK + NEXT_FRAME), "{name}");
+        }
+        // Long before the watch would end the session.
+        assert!(STUCK * 4 < reach_app::VIEW_DEADLINE);
     }
 
     #[test]

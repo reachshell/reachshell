@@ -4,6 +4,7 @@
 use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use egui::ViewportCommand;
 use reach_app::{Action, Driver, Effect, Frame, Language, Text};
@@ -11,9 +12,11 @@ use tokio::sync::mpsc;
 
 use crate::draw;
 use crate::life::{Ending, Restart};
-use crate::platform;
+use crate::platform::{self, NotDrawn};
 use crate::settings::{Keep, Settings};
-use crate::window::{FileManager, Signal, ask_for_the_next_frame, commands_for};
+use crate::window::{
+    FileManager, Signal, Turns, ask_for_the_next_frame, commands_for, opens_too_low,
+};
 
 /// The one window of the app.
 pub(crate) struct Window {
@@ -26,6 +29,7 @@ pub(crate) struct Window {
     restart: Restart,
     file_manager: FileManager,
     signal: Signal,
+    turns: Arc<Turns>,
     /// Whether the first frame's commands have been sent. Later the place of the
     /// window is the person's business.
     shown: bool,
@@ -54,6 +58,7 @@ impl Window {
             effects,
             ending,
             signal: Signal::default(),
+            turns: Arc::default(),
             shown: false,
             title: None,
             exits: false,
@@ -79,18 +84,18 @@ impl Window {
         }
         // In the frame of the press: from the next one on the screen says "Copied".
         // And before the report, by which the driver judges a full channel.
-        self.carry_out(ui.ctx(), None);
+        self.carry_out(ui.ctx(), None, false);
         self.driver.drawn(frame.revision, self.signal.presence());
         self.was_drawn.store(true, Ordering::SeqCst);
         ask_for_the_next_frame(ui.ctx(), &frame.screen);
     }
 
     /// Does what the driver has for the window, and tells the window of it and of
-    /// its new title.
-    fn carry_out(&mut self, ctx: &egui::Context, title: Option<(Text, Language)>) {
+    /// its new title, and whether it has opened too low.
+    fn carry_out(&mut self, ctx: &egui::Context, title: Option<(Text, Language)>, too_low: bool) {
         let effects: Vec<_> = std::iter::from_fn(|| self.effects.try_recv().ok()).collect();
         let first_frame = !std::mem::replace(&mut self.shown, true);
-        for command in commands_for(&effects, first_frame, title) {
+        for command in commands_for(&effects, first_frame, too_low, title) {
             ctx.send_viewport_cmd(command);
         }
         for effect in effects {
@@ -142,6 +147,48 @@ impl Window {
     }
 }
 
+/// What is said if the window was opened and cannot be drawn in a loop of Windows.
+fn sentence(missing: NotDrawn) -> &'static str {
+    match missing {
+        NotDrawn::InAMenu => {
+            "reachshell-app cannot draw its window while a menu of it is open. If one stays open \
+             during a session, the session ends."
+        }
+        NotDrawn::AtAHeldButton => {
+            "reachshell-app cannot draw its window while a button of its title bar is held. If one \
+             is held for long during a session, the session ends."
+        }
+    }
+}
+
+/// The window before the toolkit has made it. It is no app of the toolkit's yet, so that
+/// none can run without [`Self::made`].
+pub(crate) struct Unmade(Window);
+
+impl Unmade {
+    pub(crate) fn new(window: Window) -> Self {
+        Self(window)
+    }
+
+    /// Has the system draw the window also while the event loop of the toolkit stands. If
+    /// a part of that fails, `say` gets a sentence for it and the window opens all the
+    /// same: the watch over its frames ends a session that it cannot show.
+    pub(crate) fn made(
+        self,
+        created: &eframe::CreationContext<'_>,
+        say: impl FnMut(&'static str),
+    ) -> Box<dyn eframe::App> {
+        let missing = platform::keep_drawing(created, self.0.turns.clone());
+        missing.into_iter().map(sentence).for_each(say);
+        Box::new(self.0)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn without_a_system(self) -> Window {
+        self.0
+    }
+}
+
 /// Hands on what is to be done on the disk, and nothing else.
 pub(crate) fn keeps(effect: Effect, settings: &Settings) {
     settings.keep(match effect {
@@ -158,7 +205,7 @@ pub(crate) fn keeps(effect: Effect, settings: &Settings) {
 impl eframe::App for Window {
     /// Runs before `ui`, and also where `ui` does not: in a window that counts as
     /// minimised or covered. So nothing here says that a frame was drawn.
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, toolkit: &mut eframe::Frame) {
         if !self.shown {
             ctx.options_mut(|options| {
                 // It could push "Disconnect" out of the window.
@@ -177,10 +224,12 @@ impl eframe::App for Window {
             self.driver.act(Action::CloseWindow);
         }
         let frame = self.driver.frame(0..0);
+        self.turns.turned(&frame.screen, Instant::now());
         let title = Some((frame.title, frame.language));
         let is_new = title != self.title;
         self.title = title;
-        self.carry_out(ctx, title.filter(|_| is_new));
+        let too_low = !self.shown && opens_too_low(ctx, toolkit);
+        self.carry_out(ctx, title.filter(|_| is_new), too_low);
         ask_for_the_next_frame(ctx, &frame.screen);
     }
 

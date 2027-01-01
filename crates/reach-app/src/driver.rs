@@ -306,10 +306,15 @@ impl Shared {
         let effects = change(&mut model, now);
         let (host, sent) = self.carry_out(&mut model, effects, now);
         let changed = sent || model.app.revision() != before;
+        let unseen = model.app.window_has_failed();
         drop(model);
         // Here and not by the task: the kill waits for nobody's turn.
         if let Some(host) = host {
-            host.disconnect_now();
+            if unseen {
+                host.disconnect_unseen();
+            } else {
+                host.disconnect_now();
+            }
         }
         if changed {
             // Full means that a wake is on its way.

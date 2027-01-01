@@ -6,14 +6,15 @@ use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use reach_app::{Elevation, SearchPath, ShowsFolder, Text};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
-use super::Launch;
+use super::{Launch, NotDrawn};
+use crate::window::Turns;
 
 /// Nothing to do: neither system looks beside the program for a library that is
 /// asked for by its bare name.
@@ -218,6 +219,20 @@ pub(crate) fn has_display() -> bool {
         || ["DISPLAY", "WAYLAND_DISPLAY"]
             .iter()
             .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+}
+
+/// Nothing to do: that a menu or a button of the title bar keeps the toolkit from
+/// drawing was seen on Windows only.
+pub(crate) fn keep_drawing(
+    _created: &eframe::CreationContext<'_>,
+    _turns: Arc<Turns>,
+) -> Vec<NotDrawn> {
+    Vec::new()
+}
+
+/// Not asked: these systems place a window themselves.
+pub(crate) fn is_all_in_sight(_frame: &eframe::Frame) -> Option<bool> {
+    None
 }
 
 /// The toolkit's options around `viewport`: OpenGL, as it is set up by default.

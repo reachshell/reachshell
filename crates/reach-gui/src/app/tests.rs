@@ -777,6 +777,79 @@ async fn invariant_5_the_first_frame_shows_the_window_and_later_ones_leave_it_al
     }
 }
 
+/// On Windows only: the other systems place the window themselves.
+#[tokio::test]
+async fn on_a_low_screen_the_first_frame_maximises_the_window_and_later_ones_do_not() {
+    for (height, is_low) in [(533.0, true), (640.0, true), (800.0, false)] {
+        let ctx = egui::Context::default();
+        let (mut window, _ends) = parts(scripted::started(EN, false));
+        for is_first in [true, false] {
+            let mut input = egui::RawInput::default();
+            let viewport = input.viewports.entry(ViewportId::ROOT).or_default();
+            viewport.monitor_size = Some(egui::vec2(1024.0, height));
+            let output = ctx.run_logic(&input, |ctx| {
+                eframe::App::logic(&mut window, ctx, &mut eframe::Frame::_new_kittest());
+            });
+            let commands = output.viewport_commands.get(&ViewportId::ROOT);
+            let maximises =
+                commands.is_some_and(|all| all.contains(&ViewportCommand::Maximized(true)));
+            assert_eq!(maximises, cfg!(windows) && is_low && is_first, "{height}");
+        }
+    }
+}
+
+/// The toolkit gets its app only from here. In this one it has no window, which Windows
+/// needs, and the other systems do not.
+#[tokio::test]
+async fn a_window_that_windows_cannot_be_had_to_draw_is_said_and_opens_all_the_same() {
+    let (window, _ends) = parts(scripted::started(EN, false));
+    let created = eframe::CreationContext::_new_kittest(egui::Context::default());
+    let mut said = Vec::new();
+    let _app = Unmade::new(window).made(&created, |line| said.push(line));
+    let sentences = [
+        "reachshell-app cannot draw its window while a button of its title bar is held. If one is \
+         held for long during a session, the session ends.",
+        "reachshell-app cannot draw its window while a menu of it is open. If one stays open \
+         during a session, the session ends.",
+    ];
+    let expected = if cfg!(windows) { &sentences[..] } else { &[] };
+    assert_eq!(said, expected);
+}
+
+/// A session that ended while its window could not draw. What was on the screen by then
+/// is not true any more, and the first frame that is drawn again says so. A press that was
+/// meant for the old screen finds the new one.
+#[tokio::test(start_paused = true)]
+async fn the_first_frame_after_a_time_without_any_shows_that_the_session_has_ended() {
+    let mut rig = Rig::new(scripted::live(EN, "anna"));
+    let old = rig.harness.get_by_label(Text::Disconnect.in_language(EN));
+    let disconnect = old.rect().center();
+    tokio::time::sleep(Duration::from_secs(25)).await;
+    assert!(rig.has(Text::Disconnect), "the old screen is not there");
+    let before = rig.driver.frame(0..0);
+    assert!(matches!(before.screen, Screen::Ended(_)));
+    for pressed in [true, false] {
+        rig.harness
+            .input_mut()
+            .events
+            .push(egui::Event::PointerButton {
+                pos: disconnect,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+    }
+    rig.frame();
+    assert!(rig.has(Text::EndWindowCouldNotShow));
+    assert!(!rig.has(Text::Disconnect));
+    for _ in 0..5 {
+        rig.frame();
+    }
+    let after = rig.driver.frame(0..0);
+    assert!(matches!(after.screen, Screen::Ended(_)));
+    assert_eq!(after.revision, before.revision, "the press did something");
+}
+
 /// Every pass over the window is one frame that is drawn, reported once. The
 /// toolkit takes its number of passes before the first frame could say so.
 #[tokio::test]

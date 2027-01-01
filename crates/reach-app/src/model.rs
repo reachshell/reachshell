@@ -1156,6 +1156,12 @@ impl App {
         self.watch.is_on()
     }
 
+    /// Whether this host was told to end because the window showed nothing any more,
+    /// and not by the person before that.
+    pub(crate) fn window_has_failed(&self) -> bool {
+        self.heard.did == Did::WindowCouldNotShow
+    }
+
     /// Whether the end screen came of the watch over the window, which puts it up
     /// before the host core says how the host ended, and the host can still say so.
     fn end_is_early(&self) -> bool {

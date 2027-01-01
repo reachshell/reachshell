@@ -459,6 +459,12 @@ async fn invariant_5_a_window_that_draws_nothing_ends_the_session() {
     let gone = began.elapsed();
     assert!(gone <= VIEW_DEADLINE + LATE, "over {over:?}, gone {gone:?}");
     assert_eq!(end.sentence, Text::EndWindowCouldNotShow);
+    // And so that whoever reads the log later does not take it for a press.
+    let log = only_log(&window.host_logs());
+    let Some((_, Record::SessionClosed { reason })) = log.records.last() else {
+        panic!("the log is not closed: {:?}", log.records.last());
+    };
+    assert_eq!(reason, "the front end could not show the session");
 }
 
 #[tokio::test]
