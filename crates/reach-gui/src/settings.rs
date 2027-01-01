@@ -78,7 +78,10 @@ impl Desk {
             })
             .unwrap_or_else(PoisonError::into_inner);
         waiting.is_busy = !waiting.orders.is_empty();
-        waiting.is_busy.then(|| waiting.orders.remove(0))
+        // A look comes last: it can hang, and keeps nothing.
+        let is_kept = |one: &Keep| !matches!(one, Keep::ALookAtCommandLine);
+        let at = waiting.orders.iter().position(is_kept).unwrap_or(0);
+        waiting.is_busy.then(|| waiting.orders.remove(at))
     }
 
     fn is_done(&self) {
@@ -126,7 +129,8 @@ impl Settings {
     }
 
     /// Has this kept, without waiting for it. A language or a look takes the place of one
-    /// that still waits, for whose answer nobody does. Everything else has its turn.
+    /// that still waits, for whose answer nobody does. Everything else has its turn, and a
+    /// look comes after it.
     pub(crate) fn keep(&self, what: Keep) {
         let mut waiting = self.0.0.waiting();
         waiting.orders.retain(|one| !what.takes_the_place_of(one));
@@ -416,6 +420,36 @@ mod tests {
         drop(goes_on);
         assert!(settings.finish(PATIENCE));
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [true]);
+    }
+
+    /// A look can hang, as at a program on a share that has gone away. What a person set
+    /// is to be on the disk before that, or the end of the app could cut it off.
+    #[tokio::test]
+    async fn a_look_waits_until_what_a_person_set_is_kept() {
+        let rig = Rig::new(Store::new(None, None));
+        let (goes_on, waits) = channel::<()>();
+        let (tell, told) = channel();
+        let settings = Settings::over(rig.driver.clone(), move |what| {
+            tell.send(match what {
+                Keep::Language(_) => "language",
+                Keep::Setup(_) => "setup",
+                Keep::ALookAtCommandLine => "look",
+                _ => "other",
+            })
+            .unwrap();
+            let _ = waits.recv_timeout(PATIENCE);
+            Report::LanguageStored(Ok(()))
+        })
+        .unwrap();
+        settings.keep(Keep::NoSetup);
+        assert_eq!(told.recv_timeout(PATIENCE), Ok("other"));
+        settings.keep(Keep::ALookAtCommandLine);
+        settings.keep(Keep::Setup(setup().encode()));
+        settings.keep(Keep::Language(Language::De));
+        drop(goes_on);
+        assert!(settings.finish(PATIENCE));
+        let order: Vec<_> = told.try_iter().collect();
+        assert_eq!(order, ["setup", "language", "look"]);
     }
 
     /// A switch of the language does not cost what was pasted, nor does anything else.
