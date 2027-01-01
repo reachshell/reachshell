@@ -418,7 +418,7 @@ docs/
 
 ## Seams for later
 
-- **Paired devices:** authentication in `reach-host` asks one policy object "is this device key allowed, and is approval required?". v1 has a single policy (any key with the right one-time secret; approval required).
+- **Paired devices:** authentication in `reach-host` asks one policy object "is this device key allowed?". v1 has a single policy (any key with the right one-time secret). The policy has no say in approval, which is asked for in every session; a device that needs none would be a decision of its own.
 - **MCP:** a second front end in `reachshell` over `reach-client`, beside the CLI.
 - **Verified names:** attestations attached to a device key, shown in the approval dialog and written to the audit log.
 - **Managed server:** accounts, single sign-on, administration UI and installer arrive later as a control plane in its own crates. `reach-relay` stays the data plane and gains no knowledge of users; it consults one admission-policy trait (v1: optional access token) that the control plane will implement.

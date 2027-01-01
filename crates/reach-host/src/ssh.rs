@@ -199,13 +199,7 @@ impl HostHandler {
         let password = (user == proven.user && password.len() <= MAX_AUTH_PASSWORD_LEN)
             .then(|| AuthPassword::parse(password).ok())
             .flatten()
-            .filter(|p| {
-                matches!(
-                    self.policy.admit(&proven.device, &p.secret),
-                    // Approval is asked for whatever the policy says.
-                    Admission::Admitted { .. }
-                )
-            });
+            .filter(|p| self.policy.admit(&proven.device, &p.secret) == Admission::Admitted);
         let Some(password) = password else {
             invite.record_auth_failure();
             return false;

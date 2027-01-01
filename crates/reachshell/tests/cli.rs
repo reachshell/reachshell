@@ -2564,3 +2564,31 @@ fn the_token_is_in_no_error() {
     refused(&["--relay-token", "half-one", "half-two"], None, "--help");
     refused(&["--relay-tokn=half-one"], None, "--help");
 }
+
+/// Threat 29. What the build script asks of the linker, read from the file.
+#[cfg(windows)]
+#[test]
+fn the_program_file_says_that_its_libraries_are_the_systems() {
+    let file = std::fs::read(BINARY).unwrap();
+    let u16_at = |at: usize| u16::from_le_bytes(file[at..at + 2].try_into().unwrap());
+    let u32_at = |at: usize| u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize;
+
+    let header = u32_at(0x3c);
+    assert_eq!(&file[header..header + 4], b"PE\0\0");
+    let optional = header + 24;
+    assert_eq!(u16_at(optional), 0x20b, "a 64-bit program");
+
+    // Entry 10 of the data directory is the load configuration, which has
+    // `DependentLoadFlags` at 0x4e.
+    let address = u32_at(optional + 112 + 10 * 8);
+    let table = optional + usize::from(u16_at(header + 20));
+    let configuration = (0..usize::from(u16_at(header + 6)))
+        .map(|index| table + index * 40)
+        .find_map(|section| {
+            let within = address.checked_sub(u32_at(section + 12))?;
+            (within < u32_at(section + 16)).then(|| u32_at(section + 20) + within)
+        })
+        .expect("a load configuration");
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    assert_eq!(u16_at(configuration + 0x4e), 0x800, "system directory only");
+}

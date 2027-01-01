@@ -75,6 +75,11 @@ proptest = { version = "1.12", default-features = false, features = ["std"] }
 serde_json = { version = "1.0", default-features = false, features = ["std"] }
 tempfile = { version = "3.27", default-features = false }
 
+# What is shipped stops at an overflow, as the tests and the fuzz targets do,
+# and does not go on with a wrapped number.
+[profile.release]
+overflow-checks = true
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
