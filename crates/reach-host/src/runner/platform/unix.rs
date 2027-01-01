@@ -71,6 +71,10 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
+    fn withholds_what_loads_code(_elevated: bool) -> bool {
+        false
+    }
+
     fn added_environment(_elevated: bool) -> &'static [(&'static str, &'static str)] {
         &[]
     }

@@ -44,6 +44,14 @@ pub(super) trait OperatingSystem {
     /// The command that makes `program` run the file `script`.
     fn shell_command(shell: Shell, program: &Path, script: &Path) -> io::Result<Command>;
 
+    /// Whether the variables by which a shell loads code ([`super::shell::loads_code`])
+    /// are kept from the shells.
+    ///
+    /// Windows, elevated: programs of the same user that are not elevated can set
+    /// them. Everywhere else who can set them has the host's rights already, or, on
+    /// Unix as root, it is `sudo` that decides what is handed on.
+    fn withholds_what_loads_code(elevated: bool) -> bool;
+
     /// What a command gets beside the environment of the host program.
     ///
     /// Windows, elevated: `NoDefaultCurrentDirectoryInExePath`. Commands start in

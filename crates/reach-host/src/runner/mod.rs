@@ -35,11 +35,13 @@
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
 //! host's user, and the environment is that of the host program: a support session
-//! is about that person's machine as they have set it up. Two things differ. The
-//! relay token is not in it, and an elevated host on Windows adds a variable by
-//! which `cmd` and `CreateProcess` do not find programs in the working directory
-//! by their bare names; programs that are not elevated can put some there.
-//! `ShellExecute` still finds them (threat 19).
+//! is about that person's machine as they have set it up. Three things differ. The
+//! relay token is not in it. An elevated host on Windows keeps from its shells the
+//! variables by which .NET, `bash` and `sh` load code ([`shell::loads_code`]), which
+//! programs that are not elevated can set. And it adds a variable by which `cmd`
+//! and `CreateProcess` do not find programs in the working directory by their bare
+//! names; programs that are not elevated can put some there. `ShellExecute` still
+//! finds them. What else a command takes from the environment is in threat 19.
 //!
 //! Shells are found on the `PATH`, but `cmd` and `powershell` in the system
 //! directory. An elevated host on Windows starts only a shell that programs which
@@ -456,10 +458,19 @@ impl Runner {
         let program = Os::executable(shell)?;
         let script = script.insert(self.write_script(shell, text).await?);
         let mut command = Os::shell_command(shell, &program, &script.path).map_err(RunError::Io)?;
+        // The person's credential for the relay is not the command's.
+        command.env_remove(TOKEN_VARIABLE);
+        let elevated = Os::is_elevated();
+        if Os::withholds_what_loads_code(elevated) {
+            // Every name as it is there: of several that differ only in case the
+            // system may read any.
+            for (name, _) in std::env::vars_os().filter(|(name, _)| shell::loads_code(name)) {
+                command.env_remove(name);
+            }
+        }
         command
-            // The person's credential for the relay is not the command's.
-            .env_remove(TOKEN_VARIABLE)
-            .envs(Os::added_environment(Os::is_elevated()).iter().copied())
+            // After the removal, which must not take it away again.
+            .envs(Os::added_environment(elevated).iter().copied())
             .current_dir(working_directory())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())

@@ -503,6 +503,8 @@ Where the prompt asked for another account's password, the elevated host runs in
 | Lower levels cannot write there | `as_elevated_a_lowered_token_cannot_create_or_change_a_command_file` | the same |
 | An elevated host clears nothing in `run` | `as_elevated_nothing_is_removed_from_the_folder_of_other_levels`: a real left-behind run directory with a file in `run`, and the file stays | the same |
 | Places come from the system | `the_system_directory_is_not_taken_from_the_environment` (`SystemRoot` and `windir` set to a folder of the test: `powershell` and `cmd` are still the system's) | `reach-host`, Windows |
+| No shell of an elevated host gets a variable that loads code | `as_elevated_an_elevated_host_starts_its_shells_without_the_variables_that_load_code`, `as_elevated_odd_names_do_not_bring_a_variable_past_the_removal` (names that differ only in case, and some that are no names) | `reach-host`, Windows, elevated |
+| A host that is not elevated hands its environment on | `a_host_that_is_not_elevated_passes_its_environment_on` | `reach-host`, every system, not elevated |
 | Shells of an elevated host | `an_elevated_host_takes_no_shell_from_a_folder_of_the_user`, `the_windows_directory_is_no_root`, `the_path_that_was_checked_is_the_path_that_runs` | `reach-host`, unit |
 | D, if taken | `an_elevated_host_starts_its_shells_without_the_variables_that_load_code` | `reach-host`, unit and Windows |
 | Invariant 11, through the full stack | `invariant_11_an_elevated_host_runs_what_it_wrote_with_a_shell_of_the_system` | `reach-e2e`, Windows, elevated |

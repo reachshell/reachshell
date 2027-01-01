@@ -121,6 +121,10 @@ impl OperatingSystem for Os {
         Ok(command)
     }
 
+    fn withholds_what_loads_code(elevated: bool) -> bool {
+        elevated
+    }
+
     fn added_environment(elevated: bool) -> &'static [(&'static str, &'static str)] {
         if elevated {
             // That it is there counts, not what it says.
@@ -668,6 +672,14 @@ mod tests {
         let dot = said("dot.");
         assert!(dot.contains("may end in a dot"), "{dot}");
         assert!(!dot.contains("long"), "{dot}");
+    }
+
+    /// That it is done is shown by the tests of `tests/elevated.rs`, and for a host
+    /// that is not elevated by `tests/runner.rs`.
+    #[test]
+    fn only_an_elevated_host_keeps_variables_from_its_shells() {
+        assert!(Os::withholds_what_loads_code(true));
+        assert!(!Os::withholds_what_loads_code(false));
     }
 
     /// What the variable does is shown by the tests of `tests/elevated.rs`.
