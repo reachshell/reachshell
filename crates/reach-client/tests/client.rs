@@ -3307,8 +3307,9 @@ fn a_block_that_has_not_left_cannot_be_acknowledged() {
     runtime.block_on(async {
         let (go_on, held) = std::sync::mpsc::channel::<()>();
         let held = Arc::new(std::sync::Mutex::new(Some(held)));
+        let (said, mut is_said) = mpsc::channel(1);
         let (session, dir) = hostile(move |mut host| {
-            let held = held.lock().unwrap().take().unwrap();
+            let (held, said) = (held.lock().unwrap().take().unwrap(), said.clone());
             async move {
                 let (busy, is_busy) = tokio::sync::oneshot::channel();
                 tokio::task::spawn_blocking(move || {
@@ -3320,6 +3321,7 @@ fn a_block_that_has_not_left_cannot_be_acknowledged() {
                 // By now the helper waits for the disk.
                 tokio::time::sleep(Duration::from_millis(300)).await;
                 host.say([ACK]).await;
+                said.send(()).await.unwrap();
                 // What a host that was believed would go on to get.
                 let rest = async {
                     host.read(TRANSFER_BLOCK + 32).await;
@@ -3332,7 +3334,10 @@ fn a_block_that_has_not_left_cannot_be_acknowledged() {
         let source = dir.path().join("source");
         std::fs::write(&source, content(TRANSFER_BLOCK)).unwrap();
         let release = async {
-            tokio::time::sleep(Duration::from_secs(1)).await;
+            // Counted from the acknowledgement and not from the start: on a slow
+            // computer the disk would go on before it, and it would be a right one.
+            is_said.recv().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(700)).await;
             drop(go_on);
         };
         let push = session.push(&source, "theirs", false);
