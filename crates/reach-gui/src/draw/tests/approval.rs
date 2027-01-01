@@ -4,12 +4,12 @@ use std::time::Duration;
 
 use egui::{Event, Key};
 use reach_app::{Action, Control, KEYS_AFTER, Language, Screen, Text, Value, fill};
-use reach_host::HostEvent;
 use reach_proto::ids::DeviceKeyFingerprint;
 
 use super::{are, boxes, click, key, tab_to};
 use crate::draw::scripted::{
-    ask, asked, asked_a_while_ago, can_restart, invited, longest_labels, started, with_digits,
+    ask, asked, asked_a_while_ago, asked_with_key, can_restart, invited, longest_labels, started,
+    with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -192,14 +192,7 @@ fn invariant_12_no_shown_fingerprint_has_a_digit() {
     let left = fill(&(Text::TimeToAnswer, left), Language::En);
     let mut check = |device: [u8; 32]| {
         let device = DeviceKeyFingerprint(device);
-        let mut app = invited(Language::En);
-        let event = HostEvent::ApprovalRequested {
-            label: "anna".to_owned(),
-            device,
-            elevated: false,
-        };
-        app.event(event, std::time::Instant::now());
-        let mut frame = frame_of(&app);
+        let mut frame = frame_of(&asked_with_key(Language::En, device));
         if let Screen::Approval(approval) = &mut frame.screen {
             approval.left = Duration::ZERO;
         }
