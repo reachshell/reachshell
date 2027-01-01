@@ -323,8 +323,9 @@ crates/
                UTF-8, and the form of sizes. Text that went through them has a
                type of its own, `Shown`. Pure: no I/O, no clock, no crate of
                the workspace.
-  reach-audit     audit-log writer and verifier, the look at the directory the logs
-               go to, and the comparison of two logs.
+  reach-audit     audit-log writer and verifier, a reader that follows a log while
+               it is written, the look at the directory the logs go to, and the
+               comparison of two logs.
   reach-transfer  the files of a transfer: writes one beside its target and renames
                it when it is whole, reads one to send, counts what may be on
                the way. Blocking, no network. Used by the host and helper cores.

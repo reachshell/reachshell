@@ -46,7 +46,7 @@ exclude_re = [
 
     # Flags of a system call that have no bit in common: `^` puts them together
     # as `|` does. The changes of the same places to `&` stay in the run.
-    'reach-audit/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (open_directory|create_log_with)$',
+    'reach-audit/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (open_directory|create_log_with|open_log_of)$',
     'reach-client/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in open_own_file$',
     'reach-transfer/src/platform/unix\.rs:\d+:\d+: replace \| with \^ in (Target::find|Target::entry|look_at|create_new|open_regular)$',
     'reach-client/src/start/platform/unix\.rs:\d+:\d+: replace \| with \^ in listed$',
