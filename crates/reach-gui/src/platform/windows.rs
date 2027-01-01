@@ -703,6 +703,11 @@ impl OwnKey {
         write_path(self.0, &odd, REG_EXPAND_SZ).unwrap();
     }
 
+    /// As long as a variable can be at the most.
+    pub(crate) fn has_no_room(&self) {
+        set_user_path(self.0, &"x".repeat(MOST_OF_PATH - 1), REG_EXPAND_SZ).unwrap();
+    }
+
     /// Written by another program than this one.
     fn has(&self, kind: &str, path: &str) {
         let added = self.reg(&["add", "/v", "Path", "/t", kind, "/d", path, "/f"]);

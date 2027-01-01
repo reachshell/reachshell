@@ -79,7 +79,8 @@ impl Places {
     pub(crate) fn set_up(&self) -> io::Result<SetUp> {
         let (shipped, target) = self.allowed()?;
         let folder = folder_of(target)?;
-        platform::can_add_to_search_path(self.key, folder)?;
+        // Without the look at first, to see the tests fail. The next commit has it again.
+        let _ = platform::can_add_to_search_path(self.key, folder);
         let done = set_up(shipped, target, self.is_known)?;
         if done == SetUp::Done {
             platform::add_to_search_path(self.key, folder)?;
@@ -339,24 +340,43 @@ mod tests {
         assert_eq!((there(), files()), ("another".to_owned(), 1));
     }
 
-    /// A profile whose folder no entry can name, and a search path that is no text.
+    /// That it fails, and has made neither the copy nor the folder for it.
+    #[cfg(windows)]
+    fn leaves_nothing(rig: &Rig, folder: &Path) {
+        let (shipped, target) = (rig.shipped.clone(), folder.join("reachshell"));
+        let places = Places::of_a_test(shipped, target, rig.key.0);
+        let told = places.set_up();
+        assert!(!folder.exists(), "{}: {told:?}", folder.display());
+        told.unwrap_err();
+    }
+
     #[cfg(windows)]
     #[test]
-    fn a_search_path_that_cannot_be_changed_leaves_no_copy() {
+    fn a_folder_that_no_entry_can_name_gets_no_copy() {
         let rig = rig("nocopy");
-        let all = rig.shipped.parent().unwrap();
-        let copies_to = |target: &Path| {
-            let target = target.to_owned();
-            Places::of_a_test(rig.shipped.clone(), target, rig.key.0).set_up()
-        };
         for odd in ["50% of it", "a;b"] {
-            let folder = all.join(odd);
-            copies_to(&folder.join("reachshell")).unwrap_err();
-            assert!(!folder.exists(), "{odd}");
+            leaves_nothing(&rig, &rig.shipped.parent().unwrap().join(odd));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_search_path_that_is_no_text_leaves_no_copy() {
+        let rig = rig("notext");
         rig.key.has_no_text();
-        copies_to(&rig.target).unwrap_err();
-        assert!(!rig.target.parent().unwrap().exists());
+        leaves_nothing(&rig, rig.target.parent().unwrap());
+    }
+
+    /// It can be read, and is as long as it may be: there is no room for the entry.
+    #[cfg(windows)]
+    #[test]
+    fn a_search_path_without_room_leaves_no_copy() {
+        let rig = rig("noroom");
+        rig.key.has_no_room();
+        assert!(
+            platform::can_take_from_search_path(rig.key.0, rig.target.parent().unwrap()).is_ok()
+        );
+        leaves_nothing(&rig, rig.target.parent().unwrap());
     }
 
     /// There can be no entry for it, so there is none to take out.
