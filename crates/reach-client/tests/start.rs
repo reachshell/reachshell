@@ -18,7 +18,7 @@ use reach_client::start::{
 };
 use reach_proto::ids::SessionId;
 use tempfile::TempDir;
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio::time::timeout;
@@ -101,16 +101,22 @@ impl World {
         }
     }
 
-    async fn start(&self) -> Result<Started, StartError> {
+    async fn start_alone(&self) -> Result<Started, StartError> {
         let invite = Zeroizing::new(INVITE.to_owned());
         let request = self.request();
         let started = start_session(&request, &invite, &self.sockets);
         timeout(PATIENCE, started).await.expect("it goes on")
     }
 
-    /// Why nothing was started.
-    async fn fails(&self) -> StartError {
-        self.start().await.err().expect("no session")
+    /// With the child, which answers only when the test has heard what it got.
+    async fn start(&self) -> (Result<Started, StartError>, Child) {
+        tokio::join!(self.start_alone(), self.child())
+    }
+
+    /// Why there is no session, and the child.
+    async fn fails(&self) -> (StartError, Child) {
+        let (started, child) = self.start().await;
+        (started.err().expect("no session"), child)
     }
 
     async fn child(&self) -> Child {
@@ -123,6 +129,7 @@ impl World {
             let read = timeout(PATIENCE, stream.read_line(&mut line)).await;
             assert_ne!(read.expect("it says no more").unwrap(), 0, "{got:?}");
             if line == "that is all\n" {
+                stream.write_all(b"!").await.unwrap();
                 return Child { got, stream };
             }
             got.push(line.trim_end().to_owned());
@@ -156,7 +163,11 @@ impl Child {
         let mut line = String::new();
         let read = timeout(PATIENCE, self.stream.read_line(&mut line)).await;
         let read = read.expect("the child lives on");
-        assert!(matches!(read, Ok(0) | Err(_)), "{line:?}");
+        let gone = match &read {
+            Ok(read) => *read == 0,
+            Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+        };
+        assert!(gone, "{read:?}, {line:?}");
     }
 }
 
@@ -174,12 +185,12 @@ fn the_patience_is_a_minute() {
 #[tokio::test]
 async fn a_child_that_says_its_code_gives_the_code() {
     let world = World::new(&format!("{CODE}483921\n"), true).await;
-    let started = world.start().await.expect("a session");
+    let (started, mut child) = world.start().await;
+    let started = started.expect("a session");
     assert_eq!(started.code.to_string(), "483921");
     assert!(started.in_place_of_note.is_none());
 
     // The session process stays when the start is over.
-    let mut child = world.child().await;
     let mut line = String::new();
     let more = child.stream.read_line(&mut line);
     let more = timeout(Duration::from_millis(500), more).await;
@@ -221,7 +232,9 @@ async fn what_is_in_the_place_of_a_note_comes_with_the_code() {
     #[cfg(unix)]
     std::fs::set_permissions(&notes, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let invite = Zeroizing::new(INVITE.to_owned());
-    let started = start_session(&world.request(), &invite, &sockets).await;
+    let request = world.request();
+    let started = start_session(&request, &invite, &sockets);
+    let (started, _) = tokio::join!(started, world.child());
     let (path, _) = started.unwrap().in_place_of_note.expect("a place");
     assert!(path.ends_with("fw.ended"), "{}", path.display());
 }
@@ -229,7 +242,7 @@ async fn what_is_in_the_place_of_a_note_comes_with_the_code() {
 #[tokio::test]
 async fn a_child_that_says_nothing_and_ends_is_silent() {
     let world = World::new("", false).await;
-    let why = world.fails().await;
+    let (why, _) = world.fails().await;
     assert!(matches!(why, StartError::Silent), "{why:?}");
 }
 
@@ -239,9 +252,9 @@ async fn a_child_that_says_too_much_is_not_believed() {
     for start in [CODE, "error ", ""] {
         let says = format!("{start}{}", "1".repeat(5000 - start.len()));
         let world = World::new(&says, true).await;
-        let why = world.fails().await;
+        let (why, mut child) = world.fails().await;
         assert!(matches!(why, StartError::Silent), "{why:?}");
-        world.child().await.is_gone().await;
+        child.is_gone().await;
     }
 }
 
@@ -249,9 +262,9 @@ async fn a_child_that_says_too_much_is_not_believed() {
 #[tokio::test]
 async fn a_child_that_says_something_else_is_ended() {
     let world = World::new("good morning\n", true).await;
-    let why = world.fails().await;
+    let (why, mut child) = world.fails().await;
     assert!(matches!(why, StartError::Silent), "{why:?}");
-    world.child().await.is_gone().await;
+    child.is_gone().await;
 }
 
 #[tokio::test]
@@ -261,16 +274,17 @@ async fn a_child_that_never_answers_is_ended_when_the_patience_is_over() {
     let request = world.request();
     let patience = Duration::from_secs(3);
     let started = start_session_with(&request, &invite, &world.sockets, patience);
-    let why = timeout(PATIENCE, started).await.expect("it goes on");
-    let why = why.err().expect("no session");
+    let started = timeout(PATIENCE, started);
+    let (why, mut child) = tokio::join!(started, world.child());
+    let why = why.expect("it goes on").err().expect("no session");
     assert!(matches!(why, StartError::Late { ended: Ok(()) }), "{why:?}");
-    world.child().await.is_gone().await;
+    child.is_gone().await;
 }
 
 #[tokio::test]
 async fn the_reason_of_a_child_is_told_as_it_wrote_it() {
     let world = World::new("error no host is waiting\n", false).await;
-    let why = world.fails().await;
+    let (why, _) = world.fails().await;
     assert!(
         matches!(&why, StartError::Told(said) if said == "no host is waiting"),
         "{why:?}"
@@ -280,14 +294,14 @@ async fn the_reason_of_a_child_is_told_as_it_wrote_it() {
 #[tokio::test]
 async fn the_line_other_version_says_so() {
     let world = World::new(&format!("{OTHER_VERSION}\n"), false).await;
-    let why = world.fails().await;
+    let (why, _) = world.fails().await;
     assert!(matches!(why, StartError::OtherVersion), "{why:?}");
 }
 
 #[tokio::test]
 async fn the_line_name_in_use_says_so() {
     let world = World::new(&format!("{NAME_IN_USE}\n"), false).await;
-    let why = world.fails().await;
+    let (why, _) = world.fails().await;
     assert!(matches!(why, StartError::NameInUse), "{why:?}");
 }
 
@@ -295,7 +309,7 @@ async fn the_line_name_in_use_says_so() {
 async fn a_program_that_is_not_there_is_named_as_the_reason() {
     let mut world = World::new("", false).await;
     world.program = world.dir.path().join("no-program");
-    let why = world.fails().await;
+    let why = world.start_alone().await.err().expect("no session");
     assert!(matches!(why, StartError::Program(_)), "{why:?}");
 }
 
@@ -319,7 +333,7 @@ async fn a_name_that_is_none_starts_nothing() {
 async fn a_start_that_is_dropped_ends_its_child() {
     let world = World::new("", true).await;
     let mut child = tokio::select! {
-        started = world.start() => Err(started.err()),
+        started = world.start_alone() => Err(started.err()),
         child = world.child() => Ok(child),
     }
     .expect("it still waits");
@@ -329,8 +343,7 @@ async fn a_start_that_is_dropped_ends_its_child() {
 #[tokio::test]
 async fn the_child_gets_the_number_the_name_and_the_label_and_the_invite_on_its_input_alone() {
     let world = World::new("", false).await;
-    world.fails().await;
-    let child = world.child().await;
+    let (_, child) = world.fails().await;
     let number = format!("\"--start-version={SESSION_START_VERSION}\"");
     assert_eq!(
         child.all("argument "),
@@ -368,8 +381,7 @@ async fn what_is_given_arrives_although_its_prefix_is_withheld() {
     }
     let mut world = World::new("", false).await;
     world.given.push(("REACHSHELL_A".into(), "given".into()));
-    world.fails().await;
-    let child = world.child().await;
+    let (_, child) = world.fails().await;
     let ours: Vec<_> = child
         .all("variable ")
         .into_iter()
@@ -385,8 +397,9 @@ async fn what_is_given_arrives_although_its_prefix_is_withheld() {
 async fn a_child_that_ended_leaves_no_zombie() {
     for says in ["", "code 483921\n"] {
         let world = World::new(says, false).await;
-        assert_eq!(world.start().await.is_ok(), !says.is_empty());
-        let number = world.child().await.number();
+        let (started, child) = world.start().await;
+        assert_eq!(started.is_ok(), !says.is_empty());
+        let number = child.number();
         let by = tokio::time::Instant::now() + Duration::from_secs(5);
         // A zombie still takes a signal.
         while rustix::process::test_kill_process(number).is_ok() {

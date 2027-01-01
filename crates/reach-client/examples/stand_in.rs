@@ -24,6 +24,9 @@ fn main() -> io::Result<()> {
     let _ = writeln!(got, "input {input:?}\nthat is all");
     let mut test = TcpStream::connect(told("STAND_IN_TELLS")?)?;
     test.write_all(got.as_bytes())?;
+    // Until the test has all of it: what it has not read is lost on Windows when this
+    // process is ended, which an answer can bring about.
+    test.read_exact(&mut [0])?;
 
     let mut output = io::stdout().lock();
     output.write_all(told("STAND_IN_SAYS")?.as_bytes())?;
