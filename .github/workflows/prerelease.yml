@@ -9,7 +9,18 @@ on:
     branches: [main]
   # Tests this workflow when it or what it packs changes.
   pull_request:
-    paths: [.github/workflows/prerelease.yml, 'packaging/**', 'assets/**']
+    paths:
+      - .github/workflows/prerelease.yml
+      - 'packaging/**'
+      - 'assets/**'
+      # What is built in, and the programs themselves.
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - 'crates/reach-gui/**'
+      - 'crates/reach-app/**'
+      - 'crates/reach-text/**'
+      - 'crates/reachshell/**'
   workflow_dispatch:
 
 permissions:

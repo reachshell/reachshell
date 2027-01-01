@@ -91,6 +91,8 @@ jobs:
           - reach-text
           - reach-app
           - reachshell
+          # Not `reach-gui`: it would not fit into the time of a job
+          # (docs/engineering/testing.md, "Limits of the runners").
     runs-on: ubuntu-latest
     timeout-minutes: 350
     env:
