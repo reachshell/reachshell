@@ -354,7 +354,7 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Command line, copy pressed" => is_set_up(Text::Copied),
         "Command line, done on Windows" => panel(
             Text::SetUpCommandLine,
-            vec![S(Text::CommandLineDone)],
+            vec![S(Text::CommandLineDone), S(Text::CommandLineOpenTerminal)],
             &[Text::Back],
         ),
         "Command line, failed" => panel(

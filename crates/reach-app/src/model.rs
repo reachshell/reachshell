@@ -1318,7 +1318,7 @@ impl App {
             return;
         }
         let (line_to_add, note) = match self.start.search_path {
-            SearchPath::Changed => (None, None),
+            SearchPath::Changed => (None, Some(Text::CommandLineOpenTerminal)),
             SearchPath::ByHand { line, note } => (Some(line), Some(note)),
         };
         self.show_command_line(match done {

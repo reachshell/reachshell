@@ -363,26 +363,29 @@ pub(super) fn en(text: Text) -> &'static str {
         }
         Text::CommandLineCopyFrom => "This file is copied:",
         Text::CommandLineCopyTo => "The copy is written here:",
-        Text::CommandLineReplaces => "There is already a reachshell there. It will be replaced.",
+        Text::CommandLineReplaces => {
+            "There is already something with this name. If it is a file, it will be replaced."
+        }
         Text::CommandLineChangesPath => {
             "The folder of the copy is added at the end of your search path, so that a terminal \
              finds reachshell. Administrator rights are not needed."
         }
         Text::CommandLineChangesNoFiles => "No other file is changed.",
         Text::SetUp => "Set up",
-        Text::CommandLineDone => {
-            "The command line is set up. Open a new terminal and type reachshell."
-        }
+        Text::CommandLineDone => "The command-line program has been copied.",
+        Text::CommandLineOpenTerminal => "Open a new terminal and type reachshell.",
         Text::CommandLineAddLineMac => {
-            "If the terminal does not find reachshell, add this line to the file ~/.zprofile:"
+            "One step is left, unless you have done it before: add this line to the file \
+             ~/.zprofile. Then open a new terminal and type reachshell."
         }
         Text::CommandLineAddLineLinux => {
-            "On most systems the terminal finds reachshell after you sign in again. If it does \
-             not, add this line to the start file of your shell:"
+            "Sign out and in again, open a terminal and type reachshell. If it is not found, add \
+             this line to the start file of your shell:"
         }
         Text::CopyLine => "Copy",
         Text::CommandLineFailed => {
-            "The command line could not be set up. If reachshell is running, end it and try again."
+            "The command-line program could not be set up. One reason can be that reachshell is \
+             running in a terminal: end it there and try again."
         }
         Text::RemoveCommandLine => "Remove command line",
         Text::CommandLineOtherContent => {
@@ -390,9 +393,10 @@ pub(super) fn en(text: Text) -> &'static str {
              it there. Remove it all the same?"
         }
         Text::Remove => "Remove",
-        Text::CommandLineRemoved => "The command line has been removed.",
+        Text::CommandLineRemoved => "The command-line program has been removed.",
         Text::CommandLineNotRemoved => {
-            "The command line could not be removed. If reachshell is running, end it and try again."
+            "The command-line program could not be removed. One reason can be that reachshell is \
+             running in a terminal: end it there and try again."
         }
     }
 }

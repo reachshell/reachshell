@@ -255,7 +255,7 @@ fn on_windows_there_is_no_line_to_add() {
         command_line(&app),
         CommandLine::Done {
             line_to_add: None,
-            note: None,
+            note: Some(Text::CommandLineOpenTerminal),
             ..
         }
     ));

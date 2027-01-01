@@ -374,7 +374,10 @@ texts! {
     /// macOS and Linux only.
     CommandLineChangesNoFiles,
     SetUp,
+    /// What is left to do is in one of the next three.
     CommandLineDone,
+    /// Windows.
+    CommandLineOpenTerminal,
     /// macOS. The line is on a row of its own.
     CommandLineAddLineMac,
     /// Linux. The line is on a row of its own.

@@ -419,28 +419,30 @@ pub(super) fn de(text: Text) -> &'static str {
         }
         Text::CommandLineCopyFrom => "Diese Datei wird kopiert:",
         Text::CommandLineCopyTo => "Die Kopie wird hier angelegt:",
-        Text::CommandLineReplaces => "Dort gibt es schon ein reachshell. Es wird ersetzt.",
+        Text::CommandLineReplaces => {
+            "Dort gibt es schon etwas mit diesem Namen. Ist es eine Datei, wird sie ersetzt."
+        }
         Text::CommandLineChangesPath => {
             "Der Ordner der Kopie wird am Ende deines Suchpfads eingetragen, damit ein Terminal \
              reachshell findet. Administratorrechte sind nicht nötig."
         }
         Text::CommandLineChangesNoFiles => "Es wird keine andere Datei geändert.",
         Text::SetUp => "Einrichten",
-        Text::CommandLineDone => {
-            "Die Befehlszeile ist eingerichtet. Öffne ein neues Terminal und tippe reachshell."
-        }
+        Text::CommandLineDone => "Das Befehlszeilen-Programm wurde kopiert.",
+        Text::CommandLineOpenTerminal => "Öffne ein neues Terminal und tippe reachshell.",
         Text::CommandLineAddLineMac => {
-            "Wenn das Terminal reachshell nicht findet, trage diese Zeile in die Datei \
-             ~/.zprofile ein:"
+            "Ein Schritt fehlt noch, falls du ihn nicht schon gemacht hast: Trage diese Zeile in \
+             die Datei ~/.zprofile ein. Öffne dann ein neues Terminal und tippe reachshell."
         }
         Text::CommandLineAddLineLinux => {
-            "Auf den meisten Systemen findet das Terminal reachshell, wenn du dich neu \
-             angemeldet hast. Wenn nicht, trage diese Zeile in die Startdatei deiner Shell ein:"
+            "Melde dich ab und wieder an, öffne ein Terminal und tippe reachshell. Wenn es nicht \
+             gefunden wird, trage diese Zeile in die Startdatei deiner Shell ein:"
         }
         Text::CopyLine => "Kopieren",
         Text::CommandLineFailed => {
-            "Die Befehlszeile konnte nicht eingerichtet werden. Falls reachshell gerade läuft, \
-             beende es und versuche es noch einmal."
+            "Das Befehlszeilen-Programm konnte nicht eingerichtet werden. Ein Grund kann sein, \
+             dass reachshell gerade in einem Terminal läuft: Beende es dort und versuche es noch \
+             einmal."
         }
         Text::RemoveCommandLine => "Befehlszeile entfernen",
         Text::CommandLineOtherContent => {
@@ -448,10 +450,11 @@ pub(super) fn de(text: Text) -> &'static str {
              woanders. Trotzdem entfernen?"
         }
         Text::Remove => "Entfernen",
-        Text::CommandLineRemoved => "Die Befehlszeile wurde entfernt.",
+        Text::CommandLineRemoved => "Das Befehlszeilen-Programm wurde entfernt.",
         Text::CommandLineNotRemoved => {
-            "Die Befehlszeile konnte nicht entfernt werden. Falls reachshell gerade läuft, \
-             beende es und versuche es noch einmal."
+            "Das Befehlszeilen-Programm konnte nicht entfernt werden. Ein Grund kann sein, dass \
+             reachshell gerade in einem Terminal läuft: Beende es dort und versuche es noch \
+             einmal."
         }
     }
 }
