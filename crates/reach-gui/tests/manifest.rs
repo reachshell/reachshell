@@ -45,9 +45,70 @@ fn the_window_names_no_host_event() {
     }
 }
 
-/// What opens a window of another program has one name outside `platform`, in the
-/// function that opens the app's own window, which only `run` calls. So no test of this
-/// crate comes to it, and no helper program.
+/// The functions of `platform` that start another program.
+const STARTS: [&str; 2] = ["show_folder", "launch"];
+
+/// What a `use` or a path of this text takes from `platform` in a way that a count of
+/// `platform::launch` does not see: one of [`STARTS`] in braces, everything, or `platform`
+/// itself under another name.
+fn taken_unseen(source: &str) -> Vec<String> {
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut taken = Vec::new();
+    for (at, name) in source.match_indices("platform") {
+        let rest = source[at + name.len()..].trim_start();
+        if let Some(new) = rest.strip_prefix("as ") {
+            taken.push(format!(
+                "platform as {}",
+                words(new.lines().next().unwrap())
+            ));
+            continue;
+        }
+        let Some(rest) = rest.strip_prefix("::").map(str::trim_start) else {
+            continue;
+        };
+        if rest.starts_with('*') {
+            taken.push("platform::*".to_owned());
+        }
+        let Some((list, _)) = rest.strip_prefix('{').and_then(|rest| rest.split_once('}')) else {
+            continue;
+        };
+        taken.extend(list.split(',').map(words).filter(|one| {
+            let name = one.split(' ').next().unwrap();
+            STARTS.contains(&name) || name == "*" || one.starts_with("self as ")
+        }));
+    }
+    taken
+}
+
+#[test]
+fn another_name_for_what_starts_a_program_is_seen() {
+    for (source, seen) in [
+        ("use crate::platform::{launch as x};", "launch as x"),
+        (
+            "use crate::platform::{\r\n    self,\r\n    launch,\r\n};",
+            "launch",
+        ),
+        (
+            "use crate::platform::{Launch, show_folder as y};",
+            "show_folder as y",
+        ),
+        ("use crate::platform::*;", "platform::*"),
+        ("use crate::platform::{self as p};", "self as p"),
+        ("use crate::{life, platform as p};", "platform as p};"),
+    ] {
+        assert_eq!(taken_unseen(source), [seen], "{source}");
+    }
+    let plain = "use crate::platform::{self, Launch};\nplatform::launch;\n";
+    assert_eq!(taken_unseen(plain), [""; 0]);
+}
+
+/// A tripwire, which reads the source and does not understand it: what starts another
+/// program has one name outside `platform`, in the function that opens the app's own
+/// window, and the name of that function is called in `run` only. That is what keeps the
+/// tests of this crate and the helper programs away from it. It sees the plain ways to
+/// another name ([`taken_unseen`]), and none that somebody hides: a macro, a name that
+/// `platform` itself gives it, a module of tests in a file called `tests.rs`. The tests
+/// inside `platform` do start programs, by `launch`, without a window.
 #[test]
 fn other_programs_are_reached_only_from_the_app_itself() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -68,9 +129,12 @@ fn other_programs_are_reached_only_from_the_app_itself() {
     let lib = lib.replace("\r\n", "\n");
     let (_, open) = lib.split_once("\nfn open() -> Over {\n").unwrap();
     let (open, _) = open.split_once("\n}\n").unwrap();
-    for real in ["platform::show_folder", "platform::launch"] {
-        assert_eq!(open.matches(real).count(), 1, "{real}");
-        assert_eq!(count(real), 1, "{real}");
+    for real in STARTS.map(|name| format!("platform::{name}")) {
+        assert_eq!(open.matches(&real).count(), 1, "{real}");
+        assert_eq!(count(&real), 1, "{real}");
+    }
+    for (path, source) in &outside {
+        assert_eq!(taken_unseen(source), [""; 0], "{}", path.display());
     }
     let (_, run) = lib.split_once("\npub fn run() -> ExitCode {\n").unwrap();
     let (run, _) = run.split_once("\n}\n").unwrap();
