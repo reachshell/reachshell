@@ -738,21 +738,21 @@ fn what_others_can_do_with_the_file_beside_is_said() {
     }
 }
 
-/// What is left of a text that could not be removed keeps the stored one with it:
-/// that is what offers "Forget" again.
+/// The stored text goes whatever becomes of the rest of it: that is the one the next
+/// start would use, with its access token.
 #[cfg(unix)]
 #[test]
-fn forget_takes_the_leftovers_first() {
+fn forget_removes_the_stored_text_even_if_a_leftover_stays() {
     let places = Places::new();
     places.store().store(&text(STORED)).unwrap();
     // The directory can be written, but not listed: a leftover cannot be found.
     allow(&places.folder(), 0o300);
     let failed = places.store().forget();
     allow(&places.folder(), 0o700);
+    assert!(!places.stored().exists());
     // Root can list any.
-    if failed.is_err() {
-        assert_eq!(relay_name(&places), STORED);
-    } else {
-        assert!(rustix::process::geteuid().is_root(), "it said nothing");
-    }
+    assert!(
+        failed.is_err() || rustix::process::geteuid().is_root(),
+        "it said nothing"
+    );
 }

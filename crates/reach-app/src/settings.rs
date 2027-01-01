@@ -292,14 +292,14 @@ impl Store {
     /// # Errors
     ///
     /// Something of it can still be there: [`find`](Self::find) says whether it is the
-    /// stored text itself.
+    /// stored text itself. That one is removed whatever becomes of the rest, and the
+    /// next text that is stored takes the rest with it.
     pub fn forget(&self) -> io::Result<()> {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        // The stored one last: as long as it is there the app offers this again.
-        remove_leftovers(directory, RELAY_SETUP)?;
-        remove(&directory.join(RELAY_SETUP))
+        let stored = remove(&directory.join(RELAY_SETUP));
+        stored.and(remove_leftovers(directory, RELAY_SETUP))
     }
 
     /// The language that was stored. None also if the file cannot be used: then the
@@ -432,15 +432,25 @@ fn remove_leftovers(directory: &Path, name: &str) -> io::Result<()> {
     };
     let mut done = Ok(());
     for entry in entries {
-        let entry = entry?;
+        // A listing that failed may say so for ever: nothing more is asked of it.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return done.and(Err(error)),
+        };
         let is_one = entry
             .file_name()
             .to_str()
             .is_some_and(|found| is_leftover(found, name));
-        // This app makes no directory with such a name.
-        if is_one && !entry.file_type()?.is_dir() {
-            done = done.and(gone(platform::remove_leftover(&entry.path())));
+        if !is_one {
+            continue;
         }
+        let removed = match entry.file_type() {
+            // This app makes no directory with such a name.
+            Ok(kind) if kind.is_dir() => Ok(()),
+            Ok(_) => gone(platform::remove_leftover(&entry.path())),
+            Err(error) => Err(error),
+        };
+        done = done.and(removed);
     }
     done
 }
