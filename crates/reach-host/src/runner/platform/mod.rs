@@ -21,7 +21,7 @@ pub(super) use unix::{Os, Process};
 #[cfg(windows)]
 mod windows;
 #[cfg(all(windows, test))]
-pub(super) use windows::{AFTER_CHECK, default_parent_from};
+pub(super) use windows::{AFTER_CHECK, UserFolders, default_parent_in};
 #[cfg(windows)]
 pub(super) use windows::{Os, Process};
 

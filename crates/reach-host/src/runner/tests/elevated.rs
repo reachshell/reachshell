@@ -3,14 +3,15 @@
 //! product held back or variables of their own; the others are in
 //! `tests/elevated.rs` of the crate.
 
-use std::ffi::OsString;
 use std::fs::{self, File};
 use std::os::windows::fs::MetadataExt as _;
 use std::path::PathBuf;
 
 use reach_proto::limits::CLEAN_UP_LIMIT;
 
-use super::super::platform::{AFTER_CHECK, OperatingSystem as _, Os, default_parent_from};
+use super::super::platform::{
+    AFTER_CHECK, OperatingSystem as _, Os, UserFolders, default_parent_in,
+};
 use super::held::{cmd, marking};
 use super::*;
 use common::{elevated, junction};
@@ -44,16 +45,13 @@ impl Profile {
         self.own().join("run-elevated")
     }
 
-    /// What [`Runner::new`] does where these are the variables.
+    /// What [`Runner::new`] does where these are the folders of the user.
     fn runner(&self) -> Result<Runner, RunError> {
-        let variable = |name: &str| -> Option<OsString> {
-            match name {
-                "USERPROFILE" => Some(self.path.clone().into()),
-                "LOCALAPPDATA" => Some(self.path.join("Local").into()),
-                _ => None,
-            }
+        let folders = UserFolders {
+            profile: self.path.canonicalize().unwrap(),
+            local: self.path.join("Local"),
         };
-        let prepared = default_parent_from(variable, super::super::is_elevated());
+        let prepared = default_parent_in(&folders, super::super::is_elevated());
         Runner::open_prepared(
             prepared.map_err(RunError::CommandFiles)?,
             File::try_lock,
@@ -223,4 +221,66 @@ fn as_elevated_nothing_is_removed_from_the_folder_of_other_levels() {
     let [others, own] = left;
     assert!(others.join("command").is_file(), "it was cleared");
     assert!(!own.exists(), "its own was not cleared");
+}
+
+/// A program without administrator rights can set both variables for the next
+/// elevated program of its user, and would choose the place. Asks only, and makes
+/// nothing in the profile of whoever runs this.
+#[test]
+fn invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment() {
+    const EXPECTED: &str = "REACH_HOST_TEST_USER_FOLDERS";
+    let said = || {
+        let folders = UserFolders::of(|name| std::env::var_os(name), true).unwrap();
+        format!("{}|{}", folders.profile.display(), folders.local.display())
+    };
+    if let Some(expected) = std::env::var_os(EXPECTED) {
+        assert_eq!(said(), expected.to_str().unwrap());
+        return;
+    }
+    if !elevated(super::super::is_elevated()) {
+        return;
+    }
+    // Nobody has changed them for this process.
+    let usual = |name| PathBuf::from(std::env::var_os(name).unwrap());
+    let folders = UserFolders::of(|name| std::env::var_os(name), true).unwrap();
+    let resolved = |path: &Path| path.canonicalize().unwrap();
+    assert_eq!(folders.profile, resolved(&usual("USERPROFILE")));
+    assert_eq!(resolved(&folders.local), resolved(&usual("LOCALAPPDATA")));
+
+    let planted = Profile::new();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "runner::tests::elevated::invariant_11_the_folder_of_an_elevated_host_is_not_taken_from_the_environment",
+        ])
+        .env(EXPECTED, said())
+        .env("USERPROFILE", &planted.path)
+        .env("LOCALAPPDATA", planted.path.join("Local"))
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && said.contains("1 passed"),
+        "{output:?}"
+    );
+}
+
+/// Whoever runs the server at the other end of a share can say that a folder has any
+/// label, and let others write what is held. This one is the computer itself.
+#[test]
+fn as_elevated_a_folder_on_a_share_is_refused() {
+    if !elevated(super::super::is_elevated()) {
+        return;
+    }
+    let profile = Profile::new();
+    let path = profile.path.to_str().unwrap();
+    let (drive, rest) = path.split_once(r":\").unwrap();
+    let share = PathBuf::from(format!(r"\\localhost\{drive}$\{rest}"));
+    assert!(share.is_dir(), "{} cannot be reached", share.display());
+    let refused = Runner::in_directory(&share.join("folder"));
+    let refused = refused.err().expect("refused").to_string();
+    assert!(
+        refused.contains("not on a drive of this computer with NTFS"),
+        "{refused}"
+    );
 }

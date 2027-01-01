@@ -142,7 +142,9 @@ impl OperatingSystem for Os {
         // can write to. What is made here inherits the access list of the
         // profile, by default the user, SYSTEM and Administrators. An elevated
         // administrator still has that account's own profile.
-        default_parent_from(|name| std::env::var_os(name), Self::is_elevated())
+        let elevated = Self::is_elevated();
+        let folders = UserFolders::of(|name| std::env::var_os(name), elevated)?;
+        default_parent_in(&folders, elevated)
     }
 
     fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, Option<File>)> {
@@ -242,9 +244,26 @@ fn places() -> Option<&'static Places> {
     PLACES.get_or_init(ask).as_ref()
 }
 
-/// `%USERPROFILE%`, resolved, so that what is compared with it can be too.
-fn profile(variable: &impl Fn(&str) -> Option<OsString>) -> io::Result<PathBuf> {
-    directory(variable, "USERPROFILE")?.canonicalize()
+/// Where the files of the user are that this process runs as.
+#[derive(Debug, PartialEq, Eq)]
+pub(in super::super) struct UserFolders {
+    /// The profile, resolved, so that what is compared with it can be too.
+    pub(in super::super) profile: PathBuf,
+    /// What programs keep there for this computer.
+    pub(in super::super) local: PathBuf,
+}
+
+impl UserFolders {
+    /// `%USERPROFILE%` and `%LOCALAPPDATA%`.
+    pub(in super::super) fn of(
+        variable: impl Fn(&str) -> Option<OsString>,
+        _elevated: bool,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            profile: directory(&variable, "USERPROFILE")?.canonicalize()?,
+            local: directory(&variable, "LOCALAPPDATA")?,
+        })
+    }
 }
 
 fn directory(variable: &impl Fn(&str) -> Option<OsString>, name: &str) -> io::Result<PathBuf> {
@@ -267,20 +286,15 @@ fn is_inside(resolved: &Path, profile: &Path) -> io::Result<()> {
     }
 }
 
-/// `%LOCALAPPDATA%\reachshell\run`, or `run-elevated` there for an elevated host.
-/// What is above it is created if need be, and `run` itself; `run-elevated` is
-/// for [`prepare`] to make. Fails unless it lies inside `%USERPROFILE%`: there is
-/// no other place to fall back to.
-fn command_files_base(
-    variable: impl Fn(&str) -> Option<OsString>,
-    elevated: bool,
-) -> io::Result<PathBuf> {
-    let profile = profile(&variable)?;
-    let local = directory(&variable, "LOCALAPPDATA")?;
-    let inside = |path: &Path| is_inside(&path.canonicalize()?, &profile);
+/// `reachshell\run` in the folder for local application data, or `run-elevated`
+/// there for an elevated host. What is above it is created if need be, and `run`
+/// itself; `run-elevated` is for [`prepare`] to make. Fails unless it lies inside the
+/// profile: there is no other place to fall back to.
+fn command_files_base(folders: &UserFolders, elevated: bool) -> io::Result<PathBuf> {
+    let inside = |path: &Path| is_inside(&path.canonicalize()?, &folders.profile);
     // Before anything is created there.
-    inside(&local)?;
-    let own = local.join("reachshell");
+    inside(&folders.local)?;
+    let own = folders.local.join("reachshell");
     let (base, made) = if elevated {
         (own.join("run-elevated"), own)
     } else {
@@ -291,14 +305,15 @@ fn command_files_base(
     Ok(base)
 }
 
-/// [`OperatingSystem::default_parent`] for these variables.
-pub(in super::super) fn default_parent_from(
-    variable: impl Fn(&str) -> Option<OsString>,
+/// [`OperatingSystem::default_parent`] in these folders.
+pub(in super::super) fn default_parent_in(
+    folders: &UserFolders,
     elevated: bool,
 ) -> io::Result<(PathBuf, Option<File>)> {
-    let profile = profile(&variable)?;
-    let base = command_files_base(variable, elevated)?;
-    prepare(&base, elevated, |resolved| is_inside(resolved, &profile))
+    let base = command_files_base(folders, elevated)?;
+    prepare(&base, elevated, |resolved| {
+        is_inside(resolved, &folders.profile)
+    })
 }
 
 /// [`OperatingSystem::prepare_parent`]. The folder of an elevated host has to be
@@ -546,8 +561,9 @@ mod tests {
                 };
                 value.map(|path| path.as_os_str().to_owned())
             };
-            let elevated = command_files_base(variable, true);
-            let found = command_files_base(variable, false);
+            let folders = UserFolders::of(variable, false)?;
+            let elevated = command_files_base(&folders, true);
+            let found = command_files_base(&folders, false);
             assert_eq!(elevated.is_err(), found.is_err(), "{elevated:?} {found:?}");
             found
         };
@@ -572,22 +588,21 @@ mod tests {
     #[test]
     fn command_files_of_an_elevated_host_are_in_another_folder() {
         let dir = tempfile::tempdir().unwrap();
-        let of = |elevated| {
-            command_files_base(|_| Some(dir.path().join("user").into_os_string()), elevated)
+        let profile = dir.path().join("user");
+        std::fs::create_dir(&profile).unwrap();
+        let in_folder = |local: &Path, elevated| {
+            let folders = UserFolders {
+                profile: profile.canonicalize().unwrap(),
+                local: local.to_owned(),
+            };
+            command_files_base(&folders, elevated)
         };
         // The profile itself is no place inside it.
-        std::fs::create_dir(dir.path().join("user")).unwrap();
-        assert!(of(true).is_err() && of(false).is_err());
+        assert!(in_folder(&profile, true).is_err() && in_folder(&profile, false).is_err());
 
-        let local = dir.path().join("user").join("Local");
+        let local = profile.join("Local");
         std::fs::create_dir(&local).unwrap();
-        let of = |elevated| {
-            let variable = |name: &str| match name {
-                "USERPROFILE" => Some(dir.path().join("user").into_os_string()),
-                _ => Some(local.clone().into_os_string()),
-            };
-            command_files_base(variable, elevated).unwrap()
-        };
+        let of = |elevated| in_folder(&local, elevated).unwrap();
         assert_eq!(of(true), local.join(r"reachshell\run-elevated"));
         // Without its label it would not be used.
         assert!(!of(true).exists());
