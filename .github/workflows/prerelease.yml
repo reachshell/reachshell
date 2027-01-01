@@ -17,10 +17,9 @@ on:
       - Cargo.toml
       - Cargo.lock
       - rust-toolchain.toml
-      - 'crates/reach-gui/**'
-      - 'crates/reach-app/**'
-      - 'crates/reach-text/**'
-      - 'crates/reachshell/**'
+      - 'crates/**'
+      # Tests only, in no package.
+      - '!crates/reach-e2e/**'
   workflow_dispatch:
 
 permissions:
