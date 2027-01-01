@@ -180,6 +180,15 @@ fn every_part_of_a_button_of_the_title_bar_does_what_the_button_says() {
         app.window.is_restored();
         app.comes_to_the_front();
     }
+    // Where the mouse stops if it is thrown there.
+    app.window.is_made_maximised();
+    app.comes_to_the_front();
+    platform::moves_to(Button::Maximise.at(&app.window, 3).0, 0);
+    platform::clicks(CLICK);
+    expect(
+        comes(|| !app.window.is_maximised(), SETTLED),
+        "restore at the edge of the screen".to_owned(),
+    );
     drop(app);
     for sixths in SIXTHS {
         let mut app = App::start();
@@ -190,6 +199,36 @@ fn every_part_of_a_button_of_the_title_bar_does_what_the_button_says() {
         expect(app.is_over(), format!("close at {sixths}/6"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    println!("with a real mouse: checked");
+}
+
+/// Windows would count it, in its own loop, in which the window is not drawn. So this also
+/// says that the app takes the press itself, and that Windows said where the button is: a
+/// click works either way.
+#[test]
+fn a_press_that_was_slid_off_its_button_and_back_is_not_counted() {
+    if !is_asked_for() {
+        return;
+    }
+    platform::sees_real_pixels();
+    let mut app = App::start();
+    for button in [Button::Minimise, Button::Maximise, Button::Close] {
+        for sixths in SIXTHS {
+            let how = format!("{button:?} at {sixths}/6");
+            let (x, y) = button.at(&app.window, sixths);
+            platform::moves_to(x, y);
+            platform::presses();
+            for down in [0, 200, 0] {
+                platform::moves_to(x, y + down);
+                std::thread::sleep(CLICK);
+            }
+            platform::lets_go();
+            std::thread::sleep(SETTLED);
+            assert!(!app.is_over(), "{how}");
+            assert!(!app.window.is_minimised(), "{how}");
+            assert!(!app.window.is_maximised(), "{how}");
+        }
+    }
     println!("with a real mouse: checked");
 }
 
