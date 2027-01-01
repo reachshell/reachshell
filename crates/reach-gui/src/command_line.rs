@@ -79,8 +79,7 @@ impl Places {
     pub(crate) fn set_up(&self) -> io::Result<SetUp> {
         let (shipped, target) = self.allowed()?;
         let folder = folder_of(target)?;
-        // Without the look at first, to see the tests fail. The next commit has it again.
-        let _ = platform::can_add_to_search_path(self.key, folder);
+        platform::can_add_to_search_path(self.key, folder)?;
         let done = set_up(shipped, target, self.is_known)?;
         if done == SetUp::Done {
             platform::add_to_search_path(self.key, folder)?;
