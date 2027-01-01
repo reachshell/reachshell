@@ -217,8 +217,8 @@ impl Signal {
 }
 
 /// The turns of the toolkit's event loop, as far as the app sees them. Windows can keep
-/// that loop from turning, with a menu of the window's or a button of its title bar, and
-/// the window is then drawn from outside it (`platform`).
+/// that loop from turning, with a menu of the window's for one, and the window is then
+/// drawn from outside it (`platform`).
 #[derive(Default)]
 pub(crate) struct Turns(Mutex<Option<Turn>>);
 
