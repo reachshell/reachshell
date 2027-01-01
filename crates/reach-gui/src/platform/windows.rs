@@ -583,6 +583,9 @@ pub(crate) fn has_display() -> bool {
 pub(crate) fn native_options(viewport: egui::ViewportBuilder) -> eframe::NativeOptions {
     let mut options = eframe::NativeOptions {
         viewport,
+        // Else Windows puts it somewhere, on a small screen also with its bottom row, which
+        // has the buttons, behind the task bar.
+        centered: true,
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = renderer_setup().into();
