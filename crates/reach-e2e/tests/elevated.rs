@@ -264,11 +264,22 @@ async fn a_session_without_a_safe_pwsh() {
             said
         };
         let (ended, said) = tokio::join!(session.exec(Some(shell), "exit 0", LIMIT, out), gather);
-        assert_eq!(ended, Ok(Exit::Code(125)), "{shell}");
+        // What the helper makes of 125, which the host's log has below.
+        assert_eq!(ended, Ok(Exit::Killed), "{shell}");
         assert_eq!(said, line);
     }
     within("disconnect", session.disconnect()).await;
     rig.spent().await;
+    let log = only_log(&rig.host_logs());
+    let ends: Vec<_> = log
+        .records
+        .iter()
+        .filter_map(|(_, record)| match record {
+            Record::CommandFinished { exit, .. } => Some(exit.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ends, [Exit::Code(125), Exit::Code(125)]);
 }
 
 #[tokio::test]
