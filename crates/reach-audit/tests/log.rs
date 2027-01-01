@@ -14,8 +14,9 @@ use data_encoding::{BASE64, HEXLOWER};
 use proptest::prelude::*;
 use reach_audit::{
     AuditError, AuditWriter, Exit, MAX_LINE_LEN, OutputDigest, Record, Side, TransferResult,
-    Verified, verify,
+    Verified, check_opening, verify,
 };
+use reach_proto::ids::DeviceKeyFingerprint;
 use reach_proto::limits::{AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN, MAX_TRANSFER_PATH_LEN};
 use reach_proto::transfer::{Direction, Failure};
 use serde_json::Value;
@@ -381,6 +382,26 @@ fn a_transfer_and_information_are_recorded_and_verify() {
 }
 
 /// The results and reasons are closed sets.
+/// What the fuzzer starts from, in both forms of a fingerprint. A log that is refused
+/// at a broken chain takes it nowhere.
+#[test]
+fn the_seeds_of_the_fuzz_target_are_valid_logs() {
+    let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz/seeds/audit_log");
+    let mut seen = 0;
+    for seed in fs::read_dir(seeds).unwrap() {
+        let path = seed.unwrap().path();
+        let log = verify(&path);
+        let log = log.unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+        assert_eq!(check_opening(&log), Ok(()), "{}", path.display());
+        let Record::SessionOpened { device_key, .. } = &log.records[0].1 else {
+            panic!("no opening");
+        };
+        assert!(DeviceKeyFingerprint::from_record(device_key).is_ok());
+        seen += 1;
+    }
+    assert!(seen >= 4, "{seen} seeds");
+}
+
 #[test]
 fn an_unknown_transfer_result_is_refused() {
     for json in [r#""failed""#, r#""ok""#, r#"{"failed":"because"}"#] {

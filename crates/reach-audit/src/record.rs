@@ -18,9 +18,12 @@ pub enum Record {
         side: Side,
         /// Session identifier.
         session_id: String,
-        /// Fingerprint of the host key.
+        /// Fingerprint of the host key, as it displays. Logs from before
+        /// ADR 0018 have `SHA256:` and base64, which
+        /// [`HostKeyFingerprint::from_record`](reach_proto::ids::HostKeyFingerprint::from_record)
+        /// reads too.
         host_key: String,
-        /// Fingerprint of the helper's device key.
+        /// Fingerprint of the helper's device key, written the same way.
         device_key: String,
         /// Name the helper gave for itself.
         helper_label: String,
