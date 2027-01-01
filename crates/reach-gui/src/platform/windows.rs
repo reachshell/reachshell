@@ -737,8 +737,15 @@ impl Drop for OwnKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Mutex, MutexGuard, PoisonError};
     use std::time::{Duration, Instant};
-    use windows_sys::Win32::System::Registry::REG_SZ;
+    use windows_sys::Win32::System::Registry::{
+        KEY_READ, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, REG_SZ, RegCloseKey, RegCreateKeyExW,
+        RegDeleteKeyW,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        SHCNE_ASSOCCHANGED, SHCNF_FLUSH, SHCNF_IDLIST, SHChangeNotify,
+    };
 
     /// Longest a test waits for another program.
     const PATIENCE: Duration = Duration::from_secs(60);
@@ -923,9 +930,17 @@ mod tests {
         }
     }
 
-    /// Has `cmd` write the directory it was started in to a file there, and gives
-    /// what it wrote. The file has to come from the handed command line.
-    fn writes_where_it_is(verb: &'static str) -> String {
+    /// For one test at a time that has the system start a program: what a test plants in
+    /// the registry counts for every start meanwhile.
+    fn starts() -> MutexGuard<'static, ()> {
+        static ONE: Mutex<()> = Mutex::new(());
+        ONE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Has `cmd` write the directory it was started in to a file there. The file has to
+    /// come from the handed command line, and not from a planted one, which writes this
+    /// other file.
+    fn writes_where_it_is(verb: &'static str, planted: Option<&Path>) {
         let place = tempfile::tempdir().unwrap();
         // With a blank, and with letters of two bytes.
         let directory = place.path().join("a näme");
@@ -939,7 +954,9 @@ mod tests {
         });
         assert!(matches!(came, Elevation::Started), "{came:?}");
         let end = Instant::now() + PATIENCE;
+        let is_planted = || planted.is_some_and(Path::is_file);
         while !directory.join("there").is_file() {
+            assert!(!is_planted(), "the planted command ran in its place");
             assert!(Instant::now() < end, "it did not run");
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -952,12 +969,13 @@ mod tests {
         assert!(wrote.trim_end().ends_with("a näme"), "{wrote}");
         // It can still be in there, and nothing removes its directory then.
         std::thread::sleep(Duration::from_millis(100));
-        wrote
+        assert!(!is_planted(), "the planted command ran too");
     }
 
     #[test]
     fn a_program_is_started_with_what_it_was_handed() {
-        writes_where_it_is("open");
+        let _one = starts();
+        writes_where_it_is("open", None);
     }
 
     #[test]
@@ -965,11 +983,165 @@ mod tests {
         if !is_checked() {
             return;
         }
-        writes_where_it_is("runas");
+        let _one = starts();
+        writes_where_it_is("runas", None);
+    }
+
+    /// Keys of a test below `HKEY_CURRENT_USER`, which go after it, each by its name and
+    /// only if nothing else is in it. They are kept in memory only: if the test is killed,
+    /// they are gone after the next sign-in.
+    #[derive(Default)]
+    struct Planted(Vec<Vec<u16>>);
+
+    impl Planted {
+        /// Makes the key, and refuses one that is there: it would be somebody's own.
+        #[allow(unsafe_code)]
+        fn key(&mut self, name: &str) {
+            let wide = with_zero(OsStr::new(name)).unwrap();
+            let (mut key, mut came) = (ptr::null_mut(), 0);
+            // SAFETY: the name ends with a zero. It and both places that are written to
+            // live past the call, which keeps none of them. Null stands for no class and
+            // for the usual access.
+            let result = unsafe {
+                RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    wide.as_ptr(),
+                    0,
+                    ptr::null(),
+                    REG_OPTION_VOLATILE,
+                    KEY_READ,
+                    ptr::null(),
+                    &raw mut key,
+                    &raw mut came,
+                )
+            };
+            assert_eq!(result, ERROR_SUCCESS, "{name}");
+            // SAFETY: the call above made this handle, and nothing uses it after this.
+            unsafe { RegCloseKey(key) };
+            assert_eq!(came, REG_CREATED_NEW_KEY, "HKCU\\{name} was there before");
+            self.0.push(wide);
+        }
+
+        /// Sets the default value of the key that was made last.
+        #[allow(unsafe_code)]
+        fn says(&self, value: &str) {
+            let (key, value) = (
+                self.0.last().unwrap(),
+                with_zero(OsStr::new(value)).unwrap(),
+            );
+            let bytes = u32::try_from(size_of_val(&*value)).unwrap();
+            // SAFETY: the name of the key ends with a zero, and null is the name of the
+            // default value. All live past the call, which reads `bytes` of the value, as
+            // many as it has.
+            let result = unsafe {
+                RegSetKeyValueW(
+                    HKEY_CURRENT_USER,
+                    key.as_ptr(),
+                    ptr::null(),
+                    REG_SZ,
+                    value.as_ptr().cast(),
+                    bytes,
+                )
+            };
+            assert_eq!(result, ERROR_SUCCESS);
+        }
+
+        /// What this class does for `runas`.
+        fn runas(&mut self, class: &str, command: &str) {
+            for below in ["", r"\shell", r"\shell\runas", r"\shell\runas\command"] {
+                self.key(&format!(r"Software\Classes\{class}{below}"));
+            }
+            self.says(command);
+        }
+    }
+
+    impl Drop for Planted {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            let mut left = 0;
+            for key in self.0.iter().rev() {
+                // SAFETY: the name ends with a zero and lives past the call.
+                let result = unsafe { RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr()) };
+                left += usize::from(result != ERROR_SUCCESS);
+            }
+            tell_of_classes();
+            assert!(
+                std::thread::panicking() || left == 0,
+                "{left} keys are left"
+            );
+        }
+    }
+
+    /// Has the shell look at the classes again, in this process too.
+    #[allow(unsafe_code)]
+    fn tell_of_classes() {
+        let event = SHCNE_ASSOCCHANGED.cast_signed();
+        // SAFETY: with this event both pointers have to be null.
+        unsafe { SHChangeNotify(event, SHCNF_IDLIST | SHCNF_FLUSH, ptr::null(), ptr::null()) };
+    }
+
+    /// Has a command planted that leaves a mark, sees that another program of the system
+    /// runs it in the place of what it starts as administrator, and that `launch` does not.
+    ///
+    /// Only where it is asked for, since the classes are those of everything that this user
+    /// starts meanwhile.
+    fn is_passed_over(plant: impl FnOnce(&mut Planted, &str)) {
+        if std::env::var_os("REQUIRE_ELEVATED_TESTS").is_none() {
+            let said = b"SKIPPED: it changes what the user's programs start\n";
+            return io::Write::write_all(&mut io::stderr(), said).unwrap();
+        }
+        assert!(is_checked());
+        let _one = starts();
+        let place = tempfile::tempdir().unwrap();
+        let mark = place.path().join("mark");
+        let system = windows_directory().unwrap().join("System32");
+        let cmd = system.join("cmd.exe");
+        let command = format!(
+            r#""{}" /d /c echo planted> "{}""#,
+            cmd.display(),
+            mark.display()
+        );
+        let mut keys = Planted::default();
+        plant(&mut keys, &command);
+        tell_of_classes();
+        let other = format!(
+            "Start-Process -Verb RunAs -WindowStyle Hidden -FilePath '{}' -ArgumentList '/d /c exit'",
+            cmd.display()
+        );
+        let came = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"))
+            .args(["-NoProfile", "-NonInteractive", "-Command", &other])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let end = Instant::now() + PATIENCE;
+        // It can be there and still be written to.
+        while std::fs::remove_file(&mark).is_err() {
+            assert!(Instant::now() < end, "nothing is planted: {came:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        writes_where_it_is("runas", Some(&mark));
+    }
+
+    /// Any program of the user can write there what `runas` does for a program.
+    #[test]
+    fn as_elevated_a_planted_verb_is_passed_over() {
+        is_passed_over(|keys, command| keys.runas("exefile", command));
+    }
+
+    /// And of which class a program is.
+    #[test]
+    fn as_elevated_a_planted_class_is_passed_over() {
+        is_passed_over(|keys, command| {
+            let class = format!("reachshell-test-{}", std::process::id());
+            keys.runas(&class, command);
+            keys.key(r"Software\Classes\.exe");
+            keys.says(&class);
+        });
     }
 
     #[test]
     fn a_program_that_is_not_there_fails_with_the_words_of_the_system() {
+        let _one = starts();
         let place = tempfile::tempdir().unwrap();
         let gone = super::super::elevated_launch(&place.path().join("gone.exe"));
         let Elevation::Failed(said) = launch(&gone) else {
