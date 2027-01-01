@@ -393,11 +393,14 @@ async fn the_line_for_the_shell_is_copied_in_the_frame_of_the_press_and_only_the
     assert!(rig.copied().is_empty());
 }
 
-/// No file manager opens here: the folder is not there.
+/// No file manager opens here: the folder is not there and cannot be made, since a file
+/// has the name of the one above it.
 #[tokio::test(start_paused = true)]
 async fn a_folder_that_was_not_shown_is_said() {
-    let gone = tempfile::tempdir().unwrap().path().join("gone");
-    let mut rig = Rig::new(scripted::live_with_logs_in(EN, gone));
+    let place = tempfile::tempdir().unwrap();
+    let file = place.path().join("file");
+    std::fs::write(&file, "").unwrap();
+    let mut rig = Rig::new(scripted::live_with_logs_in(EN, file.join("audit")));
     rig.press(Text::ShowLogFolder);
     let end = std::time::Instant::now() + PATIENCE;
     loop {
