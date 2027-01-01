@@ -79,6 +79,36 @@ fn a_panel_that_has_just_come_sets_nothing_up() {
     }
 }
 
+/// A file came meanwhile, and the same panel now says that it is replaced. The second
+/// press of a double click was not for that.
+#[test]
+fn a_panel_that_asks_again_has_just_come_too() {
+    for language in LANGUAGES {
+        let words = |text: Text| text.in_language(language);
+        let mut window = Window::quick(settings_that_found(language, offered()));
+        click(&mut window, words(Text::SetUpCommandLine));
+        window.pass(0.6);
+        let at = window.control(words(Text::SetUp)).rect.center();
+        window.tap(at);
+        are_last(&mut window, &[Action::ConfirmSetUp]);
+        window.pass(0.4);
+        window.happens(scripted::a_file_came);
+        window.harness.step();
+        assert!(window.has_text(words(Text::CommandLineReplaces)));
+        window.tap(at);
+        are(&window.actions(), &[]);
+        window.pass(0.6);
+        window.tap(at);
+        are(&window.actions(), &[Action::ConfirmSetUp]);
+    }
+}
+
+/// Of what the person did so far, this was the last.
+fn are_last(window: &mut Window, expected: &[Action]) {
+    let actions = window.actions();
+    are(&actions[actions.len() - expected.len()..], expected);
+}
+
 fn offered() -> CommandLine {
     let path = std::path::Path::new("/app/reachshell");
     CommandLine::offered(path, path, false, false)

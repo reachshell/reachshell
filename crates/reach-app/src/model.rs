@@ -398,6 +398,16 @@ pub enum Elevation {
     Failed(String),
 }
 
+/// What came of [`Effect::SetUpCommandLine`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetUp {
+    /// It is set up.
+    Done,
+    /// Something is at the target that the person was not told of. Nothing was changed.
+    /// They are asked again, and the panel says that it is replaced.
+    FileCame,
+}
+
 /// What came of [`Effect::RemoveCommandLine`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removed {
@@ -454,7 +464,7 @@ pub enum Report {
     /// if it failed.
     CommandLineIs(CommandLine),
     /// Whether the command line was set up.
-    CommandLineSetUp(Result<(), String>),
+    CommandLineSetUp(Result<SetUp, String>),
     /// Whether it was removed.
     CommandLineRemoved(Result<Removed, String>),
 }
@@ -1300,19 +1310,40 @@ impl App {
         });
     }
 
-    fn is_set_up(&mut self, done: Result<(), String>) {
+    fn is_set_up(&mut self, done: Result<SetUp, String>) {
+        if matches!(done, Ok(SetUp::FileCame)) {
+            self.asks_again();
+            return;
+        }
         let (line_to_add, note) = match self.start.search_path {
             SearchPath::Changed => (None, None),
             SearchPath::ByHand { line, note } => (Some(line), Some(note)),
         };
         self.show_command_line(match done {
-            Ok(()) => CommandLine::Done {
+            Ok(_) => CommandLine::Done {
                 line_to_add,
                 note,
                 copied: false,
             },
             Err(said) => not_done(Text::CommandLineFailed, &said),
         });
+    }
+
+    /// A file came to the target after the person was told that none is there.
+    fn asks_again(&mut self) {
+        if !matches!(self.screen, Screen::Settings(_)) {
+            // They went on, and cannot be asked there. That it was not done is said.
+            self.says(vec![Problem {
+                of: None,
+                sentence: Text::CommandLineFailed,
+                rows: Vec::new(),
+            }]);
+            return;
+        }
+        // What was found since. If that is nothing to set up, the settings say why.
+        let found = self.start.command_line.clone();
+        self.show_command_line(found);
+        self.ask_about_the_set_up();
     }
 
     fn is_removed(&mut self, removed: Result<Removed, String>) {

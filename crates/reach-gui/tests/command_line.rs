@@ -186,7 +186,13 @@ fn the_shipped_program_is_not_removed_as_its_own_copy() {
     let place = place();
     let there = place.shipped.parent().unwrap();
     let same = there.join("..").join("app").join("reachshell");
+    // A copy of it, even onto itself, would be a newer file.
+    let long_ago = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+    let file = std::fs::File::options().write(true).open(&place.shipped);
+    file.unwrap().set_modified(long_ago).unwrap();
     set_up(&place.shipped, &same).unwrap();
+    let written = place.shipped.metadata().unwrap().modified().unwrap();
+    assert_eq!(written, long_ago, "it was written again");
     for although_other in [false, true] {
         remove(&place.shipped, &same, although_other).unwrap_err();
     }

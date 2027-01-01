@@ -23,7 +23,7 @@ pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,
-    KEYS_AFTER, Offer, Removed, Report, SetupAtStart, ShowsFolder, Start,
+    KEYS_AFTER, Offer, Removed, Report, SetUp, SetupAtStart, ShowsFolder, Start,
 };
 pub use platform::folder_of;
 /// The type and none of its constructors: a window that depends on this crate

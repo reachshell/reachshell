@@ -508,7 +508,11 @@ fn name(screen: &Screen) -> &'static str {
             CommandLine::NotShipped | CommandLine::Elevated | CommandLine::Offered { .. } => {
                 "settings"
             }
-            CommandLine::Asking { .. } => "set up the command line",
+            CommandLine::Asking {
+                replaces: false, ..
+            } => "set up the command line",
+            // Another question, which can come in the place of the first.
+            CommandLine::Asking { replaces: true, .. } => "replace the command line",
             CommandLine::AskingToRemoveOther { .. } => "remove another command line",
             CommandLine::Done { .. } => "the command line is set up",
             CommandLine::Removed => "the command line is removed",

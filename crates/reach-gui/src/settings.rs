@@ -422,6 +422,13 @@ mod tests {
         rig.does(Action::SetUpCommandLine);
         assert!(rig.settings.finish(PATIENCE));
         assert!(!target.exists(), "before it was confirmed");
+        // A file comes after the panel was shown. It is asked about, and stays until then.
+        std::fs::create_dir(target.parent().unwrap()).unwrap();
+        std::fs::write(&target, "another").unwrap();
+        rig.does(Action::ConfirmSetUp);
+        let asks = panel(|now| matches!(now, CommandLine::Asking { replaces: true, .. }));
+        rig.until("question about the file", asks).await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "another");
         rig.does(Action::ConfirmSetUp);
         let done = panel(|now| matches!(now, CommandLine::Done { .. }));
         rig.until("end of it", done).await;

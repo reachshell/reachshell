@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
-use reach_app::{CommandLine, Removed};
+use reach_app::{CommandLine, Removed, SetUp};
 
 use crate::platform::{self, UserKey};
 
@@ -73,23 +73,23 @@ impl Places {
     }
 
     /// The copy, and then the search path. If the second fails it can be done again.
-    pub(crate) fn set_up(&self) -> io::Result<()> {
+    pub(crate) fn set_up(&self) -> io::Result<SetUp> {
         let (shipped, target) = self.allowed()?;
-        let is_there = target.symlink_metadata().is_ok() && !is_itself(shipped, target);
-        if is_there && !self.is_known {
-            // The person was not told that it would be replaced. The next panel says so.
-            return Err(io::ErrorKind::AlreadyExists.into());
+        let folder = folder_of(target)?;
+        let done = set_up(shipped, target, self.is_known)?;
+        if done == SetUp::Done {
+            platform::add_to_search_path(self.key, folder)?;
         }
-        set_up(shipped, target)?;
-        platform::add_to_search_path(self.key, folder_of(target)?)
+        Ok(done)
     }
 
     /// The same backwards.
     pub(crate) fn remove(&self, although_other: bool) -> io::Result<Removed> {
         let (shipped, target) = self.allowed()?;
+        let folder = folder_of(target)?;
         let removed = remove(shipped, target, although_other)?;
         if removed == Removed::Gone {
-            platform::take_from_search_path(self.key, folder_of(target)?)?;
+            platform::take_from_search_path(self.key, folder)?;
         }
         Ok(removed)
     }
@@ -113,10 +113,13 @@ fn folder_of(target: &Path) -> io::Result<&Path> {
 /// is replaced and not followed.
 ///
 /// Only the content goes with it: not the mark of a download, nor rights or owner.
-pub(crate) fn set_up(shipped: &Path, target: &Path) -> io::Result<()> {
+///
+/// Unless `may_replace`, which is what the person was told, what is there stays, even if
+/// it came a moment ago: the system looks and renames in one step.
+pub(crate) fn set_up(shipped: &Path, target: &Path, may_replace: bool) -> io::Result<SetUp> {
     let mut from = program_at(shipped)?;
     if is_itself(shipped, target) {
-        return Ok(());
+        return Ok(SetUp::Done);
     }
     let folder = folder_of(target)?;
     platform::create_private_dir(folder)?;
@@ -127,8 +130,15 @@ pub(crate) fn set_up(shipped: &Path, target: &Path) -> io::Result<()> {
     io::copy(&mut from, &mut copy)?;
     platform::make_program(copy.as_file())?;
     copy.as_file().sync_all()?;
-    copy.persist(target)?;
-    Ok(())
+    if may_replace {
+        copy.persist(target)?;
+        return Ok(SetUp::Done);
+    }
+    match copy.persist_noclobber(target) {
+        Ok(_) => Ok(SetUp::Done),
+        Err(refused) if refused.error.kind() == io::ErrorKind::AlreadyExists => Ok(SetUp::FileCame),
+        Err(refused) => Err(refused.error),
+    }
 }
 
 /// Removes what is at the target, if it is the program that came with the app or the
@@ -265,9 +275,11 @@ mod tests {
         assert_eq!(look(&mut rig.places), (false, false));
         std::fs::create_dir(rig.target.parent().unwrap()).unwrap();
         std::fs::write(&rig.target, "another").unwrap();
-        let refused = rig.places.set_up().unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(rig.places.set_up().unwrap(), SetUp::FileCame);
         assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "another");
+        let folder = rig.target.parent().unwrap();
+        assert_eq!(folder.read_dir().unwrap().count(), 1, "the copy is left");
+        assert!(!platform::is_in_search_path(rig.key.0, folder));
         // The next panel says so, and then it may be.
         assert_eq!(look(&mut rig.places), (true, false));
         rig.places.set_up().unwrap();
@@ -292,7 +304,7 @@ mod tests {
         let rig = rig("itself");
         let mut places = Places::of_a_test(rig.shipped.clone(), rig.shipped.clone(), rig.key.0);
         assert_eq!(look(&mut places), (false, false));
-        places.set_up().unwrap();
+        assert_eq!(places.set_up().unwrap(), SetUp::Done);
         assert_eq!(std::fs::read_to_string(&rig.shipped).unwrap(), "ours");
     }
 }

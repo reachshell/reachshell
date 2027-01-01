@@ -214,7 +214,7 @@ fn on_unix_the_line_to_add_is_shown_with_copy() {
         },
         now,
     );
-    nothing(&app.report(Report::CommandLineSetUp(Ok(())), now));
+    nothing(&app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), now));
     let is_copied = |app: &App| {
         let CommandLine::Done {
             line_to_add,
@@ -250,7 +250,7 @@ fn on_unix_the_line_to_add_is_shown_with_copy() {
 fn on_windows_there_is_no_line_to_add() {
     let now = Instant::now();
     let mut app = setting_up(start(), now);
-    app.report(Report::CommandLineSetUp(Ok(())), now);
+    app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), now);
     assert!(matches!(
         command_line(&app),
         CommandLine::Done {
@@ -314,6 +314,45 @@ fn other_content_asks_a_second_time_naming_the_file() {
     assert!(matches!(command_line(&app), CommandLine::Removed));
 }
 
+/// The person agreed to a copy where nothing was. They are asked about the file, and the
+/// advice to end a running program, which is none for this, is not given.
+#[test]
+fn a_file_that_came_since_is_asked_about() {
+    let now = Instant::now();
+    let came = || Report::CommandLineSetUp(Ok(SetUp::FileCame));
+    let mut app = setting_up(start(), now);
+    nothing(&app.report(Report::CommandLineIs(offered(true, false)), now));
+    nothing(&app.report(came(), now));
+    let asks = command_line(&app);
+    assert!(
+        matches!(asks, CommandLine::Asking { replaces: true, .. }),
+        "{asks:?}"
+    );
+    let effects = app.action(Action::ConfirmSetUp, now);
+    assert!(
+        matches!(effects[..], [Effect::SetUpCommandLine]),
+        "{effects:?}"
+    );
+
+    // The program beside the app went in the same moment: nothing to agree to.
+    let mut app = setting_up(start(), now);
+    app.report(Report::CommandLineIs(CommandLine::NotShipped), now);
+    app.report(came(), now);
+    assert!(matches!(command_line(&app), CommandLine::NotShipped));
+
+    // Who went on is not left to think that it was done.
+    let late = now + DISK_ANSWERS_WITHIN;
+    let mut app = setting_up(start(), now);
+    app.tick(late);
+    app.action(Action::Cancel, late);
+    app.action(Action::LeaveSettings, late);
+    app.report(came(), late);
+    let Screen::Start(start) = app.screen() else {
+        panic!("not Start: {:?}", app.screen());
+    };
+    assert_eq!(start.problems[0].sentence, Text::CommandLineFailed);
+}
+
 /// What is offered next is what is there by then.
 #[test]
 fn the_settings_follow_what_was_found() {
@@ -322,7 +361,7 @@ fn the_settings_follow_what_was_found() {
     nothing(&app.report(Report::CommandLineIs(offered(true, true)), now));
     // The panel stays until the answer.
     assert!(matches!(command_line(&app), CommandLine::Asking { .. }));
-    app.report(Report::CommandLineSetUp(Ok(())), now);
+    app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), now);
     app.action(Action::LeaveSettings, now);
     assert_eq!(offer(&app, Control::RemoveCommandLine), Some(true));
     app.action(Action::SetUpCommandLine, now);
@@ -386,7 +425,7 @@ fn a_late_answer_is_said_where_the_person_is() {
     assert_eq!(said(&app), [Text::CommandLineFailed]);
     assert_eq!(offer(&app, Control::GetHelp), Some(true));
     let mut app = gone_to_start();
-    app.report(Report::CommandLineSetUp(Ok(())), late);
+    app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), late);
     assert_eq!(said(&app), Vec::<Text>::new());
 }
 
@@ -395,7 +434,8 @@ fn an_answer_that_nobody_waits_for_changes_no_screen() {
     let now = Instant::now();
     let answers = || {
         [
-            Report::CommandLineSetUp(Ok(())),
+            Report::CommandLineSetUp(Ok(SetUp::Done)),
+            Report::CommandLineSetUp(Ok(SetUp::FileCame)),
             Report::CommandLineSetUp(Err(SAID.to_owned())),
             Report::CommandLineRemoved(Ok(Removed::Gone)),
             Report::CommandLineRemoved(Ok(Removed::OtherContent)),

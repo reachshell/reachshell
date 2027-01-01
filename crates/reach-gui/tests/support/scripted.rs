@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use reach_app::{
     Action, App, Beside, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found, Hosts,
-    KEYS_AFTER, Language, Removed, Report, SearchPath, SetupAtStart, Source, Start, Text, Unusable,
-    relay_of,
+    KEYS_AFTER, Language, Removed, Report, SearchPath, SetUp, SetupAtStart, Source, Start, Text,
+    Unusable, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -307,6 +307,12 @@ fn settings_with(language: Language, command_line: CommandLine, search_path: Sea
     at_settings(App::new(start, Instant::now()))
 }
 
+/// Somebody else's file came to the target after "Set up" was pressed.
+pub(crate) fn a_file_came(app: &mut App, now: Instant) {
+    app.report(Report::CommandLineIs(offered(true)), now);
+    app.report(Report::CommandLineSetUp(Ok(SetUp::FileCame)), now);
+}
+
 /// The settings with each state of the command line that is no panel, and every panel.
 pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
     let now = Instant::now();
@@ -318,7 +324,7 @@ pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
     let set_up = |search_path, done: Result<(), &str>| {
         let mut app = asking(false, search_path);
         app.action(Action::ConfirmSetUp, now);
-        let done = done.map_err(ToOwned::to_owned);
+        let done = done.map(|()| SetUp::Done).map_err(ToOwned::to_owned);
         app.report(Report::CommandLineSetUp(done), now);
         app
     };

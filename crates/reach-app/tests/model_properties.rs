@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use proptest::prelude::*;
 use reach_app::{
     Action, App, CommandLine, Control, Effect, InviteState, Language, Margin, Offer, Presence,
-    Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetupAtStart, Shown, Source, Start,
-    Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
+    Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetUp, SetupAtStart, Shown, Source,
+    Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -142,7 +142,8 @@ enum Input {
     FolderShown(bool),
     SetupStored(bool),
     SetupForgotten(bool),
-    CommandLineSetUp(bool),
+    /// None if a file came that nobody was told of.
+    CommandLineSetUp(Option<bool>),
     /// None if something else is there.
     CommandLineRemoved(Option<bool>),
 }
@@ -302,7 +303,7 @@ fn input() -> impl Strategy<Value = Input> {
         1 => any::<bool>().prop_map(Input::FolderShown),
         2 => any::<bool>().prop_map(Input::SetupStored),
         2 => any::<bool>().prop_map(Input::SetupForgotten),
-        2 => any::<bool>().prop_map(Input::CommandLineSetUp),
+        2 => any::<Option<bool>>().prop_map(Input::CommandLineSetUp),
         2 => any::<Option<bool>>().prop_map(Input::CommandLineRemoved),
     ]
 }
@@ -805,7 +806,13 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
             };
             app.report(report, now)
         }
-        Input::CommandLineSetUp(fine) => app.report(Report::CommandLineSetUp(said(*fine)), now),
+        Input::CommandLineSetUp(fine) => {
+            let done = match fine {
+                Some(fine) => said(*fine).map(|()| SetUp::Done),
+                None => Ok(SetUp::FileCame),
+            };
+            app.report(Report::CommandLineSetUp(done), now)
+        }
         Input::CommandLineRemoved(fine) => {
             let removed = match fine {
                 Some(fine) => said(*fine).map(|()| Removed::Gone),

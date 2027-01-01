@@ -330,14 +330,14 @@ pub mod testing {
         crate::platform::search_system_libraries_only();
     }
 
-    /// Copies the program at `shipped` to `target`, as "Set up command line" does. The
-    /// search path stays as it is.
+    /// Copies the program at `shipped` to `target`, as "Set up command line" does when the
+    /// person knows of what is there. The search path stays as it is.
     ///
     /// # Errors
     ///
     /// It could not be done. What was there is there still.
     pub fn set_up_command_line(shipped: &Path, target: &Path) -> io::Result<()> {
-        crate::command_line::set_up(shipped, target)
+        crate::command_line::set_up(shipped, target, true).map(drop)
     }
 
     /// Removes it, as "Remove command line" does. The search path stays as it is.
