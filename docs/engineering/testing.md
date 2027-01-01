@@ -82,7 +82,7 @@ What holds a step of the product back is no such entry point. The seven there ar
 RUSTUP_TOOLCHAIN=nightly fuzz/run.sh invite 60
 ```
 
-The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change. What a run finds is kept in `fuzz/corpus/`, which is not committed. In CI a cache for each target carries it from a run that passed to the next one. An input that makes a target fail is kept as an artifact of the run for three days only, because others can download it before the flaw is fixed: fetch it at once, and make it the unit test.
+The script starts from the seeds committed in `fuzz/seeds/<target>/`, a few valid inputs each, and uses `fuzz/dicts/<target>.dict` where there is one: without them most targets never get past rejecting their input, and the checks behind a successful parse do not run. A new or changed format changes its seeds in the same change; those of `audit_log` have to be logs that verify (`the_seeds_of_the_fuzz_target_are_valid_logs`). What a run finds is kept in `fuzz/corpus/`, which is not committed. In CI a cache for each target carries it from a run that passed to the next one. An input that makes a target fail is kept as an artifact of the run for three days only, because others can download it before the flaw is fixed: fetch it at once, and make it the unit test.
 
 Where a parser is not part of a crate's interface, the crate has a `#[doc(hidden)]` entry point for its target.
 

@@ -152,8 +152,9 @@ impl fmt::Debug for AccessToken {
 
 /// What half a byte of a fingerprint is written as, from 0 to 15. No digit, so that
 /// nobody takes a part of it for the verification code; no vowel and no `y`, so that
-/// it spells no word; and none of `l`, `m`, `q` and `w`, which look like `1`, `rn`,
-/// `g` and `vv`.
+/// it hardly spells a word; and none of `l`, `m`, `q` and `w`, which look like `1`,
+/// `rn`, `g` and `vv`. That `z`, `s`, `b` and `g` can look like digits is accepted
+/// (threat 24).
 const FINGERPRINT_LETTERS: [char; 16] = [
     'b', 'c', 'd', 'f', 'g', 'h', 'j', 'k', 'n', 'p', 'r', 's', 't', 'v', 'x', 'z',
 ];
