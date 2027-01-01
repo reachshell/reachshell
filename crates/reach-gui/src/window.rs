@@ -361,6 +361,15 @@ mod tests {
         assert!(options.event_loop_builder.is_none());
     }
 
+    /// Windows puts a new window where it likes, on a small screen also so low that the
+    /// bottom row, which has the buttons, is behind the task bar (seen on a desktop of
+    /// 1280 x 800, VM, 2027-01-01). The other systems place it themselves.
+    #[test]
+    fn the_window_opens_in_the_middle_where_the_system_would_put_it_anywhere() {
+        let options = crate::platform::native_options(viewport());
+        assert_eq!(options.centered, cfg!(windows));
+    }
+
     /// Also in a window that the system does not draw, where only `logic` runs.
     #[test]
     fn a_live_session_asks_for_a_repaint_within_a_second() {
