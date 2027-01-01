@@ -16,11 +16,18 @@ pub(crate) const TITLE: &str = "reachshell";
 /// The smallest the window can be made, so that what matters stays in view.
 pub(crate) const MIN_WINDOW: [f32; 2] = [640.0, 480.0];
 
+/// The size it opens at, where the screen has room for it. It is the one the toolkit
+/// would take by itself.
+const WINDOW: [f32; 2] = [800.0, 600.0];
+
 /// How the window is built, and the only place where that is said. Nothing here
 /// hides it, minimises it or keeps it out of the task bar (invariant 5).
 pub(crate) fn viewport() -> egui::ViewportBuilder {
     let viewport = egui::ViewportBuilder::default()
         .with_title(TITLE)
+        // Named, since the toolkit limits no other to the screen, and would put the title
+        // bar above the edge of a low one.
+        .with_inner_size(WINDOW)
         .with_min_inner_size(MIN_WINDOW);
     let icon = include_bytes!("../../../assets/reachshell.png");
     match eframe::icon_data::from_png_bytes(icon) {
@@ -196,7 +203,10 @@ mod tests {
         assert_ne!(v.visible, Some(false));
         assert_ne!(v.taskbar, Some(false));
         assert_eq!(v.min_inner_size, Some(MIN_WINDOW.into()));
-        // Title, size and icon are all that is asked for. Every field is named and
+        // No size that nobody could see.
+        let size = v.inner_size.unwrap();
+        assert!(size.x >= MIN_WINDOW[0] && size.y >= MIN_WINDOW[1]);
+        // Title, sizes and icon are all that is asked for. Every field is named and
         // none left to `..`: the builder of egui 0.38 cannot say "minimised", and
         // with a version that can, or that adds another way to hide, this does not
         // compile until somebody has looked at the new field.
@@ -206,7 +216,9 @@ mod tests {
             icon: Some(_),
             app_id: None,
             position: None,
-            inner_size: None,
+            // Was `None`. It is named so that the title bar, with what closes the window,
+            // stays on a low screen; which size it is, is said above.
+            inner_size: Some(_),
             max_inner_size: None,
             clamp_size_to_monitor_size: None,
             fullscreen: None,
@@ -369,6 +381,17 @@ mod tests {
     fn the_window_opens_in_the_middle_where_the_system_would_put_it_anywhere() {
         let options = crate::platform::native_options(viewport());
         assert_eq!(options.centered, cfg!(windows));
+    }
+
+    /// The toolkit makes a window no larger than the screen only if its size is named.
+    /// Without that the middle of a screen lower than the window, such as 1280 x 800 at
+    /// 150 %, has the title bar above its upper edge: eframe 0.38.1,
+    /// `native/epi_integration.rs`, which cannot be asked without a window.
+    #[test]
+    fn the_window_names_its_size_so_that_a_low_screen_can_limit_it() {
+        let asked = crate::platform::native_options(viewport()).viewport;
+        assert_eq!(asked.inner_size, Some(egui::vec2(800.0, 600.0)));
+        assert_ne!(asked.clamp_size_to_monitor_size, Some(false));
     }
 
     /// Also in a window that the system does not draw, where only `logic` runs.
