@@ -372,6 +372,11 @@ pub(crate) struct DaemonArgs {
     pub(crate) name: String,
     #[arg(long)]
     pub(crate) label: String,
+    /// Which [`SESSION_START_VERSION`](reach_client::start::SESSION_START_VERSION)
+    /// the starter has. One without is from another version and told so, which a
+    /// usage error would not do.
+    #[arg(long)]
+    pub(crate) start_version: Option<u32>,
 }
 
 /// The command of this program's arguments, or the exit code of a run that has

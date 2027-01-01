@@ -27,14 +27,21 @@ impl Detached {
     pub fn kill(&mut self) -> io::Result<()> {
         super::handle_list::terminate(&self.process)
     }
+
+    /// Lets it live, or end, without this. The system keeps nothing of it for its
+    /// parent but the handle, which is closed.
+    pub(crate) fn let_go(self) {
+        drop(self);
+    }
 }
 
 /// Starts a process that stays when its caller goes: no console, a process
 /// group of its own and, where the caller's job permits it, outside that job.
 /// Without the last, the end of a login over OpenSSH ends it. It is given a
 /// pipe to write to and one to read from, no standard error, and no other
-/// handle. `withheld` says which variables of the environment it does not get. It
-/// starts in `directory`, or in that of its caller.
+/// handle. `withheld` says which variables of the environment it does not get, and
+/// `given` what is added after that, so that one that is given arrives whatever is
+/// withheld. It starts in `directory`, or in that of its caller.
 ///
 /// # Errors
 ///
@@ -44,6 +51,7 @@ pub fn spawn_detached(
     program: &Path,
     arguments: &[OsString],
     withheld: Withheld<'_>,
+    given: &[(OsString, OsString)],
     directory: Option<&Path>,
 ) -> io::Result<Detached> {
     let wide = |text: &OsStr| text.encode_wide().collect::<Vec<u16>>();
@@ -53,6 +61,7 @@ pub fn spawn_detached(
     let environment = command_line::environment(
         std::env::vars_os().map(|(name, value)| (wide(&name), wide(&value))),
         withheld,
+        given.iter().map(|(name, value)| (wide(name), wide(value))),
     )?;
     let mut program = wide(program.as_os_str());
     program.push(0);

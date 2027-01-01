@@ -1127,6 +1127,91 @@ fn connect_without_a_host_says_so() {
     assert!(since.elapsed() < PATIENCE);
 }
 
+/// A starter of another version may hand over the invite in another way, or mean
+/// something else by it. The input is a pipe that is never written and stays open:
+/// a session process that read it would not answer.
+fn refuses_before_the_invite(number: Option<&str>) {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut command = world.command(&["session-daemon", "--name=fw", "--label=test"]);
+    command
+        .args(number)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut daemon = Guarded(spawn(&mut command));
+    drop(command);
+    let input = daemon.0.stdin.take().unwrap();
+    assert_eq!(
+        first_line(daemon.0.stdout.take().unwrap()),
+        "other-version\n"
+    );
+    let by = Instant::now() + PATIENCE;
+    let ended = loop {
+        if let Some(ended) = daemon.0.try_wait().unwrap() {
+            break ended;
+        }
+        assert!(Instant::now() < by, "it waits for the invite");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    assert_eq!(ended.code(), Some(125));
+    drop(input);
+    nothing_claimed(&world);
+}
+
+#[test]
+fn session_daemon_without_a_number_reads_no_invite() {
+    refuses_before_the_invite(None);
+}
+
+#[test]
+fn session_daemon_with_another_number_reads_no_invite() {
+    for number in ["--start-version=0", "--start-version=2"] {
+        refuses_before_the_invite(Some(number));
+    }
+}
+
+/// And the invite is not used up by it.
+#[test]
+fn connect_says_what_it_said_when_the_name_is_in_use() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let (first, second) = (world.host(), world.host());
+    world.connect(&first, &["--name", "fw"]);
+    let taken = ["connect", "-", "--name", "fw"];
+    let output = world.run_with(&taken, second.invite.as_bytes());
+    assert_own_failure(&output, "");
+    assert_eq!(
+        text(&output.stderr).trim_end(),
+        "reachshell: a session with this name is already running; disconnect it or choose \
+         another name"
+    );
+    world.connect(&second, &["--name", "other"]);
+}
+
+/// The sentence above is the same whichever way the session process says it, and an app
+/// has one of its own for a name in use.
+#[test]
+fn session_daemon_says_a_name_in_use_in_a_fixed_line() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let (first, second) = (world.host(), world.host());
+    world.connect(&first, &["--name", "fw"]);
+    let daemon = [
+        "session-daemon",
+        "--name=fw",
+        "--label=test",
+        "--start-version=1",
+    ];
+    let output = world.run_with(&daemon, second.invite.as_bytes());
+    assert_eq!(output.status.code(), Some(125));
+    assert_eq!(text(&output.stdout), "name-in-use\n");
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+}
+
 /// Reads to the end in the background and then hands over everything.
 fn drain(mut from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
     let (done, read) = mpsc::channel();
@@ -1168,7 +1253,12 @@ fn invariant_7_no_role_writes_a_library_log() {
 
     // The session process, started as `connect` starts it, but with its
     // standard error kept: `connect` throws it away.
-    let mut command = verbose(&["session-daemon", "--name=quiet", "--label=test"]);
+    let mut command = verbose(&[
+        "session-daemon",
+        "--name=quiet",
+        "--label=test",
+        "--start-version=1",
+    ]);
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

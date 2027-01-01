@@ -108,7 +108,7 @@ mod what_it_gets {
         let arguments = alone("says_what_it_got").map(Into::into);
         let directory = std::env::var_os(DIRECTORY).map(PathBuf::from);
         let mut child =
-            spawn_detached(&program, &arguments, withheld, directory.as_deref()).unwrap();
+            spawn_detached(&program, &arguments, withheld, &[], directory.as_deref()).unwrap();
         let mut said = String::new();
         let mut output = child.output.take().unwrap();
         output.read_to_string(&mut said).await.unwrap();

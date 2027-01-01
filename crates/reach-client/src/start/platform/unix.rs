@@ -29,13 +29,27 @@ impl Detached {
     pub fn kill(&mut self) -> io::Result<()> {
         self.child.start_kill()
     }
+
+    /// Lets it live, or end, without this. The system keeps an entry of a child that
+    /// ended until its parent asks how, so a task is left behind that does. Without a
+    /// runtime, which is then going too, that is left to the end of this program.
+    pub(crate) fn let_go(self) {
+        // No test fails without the task: tokio also collects children that were
+        // dropped, but promises neither when nor that it does.
+        let mut child = self.child;
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            drop(runtime.spawn(async move { drop(child.wait().await) }));
+        }
+    }
 }
 
 /// Starts a process that stays when its caller goes: in a process group of its
 /// own, so that what the terminal sends to the group of its parent does not
 /// reach it. It is given a pipe to write to and one to read from, no standard
 /// error, and no other descriptor. `withheld` says which variables of the
-/// environment it does not get. It starts in `directory`, or in that of its caller.
+/// environment it does not get, and `given` what is added after that, so that one
+/// that is given arrives whatever is withheld. It starts in `directory`, or in that
+/// of its caller.
 ///
 /// # Errors
 ///
@@ -45,6 +59,7 @@ pub fn spawn_detached(
     program: &Path,
     arguments: &[OsString],
     withheld: Withheld<'_>,
+    given: &[(OsString, OsString)],
     directory: Option<&Path>,
 ) -> io::Result<Detached> {
     close_others_on_exec()?;
@@ -61,6 +76,7 @@ pub fn spawn_detached(
             }
         }
     }
+    command.envs(given.iter().map(|(name, value)| (name, value)));
     if let Some(directory) = directory {
         command.current_dir(directory);
     }
