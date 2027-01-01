@@ -38,6 +38,7 @@ impl ForWindow {
                 screen,
                 Screen::Live(_) | Screen::Ended(_) | Screen::Settings(_)
             ),
+            Effect::CopyText(_) => matches!(screen, Screen::Settings(_)),
             Effect::RaiseWindow => matches!(screen, Screen::Approval(_)),
             _ => true,
         });

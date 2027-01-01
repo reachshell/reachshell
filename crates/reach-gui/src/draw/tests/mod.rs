@@ -3,6 +3,7 @@
 
 mod above;
 mod approval;
+mod command_line;
 mod ended;
 mod every_screen;
 mod folder;

@@ -691,15 +691,27 @@ fn a_path_is_not_copied_once_its_screen_is_gone() {
         folder_copied: true,
         version: "1.2.3",
         frames_watched: true,
+        command_line: crate::CommandLine::NotShipped,
         problems: Vec::new(),
     });
-    for (screen, is_copied) in [(live, true), (settings, true), (Screen::Closing, false)] {
-        let mut kept = super::for_window::ForWindow::default();
-        kept.keep(Effect::CopyPath("/logs".to_owned()));
-        kept.shows(&screen);
-        let (to_window, mut window) = mpsc::channel(1);
-        assert_eq!(kept.offer(&to_window).sent, is_copied);
-        assert_eq!(window.try_recv().is_ok(), is_copied);
+    // The path, and the line for the command line.
+    for (screen, is_copied) in [
+        (live, [true, false]),
+        (settings, [true, true]),
+        (Screen::Closing, [false, false]),
+    ] {
+        let effects = [
+            Effect::CopyPath("/logs".to_owned()),
+            Effect::CopyText("a line"),
+        ];
+        for (effect, is_copied) in effects.into_iter().zip(is_copied) {
+            let mut kept = super::for_window::ForWindow::default();
+            kept.keep(effect);
+            kept.shows(&screen);
+            let (to_window, mut window) = mpsc::channel(1);
+            assert_eq!(kept.offer(&to_window).sent, is_copied);
+            assert_eq!(window.try_recv().is_ok(), is_copied);
+        }
     }
 }
 

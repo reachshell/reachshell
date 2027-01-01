@@ -1241,6 +1241,11 @@ Facts:
 - **What an environment can hold** (observed in CI, `windows-latest`, runs 53074168285 and 53075613291). A program can be started with `BASH_ENV`, `Bash_Env` and `bash_env` side by side, and with a name that is no text. Windows starts nothing (error 87) with an entry that has no `=`, or none but at its beginning.
 - **The variables do what they are removed for** (observed there, before the removal). With `DOTNET_STARTUP_HOOKS` naming a file, `pwsh` tried to load it before the command; `bash` and `sh` ran the file of `BASH_ENV` or `ENV` before the command.
 
+**Task 28** (2027-01-01). Observed on the development Mac (macOS 26, Darwin 25.5) and in CI; Windows and Linux desktops could not be reached from the session that did the task.
+
+- **The mark of a download does not travel with the copy**, because the copy is a new file that only the content is written into. macOS: `com.apple.quarantine` is at the original and not at the copy. Windows: the stream `Zone.Identifier`, the same, in CI (`the_mark_of_a_download_does_not_go_with_the_copy` for both). With `fs::copy` of the standard library macOS does carry it over, and that test fails.
+- **The first start from a terminal.** macOS: a copy of a marked development build, made by the same steps in a script and not by the app, started and said its version, and no dialog came; the marked original was not started. Whether a release build from a real download does so too, and what Windows (SmartScreen) says, was not tried. So the panel says nothing of a warning: `Done.note` holds only which file the line goes into.
+
 **Gate 1, before Task 15** (2026-12-30; macOS 26, Darwin 25.5, Apple M4 Max, `glow`, **screen unlocked**; `probe` of Task 1). The maintainer arranged the windows **over remote control of the Mac**, not sitting at it. All observed, from the lines `probe` wrote; each state once, covered twice.
 
 - **A window that nobody can see is not asked to draw, and `occluded=Some(true)` says so,** in all four states. `ui` stops, and `logic` goes on, woken once a second by the second thread, to the end of the run without a visible slowing. None contradicts the signal of the frame watch.

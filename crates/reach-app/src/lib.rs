@@ -30,9 +30,9 @@ pub use platform::folder_of;
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
-    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem, Relay,
-    Screen, SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen, Summary, relay_of,
-    title,
+    ApprovalScreen, CommandLine, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem,
+    Relay, Screen, SearchPath, SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen,
+    Summary, relay_of, title,
 };
 pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};

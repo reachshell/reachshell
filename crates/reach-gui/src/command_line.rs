@@ -4,11 +4,109 @@
 
 use std::fs::File;
 use std::io::{self, BufRead as _, BufReader};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use reach_app::Removed;
+use reach_app::{CommandLine, Removed};
 
-use crate::platform;
+use crate::platform::{self, UserKey};
+
+/// The two places, looked up once: so what is done is what the person was shown.
+pub(crate) struct Places {
+    /// None if the app may not touch them, or the system does not say where this user's
+    /// files are.
+    places: Option<(PathBuf, PathBuf)>,
+    /// Whether something was at the target at the last look, which is what the person
+    /// was told.
+    is_known: bool,
+    /// Where the search path of this user is.
+    key: UserKey,
+}
+
+impl Places {
+    /// None at all for an app that runs elevated: it would write with rights that this
+    /// does not need, for a user that need not be the one at the computer.
+    pub(crate) fn of(app_dir: Option<&Path>, elevated: bool) -> Self {
+        let app_dir = app_dir.filter(|_| !elevated);
+        let shipped = app_dir.map(platform::shipped_program);
+        Self {
+            places: shipped.zip(platform::command_line_target()),
+            is_known: false,
+            key: UserKey::ENVIRONMENT,
+        }
+    }
+
+    /// For the tests.
+    #[cfg(test)]
+    pub(crate) fn nowhere() -> Self {
+        Self::of(None, false)
+    }
+
+    /// These, with a search path of the test's own.
+    #[cfg(test)]
+    pub(crate) fn of_a_test(shipped: PathBuf, target: PathBuf, key: UserKey) -> Self {
+        Self {
+            places: Some((shipped, target)),
+            is_known: false,
+            key,
+        }
+    }
+
+    /// What there is now. It reads no file, for it runs before there is a window.
+    pub(crate) fn look(&mut self) -> CommandLine {
+        let Some((shipped, target)) = &self.places else {
+            return CommandLine::Elevated;
+        };
+        if !shipped.is_file() {
+            return CommandLine::NotShipped;
+        }
+        let there = target.symlink_metadata().ok();
+        let there = there.filter(|_| !is_itself(shipped, target));
+        self.is_known = there.is_some();
+        let length = |file: std::fs::Metadata| file.is_file().then_some(file.len());
+        let ours = shipped.metadata().ok().and_then(length);
+        let is_set_up = there.and_then(length).is_some_and(|it| Some(it) == ours);
+        let is_found = || {
+            let folder = target.parent();
+            folder.is_some_and(|folder| platform::is_in_search_path(self.key, folder))
+        };
+        CommandLine::offered(shipped, target, self.is_known, is_set_up || is_found())
+    }
+
+    /// The copy, and then the search path. If the second fails it can be done again.
+    pub(crate) fn set_up(&self) -> io::Result<()> {
+        let (shipped, target) = self.allowed()?;
+        let is_new = target.symlink_metadata().is_ok() && !is_itself(shipped, target);
+        if is_new && !self.is_known {
+            // The person was not told that it would be replaced. The next panel says so.
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        set_up(shipped, target)?;
+        platform::add_to_search_path(self.key, folder_of(target)?)
+    }
+
+    /// The same backwards.
+    pub(crate) fn remove(&self, although_other: bool) -> io::Result<Removed> {
+        let (shipped, target) = self.allowed()?;
+        let removed = remove(shipped, target, although_other)?;
+        if removed == Removed::Gone {
+            platform::take_from_search_path(self.key, folder_of(target)?)?;
+        }
+        Ok(removed)
+    }
+
+    fn allowed(&self) -> io::Result<(&Path, &Path)> {
+        let places = self.places.as_ref();
+        places
+            .map(|(shipped, target)| (shipped.as_path(), target.as_path()))
+            .ok_or_else(|| io::ErrorKind::PermissionDenied.into())
+    }
+}
+
+fn folder_of(target: &Path) -> io::Result<&Path> {
+    target
+        .parent()
+        .ok_or_else(|| io::ErrorKind::InvalidInput.into())
+}
 
 /// Copies the program to its place. It is written beside that under another name and
 /// renamed onto it when it is whole: so what was there is there until then, and a link
@@ -20,7 +118,7 @@ pub(crate) fn set_up(shipped: &Path, target: &Path) -> io::Result<()> {
     if is_itself(shipped, target) {
         return Ok(());
     }
-    let folder = target.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let folder = folder_of(target)?;
     platform::create_private_dir(folder)?;
     // A new file, for this user alone, and gone again if anything fails.
     let mut copy = tempfile::Builder::new()
@@ -87,5 +185,114 @@ fn is_same(one: &Path, other: &Path) -> io::Result<bool> {
         }
         one.consume(length);
         other.consume(length);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::platform::testing::OwnKey;
+
+    struct Rig {
+        places: Places,
+        shipped: PathBuf,
+        target: PathBuf,
+        key: OwnKey,
+        _all: tempfile::TempDir,
+    }
+
+    /// An app with the program beside it, for which nothing was set up.
+    fn rig(name: &str) -> Rig {
+        let all = tempfile::tempdir().unwrap();
+        // As the system names it, or Windows gives a short form of it.
+        let root = all.path().to_owned();
+        let (shipped, target) = (root.join("reachshell"), root.join("bin").join("reachshell"));
+        std::fs::write(&shipped, "ours").unwrap();
+        let key = OwnKey::new(name);
+        Rig {
+            places: Places::of_a_test(shipped.clone(), target.clone(), key.0),
+            shipped,
+            target,
+            key,
+            _all: all,
+        }
+    }
+
+    /// Whether something would be replaced, and whether it is set up.
+    fn look(places: &mut Places) -> (bool, bool) {
+        match places.look() {
+            CommandLine::Offered {
+                replaces,
+                set_up_already,
+                ..
+            } => (replaces, set_up_already),
+            other => panic!("not offered: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_look_says_what_is_there() {
+        let mut rig = rig("look");
+        assert_eq!(look(&mut rig.places), (false, false));
+        rig.places.set_up().unwrap();
+        assert_eq!(look(&mut rig.places), (true, true));
+        assert_eq!(rig.places.remove(false).unwrap(), Removed::Gone);
+        assert_eq!(look(&mut rig.places), (false, false));
+        std::fs::write(&rig.target, "another").unwrap();
+        assert_eq!(look(&mut rig.places), (true, false));
+        std::fs::remove_file(&rig.shipped).unwrap();
+        assert!(matches!(rig.places.look(), CommandLine::NotShipped));
+    }
+
+    /// An entry that stayed when somebody deleted the copy can be taken out still.
+    #[test]
+    fn what_is_left_in_the_search_path_can_be_removed() {
+        let mut rig = rig("entry");
+        rig.places.set_up().unwrap();
+        std::fs::remove_file(&rig.target).unwrap();
+        // Only Windows has an entry of the app's.
+        assert_eq!(look(&mut rig.places), (false, cfg!(windows)));
+        let folder = rig.target.parent().unwrap();
+        assert_eq!(rig.places.remove(false).unwrap(), Removed::Gone);
+        assert!(!platform::is_in_search_path(rig.key.0, folder));
+        assert_eq!(look(&mut rig.places), (false, false));
+    }
+
+    /// The panel said nothing of a file there. It came since.
+    #[test]
+    fn what_the_person_was_not_told_of_is_not_replaced() {
+        let mut rig = rig("told");
+        assert_eq!(look(&mut rig.places), (false, false));
+        std::fs::create_dir(rig.target.parent().unwrap()).unwrap();
+        std::fs::write(&rig.target, "another").unwrap();
+        let refused = rig.places.set_up().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "another");
+        // The next panel says so, and then it may be.
+        assert_eq!(look(&mut rig.places), (true, false));
+        rig.places.set_up().unwrap();
+        assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "ours");
+    }
+
+    /// Not even if the model let it through.
+    #[test]
+    fn an_elevated_app_has_no_places() {
+        let here = std::env::current_exe().unwrap();
+        let mut places = Places::of(here.parent(), true);
+        assert!(matches!(places.look(), CommandLine::Elevated));
+        for refused in [places.set_up().err(), places.remove(true).err()] {
+            let kind = refused.map(|error| error.kind());
+            assert_eq!(kind, Some(io::ErrorKind::PermissionDenied));
+        }
+    }
+
+    /// The app was unpacked where the copy would go.
+    #[test]
+    fn an_app_that_is_at_the_target_has_nothing_to_remove() {
+        let rig = rig("itself");
+        let mut places = Places::of_a_test(rig.shipped.clone(), rig.shipped.clone(), rig.key.0);
+        assert_eq!(look(&mut places), (false, false));
+        places.set_up().unwrap();
+        assert_eq!(std::fs::read_to_string(&rig.shipped).unwrap(), "ours");
     }
 }

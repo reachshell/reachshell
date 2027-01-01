@@ -18,8 +18,8 @@ use zeroize::Zeroizing;
 
 use crate::ended::{Did, Heard, Session};
 use crate::screen::{
-    ApprovalScreen, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem, Relay,
-    Screen, SettingsScreen, SetupScreen, Source, StartScreen,
+    ApprovalScreen, CommandLine, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem,
+    Relay, Screen, SearchPath, SettingsScreen, SetupScreen, Source, StartScreen,
 };
 use crate::settings::sentence;
 use crate::view::{RowId, View};
@@ -86,6 +86,11 @@ pub struct Start {
     pub shows_folder: ShowsFolder,
     /// Where the audit logs are.
     pub log_folder: PathBuf,
+    /// Whether the command-line program can be set up: `NotShipped`, `Elevated` or
+    /// `Offered`. Of an app that runs elevated it counts as `Elevated` in any case.
+    pub command_line: CommandLine,
+    /// How a terminal finds it then.
+    pub search_path: SearchPath,
     /// Its version.
     pub version: &'static str,
     /// Whether the window can tell a system that does not ask it to draw from a
@@ -101,7 +106,8 @@ pub enum Control {
     GetHelp,
     /// Starts another one, from the end screen.
     NewInvite,
-    /// Gives up a host that has no session.
+    /// Gives up a host that has no session. In the settings it leaves a panel that asks,
+    /// and has nothing done.
     Cancel,
     /// Copies the invite.
     CopyInvite,
@@ -144,6 +150,17 @@ pub enum Control {
     /// Removes the stored setup text. Not offered if the file beside the program is
     /// in force: that one is not the app's.
     ForgetSetup,
+    /// Shows what setting up the command line will do, and does nothing yet.
+    SetUpCommandLine,
+    /// Does it.
+    ConfirmSetUp,
+    /// Removes what was set up. If the file there is not the one that came with the app,
+    /// it stays and is asked about.
+    RemoveCommandLine,
+    /// Removes it all the same.
+    ConfirmRemove,
+    /// Copies the line that the person adds to a file of their shell.
+    CopyLine,
 }
 
 /// A control, and whether it can be used now.
@@ -233,6 +250,16 @@ pub enum Action {
     ReplaceSetup,
     /// "Forget".
     ForgetSetup,
+    /// "Set up command line".
+    SetUpCommandLine,
+    /// "Set up".
+    ConfirmSetUp,
+    /// "Remove command line".
+    RemoveCommandLine,
+    /// "Remove".
+    ConfirmRemove,
+    /// "Copy", of the line.
+    CopyLine,
 }
 
 impl Action {
@@ -257,6 +284,11 @@ impl Action {
             Self::LeaveSettings => Control::Back,
             Self::ReplaceSetup => Control::ReplaceSetup,
             Self::ForgetSetup => Control::ForgetSetup,
+            Self::SetUpCommandLine => Control::SetUpCommandLine,
+            Self::ConfirmSetUp => Control::ConfirmSetUp,
+            Self::RemoveCommandLine => Control::RemoveCommandLine,
+            Self::ConfirmRemove => Control::ConfirmRemove,
+            Self::CopyLine => Control::CopyLine,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
@@ -295,6 +327,11 @@ impl std::fmt::Debug for Action {
             Self::LeaveSettings => "LeaveSettings",
             Self::ReplaceSetup => "ReplaceSetup",
             Self::ForgetSetup => "ForgetSetup",
+            Self::SetUpCommandLine => "SetUpCommandLine",
+            Self::ConfirmSetUp => "ConfirmSetUp",
+            Self::RemoveCommandLine => "RemoveCommandLine",
+            Self::ConfirmRemove => "ConfirmRemove",
+            Self::CopyLine => "CopyLine",
         })
     }
 }
@@ -335,6 +372,17 @@ pub enum Effect {
     /// Ask the system to start the app as administrator, which asks the person.
     /// Answered with [`Report::Elevation`], and until then no host can be started.
     RestartElevated,
+    /// Copy the command-line program to its place, and have terminals find it. Answered
+    /// with [`Report::CommandLineSetUp`], and until then no host can be started.
+    SetUpCommandLine,
+    /// Take it away again. Answered with [`Report::CommandLineRemoved`], as above.
+    RemoveCommandLine {
+        /// Also if the file there is not the one that came with the app. The person said
+        /// so, of this file.
+        although_other: bool,
+    },
+    /// Put a text of the program's own on the clipboard.
+    CopyText(&'static str),
     /// Close the window and end the program.
     Exit,
 }
@@ -350,7 +398,7 @@ pub enum Elevation {
     Failed(String),
 }
 
-/// What came of taking the command-line program away.
+/// What came of [`Effect::RemoveCommandLine`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Removed {
     /// Nothing is there any more.
@@ -401,17 +449,27 @@ pub enum Report {
     /// What came of the restart as administrator. Comes once the app has its lock
     /// again, if it goes on.
     Elevation(Elevation),
+    /// What there is of the command-line program now, as in [`Start::command_line`].
+    /// Comes before each of the next two: whoever carried it out has looked again, also
+    /// if it failed.
+    CommandLineIs(CommandLine),
+    /// Whether the command line was set up.
+    CommandLineSetUp(Result<(), String>),
+    /// Whether it was removed.
+    CommandLineRemoved(Result<Removed, String>),
 }
 
-/// What the disk was asked to do with the setup text.
+/// What the disk was asked to do with the setup text or the command-line program.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Order {
     Store,
     Forget,
+    SetUp,
+    Remove,
 }
 
-/// An order the disk has not answered. Which relay a host would use is not known
-/// then, so none is started.
+/// An order the disk has not answered. Of a setup text it is not known then which relay
+/// a host would use. None is started meanwhile, whichever order it is.
 struct Asked {
     order: Order,
     at: Instant,
@@ -502,13 +560,18 @@ impl App {
             can_elevate: false,
             shows_folder: ShowsFolder::NoProgram,
             log_folder: PathBuf::new(),
+            command_line: CommandLine::Elevated,
+            search_path: SearchPath::Changed,
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
         };
         Self::with_screen(Screen::AlreadyOpen, start)
     }
 
-    fn with_screen(screen: Screen, start: Start) -> Self {
+    fn with_screen(screen: Screen, mut start: Start) -> Self {
+        if start.elevated {
+            start.command_line = CommandLine::Elevated;
+        }
         Self {
             language: start.language,
             watch: Watch::new(start.watch_frames),
@@ -598,6 +661,26 @@ impl App {
                 }
                 offers.push(offer(Control::Continue, can_start));
             }
+            Screen::Settings(settings) if settings.command_line.is_panel() => {
+                match &settings.command_line {
+                    CommandLine::Asking { .. } => offers.extend([
+                        offer(Control::Cancel, can_look),
+                        offer(Control::ConfirmSetUp, can_start),
+                    ]),
+                    CommandLine::AskingToRemoveOther { .. } => offers.extend([
+                        offer(Control::Cancel, can_look),
+                        offer(Control::ConfirmRemove, can_start),
+                    ]),
+                    CommandLine::Done {
+                        line_to_add: Some(_),
+                        ..
+                    } => offers.extend([
+                        offer(Control::CopyLine, true),
+                        offer(Control::Back, can_look),
+                    ]),
+                    _ => offers.push(offer(Control::Back, can_look)),
+                }
+            }
             Screen::Settings(settings) => {
                 offers.push(offer(Control::ReplaceSetup, can_start));
                 let relay = settings.relay.as_ref();
@@ -609,6 +692,23 @@ impl App {
                 // nothing would only ask for a reason.
                 if self.start.shows_folder == ShowsFolder::Yes {
                     offers.push(log_folder);
+                }
+                match settings.command_line {
+                    CommandLine::NotShipped => {
+                        offers.push(offer(Control::SetUpCommandLine, false));
+                    }
+                    CommandLine::Offered {
+                        replaces,
+                        set_up_already,
+                        ..
+                    } => {
+                        // Also if it is set up: that repairs it, and shows the line again.
+                        offers.push(offer(Control::SetUpCommandLine, can_start));
+                        if replaces || set_up_already {
+                            offers.push(offer(Control::RemoveCommandLine, can_start));
+                        }
+                    }
+                    _ => {}
                 }
                 offers.push(offer(Control::Back, can_look));
             }
@@ -853,6 +953,11 @@ impl App {
                 self.show(Screen::Starting);
                 vec![Effect::StartHost]
             }
+            // Of a panel that asks.
+            Action::Cancel if matches!(self.screen, Screen::Settings(_)) => {
+                self.show_settings();
+                Vec::new()
+            }
             Action::Cancel => {
                 self.host = HostIs::Ending;
                 self.has_done(Did::Disconnected);
@@ -924,7 +1029,11 @@ impl App {
                 Vec::new()
             }
             Action::LeaveSettings => {
-                if matches!(self.screen, Screen::Setup(_)) {
+                let is_within = match &self.screen {
+                    Screen::Settings(settings) => settings.command_line.is_panel(),
+                    screen => matches!(screen, Screen::Setup(_)),
+                };
+                if is_within {
                     self.show_settings();
                 } else {
                     let first = self.first_screen();
@@ -943,6 +1052,20 @@ impl App {
                 self.asks_the_disk(Order::Forget, now);
                 vec![Effect::ForgetSetup]
             }
+            Action::SetUpCommandLine => {
+                self.ask_about_the_set_up();
+                Vec::new()
+            }
+            Action::ConfirmSetUp => {
+                self.asks_the_disk(Order::SetUp, now);
+                vec![Effect::SetUpCommandLine]
+            }
+            Action::RemoveCommandLine | Action::ConfirmRemove => {
+                let although_other = action == Action::ConfirmRemove;
+                self.asks_the_disk(Order::Remove, now);
+                vec![Effect::RemoveCommandLine { although_other }]
+            }
+            Action::CopyLine => self.copy_line(now),
         }
     }
 
@@ -1134,7 +1257,110 @@ impl App {
                 Vec::new()
             }
             Report::Elevation(elevation) => self.elevation(elevation),
+            Report::CommandLineIs(now) => {
+                if !self.start.elevated {
+                    self.start.command_line = now;
+                }
+                Vec::new()
+            }
+            Report::CommandLineSetUp(done) => {
+                if self.is_answered(Order::SetUp) {
+                    self.is_set_up(done);
+                }
+                Vec::new()
+            }
+            Report::CommandLineRemoved(removed) => {
+                if self.is_answered(Order::Remove) {
+                    self.is_removed(removed);
+                }
+                Vec::new()
+            }
         }
+    }
+
+    /// The panel that says what will happen, with both paths.
+    fn ask_about_the_set_up(&mut self) {
+        let CommandLine::Offered {
+            shipped,
+            target,
+            replaces,
+            ..
+        } = &self.start.command_line
+        else {
+            return;
+        };
+        self.show_command_line(CommandLine::Asking {
+            shipped: shipped.clone(),
+            target: target.clone(),
+            replaces: *replaces,
+            changes: match self.start.search_path {
+                SearchPath::Changed => Text::CommandLineChangesPath,
+                SearchPath::ByHand { .. } => Text::CommandLineChangesNoFiles,
+            },
+        });
+    }
+
+    fn is_set_up(&mut self, done: Result<(), String>) {
+        let (line_to_add, note) = match self.start.search_path {
+            SearchPath::Changed => (None, None),
+            SearchPath::ByHand { line, note } => (Some(line), Some(note)),
+        };
+        self.show_command_line(match done {
+            Ok(()) => CommandLine::Done {
+                line_to_add,
+                note,
+                copied: false,
+            },
+            Err(said) => not_done(Text::CommandLineFailed, &said),
+        });
+    }
+
+    fn is_removed(&mut self, removed: Result<Removed, String>) {
+        self.show_command_line(match (removed, &self.start.command_line) {
+            (Ok(Removed::Gone), _) => CommandLine::Removed,
+            (Ok(Removed::OtherContent), CommandLine::Offered { target, .. }) => {
+                let target = target.clone();
+                CommandLine::AskingToRemoveOther { target }
+            }
+            // The program beside the app went in the same moment. The settings say so.
+            (Ok(Removed::OtherContent), now) => now.clone(),
+            (Err(said), _) => not_done(Text::CommandLineNotRemoved, &said),
+        });
+    }
+
+    /// Shows this in the settings. A person who went on from there, which they can once
+    /// the disk is late, hears of a failure where they are.
+    fn show_command_line(&mut self, now: CommandLine) {
+        let mut problems = Vec::new();
+        match (&mut self.screen, now) {
+            (Screen::Settings(settings), now) => settings.command_line = now,
+            (_, CommandLine::Failed(Note { sentence, rows })) => problems.push(Problem {
+                of: None,
+                sentence,
+                rows,
+            }),
+            _ => {}
+        }
+        self.says(problems);
+    }
+
+    fn copy_line(&mut self, now: Instant) -> Vec<Effect> {
+        let Screen::Settings(settings) = &mut self.screen else {
+            return Vec::new();
+        };
+        let CommandLine::Done {
+            line_to_add: Some(line),
+            copied,
+            ..
+        } = &mut settings.command_line
+        else {
+            return Vec::new();
+        };
+        *copied = true;
+        let effects = vec![Effect::CopyText(line)];
+        self.copied_at = Some(now);
+        self.raise();
+        effects
     }
 
     /// Goes on, or ends for the one that was started. Of an answer that nobody waits
@@ -1299,6 +1525,7 @@ impl App {
             beside: self.start.beside.clone(),
             log_folder: path(&self.start.log_folder),
             folder_copied: false,
+            command_line: self.start.command_line.clone(),
             version: self.start.version,
             frames_watched: self.watches_frames(),
             problems: Vec::new(),
@@ -1438,7 +1665,7 @@ impl App {
         }
         let copied_since = self.copied_at.map(|at| now.saturating_duration_since(at));
         if copied_since.is_some_and(|since| since >= COPIED_FOR)
-            && let Some(copied) = self.folder_copied()
+            && let Some(copied) = self.was_copied()
         {
             changed |= std::mem::take(copied);
             self.copied_at = None;
@@ -1542,7 +1769,7 @@ impl App {
             return Vec::new();
         };
         let effects = vec![Effect::CopyPath(path.to_owned())];
-        if let Some(copied) = self.folder_copied() {
+        if let Some(copied) = self.was_copied() {
             *copied = true;
         }
         self.copied_at = Some(now);
@@ -1550,11 +1777,16 @@ impl App {
         effects
     }
 
-    fn folder_copied(&mut self) -> Option<&mut bool> {
+    /// Whether the path or the line on this screen was copied just now.
+    fn was_copied(&mut self) -> Option<&mut bool> {
         match &mut self.screen {
             Screen::Live(live) => Some(&mut live.folder_copied),
             Screen::Ended(ended) => Some(&mut ended.folder_copied),
-            Screen::Settings(settings) => Some(&mut settings.folder_copied),
+            // One of the two is drawn.
+            Screen::Settings(settings) => match &mut settings.command_line {
+                CommandLine::Done { copied, .. } => Some(copied),
+                _ => Some(&mut settings.folder_copied),
+            },
             _ => None,
         }
     }
@@ -1721,6 +1953,14 @@ fn failed(sentence: Text, said: &str) -> Problem {
     }
 }
 
+/// The same of the command-line program.
+fn not_done(sentence: Text, said: &str) -> CommandLine {
+    CommandLine::Failed(Note {
+        sentence,
+        rows: vec![shown_line(said)],
+    })
+}
+
 /// A path the host core names, whole. By the rule for names, which is stricter
 /// than the one for a line: a blank that would make it another path leaves a
 /// sign. A command can have chosen the last part of it.
@@ -1762,6 +2002,8 @@ fn pasted_code(text: &str) -> Option<Zeroizing<[u8; CODE_DIGITS]>> {
 }
 
 #[cfg(test)]
+mod command_line_tests;
+#[cfg(test)]
 mod elevation_tests;
 #[cfg(test)]
 mod setup_tests;
@@ -1796,6 +2038,13 @@ pub(crate) mod tests {
             can_elevate: false,
             shows_folder: ShowsFolder::Yes,
             log_folder: PathBuf::from("/logs"),
+            command_line: CommandLine::offered(
+                Path::new("/app/reachshell"),
+                Path::new("/home/bin/reachshell"),
+                false,
+                false,
+            ),
+            search_path: SearchPath::Changed,
             version: "0.1.0",
             watch_frames: true,
         }

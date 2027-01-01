@@ -89,6 +89,11 @@ fn a_click_on_each_control_gives_its_action() {
         Control::Back => Action::LeaveSettings,
         Control::ReplaceSetup => Action::ReplaceSetup,
         Control::ForgetSetup => Action::ForgetSetup,
+        Control::SetUpCommandLine => Action::SetUpCommandLine,
+        Control::ConfirmSetUp => Action::ConfirmSetUp,
+        Control::RemoveCommandLine => Action::RemoveCommandLine,
+        Control::ConfirmRemove => Action::ConfirmRemove,
+        Control::CopyLine => Action::CopyLine,
         // Of a field with nothing in it.
         Control::Continue => Action::PasteSetup(String::new().into()),
         Control::LanguageSwitch

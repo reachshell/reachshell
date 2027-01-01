@@ -96,6 +96,7 @@ impl Window {
                 // system refuses them.
                 Effect::CopyInvite(invite) => ctx.copy_text(invite.to_string()),
                 Effect::CopyPath(path) => ctx.copy_text(path),
+                Effect::CopyText(text) => ctx.copy_text(text.to_owned()),
                 Effect::ShowFolder(folder) => {
                     let driver = self.driver.clone();
                     let answer = show_folder(folder, move |report| driver.report(report));
@@ -114,7 +115,11 @@ impl Window {
                     self.exits = true;
                     self.ending.needs_no_wait();
                 }
-                Effect::StoreLanguage(_) | Effect::StoreSetup(_) | Effect::ForgetSetup => {
+                Effect::StoreLanguage(_)
+                | Effect::StoreSetup(_)
+                | Effect::ForgetSetup
+                | Effect::SetUpCommandLine
+                | Effect::RemoveCommandLine { .. } => {
                     keeps(effect, &self.settings);
                 }
                 // Among the commands above.
@@ -131,12 +136,14 @@ impl Window {
     }
 }
 
-/// Hands on what is to be kept on the disk, and nothing else.
+/// Hands on what is to be done on the disk, and nothing else.
 pub(crate) fn keeps(effect: Effect, settings: &Settings) {
     settings.keep(match effect {
         Effect::StoreLanguage(language) => Keep::Language(language),
         Effect::StoreSetup(text) => Keep::Setup(text),
         Effect::ForgetSetup => Keep::NoSetup,
+        Effect::SetUpCommandLine => Keep::CommandLine,
+        Effect::RemoveCommandLine { although_other } => Keep::NoCommandLine { although_other },
         _ => return,
     });
 }

@@ -2,12 +2,13 @@
 //! the drawing in `src/draw`. It is here because nothing below `src` names an
 //! event of the host core (`the_window_names_no_host_event`), tests included.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Beside, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found, Hosts, KEYS_AFTER,
-    Language, Report, SetupAtStart, Source, Start, Unusable, relay_of,
+    Action, App, Beside, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found, Hosts,
+    KEYS_AFTER, Language, Removed, Report, SearchPath, SetupAtStart, Source, Start, Text, Unusable,
+    relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -276,6 +277,89 @@ pub(crate) fn refused_by_the_relay(language: Language) -> App {
     app
 }
 
+/// The line of the tests, which is none of the app's.
+pub(crate) const LINE: &str = "export PATH=\"$PATH:/of/a/test\"";
+
+const BY_HAND: SearchPath = SearchPath::ByHand {
+    line: LINE,
+    note: Text::CommandLineAddLineMac,
+};
+
+pub(crate) const SHIPPED: &str = "/app/reachshell";
+pub(crate) const TARGET: &str = "/home/anna/.local/bin/reachshell";
+
+fn offered(is_there: bool) -> CommandLine {
+    let (shipped, target) = (Path::new(SHIPPED), Path::new(TARGET));
+    CommandLine::offered(shipped, target, is_there, is_there)
+}
+
+/// The settings of an app that found this, where the person adds [`LINE`].
+pub(crate) fn settings_that_found(language: Language, command_line: CommandLine) -> App {
+    settings_with(language, command_line, BY_HAND)
+}
+
+fn settings_with(language: Language, command_line: CommandLine, search_path: SearchPath) -> App {
+    let start = Start {
+        command_line,
+        search_path,
+        ..at_start(language, false)
+    };
+    at_settings(App::new(start, Instant::now()))
+}
+
+/// The settings with each state of the command line that is no panel, and every panel.
+pub(crate) fn command_line(language: Language) -> Vec<(&'static str, App)> {
+    let now = Instant::now();
+    let asking = |is_there, search_path| {
+        let mut app = settings_with(language, offered(is_there), search_path);
+        app.action(Action::SetUpCommandLine, now);
+        app
+    };
+    let set_up = |search_path, done: Result<(), &str>| {
+        let mut app = asking(false, search_path);
+        app.action(Action::ConfirmSetUp, now);
+        let done = done.map_err(ToOwned::to_owned);
+        app.report(Report::CommandLineSetUp(done), now);
+        app
+    };
+    let there = || settings_with(language, offered(true), BY_HAND);
+    let removed = |removed: Result<Removed, &str>| {
+        let mut app = there();
+        app.action(Action::RemoveCommandLine, now);
+        let removed = removed.map_err(ToOwned::to_owned);
+        app.report(Report::CommandLineRemoved(removed), now);
+        app
+    };
+    let mut copied = set_up(BY_HAND, Ok(()));
+    copied.action(Action::CopyLine, now);
+    let mut is_asked = asking(true, BY_HAND);
+    is_asked.action(Action::ConfirmSetUp, now);
+    let mut is_late = asking(true, BY_HAND);
+    is_late.action(Action::ConfirmSetUp, now);
+    is_late.tick(now + DISK_ANSWERS_WITHIN);
+    vec![
+        (
+            "Command line, not shipped",
+            settings_with(language, CommandLine::NotShipped, BY_HAND),
+        ),
+        ("Command line, there", there()),
+        ("Command line, asking", asking(false, BY_HAND)),
+        ("Command line, replacing", asking(true, SearchPath::Changed)),
+        ("Command line, the disk is asked", is_asked),
+        ("Command line, the disk is late", is_late),
+        ("Command line, done", set_up(BY_HAND, Ok(()))),
+        ("Command line, copy pressed", copied),
+        (
+            "Command line, done on Windows",
+            set_up(SearchPath::Changed, Ok(())),
+        ),
+        ("Command line, failed", set_up(BY_HAND, Err(DENIED))),
+        ("Command line, other", removed(Ok(Removed::OtherContent))),
+        ("Command line, removed", removed(Ok(Removed::Gone))),
+        ("Command line, not removed", removed(Err(DENIED))),
+    ]
+}
+
 fn at_start(language: Language, elevated: bool) -> Start {
     let setup = setup_for("relay.example.org", true);
     Start {
@@ -286,6 +370,8 @@ fn at_start(language: Language, elevated: bool) -> Start {
         can_elevate: false,
         shows_folder: reach_app::ShowsFolder::Yes,
         log_folder: PathBuf::from("/logs"),
+        command_line: offered(false),
+        search_path: BY_HAND,
         version: "0.1.0",
         watch_frames: true,
     }
@@ -554,7 +640,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         watch_frames: false,
         ..at_start(language, false)
     };
-    vec![
+    let mut screens = vec![
         ("Setup", setting_up(language)),
         ("Setup, replacing", replacing(language)),
         ("Setup, the disk is asked", storing),
@@ -597,7 +683,9 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Ended, not closed in time", overdue),
         ("Ended, the relay refused", refused_by_the_relay(language)),
         ("Already open", App::already_open(language)),
-    ]
+    ];
+    screens.extend(command_line(language));
+    screens
 }
 
 /// For a relay that nobody calls.

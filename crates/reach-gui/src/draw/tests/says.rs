@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
 
 use crate::draw::scripted::{
-    DENIED, ask, connecting, ended, every_screen, files_stay, invite_ends, invited, live,
-    longest_labels, relay_fails, started, with_digits,
+    DENIED, LINE, SHIPPED, TARGET, ask, connecting, ended, every_screen, files_stay, invite_ends,
+    invited, live, longest_labels, relay_fails, started, with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -276,6 +276,7 @@ fn settings(relay: [Says; 3], stored: bool) -> Vec<Says> {
         Is("/logs"),
         S(Text::CopyPath),
         S(Text::ShowLogFolder),
+        S(Text::SetUpCommandLine),
         S(Text::Back),
         Is("Version 0.1.0"),
     ]);
@@ -286,6 +287,35 @@ fn settings(relay: [Says; 3], stored: bool) -> Vec<Says> {
 fn late(mut says: Vec<Says>) -> Vec<Says> {
     says.insert(1, S(Text::DiskIsLate));
     says
+}
+
+/// A panel for the command line: its heading, what it says, and its buttons.
+fn panel(heading: Text, says: Vec<Says>, buttons: &[Text]) -> Vec<Says> {
+    let buttons = buttons.iter().map(|button| S(*button));
+    std::iter::once(S(heading))
+        .chain(says)
+        .chain(buttons)
+        .collect()
+}
+
+/// What is to be done, before it is.
+fn asking(replaces: bool, changes: Text) -> Vec<Says> {
+    let mut says = vec![S(Text::CommandLineCopyFrom), Is(SHIPPED)];
+    says.extend([S(Text::CommandLineCopyTo), Is(TARGET)]);
+    if replaces {
+        says.push(S(Text::CommandLineReplaces));
+    }
+    says.push(S(changes));
+    panel(Text::SetUpCommandLine, says, &[Text::Cancel, Text::SetUp])
+}
+
+fn is_set_up(copy: Text) -> Vec<Says> {
+    let says = vec![
+        S(Text::CommandLineDone),
+        S(Text::CommandLineAddLineMac),
+        Is(LINE),
+    ];
+    panel(Text::SetUpCommandLine, says, &[copy, Text::Back])
 }
 
 /// The table.
@@ -306,6 +336,47 @@ fn has_to_say(name: &str) -> Vec<Says> {
             says.insert(1, S(Text::FramesNotWatched));
             says
         }
+        "Command line, not shipped" => {
+            let mut says = settings(usual_relay(), true);
+            says.insert(says.len() - 2, S(Text::CommandLineNotShipped));
+            says
+        }
+        "Command line, there" => {
+            let mut says = settings(usual_relay(), true);
+            says.insert(says.len() - 2, S(Text::RemoveCommandLine));
+            says
+        }
+        "Command line, asking" => asking(false, Text::CommandLineChangesNoFiles),
+        "Command line, replacing" => asking(true, Text::CommandLineChangesPath),
+        "Command line, the disk is asked" => asking(true, Text::CommandLineChangesNoFiles),
+        "Command line, the disk is late" => late(asking(true, Text::CommandLineChangesNoFiles)),
+        "Command line, done" => is_set_up(Text::CopyLine),
+        "Command line, copy pressed" => is_set_up(Text::Copied),
+        "Command line, done on Windows" => panel(
+            Text::SetUpCommandLine,
+            vec![S(Text::CommandLineDone)],
+            &[Text::Back],
+        ),
+        "Command line, failed" => panel(
+            Text::SetUpCommandLine,
+            vec![S(Text::CommandLineFailed), Is(DENIED)],
+            &[Text::Back],
+        ),
+        "Command line, other" => panel(
+            Text::RemoveCommandLine,
+            vec![Is(TARGET), S(Text::CommandLineOtherContent)],
+            &[Text::Cancel, Text::Remove],
+        ),
+        "Command line, removed" => panel(
+            Text::RemoveCommandLine,
+            vec![S(Text::CommandLineRemoved)],
+            &[Text::Back],
+        ),
+        "Command line, not removed" => panel(
+            Text::RemoveCommandLine,
+            vec![S(Text::CommandLineNotRemoved), Is(DENIED)],
+            &[Text::Back],
+        ),
         "Start" => start(Text::RunningAsUser),
         "Start, the disk is late" => late(start(Text::RunningAsUser)),
         "Start, elevated" => start(Text::RunningAsAdministrator),

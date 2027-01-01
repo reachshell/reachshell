@@ -9,11 +9,15 @@ use std::time::Duration;
 use reach_app::{Driver, Language, Report, Source, Store, relay_of};
 use zeroize::Zeroizing;
 
+use crate::command_line::Places;
+
 /// What is to be kept, or not any more.
 pub(crate) enum Keep {
     Language(Language),
     Setup(Zeroizing<String>),
     NoSetup,
+    CommandLine,
+    NoCommandLine { although_other: bool },
 }
 
 impl Keep {
@@ -39,8 +43,8 @@ struct Desk {
 
 #[derive(Default)]
 struct Waiting {
-    /// At most one for the language and one for the setup text, the newest of each.
-    /// Of a setup text the app gives no second one before the answer to the first.
+    /// At most one for the language, the newest, and one other: of those the app gives
+    /// none before the answer to the last.
     orders: Vec<Keep>,
     /// Whether the thread is at one that it took.
     is_busy: bool,
@@ -84,9 +88,11 @@ impl Settings {
     /// # Errors
     ///
     /// The system gives no thread. Nobody would answer the app then.
-    pub(crate) fn new(store: Store, driver: Driver) -> io::Result<Self> {
+    pub(crate) fn new(store: Store, driver: Driver, mut places: Places) -> io::Result<Self> {
         let drives = driver.clone();
-        Self::over(driver, move |what| carry_out(&store, &drives, what))
+        Self::over(driver, move |what| {
+            carry_out(&store, &drives, &mut places, what)
+        })
     }
 
     /// Over whatever carries out an order and gives the answer to it.
@@ -107,13 +113,13 @@ impl Settings {
         Ok(Self(Arc::new(Hand(desk))))
     }
 
-    /// Has this kept, without waiting for it. It takes the place of one of its kind
-    /// that still waits: only a language can, and nobody waits for its answer.
+    /// Has this kept, without waiting for it. A language takes the place of one that
+    /// still waits, for whose answer nobody does. Everything else has its turn.
     pub(crate) fn keep(&self, what: Keep) {
         let mut waiting = self.0.0.waiting();
         waiting
             .orders
-            .retain(|one| one.is_language() != what.is_language());
+            .retain(|one| !(one.is_language() && what.is_language()));
         waiting.orders.push(what);
         drop(waiting);
         self.0.0.changed.notify_all();
@@ -133,7 +139,7 @@ impl Settings {
     }
 }
 
-fn carry_out(store: &Store, driver: &Driver, what: Keep) -> Report {
+fn carry_out(store: &Store, driver: &Driver, places: &mut Places, what: Keep) -> Report {
     let words = |error: io::Error| error.to_string();
     match what {
         Keep::Language(language) => {
@@ -160,6 +166,16 @@ fn carry_out(store: &Store, driver: &Driver, what: Keep) -> Report {
                 beside,
             }
         }
+        Keep::CommandLine => {
+            let done = places.set_up().map_err(words);
+            driver.report(Report::CommandLineIs(places.look()));
+            Report::CommandLineSetUp(done)
+        }
+        Keep::NoCommandLine { although_other } => {
+            let removed = places.remove(although_other).map_err(words);
+            driver.report(Report::CommandLineIs(places.look()));
+            Report::CommandLineRemoved(removed)
+        }
     }
 }
 
@@ -169,11 +185,12 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    use reach_app::{Action, Found, Frame, Screen, Text};
+    use reach_app::{Action, App, CommandLine, Found, Frame, Screen, Text};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
-    use crate::draw::scripted::{NeverStarted, setting_up, setup};
+    use crate::draw::scripted::{NeverStarted, setting_up, settings_that_found, setup};
+    use crate::platform::testing::OwnKey;
 
     const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -191,12 +208,15 @@ mod tests {
 
     impl Rig {
         fn new(store: Store) -> Self {
+            Self::over(setting_up(Language::En), store, Places::nowhere())
+        }
+
+        fn over(app: App, store: Store, places: Places) -> Self {
             let (to_window, effects) = mpsc::channel(16);
             let (ends, end) = oneshot::channel();
-            let app = setting_up(Language::En);
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
             Self {
-                settings: Settings::new(store, driver.clone()).unwrap(),
+                settings: Settings::new(store, driver.clone(), places).unwrap(),
                 driver,
                 effects,
                 _ends: ends,
@@ -365,7 +385,7 @@ mod tests {
         assert_eq!(told.try_iter().collect::<Vec<_>>(), [Language::De]);
     }
 
-    /// A switch of the language does not cost what was pasted.
+    /// A switch of the language does not cost what was pasted, nor does anything else.
     #[tokio::test]
     async fn a_language_does_not_take_the_place_of_a_setup_text() {
         let rig = Rig::new(Store::new(None, None));
@@ -380,10 +400,55 @@ mod tests {
         settings.keep(Keep::Language(Language::En));
         assert_eq!(told.recv_timeout(PATIENCE), Ok(true));
         settings.keep(Keep::Setup(setup().encode()));
+        settings.keep(Keep::CommandLine);
         settings.keep(Keep::Language(Language::De));
         drop(goes_on);
         assert!(settings.finish(PATIENCE));
-        assert_eq!(told.try_iter().collect::<Vec<_>>(), [false, true]);
+        assert_eq!(told.try_iter().collect::<Vec<_>>(), [false, false, true]);
+    }
+
+    /// From the buttons to the disk and back, with the host's disk in its usual state.
+    #[tokio::test]
+    async fn the_command_line_is_set_up_and_removed_as_the_person_says() {
+        let place = tempfile::tempdir().unwrap();
+        let shipped = place.path().join("reachshell");
+        let target = place.path().join("bin").join("reachshell");
+        std::fs::write(&shipped, "ours").unwrap();
+        let key = OwnKey::new("thread");
+        let mut places = Places::of_a_test(shipped, target.clone(), key.0);
+        let app = settings_that_found(Language::En, places.look());
+        let mut rig = Rig::over(app, Store::new(None, None), places);
+        let panel = |is_so: fn(&CommandLine) -> bool| move |screen: &Screen| matches!(screen, Screen::Settings(one) if is_so(&one.command_line));
+        rig.does(Action::SetUpCommandLine);
+        assert!(rig.settings.finish(PATIENCE));
+        assert!(!target.exists(), "before it was confirmed");
+        rig.does(Action::ConfirmSetUp);
+        let done = panel(|now| matches!(now, CommandLine::Done { .. }));
+        rig.until("end of it", done).await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "ours");
+        rig.does(Action::LeaveSettings);
+
+        std::fs::write(&target, "another").unwrap();
+        rig.does(Action::RemoveCommandLine);
+        let asks = panel(|now| matches!(now, CommandLine::AskingToRemoveOther { .. }));
+        rig.until("second question", asks).await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "another");
+        rig.does(Action::ConfirmRemove);
+        let removed = panel(|now| matches!(now, CommandLine::Removed));
+        rig.until("end of it", removed).await;
+        assert!(!target.exists());
+        // What is offered next is what was found after it.
+        rig.does(Action::LeaveSettings);
+        let nothing = panel(|now| {
+            matches!(
+                now,
+                CommandLine::Offered {
+                    replaces: false,
+                    ..
+                }
+            )
+        });
+        rig.until("fresh look", nothing).await;
     }
 
     #[tokio::test]

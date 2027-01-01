@@ -10,7 +10,8 @@ use egui::{Color32, CursorIcon, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::AccessKitNode;
 use reach_app::{
-    Action, App, Control, FRAME_ROWS, Frame, KEYS_AFTER, Language, Offer, Screen, Text, View, title,
+    Action, App, CommandLine, Control, FRAME_ROWS, Frame, KEYS_AFTER, Language, Offer, Screen,
+    Text, View, title,
 };
 
 use super::scripted;
@@ -80,6 +81,21 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::Back => Text::Back,
         Control::ReplaceSetup => Text::ReplaceSetup,
         Control::ForgetSetup => Text::Forget,
+        Control::SetUpCommandLine => Text::SetUpCommandLine,
+        Control::ConfirmSetUp => Text::SetUp,
+        Control::RemoveCommandLine => Text::RemoveCommandLine,
+        Control::ConfirmRemove => Text::Remove,
+        Control::CopyLine => match &frame.screen {
+            Screen::Settings(settings)
+                if matches!(
+                    settings.command_line,
+                    CommandLine::Done { copied: true, .. }
+                ) =>
+            {
+                Text::Copied
+            }
+            _ => Text::CopyLine,
+        },
     };
     vec![text.in_language(frame.language)]
 }

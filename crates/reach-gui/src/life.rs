@@ -278,6 +278,7 @@ mod tests {
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
+    use crate::command_line::Places;
     use crate::draw::scripted::{NeverStarted, scripted_host, setup, started};
     use crate::settings::Keep;
 
@@ -285,7 +286,7 @@ mod tests {
     const PATIENCE: Duration = Duration::from_secs(30);
 
     fn no_settings(driver: Driver) -> Settings {
-        Settings::new(Store::new(None, None), driver).unwrap()
+        Settings::new(Store::new(None, None), driver, Places::nowhere()).unwrap()
     }
 
     /// The window is gone by then: what goes on while it waits, nobody sees.

@@ -104,6 +104,8 @@ impl AppWindow {
             can_elevate: false,
             shows_folder: reach_app::ShowsFolder::Yes,
             log_folder: dir.path().join("host"),
+            command_line: reach_app::CommandLine::NotShipped,
+            search_path: reach_app::SearchPath::Changed,
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
         };

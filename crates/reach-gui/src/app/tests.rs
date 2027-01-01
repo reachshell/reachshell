@@ -11,6 +11,7 @@ use reach_app::{App, CLOSE_TIMEOUT, Elevation, Hosts, InviteState, Screen, Store
 use tokio::sync::oneshot;
 
 use super::*;
+use crate::command_line::Places;
 use crate::draw::scripted::{self, NeverStarted};
 use crate::life::{Instance, Restart};
 use crate::platform::Launch;
@@ -48,7 +49,7 @@ fn over_restart(
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
     let driver = Driver::spawn(app, hosts, setup, to_window, || {});
-    let settings = Settings::new(store, driver.clone()).unwrap();
+    let settings = Settings::new(store, driver.clone(), Places::nowhere()).unwrap();
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
     Window::new(driver, effects, settings, ending, restart, Arc::default())
 }
@@ -374,6 +375,19 @@ async fn the_path_is_copied_as_it_is_in_the_frame_of_the_press_and_only_then() {
     assert!(rig.copied().is_empty());
     rig.press(Text::CopyPath);
     assert_eq!(rig.copied(), [folder]);
+    rig.frame();
+    assert!(rig.has(Text::Copied));
+    assert!(rig.copied().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_line_for_the_shell_is_copied_in_the_frame_of_the_press_and_only_then() {
+    let screens = scripted::command_line(EN).into_iter();
+    let mut done = screens.filter(|(name, _)| *name == "Command line, done");
+    let mut rig = Rig::new(done.next().unwrap().1);
+    assert!(rig.copied().is_empty());
+    rig.press(Text::CopyLine);
+    assert_eq!(rig.copied(), [scripted::LINE]);
     rig.frame();
     assert!(rig.has(Text::Copied));
     assert!(rig.copied().is_empty());

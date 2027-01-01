@@ -3,6 +3,7 @@
 //! Text of foreign origin is a [`Shown`]; everything else is a sentence of the
 //! program or a value it made itself.
 
+use std::path::Path;
 use std::time::Duration;
 
 use reach_proto::setup::RelaySetup;
@@ -10,6 +11,7 @@ use reach_text::{Shown, shown_line};
 use zeroize::Zeroizing;
 
 use crate::Text;
+use crate::model::path;
 
 /// The relay a host would use, as far as a screen may know it: no field can
 /// hold the access token.
@@ -141,8 +143,102 @@ pub struct SettingsScreen {
     /// Whether a session ends if the window should draw and does not. The settings
     /// have to say it if not.
     pub frames_watched: bool,
+    /// How far "Set up command line" is. Some of it is a panel in the place of
+    /// everything else.
+    pub command_line: CommandLine,
     /// What went wrong.
     pub problems: Vec<Problem>,
+}
+
+/// "Set up command line": puts the program that came with the app where a terminal
+/// finds it, and takes it away again.
+#[derive(Clone, Debug)]
+pub enum CommandLine {
+    /// The program is not beside the app. The button is there, disabled, with the
+    /// reason.
+    NotShipped,
+    /// It is not offered, and nothing is said of it: the app runs elevated, so that it
+    /// would write with rights that this does not need, or for another user. Also where
+    /// the system does not say where this user's files are.
+    Elevated,
+    /// The buttons in the settings. [`offered`](Self::offered) makes it.
+    Offered {
+        /// The program that came with the app.
+        shipped: Shown,
+        /// Where the copy goes.
+        target: Shown,
+        /// Whether something is there.
+        replaces: bool,
+        /// Whether what this sets up is there, or a part of it.
+        set_up_already: bool,
+    },
+    /// A panel: what will happen. Nothing did yet.
+    Asking {
+        /// The program that came with the app.
+        shipped: Shown,
+        /// Where the copy goes.
+        target: Shown,
+        /// Whether what is there is replaced.
+        replaces: bool,
+        /// What else is changed, or that nothing is.
+        changes: Text,
+    },
+    /// A panel: what is there is not what came with the app. It is there still.
+    AskingToRemoveOther {
+        /// Where.
+        target: Shown,
+    },
+    /// A panel: it is set up.
+    Done {
+        /// What the person adds to a file of their shell, if the terminal does not find
+        /// the program. The app changes no such file.
+        line_to_add: Option<&'static str>,
+        /// What stands above it.
+        note: Option<Text>,
+        /// Whether the line was copied just now.
+        copied: bool,
+    },
+    /// A panel: it is gone.
+    Removed,
+    /// A panel: what could not be done, and what the system said.
+    Failed(Note),
+}
+
+impl CommandLine {
+    /// Offers to copy `shipped` to `target`.
+    #[must_use]
+    pub fn offered(shipped: &Path, target: &Path, replaces: bool, set_up_already: bool) -> Self {
+        Self::Offered {
+            shipped: path(shipped),
+            target: path(target),
+            replaces,
+            set_up_already,
+        }
+    }
+
+    /// Whether it stands in the place of the settings, with controls of its own.
+    #[must_use]
+    pub fn is_panel(&self) -> bool {
+        !matches!(
+            self,
+            Self::NotShipped | Self::Elevated | Self::Offered { .. }
+        )
+    }
+}
+
+/// How a terminal comes to look in the folder of the copy.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SearchPath {
+    /// The app adds the folder to the search path that the system keeps for the user:
+    /// Windows.
+    Changed,
+    /// The person adds a line to a file of their shell, if it is needed.
+    ByHand {
+        /// The line.
+        line: &'static str,
+        /// Which file, as a sentence above it.
+        note: Text,
+    },
 }
 
 /// Start.

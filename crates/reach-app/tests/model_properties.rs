@@ -7,14 +7,14 @@
     clippy::indexing_slicing
 )]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, Control, Effect, InviteState, Language, Margin, Offer, Presence, Relay, Report,
-    Row, RowText, Screen, SetupAtStart, Shown, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES,
-    View, relay_of,
+    Action, App, CommandLine, Control, Effect, InviteState, Language, Margin, Offer, Presence,
+    Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetupAtStart, Shown, Source, Start,
+    Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
 };
 use reach_audit::{Exit, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -142,6 +142,9 @@ enum Input {
     FolderShown(bool),
     SetupStored(bool),
     SetupForgotten(bool),
+    CommandLineSetUp(bool),
+    /// None if something else is there.
+    CommandLineRemoved(Option<bool>),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -171,6 +174,11 @@ enum Act {
     LeaveSettings,
     ReplaceSetup,
     ForgetSetup,
+    SetUpCommandLine,
+    ConfirmSetUp,
+    RemoveCommandLine,
+    ConfirmRemove,
+    CopyLine,
 }
 
 impl Act {
@@ -200,6 +208,11 @@ impl Act {
             Self::LeaveSettings => Action::LeaveSettings,
             Self::ReplaceSetup => Action::ReplaceSetup,
             Self::ForgetSetup => Action::ForgetSetup,
+            Self::SetUpCommandLine => Action::SetUpCommandLine,
+            Self::ConfirmSetUp => Action::ConfirmSetUp,
+            Self::RemoveCommandLine => Action::RemoveCommandLine,
+            Self::ConfirmRemove => Action::ConfirmRemove,
+            Self::CopyLine => Action::CopyLine,
         }
     }
 
@@ -223,6 +236,11 @@ impl Act {
             Self::LeaveSettings => Control::Back,
             Self::ReplaceSetup => Control::ReplaceSetup,
             Self::ForgetSetup => Control::ForgetSetup,
+            Self::SetUpCommandLine => Control::SetUpCommandLine,
+            Self::ConfirmSetUp => Control::ConfirmSetUp,
+            Self::RemoveCommandLine => Control::RemoveCommandLine,
+            Self::ConfirmRemove => Control::ConfirmRemove,
+            Self::CopyLine => Control::CopyLine,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -256,6 +274,11 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Act::LeaveSettings),
         2 => Just(Act::ReplaceSetup),
         2 => Just(Act::ForgetSetup),
+        2 => Just(Act::SetUpCommandLine),
+        2 => Just(Act::ConfirmSetUp),
+        1 => Just(Act::RemoveCommandLine),
+        1 => Just(Act::ConfirmRemove),
+        1 => Just(Act::CopyLine),
     ]
 }
 
@@ -279,6 +302,8 @@ fn input() -> impl Strategy<Value = Input> {
         1 => any::<bool>().prop_map(Input::FolderShown),
         2 => any::<bool>().prop_map(Input::SetupStored),
         2 => any::<bool>().prop_map(Input::SetupForgotten),
+        2 => any::<bool>().prop_map(Input::CommandLineSetUp),
+        2 => any::<Option<bool>>().prop_map(Input::CommandLineRemoved),
     ]
 }
 
@@ -719,11 +744,21 @@ fn app(now: Instant) -> App {
             can_elevate: true,
             shows_folder: reach_app::ShowsFolder::Yes,
             log_folder: PathBuf::from("/logs"),
+            command_line: command_line(),
+            search_path: SearchPath::ByHand {
+                line: "a line",
+                note: Text::CommandLineAddLineMac,
+            },
             version: "0.1.0",
             watch_frames: true,
         },
         now,
     )
+}
+
+/// Something is there already, so that it can be removed too.
+fn command_line() -> CommandLine {
+    CommandLine::offered(Path::new("/a"), Path::new("/b"), true, true)
 }
 
 fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
@@ -769,6 +804,14 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
                 beside: Vec::new(),
             };
             app.report(report, now)
+        }
+        Input::CommandLineSetUp(fine) => app.report(Report::CommandLineSetUp(said(*fine)), now),
+        Input::CommandLineRemoved(fine) => {
+            let removed = match fine {
+                Some(fine) => said(*fine).map(|()| Removed::Gone),
+                None => Ok(Removed::OtherContent),
+            };
+            app.report(Report::CommandLineRemoved(removed), now)
         }
     }
 }
@@ -1288,6 +1331,8 @@ proptest! {
                 Input::SetupForgotten(fine) if asked == Some("forget") => {
                     (asked, can_start) = (None, can_start && !*fine);
                 }
+                Input::CommandLineSetUp(_) if asked == Some("set up") => asked = None,
+                Input::CommandLineRemoved(_) if asked == Some("remove") => asked = None,
                 _ => {}
             }
             for effect in feed(&mut app, input, now) {
@@ -1304,6 +1349,14 @@ proptest! {
                     Effect::ForgetSetup => {
                         prop_assert!(!host && asked.is_none() && can_start);
                         asked = Some("forget");
+                    }
+                    Effect::SetUpCommandLine => {
+                        prop_assert!(!host && asked.is_none());
+                        asked = Some("set up");
+                    }
+                    Effect::RemoveCommandLine { .. } => {
+                        prop_assert!(!host && asked.is_none());
+                        asked = Some("remove");
                     }
                     _ => {}
                 }

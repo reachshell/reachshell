@@ -125,7 +125,10 @@ impl Driver {
             | Report::FolderShown(_)
             | Report::SetupStored(_)
             | Report::SetupForgotten { .. }
-            | Report::Elevation(_) => {
+            | Report::Elevation(_)
+            | Report::CommandLineIs(_)
+            | Report::CommandLineSetUp(_)
+            | Report::CommandLineRemoved(_) => {
                 self.0.change(|model, now| model.app.report(report, now));
             }
         }
@@ -344,12 +347,15 @@ impl Shared {
                     },
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
+                    | Effect::CopyText(_)
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow
                     | Effect::StoreLanguage(_)
                     | Effect::StoreSetup(_)
                     | Effect::ForgetSetup
                     | Effect::RestartElevated
+                    | Effect::SetUpCommandLine
+                    | Effect::RemoveCommandLine { .. }
                     | Effect::Exit => model.for_window.keep(effect),
                 }
             }

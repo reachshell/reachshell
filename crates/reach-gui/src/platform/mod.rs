@@ -34,22 +34,31 @@ pub(crate) fn elevated_launch(program: &Path) -> Launch {
 mod unix;
 #[cfg(unix)]
 pub(crate) use unix::{
-    at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
-    make_program, native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
-    search_system_libraries_only, show_folder, shows_folder,
+    UserKey, add_to_search_path, at_exit, can_elevate, command_line_target, create_private_dir,
+    end_signals, has_display, is_in_search_path, is_root, launch, make_program, native_options,
+    on_exit, open_lock, renderer_setup_printed, say_no_window, search_path,
+    search_system_libraries_only, shipped_program, show_folder, shows_folder,
+    take_from_search_path,
 };
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    at_exit, can_elevate, create_private_dir, end_signals, has_display, is_root, launch,
-    make_program, native_options, on_exit, open_lock, renderer_setup_printed, say_no_window,
-    search_system_libraries_only, show_folder, shows_folder,
+    UserKey, add_to_search_path, at_exit, can_elevate, command_line_target, create_private_dir,
+    end_signals, has_display, is_in_search_path, is_root, launch, make_program, native_options,
+    on_exit, open_lock, renderer_setup_printed, say_no_window, search_path,
+    search_system_libraries_only, shipped_program, show_folder, shows_folder,
+    take_from_search_path,
 };
 
 #[cfg(test)]
 pub(crate) mod testing {
+    #[cfg(unix)]
+    pub(crate) use super::unix::OwnKey;
+    #[cfg(windows)]
+    pub(crate) use super::windows::OwnKey;
+
     /// Makes a link to a file, where this user may.
     pub(crate) fn link(to: &std::path::Path, at: &std::path::Path) -> std::io::Result<()> {
         #[cfg(unix)]

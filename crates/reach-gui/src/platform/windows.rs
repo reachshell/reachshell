@@ -14,9 +14,13 @@ use std::ptr;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
-use reach_app::{Elevation, ShowsFolder};
+use reach_app::search_path::{with_entry, without_entry};
+use reach_app::{Elevation, SearchPath, ShowsFolder};
 use reach_host::is_elevated;
-use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+use windows_sys::Win32::Foundation::{
+    ERROR_BAD_ENVIRONMENT, ERROR_BAD_PATHNAME, ERROR_CANCELLED, ERROR_MORE_DATA, ERROR_SUCCESS,
+    LPARAM,
+};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_OPEN_REPARSE_POINT, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType,
 };
@@ -26,12 +30,17 @@ use windows_sys::Win32::System::Com::{
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
+use windows_sys::Win32::System::Registry::{
+    HKEY_CURRENT_USER, REG_EXPAND_SZ, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    RegGetValueW, RegSetKeyValueW,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 use windows_sys::Win32::UI::Shell::{
     SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SW_SHOWNORMAL,
+    HWND_BROADCAST, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MessageBoxW, SMTO_ABORTIFHUNG,
+    SW_SHOWNORMAL, SendMessageTimeoutW, WM_SETTINGCHANGE,
 };
 
 use super::Launch;
@@ -228,6 +237,193 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// Where the command-line program is that came with the app, whose own file is in this
+/// folder.
+pub(crate) fn shipped_program(app_dir: &Path) -> PathBuf {
+    app_dir.join("command-line").join("reachshell.exe")
+}
+
+/// Where its copy goes. None if the system does not say where this user's files are.
+pub(crate) fn command_line_target() -> Option<PathBuf> {
+    let programs = reach_host::config_dir()?.join("Programs");
+    Some(programs.join("reachshell").join("reachshell.exe"))
+}
+
+/// The app adds the folder to the one of this user.
+pub(crate) fn search_path() -> SearchPath {
+    SearchPath::Changed
+}
+
+/// Adds the folder at the end of the search path that the system keeps for this user,
+/// if it is not there. The one of the computer is not touched: that takes
+/// administrator rights.
+pub(crate) fn add_to_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
+    changes_path(key, folder, with_entry)
+}
+
+/// Takes it out again, if it is there as it was added.
+pub(crate) fn take_from_search_path(key: UserKey, folder: &Path) -> io::Result<()> {
+    changes_path(key, folder, without_entry)
+}
+
+/// Whether it is there as it was added.
+pub(crate) fn is_in_search_path(key: UserKey, folder: &Path) -> bool {
+    let is_there = || -> io::Result<bool> {
+        let (path, _) = user_path(key)?;
+        Ok(without_entry(&path, entry(folder)?).is_some())
+    };
+    is_there().unwrap_or(false)
+}
+
+/// The folder as an entry of the search path. Not one that would be read as another
+/// there, or as two.
+fn entry(folder: &Path) -> io::Result<&str> {
+    let text = folder.to_str().filter(|_| folder.is_absolute());
+    text.ok_or_else(|| error(ERROR_BAD_PATHNAME))
+}
+
+/// Reads the path, and writes what comes of `change`, if anything does. Two programs
+/// that do so at once are not kept apart: Windows has no lock for it.
+fn changes_path(
+    key: UserKey,
+    folder: &Path,
+    change: impl FnOnce(&str, &str) -> Option<String>,
+) -> io::Result<()> {
+    let entry = entry(folder)?;
+    let (path, kind) = user_path(key)?;
+    match change(&path, entry) {
+        Some(changed) => set_user_path(key, &changed, kind),
+        None => Ok(()),
+    }
+}
+
+/// A key below `HKEY_CURRENT_USER` with a value `Path`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct UserKey(&'static str);
+
+impl UserKey {
+    /// Where the system keeps the variables of this user.
+    pub(crate) const ENVIRONMENT: Self = Self("Environment");
+}
+
+/// As long as a variable can be, in units and with the zero behind it.
+const MOST_OF_PATH: usize = 32_767;
+
+/// The user's part of the search path as it stands there, its variables not filled in,
+/// and the type of the value. One that is not there is empty, and of the type Windows
+/// itself uses.
+///
+/// # Errors
+///
+/// It cannot be read, is longer than a variable can be, or is not text: what came back
+/// from here would not be what was there.
+#[allow(unsafe_code)]
+pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
+    let (subkey, name) = (
+        with_zero(OsStr::new(key.0))?,
+        with_zero(OsStr::new("Path"))?,
+    );
+    let mut buffer = vec![0_u16; MOST_OF_PATH];
+    let mut bytes = u32::try_from(size_of_val(&*buffer)).map_err(io::Error::other)?;
+    let mut kind = 0;
+    // SAFETY: both names end with a zero and live past the call. `bytes` says how much
+    // of `buffer` may be written, which is all of it, and the call changes it to what it
+    // wrote. All three places live until the end of this function, and none is kept.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            &raw mut kind,
+            buffer.as_mut_ptr().cast(),
+            &raw mut bytes,
+        )
+    };
+    match result {
+        ERROR_SUCCESS => {}
+        ERROR_MORE_DATA => return Err(error(ERROR_BAD_ENVIRONMENT)),
+        other => return Err(error(other)),
+    }
+    let units = usize::try_from(bytes).map_err(io::Error::other)? / size_of::<u16>();
+    buffer.truncate(units);
+    // One is always there, and some programs write more.
+    while buffer.last() == Some(&0) {
+        buffer.pop();
+    }
+    let path = String::from_utf16(&buffer).ok();
+    let path = path.filter(|path| !path.contains('\0'));
+    Ok((path.ok_or_else(|| error(ERROR_BAD_ENVIRONMENT))?, kind))
+}
+
+/// Writes it, as a value of this type, and tells the programs that run if it is the one
+/// the system reads.
+///
+/// # Errors
+///
+/// It cannot be written, or is longer than a variable can be. Then it is as it was.
+#[allow(unsafe_code)]
+pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<()> {
+    let (subkey, name) = (
+        with_zero(OsStr::new(key.0))?,
+        with_zero(OsStr::new("Path"))?,
+    );
+    let _ = kind;
+    let value = with_zero(OsStr::new(value))?;
+    let bytes = u32::try_from(size_of_val(&*value)).map_err(io::Error::other)?;
+    // SAFETY: all three texts end with a zero and live past the call, which keeps none
+    // of them. `bytes` is the size of the value with its zero, as the call asks of text.
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            name.as_ptr(),
+            REG_EXPAND_SZ,
+            value.as_ptr().cast(),
+            bytes,
+        )
+    };
+    if result != ERROR_SUCCESS {
+        return Err(error(result));
+    }
+    if key != UserKey::ENVIRONMENT {
+        return Ok(());
+    }
+    // On a thread of its own, since each window may take its time. If there is none, or
+    // the app ends before, a terminal finds the program after the next sign-in.
+    let _ = std::thread::Builder::new()
+        .name("tell of the search path".to_owned())
+        .spawn(tell_of_environment);
+    Ok(())
+}
+
+/// Tells every window that the variables have changed. Explorer then reads them again
+/// for what it starts.
+#[allow(unsafe_code)]
+fn tell_of_environment() {
+    /// Milliseconds for each window.
+    const AT_MOST: u32 = 1000;
+    let what: Vec<u16> = "Environment".encode_utf16().chain([0]).collect();
+    // SAFETY: the text ends with a zero and lives until the call returns, which is when
+    // every window has read it or had its time; for a message of the system's Windows
+    // itself carries it to the other programs. Null says that no answer is asked for.
+    unsafe {
+        SendMessageTimeoutW(
+            HWND_BROADCAST,
+            WM_SETTINGCHANGE,
+            0,
+            what.as_ptr() as LPARAM,
+            SMTO_ABORTIFHUNG,
+            AT_MOST,
+            ptr::null_mut(),
+        )
+    };
+}
+
+fn error(code: u32) -> io::Error {
+    io::Error::from_raw_os_error(code.cast_signed())
+}
+
 /// Nothing to do: what can be started is said by its name, and who may change it by the
 /// access list that it has from its folder.
 ///
@@ -401,15 +597,122 @@ fn command(folder: &Path, elevated: bool) -> io::Result<Command> {
     Ok(command)
 }
 
+/// A key of this test's own, which is gone after it.
+#[cfg(test)]
+pub(crate) struct OwnKey(pub(crate) UserKey);
+
+#[cfg(test)]
+impl OwnKey {
+    pub(crate) fn new(name: &str) -> Self {
+        let name = format!(r"Software\reachshell-test-{}-{name}", std::process::id());
+        Self(UserKey(name.leak()))
+    }
+
+    fn reg(&self, arguments: &[&str]) -> std::process::Output {
+        let system = windows_directory().unwrap().join("System32");
+        let mut command = Command::new(system.join("reg.exe"));
+        let (verb, others) = arguments.split_first().unwrap();
+        let key = format!(r"HKCU\{}", self.0.0);
+        command.arg(verb).arg(key).args(others).output().unwrap()
+    }
+
+    /// Written by another program than this one.
+    fn has(&self, kind: &str, path: &str) {
+        let added = self.reg(&["add", "/v", "Path", "/t", kind, "/d", path, "/f"]);
+        assert!(added.status.success(), "{added:?}");
+    }
+}
+
+#[cfg(test)]
+impl Drop for OwnKey {
+    fn drop(&mut self) {
+        self.reg(&["delete", "/f"]);
+    }
+}
+
 /// None of these opens Explorer, and none brings up a prompt: what starts a program
 /// with `runas` runs in an elevated process only, for which Windows does not ask.
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+    use windows_sys::Win32::System::Registry::REG_SZ;
 
     /// Longest a test waits for another program.
     const PATIENCE: Duration = Duration::from_secs(60);
+
+    const OURS: &str = r"C:\Users\Jörg Müller\AppData\Local\Programs\reachshell";
+
+    #[test]
+    fn the_path_value_round_trips_and_keeps_its_type() {
+        let key = OwnKey::new("types");
+        for (name, kind) in [("REG_EXPAND_SZ", REG_EXPAND_SZ), ("REG_SZ", REG_SZ)] {
+            let before = r"%USERPROFILE%\bin;C:\a b;;C:\Programme\Ähm";
+            key.has(name, before);
+            assert_eq!(user_path(key.0).unwrap(), (before.to_owned(), kind));
+            for _ in 0..2 {
+                changes_path(key.0, Path::new(OURS), with_entry).unwrap();
+                let added = (format!("{before};{OURS}"), kind);
+                assert_eq!(user_path(key.0).unwrap(), added);
+            }
+            // And another program finds the type and the variable as they were.
+            let seen = key.reg(&["query", "/v", "Path"]);
+            let seen = String::from_utf8_lossy(&seen.stdout).into_owned();
+            assert!(seen.contains(&format!(" {name} ")), "{seen}");
+            assert!(seen.contains(r"%USERPROFILE%\bin;C:\a b;;"), "{seen}");
+            for _ in 0..2 {
+                changes_path(key.0, Path::new(OURS), without_entry).unwrap();
+                assert_eq!(user_path(key.0).unwrap(), (before.to_owned(), kind));
+            }
+        }
+    }
+
+    #[test]
+    fn a_user_without_a_path_gets_one() {
+        let key = OwnKey::new("none");
+        let none = (String::new(), REG_EXPAND_SZ);
+        assert_eq!(user_path(key.0).unwrap(), none);
+        changes_path(key.0, Path::new(OURS), with_entry).unwrap();
+        let ours = (OURS.to_owned(), REG_EXPAND_SZ);
+        assert_eq!(user_path(key.0).unwrap(), ours);
+        changes_path(key.0, Path::new(OURS), without_entry).unwrap();
+        assert_eq!(user_path(key.0).unwrap(), none);
+    }
+
+    /// Nothing is cut off and nothing is made up: what cannot be kept as it is stays.
+    #[test]
+    fn a_path_that_cannot_be_kept_whole_is_not_written() {
+        let key = OwnKey::new("whole");
+        let add = || changes_path(key.0, Path::new(OURS), with_entry);
+        // Longer than a command line of cmd can be, and far longer than most are.
+        let long = r"C:\0123456789;".repeat(2000);
+        set_user_path(key.0, &long, REG_SZ).unwrap();
+        add().unwrap();
+        assert_eq!(
+            user_path(key.0).unwrap(),
+            (format!("{long}{OURS};"), REG_SZ)
+        );
+        // With ours it would be longer than a variable can be.
+        let full = "x".repeat(MOST_OF_PATH - 10);
+        set_user_path(key.0, &full, REG_SZ).unwrap();
+        add().unwrap_err();
+        assert_eq!(user_path(key.0).unwrap(), (full, REG_SZ));
+        // Of another type than text.
+        key.has("REG_DWORD", "7");
+        add().unwrap_err();
+        user_path(key.0).unwrap_err();
+        let seen = key.reg(&["query", "/v", "Path"]);
+        assert!(String::from_utf8_lossy(&seen.stdout).contains("REG_DWORD"));
+    }
+
+    #[test]
+    fn a_folder_that_would_be_read_as_another_is_not_added() {
+        let key = OwnKey::new("folder");
+        for folder in [r"C:\a;b", r"C:\%TEMP%\a", "C:\\a\"b", r"a\b", ""] {
+            changes_path(key.0, Path::new(folder), with_entry).unwrap_err();
+        }
+        assert_eq!(user_path(key.0).unwrap().0, "");
+    }
 
     #[test]
     fn a_folder_is_shown_by_the_explorer_of_the_system_with_one_argument() {

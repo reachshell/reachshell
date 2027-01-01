@@ -918,6 +918,7 @@ fn the_settings_copy_the_path_of_the_folder() {
         Control::ForgetSetup,
         Control::CopyPath,
         Control::ShowLogFolder,
+        Control::SetUpCommandLine,
         Control::Back,
     ];
     assert_eq!(controls(&app), expected);

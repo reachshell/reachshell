@@ -89,6 +89,8 @@ mod tests {
     fn a_host_logs_to_the_folder_the_app_shows() {
         let start = Start {
             log_folder: PathBuf::from("/the/logs"),
+            command_line: crate::CommandLine::NotShipped,
+            search_path: crate::SearchPath::Changed,
             ..start()
         };
         let app = App::new(start, Instant::now());

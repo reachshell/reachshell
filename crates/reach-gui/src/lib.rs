@@ -18,13 +18,14 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    App, CLOSE_TIMEOUT, Driver, Hosts, Language, RealHosts, SetupAtStart, Start, Store,
+    App, CLOSE_TIMEOUT, CommandLine, Driver, Hosts, Language, RealHosts, SetupAtStart, Start, Store,
 };
 use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 
 use app::Window;
+use command_line::Places;
 use life::{Ending, Instance, Restart};
 use settings::Settings;
 
@@ -115,7 +116,16 @@ fn open() -> Over {
     let store = Store::new(config_dir.clone(), program_dir.map(Path::to_owned));
     let log_folder = log_folder(reach_host::state_dir());
     let system = sys_locale::get_locale();
-    let (app, setup) = first(&store, &instance, log_folder, system.as_deref());
+    let app_dir = program.as_deref().and_then(Path::parent);
+    let mut places = Places::of(app_dir, reach_host::is_elevated());
+    let command_line = places.look();
+    let (app, setup) = first(
+        &store,
+        &instance,
+        log_folder,
+        command_line,
+        system.as_deref(),
+    );
 
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
     let woken = window.clone();
@@ -131,7 +141,7 @@ fn open() -> Over {
         return Over::NeverOpened;
     };
     // Before the window: no host can have been started.
-    let Ok(settings) = Settings::new(store, driver.clone()) else {
+    let Ok(settings) = Settings::new(store, driver.clone(), places) else {
         return Over::NeverOpened;
     };
     let restart = Restart::new(config_dir, instance, platform::launch);
@@ -163,6 +173,7 @@ fn first(
     store: &Store,
     instance: &Instance,
     log_folder: PathBuf,
+    command_line: CommandLine,
     system: Option<&str>,
 ) -> (App, Option<RelaySetup>) {
     let of_system = || system.map_or(Language::En, Language::from_tag);
@@ -175,6 +186,7 @@ fn first(
     let start = Start {
         language,
         beside,
+        command_line,
         ..start(setup, log_folder)
     };
     (App::new(start, Instant::now()), found.into_setup())
@@ -243,6 +255,8 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
         can_elevate: platform::can_elevate(),
         shows_folder: platform::shows_folder(),
         log_folder,
+        command_line: CommandLine::NotShipped,
+        search_path: platform::search_path(),
         version: env!("CARGO_PKG_VERSION"),
         watch_frames: true,
     }
@@ -395,7 +409,8 @@ mod tests {
         let _until_the_end = before(script);
         #[allow(clippy::disallowed_methods)] // A panic in it is what fails the test.
         let runs = tokio::task::spawn_blocking(move || {
-            let settings = Settings::new(Store::new(None, None), driver.clone()).unwrap();
+            let settings =
+                Settings::new(Store::new(None, None), driver.clone(), Places::nowhere()).unwrap();
             let restart = Restart::of_nobody();
             let over = run_window(driver.clone(), effects, settings, restart, limit, toolkit);
             let has_had_its_time = limit < PATIENCE;
@@ -464,7 +479,7 @@ mod tests {
             };
             let app = started(before, false);
             let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
-            let settings = Settings::new(store(), driver.clone()).unwrap();
+            let settings = Settings::new(store(), driver.clone(), Places::nowhere()).unwrap();
             let restart = Restart::of_nobody();
             let toolkit = |mut window: Window| {
                 driver.act(Action::SetLanguage(language));
@@ -509,8 +524,15 @@ mod tests {
         let program_dir = place.path().join("program");
         std::fs::create_dir(&program_dir).unwrap();
         let store = Store::new(config_dir(), Some(program_dir.clone()));
-        let begins =
-            |store: &Store, instance| first(store, &instance, PathBuf::from("/logs"), None);
+        let begins = |store: &Store, instance| {
+            first(
+                store,
+                &instance,
+                PathBuf::from("/logs"),
+                CommandLine::NotShipped,
+                None,
+            )
+        };
 
         let (app, found) = begins(&store, Instance::CannotLock);
         assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problems.is_empty()));
@@ -548,7 +570,13 @@ mod tests {
         let place = tempfile::tempdir().unwrap();
         let store = Store::new(Some(place.path().to_owned()), None);
         let speaks = |system: Option<&str>, instance| {
-            let (app, _) = first(&store, &instance, PathBuf::from("/logs"), system);
+            let (app, _) = first(
+                &store,
+                &instance,
+                PathBuf::from("/logs"),
+                CommandLine::NotShipped,
+                system,
+            );
             app.language()
         };
         let tags = [

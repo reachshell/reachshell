@@ -73,7 +73,10 @@ pub(crate) fn commands_for(
             | Effect::StoreLanguage(_)
             | Effect::StoreSetup(_)
             | Effect::ForgetSetup
-            | Effect::RestartElevated => {}
+            | Effect::RestartElevated
+            | Effect::SetUpCommandLine
+            | Effect::RemoveCommandLine { .. }
+            | Effect::CopyText(_) => {}
         }
     }
     if let Some((title, language)) = title {

@@ -12,6 +12,7 @@
 mod above;
 mod approval;
 mod closing;
+mod command_line;
 mod ended;
 mod folder;
 mod invite;
@@ -33,7 +34,10 @@ mod turn;
 use std::sync::Arc;
 
 use egui::{Id, Label, PointerButton, Rangef, Rect, Ui, UiBuilder};
-use reach_app::{Action, Control, Filled, Frame, Language, Note, Offer, Screen, Shown, Text, fill};
+use reach_app::{
+    Action, CommandLine, Control, Filled, Frame, Language, Note, Offer, Screen, SettingsScreen,
+    Shown, Text, fill,
+};
 
 use look::{GAP, Tone};
 use turn::{By, Turn, drop_keys};
@@ -290,6 +294,17 @@ impl Pen<'_> {
             Control::Back => Text::Back,
             Control::ReplaceSetup => Text::ReplaceSetup,
             Control::ForgetSetup => Text::Forget,
+            Control::SetUpCommandLine => Text::SetUpCommandLine,
+            Control::ConfirmSetUp => Text::SetUp,
+            Control::RemoveCommandLine => Text::RemoveCommandLine,
+            Control::ConfirmRemove => Text::Remove,
+            Control::CopyLine => match screen {
+                Screen::Settings(SettingsScreen {
+                    command_line: CommandLine::Done { copied: true, .. },
+                    ..
+                }) => Text::Copied,
+                _ => Text::CopyLine,
+            },
             Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
         })
     }
@@ -453,6 +468,11 @@ fn does(ui: &Ui, control: Control) -> Option<Action> {
         Control::Back => Action::LeaveSettings,
         Control::ReplaceSetup => Action::ReplaceSetup,
         Control::ForgetSetup => Action::ForgetSetup,
+        Control::SetUpCommandLine => Action::SetUpCommandLine,
+        Control::ConfirmSetUp => Action::ConfirmSetUp,
+        Control::RemoveCommandLine => Action::RemoveCommandLine,
+        Control::ConfirmRemove => Action::ConfirmRemove,
+        Control::CopyLine => Action::CopyLine,
         Control::PasteFromClipboard => {
             setup::ask_for_the_clipboard(ui);
             return None;
@@ -479,11 +499,21 @@ fn part(
     part.response.rect.bottom()
 }
 
-/// A name for each screen, for what the toolkit remembers.
+/// A name for each screen, for what the toolkit remembers. What the settings show in the
+/// place of everything else is a screen to whoever looks at it.
 fn name(screen: &Screen) -> &'static str {
     match screen {
         Screen::Setup(_) => "setup",
-        Screen::Settings(_) => "settings",
+        Screen::Settings(settings) => match settings.command_line {
+            CommandLine::NotShipped | CommandLine::Elevated | CommandLine::Offered { .. } => {
+                "settings"
+            }
+            CommandLine::Asking { .. } => "set up the command line",
+            CommandLine::AskingToRemoveOther { .. } => "remove another command line",
+            CommandLine::Done { .. } => "the command line is set up",
+            CommandLine::Removed => "the command line is removed",
+            CommandLine::Failed(_) => "the command line failed",
+        },
         Screen::Start(_) => "start",
         Screen::Starting => "starting",
         Screen::Invite(_) => "invite",

@@ -938,7 +938,7 @@ fn the_settings_say_each_problem() {
     }
 }
 
-/// On the three screens that wait for the disk, in the smallest window: the sentence is
+/// On the four screens that wait for the disk, in the smallest window: the sentence is
 /// whole, and it moves no button out.
 #[test]
 fn a_disk_that_is_late_is_said_on_each_screen_that_waits_for_it() {
@@ -948,7 +948,7 @@ fn a_disk_that_is_late_is_said_on_each_screen_that_waits_for_it() {
             .iter()
             .filter(|(name, _)| name.ends_with("the disk is late"))
             .collect();
-        assert_eq!(late.len(), 3);
+        assert_eq!(late.len(), 4);
         for (screen, app) in late {
             let frame = frame_of(app);
             let window = Window::of(frame.clone());

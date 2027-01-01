@@ -4,13 +4,13 @@ use std::fs::{DirBuilder, File, OpenOptions, Permissions};
 use std::future::poll_fn;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _, PermissionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use reach_app::{Elevation, ShowsFolder};
+use reach_app::{Elevation, SearchPath, ShowsFolder, Text};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use super::Launch;
@@ -111,6 +111,62 @@ impl EndSignals {
 /// Creates the directory, and any parent that is missing, for its owner only.
 pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
+}
+
+/// Where the command-line program is that came with the app, whose own file is in this
+/// folder: of a bundle the one within it, which holds both.
+pub(crate) fn shipped_program(app_dir: &Path) -> PathBuf {
+    app_dir.join("reachshell")
+}
+
+/// Where its copy goes. None if the system does not say where the home directory is.
+pub(crate) fn command_line_target() -> Option<PathBuf> {
+    let home = std::env::home_dir().filter(|home| home.is_absolute())?;
+    Some(home.join(".local/bin/reachshell"))
+}
+
+/// The person adds a line to a file of their shell. Behind all other folders, so that
+/// no program of another one is hidden.
+pub(crate) fn search_path() -> SearchPath {
+    SearchPath::ByHand {
+        line: "export PATH=\"$PATH:$HOME/.local/bin\"",
+        note: if cfg!(target_os = "macos") {
+            Text::CommandLineAddLineMac
+        } else {
+            Text::CommandLineAddLineLinux
+        },
+    }
+}
+
+/// Where the system keeps the search path of this user: in no place of its own.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct UserKey;
+
+impl UserKey {
+    pub(crate) const ENVIRONMENT: Self = Self;
+}
+
+/// Nothing to do, see [`search_path`].
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn add_to_search_path(_key: UserKey, _folder: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// The same: what the person added is theirs.
+///
+/// # Errors
+///
+/// Never.
+pub(crate) fn take_from_search_path(_key: UserKey, _folder: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// Whether the app has put it there.
+pub(crate) fn is_in_search_path(_key: UserKey, _folder: &Path) -> bool {
+    false
 }
 
 /// Lets everybody start this file, and its owner alone change it.
@@ -229,6 +285,17 @@ fn run(mut command: Command, at_most: Duration) -> io::Result<()> {
     // the list of processes; if there is no thread for that, it stays there.
     let _ = std::thread::Builder::new().spawn(move || child.wait());
     Ok(())
+}
+
+/// As on Windows, where a test has a key of its own.
+#[cfg(test)]
+pub(crate) struct OwnKey(pub(crate) UserKey);
+
+#[cfg(test)]
+impl OwnKey {
+    pub(crate) fn new(_name: &str) -> Self {
+        Self(UserKey)
+    }
 }
 
 /// None of these opens a file manager.
