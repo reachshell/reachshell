@@ -421,6 +421,30 @@ async fn invariant_1_the_code_is_not_on_the_screen_before_it_is_typed() {
     assert!(!everything_on(after).contains(&code), "also elsewhere");
 }
 
+/// What the app shows is what its log has. Any key, and the drawn screen, are in the
+/// test of the same name in `reach-gui`.
+#[tokio::test]
+async fn invariant_12_no_shown_fingerprint_has_a_digit() {
+    let relay = start_relay(None).await;
+    let (window, invite) = AppWindow::invited(&relay, None).await;
+    let pending = window.helper(&invite).await;
+    let Screen::Approval(approval) = window.driver.frame(0..usize::MAX).screen else {
+        panic!("no approval");
+    };
+    let shown = approval.device.clone();
+    assert!(!shown.contains(char::is_numeric), "{shown}");
+    window.types(&pending.code().to_string());
+    window.driver.act(Action::Allow);
+    let session = within("approval", pending.approved(&window.helper_logs())).await;
+    within("disconnect", session.unwrap().disconnect()).await;
+    window.over().await;
+    let log = only_log(&window.host_logs());
+    let Record::SessionOpened { device_key, .. } = &log.records[0].1 else {
+        panic!("a log starts with the opening");
+    };
+    assert_eq!(*device_key, shown);
+}
+
 #[tokio::test]
 async fn invariant_5_a_window_that_draws_nothing_ends_the_session() {
     let relay = start_relay(None).await;

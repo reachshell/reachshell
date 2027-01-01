@@ -2998,13 +2998,8 @@ pub(crate) mod tests {
         let app = at_approval(now);
         let device = &approval(&app).device;
         assert_eq!(*device, DeviceKeyFingerprint([7; 32]).to_string());
-        let digest = device.strip_prefix("SHA256:").unwrap();
-        assert_eq!(digest.len(), 43);
-        assert!(
-            digest
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
-        );
+        assert_eq!(device.len(), 79);
+        assert!(device.bytes().all(|b| b.is_ascii_lowercase() || b == b'-'));
     }
 
     #[test]

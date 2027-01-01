@@ -26,6 +26,7 @@ const ISOLATES: [char; 2] = ['\u{2068}', '\u{2069}'];
 fn plain(shown: &str) -> String {
     shown.replace(ISOLATES, "")
 }
+const FINGERPRINT: &str = "Device fingerprint:";
 const PROMPT: &str = "Type the six-digit code your helper tells you, or 'deny':";
 
 fn output(bytes: &[u8]) -> HostEvent {
@@ -489,11 +490,53 @@ fn the_invite_follows_the_warning() {
 fn an_approval_request_shows_who_asks() {
     let shown = render(&request("anna@laptop", false));
     assert!(shown.contains("\"\u{2068}anna@laptop\u{2069}\" (not verified)\n"));
-    assert!(shown.contains("SHA256:"));
+    let device = DeviceKeyFingerprint([7; 32]).to_string();
+    assert_eq!(fingerprint_on(&shown), device);
     assert!(shown.contains("Output from this computer will be sent to an AI service."));
     assert!(shown.ends_with(&format!("{PROMPT}\n")), "{shown}");
     assert!(!shown.contains("administrator"));
     assert!(render(&request("anna", true)).contains("administrator rights"));
+}
+
+/// The fingerprint that a request for approval shows, put together from its lines.
+/// Each of them says what it is, and the second that it goes on.
+fn fingerprint_on(shown: &str) -> String {
+    let lines: Vec<&str> = shown
+        .lines()
+        .filter_map(|line| line.strip_prefix(FINGERPRINT))
+        .collect();
+    let [first, second] = lines[..] else {
+        panic!("not two lines: {shown}");
+    };
+    let first = first.strip_prefix("  ").unwrap();
+    assert!(first.ends_with('-'), "no group ends there: {first}");
+    format!("{first}{}", second.strip_prefix(" +").unwrap())
+}
+
+/// Six digits beside the question for six digits could be typed as the answer
+/// (threat 24), and who holds an invite can try keys until they like the digits.
+#[test]
+fn invariant_12_no_shown_fingerprint_has_a_digit() {
+    let check = |device: [u8; 32]| {
+        let device = DeviceKeyFingerprint(device);
+        let shown = render(&HostEvent::ApprovalRequested {
+            label: "anna".to_owned(),
+            device,
+            elevated: false,
+        });
+        assert!(!shown.contains(char::is_numeric), "{shown}");
+        assert_eq!(fingerprint_on(&shown).parse(), Ok(device));
+        assert!(shown.lines().all(|line| width(line) <= 78), "{shown}");
+    };
+    // Those that read "123456781234…" in base64, as digits in hex, or in ASCII.
+    let base64 = [0xd7, 0x6d, 0xf8, 0xe7, 0xae, 0xfc];
+    check(std::array::from_fn(|at| base64[at % 6]));
+    check(std::array::from_fn(|at| [0x12, 0x34, 0x56][at % 3]));
+    check(std::array::from_fn(|at| b"483921"[at % 6]));
+    for byte in 0..=u8::MAX {
+        check([byte; 32]);
+    }
+    proptest!(|(device: [u8; 32])| check(device));
 }
 
 #[test]
@@ -513,7 +556,7 @@ fn hostile_label_cannot_pass_as_program_output() {
     // Nor does it stand next to what the person has to trust.
     let last = lines.iter().rposition(|l| l.contains('\u{2068}')).unwrap();
     for (at, line) in lines.iter().enumerate() {
-        if line.contains("SHA256:") || *line == PROMPT {
+        if line.starts_with(FINGERPRINT) || *line == PROMPT {
             assert!(at > last + 1, "{shown}");
         }
     }

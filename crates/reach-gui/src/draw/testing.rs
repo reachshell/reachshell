@@ -133,6 +133,8 @@ pub(crate) struct Painted {
     pub(crate) monospace: bool,
     /// Where each of its lines begins.
     pub(crate) lines: Vec<f32>,
+    /// What is on each of them.
+    pub(crate) said: Vec<String>,
 }
 
 pub(crate) struct State {
@@ -572,7 +574,8 @@ fn texts(shape: &Shape, clip: Rect, painted: &mut Vec<Painted>) {
                 clip,
                 ground: Color32::PLACEHOLDER,
                 monospace: family == Some(&egui::FontFamily::Monospace),
-                lines: lines.map(|line| text.pos.y + line.pos.y).collect(),
+                lines: lines.clone().map(|line| text.pos.y + line.pos.y).collect(),
+                said: lines.map(|line| line.text()).collect(),
                 color: if color == Color32::PLACEHOLDER {
                     text.fallback_color
                 } else {

@@ -314,9 +314,9 @@ pub struct ApprovalScreen {
     /// [`Text::NotVerified`] beside it.
     pub label: Shown,
     /// The whole fingerprint of the device key. A plain text because the host
-    /// core computes it: `SHA256:` and base64, so it holds nothing that could
-    /// steer a screen. A helper cannot write it, but it can try keys until it
-    /// likes some of its characters, a code of six digits among them (threat 24).
+    /// core computes it: groups of letters, so it holds nothing that could steer
+    /// a screen and no digit. A helper cannot write it, but it can try keys
+    /// until it likes some of its letters (threat 24).
     pub device: String,
     /// Whether commands will have administrator rights.
     pub elevated: bool,

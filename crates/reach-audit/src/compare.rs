@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
 use data_encoding::{BASE64, HEXLOWER};
+use reach_proto::ids::{DeviceKeyFingerprint, HostKeyFingerprint};
 use reach_proto::limits::MAX_REFUSAL_LEN;
 use reach_proto::transfer::Direction;
 use sha2::{Digest, Sha256};
@@ -190,7 +191,11 @@ pub fn compare(mine: &Verified, theirs: &Verified) -> Result<Comparison, Compare
         notes: Vec::new(),
     };
     for (same, difference) in [
-        (helper.opening.keys == host.opening.keys, Difference::Keys),
+        (
+            helper.opening.host_key == host.opening.host_key
+                && helper.opening.device_key == host.opening.device_key,
+            Difference::Keys,
+        ),
         (
             helper.opening.code == host.opening.code,
             Difference::VerificationCode,
@@ -281,8 +286,10 @@ enum Event<'a> {
 struct Opening<'a> {
     side: &'a Side,
     session_id: &'a str,
-    /// Of the host and of the helper.
-    keys: [&'a str; 2],
+    /// The keys themselves, since a log can have them in the former form. What is
+    /// no fingerprint is the text it is, and the same as no key.
+    host_key: Result<HostKeyFingerprint, &'a str>,
+    device_key: Result<DeviceKeyFingerprint, &'a str>,
     code: &'a str,
     relay: &'a str,
 }
@@ -304,7 +311,9 @@ impl<'a> Opening<'a> {
             }) if !records.any(is_opening) => Ok(Self {
                 side,
                 session_id,
-                keys: [host_key, device_key],
+                host_key: HostKeyFingerprint::from_record(host_key).map_err(|_| host_key.as_str()),
+                device_key: DeviceKeyFingerprint::from_record(device_key)
+                    .map_err(|_| device_key.as_str()),
                 code: verification_code,
                 relay,
             }),

@@ -450,6 +450,18 @@ pub(crate) fn ask(app: &mut App, label: &str, elevated: bool, now: Instant) -> V
     app.event(event, now)
 }
 
+/// Just asked, by the helper that has this key.
+pub(crate) fn asked_with_key(language: Language, device: DeviceKeyFingerprint) -> App {
+    let mut app = invited(language);
+    let event = HostEvent::ApprovalRequested {
+        label: "anna".to_owned(),
+        device,
+        elevated: false,
+    };
+    app.event(event, Instant::now());
+    app
+}
+
 /// Just asked: the code boxes take no keys yet.
 pub(crate) fn asked(language: Language, label: &str) -> App {
     let mut app = invited(language);

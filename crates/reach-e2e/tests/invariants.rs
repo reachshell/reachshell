@@ -16,6 +16,7 @@ use std::time::Duration;
 use data_encoding::BASE64URL_NOPAD;
 #[cfg(windows)]
 use futures_util::StreamExt;
+use reach_audit::Record;
 #[cfg(windows)]
 use reach_client::ipc::LocalSockets;
 #[cfg(windows)]
@@ -23,8 +24,8 @@ use reach_client::ipc::frame::Request;
 use reach_client::{ConnectError, ExecError, Exit, TransferError, open};
 use reach_e2e::{
     AuthReply, Direction, Family, Found, LABEL, Mitm, PATIENCE, RawSsh, Rig, Secret, SshMessage,
-    Terminal, beside_files, content, everything_in, exec, find_private_key, logs, native, process,
-    push_header, read_all, spellings, start_relay, whole, with_hostile_host, within,
+    Terminal, beside_files, content, everything_in, exec, find_private_key, logs, native, only_log,
+    process, push_header, read_all, spellings, start_relay, whole, with_hostile_host, within,
 };
 use reach_host::{Decision, Host, HostConfig, HostEvent, SpendReason};
 use reach_proto::code::VerificationCode;
@@ -1201,6 +1202,48 @@ async fn a_session_that_ends_in_a_pull(leaving: Leaving, occupied: bool) {
     let (ended, ()) = within("the pull", async { tokio::join!(pull, end) }).await;
     assert_eq!(ended, Err(TransferError::Lost), "{leaving:?}");
     assert_eq!(place.everything(), before, "{leaving:?}");
+}
+
+/// What the host person reads in terminal mode is what both logs have, and has no
+/// digit that could be typed as the code. Any key and the crafted ones are in the
+/// tests of the same name in `reach-term` and `reach-gui`.
+#[tokio::test]
+async fn invariant_12_no_shown_fingerprint_has_a_digit() {
+    let mut rig = Rig::start().await;
+    let pending = rig.helper().await;
+    let request = rig.event().await;
+    let shown = reach_term::render(&request);
+    let HostEvent::ApprovalRequested { device, .. } = request else {
+        panic!("no request for approval");
+    };
+    rig.handle.decide(Decision::Code(pending.code())).await;
+    let active = rig.event().await;
+    assert!(matches!(active, HostEvent::SessionActive { .. }));
+    let session = within("approval", pending.approved(&rig.helper_logs())).await;
+    within("disconnect", session.unwrap().disconnect()).await;
+    rig.spent().await;
+
+    let mut read = String::new();
+    for line in shown.lines() {
+        if let Some(part) = line.strip_prefix("Device fingerprint:") {
+            assert!(!part.contains(char::is_numeric), "{shown}");
+            read.push_str(part.trim_start_matches([' ', '+']));
+        }
+    }
+    assert_eq!(read.parse(), Ok(device));
+    for logs in [rig.host_logs(), rig.helper_logs()] {
+        let log = only_log(&logs);
+        let Record::SessionOpened {
+            host_key,
+            device_key,
+            ..
+        } = &log.records[0].1
+        else {
+            panic!("a log starts with the opening");
+        };
+        assert_eq!(*device_key, read);
+        assert_eq!(host_key.parse(), Ok(rig.invite.host_key));
+    }
 }
 
 /// Nothing but the target is ever made, changed or removed, and that only when

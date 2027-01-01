@@ -9,11 +9,12 @@
 
 use std::path::Path;
 
-use data_encoding::{BASE64, HEXLOWER};
+use data_encoding::{BASE64, BASE64_NOPAD, HEXLOWER};
 use reach_audit::{
     AuditWriter, CompareError, Comparison, Difference, Exit, Note, Record, Side, TransferResult,
     Verified, check_opening, compare, verify,
 };
+use reach_proto::ids::{DeviceKeyFingerprint, HostKeyFingerprint};
 use reach_proto::transfer::{Direction, Failure};
 use sha2::{Digest, Sha256};
 
@@ -33,8 +34,8 @@ fn opened(side: Side) -> Record {
     Record::SessionOpened {
         side,
         session_id: "00112233445566778899aabbccddeeff".into(),
-        host_key: "SHA256:host".into(),
-        device_key: "SHA256:device".into(),
+        host_key: HostKeyFingerprint([0xa5; 32]).to_string(),
+        device_key: DeviceKeyFingerprint([0x5a; 32]).to_string(),
         // Sanitised, elevated and of another version on the host's side.
         helper_label: if host { "anna?" } else { "anna\u{7}" }.into(),
         verification_code: "123456".into(),
@@ -42,6 +43,97 @@ fn opened(side: Side) -> Record {
         elevated: host.then_some(true),
         version: if host { "0.2.0" } else { "0.1.0" }.into(),
     }
+}
+
+/// How builds wrote a fingerprint before it had letters only.
+fn former(digest: [u8; 32]) -> String {
+    format!("SHA256:{}", BASE64_NOPAD.encode(&digest))
+}
+
+/// What comparing finds if the host's log names these keys and the helper's the
+/// usual ones, and the other way round, which has to be the same.
+fn with_keys(host_key: &str, device_key: &str) -> Vec<Difference> {
+    let named = |side: Side| {
+        let mut record = opened(side);
+        if let Record::SessionOpened {
+            host_key: host,
+            device_key: device,
+            ..
+        } = &mut record
+        {
+            *host = host_key.to_owned();
+            *device = device_key.to_owned();
+        }
+        log(&[record, closed("over")])
+    };
+    let usual = |side: Side| log(&[opened(side), closed("over")]);
+    let found = compare(&usual(Side::Helper), &named(Side::Host)).unwrap();
+    let turned = compare(&named(Side::Helper), &usual(Side::Host)).unwrap();
+    assert_eq!(found, turned);
+    found.differences
+}
+
+/// One side can be of a build from before the letters, and a log is kept for long.
+#[test]
+fn the_former_form_of_a_fingerprint_names_the_same_key() {
+    let (host, device) = ([0xa5; 32], [0x5a; 32]);
+    let now = HostKeyFingerprint(host).to_string();
+    assert_eq!(with_keys(&former(host), &former(device)), []);
+    assert_eq!(with_keys(&now, &former(device)), []);
+    // Both logs from before.
+    let old = |side: Side| {
+        let mut record = opened(side);
+        if let Record::SessionOpened {
+            host_key,
+            device_key,
+            ..
+        } = &mut record
+        {
+            *host_key = former(host);
+            *device_key = former(device);
+        }
+        log(&[record, closed("over")])
+    };
+    let found = compare(&old(Side::Helper), &old(Side::Host)).unwrap();
+    assert_eq!(found.differences, []);
+}
+
+#[test]
+fn another_key_is_a_difference_in_either_form() {
+    let (host, device) = ([0xa5; 32], [0x5a; 32]);
+    let mut other = device;
+    other[31] ^= 1;
+    let now = HostKeyFingerprint(host).to_string();
+    for device in [
+        former(other),
+        DeviceKeyFingerprint(other).to_string(),
+        // No fingerprint at all.
+        former(device)[..49].to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(with_keys(&now, &device), [D::Keys], "{device}");
+        assert_eq!(with_keys(&former(host), &device), [D::Keys], "{device}");
+    }
+    // The two keys in each other's place.
+    assert_eq!(with_keys(&former(device), &former(host)), [D::Keys]);
+}
+
+/// What is no fingerprint is compared as the text it is.
+#[test]
+fn keys_that_cannot_be_read_are_compared_as_text() {
+    let named = |side: Side, key: &str| {
+        let mut record = opened(side);
+        if let Record::SessionOpened { host_key, .. } = &mut record {
+            *host_key = key.to_owned();
+        }
+        log(&[record, closed("over")])
+    };
+    let compared = |one: &str, other: &str| {
+        let found = compare(&named(Side::Helper, one), &named(Side::Host, other));
+        found.unwrap().differences
+    };
+    assert_eq!(compared("SHA256:host", "SHA256:host"), []);
+    assert_eq!(compared("SHA256:host", "SHA256:hosT"), [D::Keys]);
 }
 
 fn closed(reason: &str) -> Record {
