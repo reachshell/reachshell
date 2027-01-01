@@ -34,7 +34,8 @@
 //! holds that folder, and names every file by where the held folder really is.
 //! There is no terminal, so a program that asks for a password fails.
 //! Standard input is closed, the working directory is the home directory of the
-//! host's user, and the environment is that of the host program: a support session
+//! host's user (for an elevated host on Windows the one that the system names, whatever
+//! the variables say), and the environment is that of the host program: a support session
 //! is about that person's machine as they have set it up. Three things differ. The
 //! relay token is not in it. An elevated host on Windows keeps from its shells the
 //! variables by which .NET, `bash` and `sh` load code ([`shell::loads_code`]), which

@@ -357,7 +357,7 @@ fn own_label() -> io::Result<Label> {
 /// The folder of an elevated host, made with its label unless it is there, and
 /// the path by which it is used.
 ///
-/// It has to be on a built-in drive of this computer with NTFS. Elsewhere what is asked
+/// It has to be on a drive that Windows reports as fixed, with NTFS. Elsewhere what is asked
 /// of the handle can be untrue: a server answers for a share as it likes.
 ///
 /// Programs that are not elevated can write what is above it, so until it is held

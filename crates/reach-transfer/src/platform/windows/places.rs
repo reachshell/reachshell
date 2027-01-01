@@ -106,7 +106,7 @@ pub fn resolved_path(file: &File) -> io::Result<PathBuf> {
 }
 
 /// Whether labels, and what is held, count where an open folder is: whether it is on a
-/// drive that is built into this computer, and with NTFS.
+/// drive that Windows reports as fixed, and with NTFS.
 ///
 /// # Errors
 ///
@@ -400,7 +400,7 @@ mod tests {
 
     #[test]
     fn where_a_folder_is_says_whether_lower_levels_are_kept_out() {
-        // The tests run on a drive that is built in.
+        // The tests run on a fixed drive.
         let dir = tempfile::tempdir().unwrap();
         let held = hold_dir(dir.path()).unwrap();
         assert_eq!(file_system(&held).unwrap(), "NTFS");

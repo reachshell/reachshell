@@ -6,9 +6,10 @@
 /// one is behind a feature of `windows-sys` that nothing else here needs.
 const DRIVE_FIXED: u32 = 3;
 
-/// Whether labels, and what is held, count there: on a drive of this computer that is
-/// built in, and with NTFS. `drive` is what `GetDriveTypeW` says of the drive with a
-/// letter that the folder is on, if it is on one.
+/// Whether labels, and what is held, count there: on a drive that Windows reports as
+/// fixed, and with NTFS. `drive` is what `GetDriveTypeW` says of the drive with a
+/// letter that the folder is on, if it is on one. A USB hard disk is reported as fixed
+/// too (general knowledge, not tried), so this is not the same as built in.
 ///
 /// A share is another computer's: whoever runs that can answer whatever they like.
 /// Of any other file system it is not known here that it enforces labels, ReFS
@@ -22,7 +23,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_built_in_drive_with_ntfs_keeps_lower_levels_out() {
+    fn only_a_fixed_drive_with_ntfs_keeps_lower_levels_out() {
         assert!(keeps_lower_levels_out(Some(DRIVE_FIXED), "NTFS"));
         // On no drive with a letter: a share, or a volume without one.
         assert!(!keeps_lower_levels_out(None, "NTFS"));

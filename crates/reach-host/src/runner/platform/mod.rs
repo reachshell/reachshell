@@ -82,8 +82,9 @@ pub(super) trait OperatingSystem {
     ///
     /// Windows, elevated: programs of the same user that are not elevated are
     /// kept out as well, by an integrity label. The parent is created with it, or
-    /// is there and has it; no link; on a built-in drive with NTFS; and held. The path is where the held
-    /// directory really is, without a link or junction in it.
+    /// is there and has it; no link; on a drive that Windows reports as fixed, with
+    /// NTFS; and held. The path is where the held directory really is, without a link
+    /// or junction in it.
     fn prepare_parent(parent: &Path) -> io::Result<(PathBuf, Self::Parent)>;
 
     /// Creates a run directory for this user only. Fails if it exists. `path` is
