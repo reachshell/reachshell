@@ -637,8 +637,14 @@ fn shows(elevated: bool) -> ShowsFolder {
 
 /// Shows a folder in Explorer. What comes of it nobody is told: Explorer hands the
 /// folder to the one that runs already, and ends with 1 if all went well.
+#[cfg(not(test))]
 pub(crate) fn show_folder(folder: &Path) -> io::Result<()> {
-    command(folder, is_elevated())?.spawn().map(drop)
+    command_of_this_app(folder)?.spawn().map(drop)
+}
+
+/// All of [`show_folder`] but the start.
+fn command_of_this_app(folder: &Path) -> io::Result<Command> {
+    command(folder, is_elevated())
 }
 
 /// No shell and one argument.
@@ -906,12 +912,11 @@ mod tests {
             return;
         }
         assert_eq!(shows_folder(), ShowsFolder::Elevated);
-        // One that is not there, so that nothing opens if the refusal is missing.
         let folder = tempfile::tempdir().unwrap();
-        let refused = show_folder(&folder.path().join("gone")).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
-        let refused = command(folder.path(), is_elevated()).unwrap_err();
-        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        for folder in [folder.path(), &folder.path().join("gone")] {
+            let refused = command_of_this_app(folder).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied);
+        }
     }
 
     /// Has `cmd` write the directory it was started in to a file there, and gives

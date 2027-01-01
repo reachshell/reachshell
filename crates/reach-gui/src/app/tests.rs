@@ -46,12 +46,31 @@ fn over_restart(
     store: Store,
     restart: Restart,
 ) -> Window {
+    over_all(app, hosts, limit, store, restart, FileManager::of_nobody())
+}
+
+fn over_all(
+    app: App,
+    hosts: impl Hosts,
+    limit: Duration,
+    store: Store,
+    restart: Restart,
+    file_manager: FileManager,
+) -> Window {
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
     let driver = Driver::spawn(app, hosts, setup, to_window, || {});
     let settings = Settings::new(store, driver.clone(), Places::nowhere()).unwrap();
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
-    Window::new(driver, effects, settings, ending, restart, Arc::default())
+    Window::new(
+        driver,
+        effects,
+        settings,
+        ending,
+        restart,
+        file_manager,
+        Arc::default(),
+    )
 }
 
 struct Rig {
@@ -393,25 +412,63 @@ async fn the_line_for_the_shell_is_copied_in_the_frame_of_the_press_and_only_the
     assert!(rig.copied().is_empty());
 }
 
-/// No file manager opens here: the folder is not there and cannot be made, since a file
-/// has the name of the one above it.
-#[tokio::test(start_paused = true)]
+/// A session whose logs are in this folder, with this in the place of the file manager,
+/// after a press of the button and the answer to it.
+fn after_show_log_folder(
+    folder: std::path::PathBuf,
+    show: impl Fn(&std::path::Path) -> std::io::Result<()> + Send + Sync + 'static,
+) -> Rig {
+    let (ends, end) = oneshot::channel();
+    let (tell, told) = channel();
+    let file_manager = FileManager::new(move |folder| {
+        let shown = show(folder);
+        tell.send(()).unwrap();
+        shown
+    });
+    let window = over_all(
+        scripted::live_with_logs_in(EN, folder),
+        NeverStarted(end),
+        Duration::ZERO,
+        Store::new(None, None),
+        Restart::of_nobody(),
+        file_manager,
+    );
+    let mut rig = Rig::of(window, ends);
+    assert!(told.try_recv().is_err(), "without a press");
+    rig.press(Text::ShowLogFolder);
+    told.recv_timeout(PATIENCE).expect("nobody was asked");
+    rig
+}
+
+#[tokio::test]
 async fn a_folder_that_was_not_shown_is_said() {
     let place = tempfile::tempdir().unwrap();
-    let file = place.path().join("file");
-    std::fs::write(&file, "").unwrap();
-    let mut rig = Rig::new(scripted::live_with_logs_in(EN, file.join("audit")));
-    rig.press(Text::ShowLogFolder);
-    let end = std::time::Instant::now() + PATIENCE;
-    loop {
-        if matches!(rig.screen(), Screen::Live(live) if live.folder.is_some()) {
-            break;
-        }
-        assert!(std::time::Instant::now() < end, "nothing was reported");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    let fails = |_: &std::path::Path| Err(std::io::ErrorKind::NotFound.into());
+    let mut rig = after_show_log_folder(place.path().to_owned(), fails);
+    rig.until(
+        "nothing was reported",
+        |rig, _| matches!(rig.screen(), Screen::Live(live) if live.folder.is_some()),
+    );
     rig.frame();
     assert!(rig.has(Text::FolderNotShown));
+}
+
+/// The one of the logs, and once.
+#[tokio::test]
+async fn the_file_manager_is_given_the_folder_of_the_logs() {
+    let place = tempfile::tempdir().unwrap();
+    let asked = Arc::<std::sync::Mutex<Vec<_>>>::default();
+    let notes = Arc::clone(&asked);
+    let show = move |folder: &std::path::Path| {
+        notes.lock().unwrap().push(folder.to_owned());
+        Ok(())
+    };
+    let mut rig = after_show_log_folder(place.path().to_owned(), show);
+    for _ in 0..3 {
+        rig.frame();
+    }
+    assert!(!rig.has(Text::FolderNotShown));
+    assert_eq!(*asked.lock().unwrap(), [place.path()]);
 }
 
 /// Start of an app that can be restarted, with this in the place of the system.

@@ -38,8 +38,11 @@ pub(crate) use unix::{
     can_take_from_search_path, command_line_target, create_private_dir, end_signals, has_display,
     is_in_search_path, is_root, launch, make_program, native_options, on_exit, open_lock,
     renderer_setup_printed, say_no_window, search_path, search_system_libraries_only,
-    shipped_program, show_folder, shows_folder, take_from_search_path,
+    shipped_program, shows_folder, take_from_search_path,
 };
+
+#[cfg(all(unix, not(test)))]
+pub(crate) use unix::show_folder;
 
 #[cfg(windows)]
 mod windows;
@@ -49,8 +52,18 @@ pub(crate) use windows::{
     can_take_from_search_path, command_line_target, create_private_dir, end_signals, has_display,
     is_in_search_path, is_root, launch, make_program, native_options, on_exit, open_lock,
     renderer_setup_printed, say_no_window, search_path, search_system_libraries_only,
-    shipped_program, show_folder, shows_folder, take_from_search_path,
+    shipped_program, shows_folder, take_from_search_path,
 };
+
+#[cfg(all(windows, not(test)))]
+pub(crate) use windows::show_folder;
+
+/// What a test build has in the place of the file manager. The real one is not
+/// compiled into it, so that no test can open a window on the computer it runs on.
+#[cfg(test)]
+pub(crate) fn show_folder(_folder: &Path) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
 
 #[cfg(test)]
 pub(crate) mod testing {
@@ -73,5 +86,17 @@ pub(crate) mod testing {
         app.on_exit(None);
         #[cfg(windows)]
         app.on_exit();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The real one is not in it. Asked with a folder that is not there, which the real
+    /// one refuses too, and with another error.
+    #[test]
+    fn a_test_build_has_no_file_manager() {
+        let place = tempfile::tempdir().unwrap();
+        let refused = super::show_folder(&place.path().join("gone")).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::Unsupported);
     }
 }

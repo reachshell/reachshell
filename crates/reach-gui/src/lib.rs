@@ -28,6 +28,7 @@ use app::Window;
 use command_line::Places;
 use life::{Ending, Instance, Restart};
 use settings::Settings;
+use window::FileManager;
 
 const NO_ARGUMENT: &str = "reachshell-app takes no argument except --version.";
 const NOT_AS_ROOT: &str = "reachshell-app does not run as root. In a terminal, use: \
@@ -146,7 +147,8 @@ fn open() -> Over {
     };
     let restart = Restart::new(config_dir, instance, platform::launch);
     let lock = restart.clone();
-    let over = run_window(driver, effects, settings, restart, CLOSE_TIMEOUT, |drawn| {
+    let file_manager = FileManager::new(platform::show_folder);
+    let toolkit = |drawn| {
         eframe::run_native(
             window::TITLE,
             platform::native_options(window::viewport()),
@@ -155,7 +157,16 @@ fn open() -> Over {
                 Ok(Box::new(drawn))
             }),
         )
-    });
+    };
+    let over = run_window(
+        driver,
+        effects,
+        settings,
+        restart,
+        file_manager,
+        CLOSE_TIMEOUT,
+        toolkit,
+    );
     drop(inside);
     // What still waits for the relay or a disk does not hold the program. A
     // connection that is not closed yet goes with the runtime, in moments.
@@ -222,6 +233,7 @@ fn run_window(
     effects: mpsc::Receiver<reach_app::Effect>,
     settings: Settings,
     restart: Restart,
+    file_manager: FileManager,
     limit: Duration,
     toolkit: impl FnOnce(Window) -> eframe::Result,
 ) -> Over {
@@ -233,6 +245,7 @@ fn run_window(
         settings,
         ending.clone(),
         restart,
+        file_manager,
         was_drawn.clone(),
     );
     let ran = toolkit(window);
@@ -412,7 +425,16 @@ mod tests {
             let settings =
                 Settings::new(Store::new(None, None), driver.clone(), Places::nowhere()).unwrap();
             let restart = Restart::of_nobody();
-            let over = run_window(driver.clone(), effects, settings, restart, limit, toolkit);
+            let shows = FileManager::of_nobody();
+            let over = run_window(
+                driver.clone(),
+                effects,
+                settings,
+                restart,
+                shows,
+                limit,
+                toolkit,
+            );
             let has_had_its_time = limit < PATIENCE;
             assert_eq!(driver.has_host(), has_had_its_time, "the host");
             over
@@ -491,6 +513,7 @@ mod tests {
                 effects,
                 settings,
                 restart,
+                FileManager::of_nobody(),
                 PATIENCE,
                 toolkit,
             );

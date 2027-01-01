@@ -13,7 +13,7 @@ use crate::draw;
 use crate::life::{Ending, Restart};
 use crate::platform;
 use crate::settings::{Keep, Settings};
-use crate::window::{Signal, ask_for_the_next_frame, commands_for, show_folder};
+use crate::window::{FileManager, Signal, ask_for_the_next_frame, commands_for};
 
 /// The one window of the app.
 pub(crate) struct Window {
@@ -24,6 +24,7 @@ pub(crate) struct Window {
     /// What it hands on to the disk. Nothing here waits for that.
     settings: Settings,
     restart: Restart,
+    file_manager: FileManager,
     signal: Signal,
     /// Whether the first frame's commands have been sent. Later the place of the
     /// window is the person's business.
@@ -42,11 +43,13 @@ impl Window {
         settings: Settings,
         ending: Ending,
         restart: Restart,
+        file_manager: FileManager,
         was_drawn: Arc<AtomicBool>,
     ) -> Self {
         Self {
             settings,
             restart,
+            file_manager,
             driver,
             effects,
             ending,
@@ -99,7 +102,9 @@ impl Window {
                 Effect::CopyText(text) => ctx.copy_text(text.to_owned()),
                 Effect::ShowFolder(folder) => {
                     let driver = self.driver.clone();
-                    let answer = show_folder(folder, move |report| driver.report(report));
+                    let answer = self
+                        .file_manager
+                        .show(folder, move |report| driver.report(report));
                     if let Some(report) = answer {
                         self.driver.report(report);
                     }

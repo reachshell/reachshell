@@ -2,6 +2,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use egui::ViewportCommand;
@@ -86,19 +87,41 @@ pub(crate) fn commands_for(
     commands
 }
 
-/// Shows a folder in the file manager, on a thread of its own: the other program
-/// can take its time, and "Disconnect" cannot. That thread gives the answer to
-/// `report`. Without a thread the answer is returned.
-#[must_use]
-pub(crate) fn show_folder(
-    folder: PathBuf,
-    report: impl FnOnce(Report) + Send + 'static,
-) -> Option<Report> {
-    let answer =
-        |shown: io::Result<()>| Report::FolderShown(shown.map_err(|error| error.to_string()));
-    let shows = move || report(answer(there_and_shown(&folder, platform::show_folder)));
-    let thread = std::thread::Builder::new().spawn(shows);
-    thread.err().map(|error| answer(Err(error)))
+type Show = dyn Fn(&Path) -> io::Result<()> + Send + Sync;
+
+/// What shows a folder in the file manager. The app is given that of the system, in
+/// `open`, and a test one of its own.
+pub(crate) struct FileManager(Arc<Show>);
+
+impl FileManager {
+    pub(crate) fn new(show: impl Fn(&Path) -> io::Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(show))
+    }
+
+    /// Shows the folder on a thread of its own: the other program can take its time,
+    /// and "Disconnect" cannot. That thread gives the answer to `report`. Without a
+    /// thread the answer is returned.
+    #[must_use]
+    pub(crate) fn show(
+        &self,
+        folder: PathBuf,
+        report: impl FnOnce(Report) + Send + 'static,
+    ) -> Option<Report> {
+        let answer =
+            |shown: io::Result<()>| Report::FolderShown(shown.map_err(|error| error.to_string()));
+        let show = Arc::clone(&self.0);
+        let shows = move || report(answer(there_and_shown(&folder, &*show)));
+        let thread = std::thread::Builder::new().spawn(shows);
+        thread.err().map(|error| answer(Err(error)))
+    }
+}
+
+#[cfg(test)]
+impl FileManager {
+    /// For a test in which nobody asks for it.
+    pub(crate) fn of_nobody() -> Self {
+        Self::new(|_| panic!("nobody asked for it"))
+    }
 }
 
 /// The folder of the audit logs comes with the first host, and the settings offer to
@@ -299,11 +322,9 @@ mod tests {
     #[test]
     fn a_folder_that_cannot_be_shown_is_told_from_another_thread() {
         let (tell, told) = std::sync::mpsc::channel();
-        // It cannot be made either, so no file manager opens.
         let place = tempfile::tempdir().unwrap();
-        let file = place.path().join("file");
-        std::fs::write(&file, "").unwrap();
-        let at_once = show_folder(file.join("audit"), move |report| {
+        let fails = FileManager::new(|_| Err(io::ErrorKind::NotFound.into()));
+        let at_once = fails.show(place.path().to_owned(), move |report| {
             tell.send((report, std::thread::current().id())).unwrap();
         });
         assert!(at_once.is_none());
