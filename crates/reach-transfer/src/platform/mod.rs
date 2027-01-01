@@ -16,6 +16,7 @@ use std::path::{Path, is_separator};
 use reach_proto::transfer::Failure;
 
 mod label;
+pub(crate) use label::labels_in;
 #[cfg(unix)]
 mod unix;
 #[cfg(all(unix, test))]

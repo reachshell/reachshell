@@ -2,7 +2,6 @@
 //! read from the bytes that the system gives back. The calls are in
 //! `windows/label.rs`; this is tested on every system.
 
-#[cfg(any(windows, test))]
 use std::io;
 
 /// `SYSTEM_MANDATORY_LABEL_NO_WRITE_UP`: who has a lower level may not write.
@@ -35,14 +34,11 @@ pub(super) fn directory_descriptor(label: Label) -> io::Result<String> {
 }
 
 /// `SYSTEM_MANDATORY_LABEL_ACE_TYPE`.
-#[cfg(any(windows, test))]
 const LABEL_ENTRY: u8 = 17;
 /// `INHERIT_ONLY_ACE`: the entry is only handed down.
-#[cfg(any(windows, test))]
 const INHERIT_ONLY: u8 = 0x8;
 /// How the SID of an integrity level begins, `S-1-16-…`: the revision, that there
 /// is one number, and the authority.
-#[cfg(any(windows, test))]
 const LEVEL_SID: [u8; 8] = [1, 1, 0, 0, 0, 0, 0, 16];
 
 /// What of `memory`, which begins at the address `start`, lies from the address
@@ -54,7 +50,6 @@ fn from_address(memory: &[u8], start: usize, at: usize) -> Option<&[u8]> {
 
 /// The integrity level whose SID `memory` begins with. An error for any other
 /// SID, and for one that goes on after the end of `memory`.
-#[cfg(any(windows, test))]
 fn level_in_sid(memory: &[u8]) -> io::Result<u32> {
     memory
         .strip_prefix(&LEVEL_SID)
@@ -83,7 +78,6 @@ pub(super) fn level_in_answer(
 /// comes after the entry; `rest` goes on to the end of the list. No label for an
 /// entry that is none of the object itself, and an error for one that does not
 /// hold what it says.
-#[cfg(any(windows, test))]
 fn label_in_entry(rest: &[u8]) -> io::Result<(Option<Label>, &[u8])> {
     let malformed = || io::Error::other("an entry of an access list is malformed");
     let &[kind, flags, low, high] = rest.first_chunk::<4>().ok_or_else(malformed)?;
@@ -105,8 +99,7 @@ fn label_in_entry(rest: &[u8]) -> io::Result<(Option<Label>, &[u8])> {
 
 /// All integrity labels in an access list that apply to the object itself. What
 /// follows the last entry is room that the list does not use.
-#[cfg(any(windows, test))]
-pub(super) fn labels_in(list: &[u8]) -> io::Result<Vec<Label>> {
+pub(crate) fn labels_in(list: &[u8]) -> io::Result<Vec<Label>> {
     // The revision, the size, how many entries there are, and two times padding.
     let (&[_, _, _, _, low, high, _, _], mut rest) = list
         .split_first_chunk::<8>()

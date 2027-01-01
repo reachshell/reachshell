@@ -1064,6 +1064,7 @@ dependencies = [
  "reach-proto",
  "reach-relay",
  "reach-text",
+ "reach-transfer",
  "sha2",
  "tokio-tungstenite",
 ]

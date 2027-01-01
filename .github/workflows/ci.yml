@@ -115,6 +115,7 @@ jobs:
           - ended_note
           - shown_text
           - setup_text
+          - access_list
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name != github.repository
     # libFuzzer is at home on Linux.
     runs-on: ubuntu-latest

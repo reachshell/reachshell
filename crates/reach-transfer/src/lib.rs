@@ -33,6 +33,16 @@ pub use outgoing::Outgoing;
 pub use platform::for_windows as windows;
 pub use stream::Credit;
 
+/// What the fuzz targets reach (docs/engineering/testing.md).
+#[doc(hidden)]
+pub mod fuzzing {
+    /// The integrity labels in an access list of Windows, as the system gives it out;
+    /// `None` if it is malformed. On every system: no call is made.
+    pub fn labels_in(list: &[u8]) -> Option<Vec<crate::windows::Label>> {
+        crate::platform::labels_in(list).ok()
+    }
+}
+
 /// The path that `named` means: itself if it is absolute, otherwise under
 /// `base`. Nothing in it is expanded, and `..` stays as it is written.
 ///
@@ -91,6 +101,16 @@ mod tests {
         let error = blocking::<()>(step).await.unwrap_err();
         assert_eq!(error.to_string(), "a step on the disk did not finish");
         assert!(!format!("{error:?}").contains("foreign-text"), "{error:?}");
+    }
+
+    /// A fuzz target that does not reach its parser finds nothing.
+    #[test]
+    fn the_entry_point_of_the_fuzz_target_reaches_the_parser() {
+        let seed = include_bytes!("../../../fuzz/seeds/access_list/two_labels");
+        let found = fuzzing::labels_in(seed).unwrap();
+        let levels: Vec<u32> = found.iter().map(|label| label.level).collect();
+        assert_eq!(levels, [12288, 8192]);
+        assert!(fuzzing::labels_in(&seed[..seed.len() - 1]).is_none());
     }
 
     #[test]
