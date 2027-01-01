@@ -63,7 +63,9 @@ fn other_programs_are_reached_only_from_the_app_itself() {
             .map(|(_, source)| source.matches(text).count());
         counts.sum()
     };
+    // A checkout on Windows can have its own line ends.
     let lib = std::fs::read_to_string(src.join("lib.rs")).unwrap();
+    let lib = lib.replace("\r\n", "\n");
     let (_, open) = lib.split_once("\nfn open() -> Over {\n").unwrap();
     let (open, _) = open.split_once("\n}\n").unwrap();
     for real in ["platform::show_folder", "platform::launch"] {
