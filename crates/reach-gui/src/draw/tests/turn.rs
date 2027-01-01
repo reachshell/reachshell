@@ -277,9 +277,11 @@ fn a_slow_double_click_on_new_invite_does_not_cancel_it_either() {
     }
 }
 
-/// Whatever screen comes, and whatever was pressed on the one before: what lies under
-/// the pointer then is not pressed by the second press of a slow double click, and is by
-/// one that comes later. "Disconnect" and "Deny" take every press.
+/// Whatever screen comes: a button of it is not pressed by the second press of a slow
+/// double click whose first met a button of another screen in that place, and is by one
+/// that comes later. For each button one other screen is tried, the first that has one
+/// there; all pairs take minutes (they held on 2027-01-01). "Disconnect" and "Deny" take
+/// every press.
 #[test]
 fn no_slow_double_click_presses_what_the_next_screen_has_in_its_place() {
     let words = |text: Text| text.in_language(Language::En);
@@ -308,7 +310,8 @@ fn no_slow_double_click_presses_what_the_next_screen_has_in_its_place() {
             {
                 continue;
             }
-            let before = all.iter().enumerate().find_map(|(before, controls)| {
+            let mut others = all.iter().enumerate().filter(|(other, _)| *other != next);
+            let before = others.find_map(|(before, controls)| {
                 let met = controls.iter().map(|one| one.rect.intersect(control.rect));
                 let met = met.filter(|met| met.width() > 2.0 && met.height() > 2.0);
                 Some((before, met.map(|met| met.center()).next()?))
