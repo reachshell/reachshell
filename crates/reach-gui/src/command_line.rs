@@ -7,6 +7,7 @@ use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 
 use reach_app::{CommandLine, Removed, SetUp};
+use tempfile::{NamedTempFile, PersistError};
 
 use crate::platform::{self, UserKey};
 
@@ -139,10 +140,29 @@ pub(crate) fn set_up(shipped: &Path, target: &Path, may_replace: bool) -> io::Re
         copy.persist(target)?;
         return Ok(SetUp::Done);
     }
-    match copy.persist_noclobber(target) {
-        Ok(_) => Ok(SetUp::Done),
-        Err(refused) if refused.error.kind() == io::ErrorKind::AlreadyExists => Ok(SetUp::FileCame),
-        Err(refused) => Err(refused.error),
+    place_new(copy, target, |copy, target| {
+        copy.persist_noclobber(target).map(drop)
+    })
+}
+
+/// Gives the copy its name, which nothing may have yet. `rename` is the system's way to
+/// do that in one step.
+fn place_new(
+    copy: NamedTempFile,
+    target: &Path,
+    rename: impl FnOnce(NamedTempFile, &Path) -> Result<(), PersistError>,
+) -> io::Result<SetUp> {
+    let named = match rename(copy, target) {
+        // A file system of macOS can lack it, and a second name for the file does not
+        // replace anything either. The first one goes with `file`.
+        Err(PersistError { error, file }) if error.kind() == io::ErrorKind::Unsupported => {
+            std::fs::hard_link(file.path(), target)
+        }
+        named => named.map_err(|refused| refused.error),
+    };
+    match named {
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(SetUp::FileCame),
+        named => named.map(|()| SetUp::Done),
     }
 }
 
@@ -289,6 +309,34 @@ mod tests {
         assert_eq!(look(&mut rig.places), (true, false));
         rig.places.set_up().unwrap();
         assert_eq!(std::fs::read_to_string(&rig.target).unwrap(), "ours");
+    }
+
+    /// A disk image or a share of macOS can be such a one.
+    #[test]
+    fn where_nothing_is_renamed_without_replacing_the_copy_gets_there_all_the_same() {
+        let rig = rig("link");
+        let folder = rig.target.parent().unwrap();
+        std::fs::create_dir(folder).unwrap();
+        let set_up = || {
+            let copy = NamedTempFile::new_in(folder).unwrap();
+            std::fs::write(copy.path(), "ours").unwrap();
+            place_new(copy, &rig.target, |file, _| {
+                // As macOS says it.
+                #[cfg(target_os = "macos")]
+                let error = io::Error::from_raw_os_error(libc::ENOTSUP);
+                #[cfg(not(target_os = "macos"))]
+                let error = io::ErrorKind::Unsupported.into();
+                Err(PersistError { error, file })
+            })
+        };
+        let there = || std::fs::read_to_string(&rig.target).unwrap();
+        let files = || folder.read_dir().unwrap().count();
+        assert_eq!(set_up().unwrap(), SetUp::Done);
+        assert_eq!((there(), files()), ("ours".to_owned(), 1));
+        // What came since stays, here too.
+        std::fs::write(&rig.target, "another").unwrap();
+        assert_eq!(set_up().unwrap(), SetUp::FileCame);
+        assert_eq!((there(), files()), ("another".to_owned(), 1));
     }
 
     /// A profile whose folder no entry can name, and a search path that is no text.

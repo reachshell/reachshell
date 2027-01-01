@@ -301,8 +301,8 @@ fn taken_out(key: UserKey, folder: &Path) -> io::Result<Changed> {
 /// Writes it. Two programs that read and write at once are not kept apart: Windows has
 /// no lock for it.
 ///
-/// A value that is empty now held nothing but the entry, and goes with it: most users who
-/// come here so had none before. Who had an empty one has none now, which names as many
+/// A value that is empty now held nothing but the entry and separators, and goes with it:
+/// most users who come here so had none before. Who had an empty one has none now, which names as many
 /// folders.
 fn write(key: UserKey, changed: Changed) -> io::Result<()> {
     match changed {
