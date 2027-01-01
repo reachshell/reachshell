@@ -28,7 +28,9 @@ use crate::{Language, Text};
 
 /// How long the code boxes take no keys after a request appeared, unless the
 /// person clicks in the window: digits and an Enter meant for another program
-/// must not land in them.
+/// must not land in them. Counted here from when the request came. The window counts the
+/// same time again for "Allow", from the first frame that shows the screen, and that
+/// one is later and decides.
 pub const KEYS_AFTER: Duration = Duration::from_secs(1);
 
 /// How long the button says that the invite was copied.
