@@ -57,7 +57,7 @@ They do have a few entry points that are public only for tests and fuzz targets,
 | Entry point | For |
 |---|---|
 | `reach_host::HostHandle::live_command_tasks` | counting the tasks of commands |
-| `reach_host::HostHandle::plant_a_panic` (and `PanicAt`) | a panic in the task of the next command, transfer or request for information. Only in a build with debug assertions: in a release neither the call nor what it sets is there, and the tests that need it are left out |
+| `reach_host::HostHandle::plant_a_panic` (and `PanicAt`) | a panic in the task of the next command, transfer or request for information, or in the next step of a push on the disk. Only in a build with debug assertions: in a release neither the call nor what it sets is there, and the tests that need it are left out |
 | `reach_relay::RelayCore::usage` (and `Usage`) | counting what the relay holds |
 | `reach_client::ipc::LocalSockets::{serve, serve_until}` | a session process inside the test |
 | `LocalSockets::{request_timeout, stall_limit}` | shorter or longer limits on local clients |
@@ -71,7 +71,7 @@ They do have a few entry points that are public only for tests and fuzz targets,
 | `reach_gui::testing::set_up_command_line`, `reach_gui::testing::remove_command_line` | the copy of the command-line program and its removal, between two paths of the test. Neither comes near the search path |
 | `reach_gui::testing::run_without_a_window` | the app's driver and ways to end, over the real hosts or the caller's, in a program that then exits or panics. It draws nothing and reports no frame, so the frame watch ends a session unless the caller plays the window. The app itself never calls it (`the_app_runs_only_behind_its_window`) |
 
-The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, changes a limit that only the caller's own process lives with, or makes that process fail, and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
+The rule for adding one: only for what a test or fuzz target cannot reach through the public interface; `#[doc(hidden)]`; it reads or counts, changes a limit that only the caller's own process lives with, or makes that process fail, which only a build with debug assertions may have (`a_release_checks_for_overflow_as_the_fuzz_targets_do` refuses them in the release profile), and never switches off or goes around a check (authentication, approval, pinning, a size limit on input); and it is added to this table in the same change.
 
 What holds a step of the product back is no such entry point. The seven there are, a disk that stands still under a transfer (`before_every_step_on_the_disk` in `reach-host`) and under a note (`LocalSockets::before_a_note` in `reach-client`), a process that was started and is not known to the runner yet (`Runner::before_a_group_is_known` in `reach-host`), a shell that is being looked for (`BEFORE_LOOK` in `reach-host`), a command file that is closed and not held yet (`BEFORE_HOLD`, there), one that is held and whose shell is not started yet (`BEFORE_SPAWN`, there), and the folder of an elevated Windows host that was checked and has nothing in it yet (`AFTER_CHECK`, there), are compiled under `cfg(test)` only, and their tests are inside those crates: no program and no other crate can have them.
 

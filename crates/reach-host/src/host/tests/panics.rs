@@ -11,7 +11,9 @@ use sha2::{Digest, Sha256};
 use tokio::time::timeout;
 
 use super::Rig;
-use super::common::{Reply, collect, header, header_for, native, start};
+use russh::ChannelMsg;
+
+use super::common::{PATIENCE, Reply, collect, header, header_for, native, start};
 use crate::runner::tests::{all_gone, both_run, two_processes};
 use crate::{EndReason, HostEvent, PanicAt, SpendReason};
 
@@ -32,7 +34,7 @@ async fn to_the_end(rig: &mut Rig) -> Vec<HostEvent> {
 }
 
 /// What the session says of its end, to the person and in the log.
-fn assert_the_host_failed(events: &[HostEvent], records: &[Record]) {
+fn assert_the_host_failed(events: &[HostEvent], records: &[Record], under: &str) {
     let [
         ..,
         HostEvent::SessionEnded { reason },
@@ -46,7 +48,8 @@ fn assert_the_host_failed(events: &[HostEvent], records: &[Record]) {
     let Some(Record::SessionClosed { reason }) = records.last() else {
         panic!("not closed: {:?}", records.last());
     };
-    assert_eq!(reason, "the host failed");
+    let under = format!("the host failed{under}");
+    assert_eq!(*reason, under);
 }
 
 async fn reply(channel: &mut russh::Channel<russh::client::Msg>) -> Reply {
@@ -104,7 +107,7 @@ async fn invariant_6_a_panic_in_the_task_of_a_command_ends_the_session() {
     let events = to_the_end(&mut rig).await;
     all_gone(&pids);
     let records = rig.records();
-    assert_the_host_failed(&events, &records);
+    assert_the_host_failed(&events, &records, " under command 2");
     for seq in [1, 2] {
         assert!(killed(seq, &records), "{seq}: {records:?}");
         let shown = |event: &HostEvent| matches!(event, HostEvent::CommandFinished { seq: of, exit: Exit::Killed, .. } if *of == seq);
@@ -152,7 +155,7 @@ async fn a_panic_in_the_task_of_a_transfer_ends_the_session() {
 
         let events = to_the_end(&mut rig).await;
         let records = rig.records();
-        assert_the_host_failed(&events, &records);
+        assert_the_host_failed(&events, &records, " under transfer 1");
         let end = records.iter().find_map(|record| match record {
             Record::TransferFinished {
                 result,
@@ -187,7 +190,7 @@ async fn a_panic_before_the_record_ends_the_session_too() {
         assert_eq!(reply(&mut channel).await.exit, Some(125));
         let events = to_the_end(&mut rig).await;
         let records = rig.records();
-        assert_the_host_failed(&events, &records);
+        assert_the_host_failed(&events, &records, "");
         assert_eq!(records.len(), 2, "{records:?}");
     }
 }
@@ -200,5 +203,106 @@ async fn a_task_that_is_lost_ends_the_session() {
     rig.handle.plant_a_panic(PanicAt::Outside);
     let _channel = start(&client, &header(1, 60), b"exit 0").await;
     let events = to_the_end(&mut rig).await;
-    assert_the_host_failed(&events, &rig.records());
+    assert_the_host_failed(&events, &rig.records(), "");
+    assert!(rig.handle.a_request_failed());
+}
+
+/// The line is one of its own, also after output that ended without a new line.
+/// What is kept of much output does not reach to it; the last record of the
+/// session names the command then, as always.
+#[tokio::test]
+async fn the_log_says_that_the_host_failed_whatever_the_command_wrote() {
+    for size in [3, 2 * 1024 * 1024] {
+        let mut rig = Rig::new(None).await;
+        let client = rig.session().await;
+        let dir = tempfile::tempdir().unwrap();
+        let go = dir.path().join("go");
+        let text = if cfg!(windows) {
+            format!(
+                "[Console]::Error.Write('x' * {size})\n\
+                 while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 10 }}\n\
+                 [Console]::Out.WriteLine('spoken')\nStart-Sleep 600\n",
+                go.display()
+            )
+        } else {
+            format!(
+                "head -c {size} /dev/zero | tr '\\0' x >&2\n\
+                 while [ ! -e '{}' ]; do sleep 0.01; done\necho spoken\nsleep 600\n",
+                go.display()
+            )
+        };
+        let mut channel = start(&client, &header(1, 900), text.as_bytes()).await;
+        let mut errors = 0;
+        timeout(PATIENCE, async {
+            while errors < size {
+                if let Some(ChannelMsg::ExtendedData { data, .. }) = channel.wait().await {
+                    errors += data.len();
+                }
+            }
+        })
+        .await
+        .expect("all of standard error");
+        rig.handle.plant_a_panic(PanicAt::Work);
+        std::fs::write(&go, "").unwrap();
+
+        let events = to_the_end(&mut rig).await;
+        let records = rig.records();
+        assert_the_host_failed(&events, &records, " under command 1");
+        let end = records.iter().find_map(|record| match record {
+            Record::CommandFinished {
+                stderr, truncated, ..
+            } => Some((BASE64.decode(stderr.as_bytes()).unwrap(), *truncated)),
+            _ => None,
+        });
+        let (kept, truncated) = end.unwrap();
+        assert_eq!(truncated, size > 3);
+        if !truncated {
+            assert_eq!(
+                String::from_utf8(kept).unwrap(),
+                "xxx\nreachshell: the host failed and ended the session\n"
+            );
+        }
+    }
+}
+
+/// Whatever else is the reason in the end, the program can know that it failed.
+#[tokio::test]
+async fn a_request_that_failed_is_known_also_if_the_log_fails_after_it() {
+    // The session and the start of the command, not its end.
+    let mut rig = Rig::new(Some(2)).await;
+    let client = rig.session().await;
+    assert!(!rig.handle.a_request_failed());
+    rig.handle.plant_a_panic(PanicAt::Work);
+    let _channel = start(&client, &header(1, 60), b"echo spoken").await;
+    assert_eq!(rig.ended().await.0, EndReason::AuditFailed);
+    assert!(rig.handle.a_request_failed());
+}
+
+/// The step owned what it broke: that transfer fails, with a record of it, and the
+/// session goes on.
+#[tokio::test]
+async fn a_panic_in_a_step_on_the_disk_fails_only_that_step() {
+    let mut rig = Rig::new(None).await;
+    let client = rig.session().await;
+    let dir = tempfile::tempdir().unwrap();
+    let push = encode_request(&Request::Push(PushHeader {
+        seq: 1,
+        path: dir.path().join("file").to_str().unwrap().to_owned(),
+        size: 1,
+        force: false,
+    }));
+    rig.handle.plant_a_panic(PanicAt::Disk);
+    let push = String::from_utf8(push).unwrap();
+    let mut channel = start(&client, &push, b"x").await;
+    assert_eq!(reply(&mut channel).await.exit, Some(1));
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    let mut channel = start(&client, &header(2, 60), b"exit 0").await;
+    assert_eq!(reply(&mut channel).await.exit, Some(0));
+    assert!(!rig.handle.a_request_failed());
+    rig.handle.disconnect().await;
+    assert_eq!(rig.ended().await.0, EndReason::HostDisconnected);
+    let io = TransferResult::Failed(Failure::Io);
+    let failed = |record: &Record| matches!(record, Record::TransferFinished { result, .. } if *result == io);
+    assert!(rig.records().iter().any(failed));
 }

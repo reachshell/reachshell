@@ -4,14 +4,15 @@
 //! One in the task of a command, a transfer or a request for information is caught
 //! there and ends the session, like a disconnect: it is known what is missing, and
 //! what the session owes the log, the person and the helper can still be done. The
-//! hook of the program kills first, through [`ends_its_session`], since everything
+//! hook of the program kills first, through [`what_this_panic_ends`], since everything
 //! after that takes a moment.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::{Future, poll_fn};
+use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use crate::runner::Runner;
 
@@ -70,20 +71,78 @@ pub(crate) async fn caught_for<T>(
     .await
 }
 
-/// For a panic hook, before anything else it does: whether the panic ends a
-/// session, and not the program. That is so for the task of a command, a transfer
-/// or a request for information. Everything that session started is killed then,
-/// and nothing is started any more; the rest follows when the panic is caught, so
-/// the hook has to return.
+thread_local! {
+    /// Whether this thread is at a step that [`blocking`] gave it.
+    static AT_A_STEP: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`reach_transfer::blocking`] for the steps of the host core. What becomes of one
+/// that panicked is up to whoever waits for it, as for one that failed: the host
+/// does not start, the transfer or the command fails, or the session ends, if it was
+/// a record of the audit log.
+pub(crate) fn blocking<T: Send + 'static>(
+    step: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = io::Result<T>> + Send {
+    struct AtAStep;
+    impl Drop for AtAStep {
+        fn drop(&mut self) {
+            AT_A_STEP.set(false);
+        }
+    }
+    reach_transfer::blocking(move || {
+        AT_A_STEP.set(true);
+        let _at_a_step = AtAStep;
+        step()
+    })
+}
+
+/// What a panic ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ends {
+    /// One step of the host core on the disk. The host core treats it as one that
+    /// failed.
+    Step,
+    /// The session: it was the task of a command, a transfer or a request for
+    /// information. Everything the session started is killed already, and no command
+    /// is started any more. The rest follows when the panic is caught.
+    Session,
+    /// The program: a part of it is missing, and nobody knows which.
+    Program,
+}
+
+/// For a panic hook, before anything else it does: what the panic ends, with the
+/// kill if that is the session. Unless it is the program, the hook has to return.
 #[must_use]
-pub fn ends_its_session() -> bool {
-    // No runner can be had from a thread that is ending, which works for none.
+pub fn what_this_panic_ends() -> Ends {
+    // A thread that is ending works for nobody.
+    if AT_A_STEP.try_with(Cell::get) == Ok(true) {
+        return Ends::Step;
+    }
     let runner = WORKS_FOR.try_with(|runner| runner.try_borrow().ok()?.clone());
     let Ok(Some(runner)) = runner else {
-        return false;
+        return Ends::Program;
     };
     runner.kill_all();
-    true
+    Ends::Session
+}
+
+/// Whether the task of a request panicked, and under what: `command 2`. That is not
+/// known of one that was lost, or had no record yet. The first stays.
+#[derive(Clone, Default)]
+pub(crate) struct Failed(Arc<OnceLock<Option<String>>>);
+
+impl Failed {
+    pub(crate) fn set(&self, under: Option<String>) {
+        let _ = self.0.set(under);
+    }
+
+    pub(crate) fn is_set(&self) -> bool {
+        self.0.get().is_some()
+    }
+
+    pub(crate) fn under(&self) -> Option<&str> {
+        self.0.get()?.as_deref()
+    }
 }
 
 #[cfg(test)]
@@ -107,17 +166,32 @@ mod tests {
         let place = tempfile::tempdir().unwrap();
         let runner = Runner::in_directory(&place.path().join("files")).unwrap();
         let runner = Arc::new(runner);
-        assert!(!ends_its_session());
+        assert_eq!(what_this_panic_ends(), Ends::Program);
         let work = async {
             tokio::task::yield_now().await;
-            assert!(ends_its_session());
+            assert_eq!(what_this_panic_ends(), Ends::Session);
             panic!("foreign text");
         };
         let mut ended = pin!(caught_for::<()>(&runner, work));
         let pending = poll_fn(|cx| std::task::Poll::Ready(ended.as_mut().poll(cx).is_pending()));
         assert!(pending.await);
-        assert!(!ends_its_session(), "said between two steps of it");
+        assert_eq!(what_this_panic_ends(), Ends::Program, "between two polls");
         assert_eq!(ended.await, Err(Panicked));
-        assert!(!ends_its_session(), "said after its panic");
+        assert_eq!(what_this_panic_ends(), Ends::Program, "after its panic");
+    }
+
+    /// A thread for steps does other work afterwards.
+    #[test]
+    fn only_a_step_of_the_host_core_ends_just_itself() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            assert_eq!(blocking(what_this_panic_ends).await.unwrap(), Ends::Step);
+            assert!(blocking(|| panic!("foreign text")).await.is_err());
+            let other = reach_transfer::blocking(what_this_panic_ends);
+            assert_eq!(other.await.unwrap(), Ends::Program);
+        });
     }
 }

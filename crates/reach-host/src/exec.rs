@@ -56,7 +56,7 @@ use tokio::time::timeout;
 use crate::audit::AuditLog;
 use crate::channels::{Channels, Request, Work};
 use crate::events::{Backlog, HostEvent};
-use crate::panics::caught_for;
+use crate::panics::{Failed, caught_for};
 use crate::planted::{PanicAt, Planted};
 use crate::progress::Progress;
 use crate::runner::{Chunk, CommandSpec, RunError, Runner};
@@ -113,8 +113,9 @@ refusals! {
 
 /// What the record of a command and the live view have at the end of its standard
 /// error if the host failed under it. The format of the log has no field for that.
-/// The helper does not get the line: it could lack output that the log has, and the
-/// two would differ.
+/// The log keeps only the start of much output, and then not this line; the last
+/// record of the session always names the command. The helper does not get the line:
+/// it could lack output that the log has, and the two would differ.
 const HOST_FAILED: &str = "reachshell: the host failed and ended the session\n";
 
 impl Refusal {
@@ -172,19 +173,22 @@ pub(crate) enum Fault {
     Panicked,
 }
 
-/// Counts a command's task for as long as it exists.
-struct LiveTask(Arc<AtomicUsize>);
+/// Counts a command's task for as long as it exists, and notices if it is lost.
+struct LiveTask(Arc<AtomicUsize>, Failed);
 
 impl LiveTask {
-    fn new(count: Arc<AtomicUsize>) -> Self {
+    fn new(count: Arc<AtomicUsize>, failed: Failed) -> Self {
         count.fetch_add(1, Ordering::SeqCst);
-        Self(count)
+        Self(count, failed)
     }
 }
 
 impl Drop for LiveTask {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::SeqCst);
+        if std::thread::panicking() {
+            self.1.set(None);
+        }
     }
 }
 
@@ -208,6 +212,7 @@ pub(crate) struct Commands {
     /// The tasks that exist.
     pub(crate) live: Arc<AtomicUsize>,
     pub(crate) planted: Planted,
+    pub(crate) failed: Failed,
 }
 
 /// A piece of output on its way to the helper.
@@ -352,6 +357,8 @@ struct Output {
     seq: u64,
     stdout: OutputDigest,
     stderr: OutputDigest,
+    /// Whether standard error has begun a line and not ended it.
+    in_a_line: bool,
     skipped: u64,
 }
 
@@ -361,6 +368,7 @@ impl Output {
             seq,
             stdout: OutputDigest::new(),
             stderr: OutputDigest::new(),
+            in_a_line: false,
             skipped: 0,
         }
     }
@@ -370,6 +378,7 @@ impl Output {
     fn pass(&mut self, (stderr, bytes): &Piece, commands: &Commands) {
         if *stderr {
             self.stderr.update(bytes);
+            self.in_a_line = bytes.last().map_or(self.in_a_line, |&last| last != b'\n');
         } else {
             self.stdout.update(bytes);
         }
@@ -413,6 +422,17 @@ pub(crate) struct Open {
     pub(crate) transfer: Option<Moving>,
 }
 
+impl Open {
+    /// Which request it is, in the words of the audit log.
+    fn under(&self) -> Option<String> {
+        let command = self
+            .command
+            .as_ref()
+            .map(|of| format!("command {}", of.seq));
+        command.or_else(|| Some(format!("transfer {}", self.transfer.as_ref()?.seq)))
+    }
+}
+
 /// A transfer that is under way.
 pub(crate) struct Moving {
     pub(crate) seq: u64,
@@ -439,7 +459,7 @@ impl Commands {
 
     /// The task of a request, counted from here to its end.
     pub(crate) fn task(self, request: Request) -> impl Future<Output = ()> + Send + 'static {
-        let live = LiveTask::new(self.live.clone());
+        let live = LiveTask::new(self.live.clone(), self.failed.clone());
         async move {
             let _live = live;
             self.planted.here(PanicAt::Outside);
@@ -477,11 +497,15 @@ impl Commands {
     /// session ends whatever becomes of the rest.
     async fn panicked(&self, mut open: Open, wire: Wire, permit: Arc<OwnedSemaphorePermit>) {
         self.runner.kill_all();
+        self.failed.set(open.under());
         self.fault(Fault::Panicked);
         tracing::error!("the task of a request panicked, the session ends");
         let mut status = EXIT_REACHSHELL_ERROR;
         let mut rest = Vec::new();
         if let Some(output) = &mut open.command {
+            if output.in_a_line {
+                output.pass(&(true, Bytes::from_static(b"\n")), self);
+            }
             let line = Bytes::from_static(HOST_FAILED.as_bytes());
             output.pass(&(true, line), self);
             // Whether it is recorded and shown changes nothing here.

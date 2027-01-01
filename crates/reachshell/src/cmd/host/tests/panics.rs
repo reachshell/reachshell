@@ -160,6 +160,14 @@ async fn helper(
             "core" => falls.send(()).unwrap(),
             #[cfg(debug_assertions)] // No other build can plant one.
             "request" => host.plant_a_panic(reach_host::PanicAt::Work),
+            #[cfg(debug_assertions)]
+            "disk" => {
+                host.plant_a_panic(reach_host::PanicAt::Disk);
+                let (from, to) = (folder.join("from"), folder.join("to"));
+                std::fs::write(&from, "content").unwrap();
+                let pushed = session.push(&from, to.to_str().unwrap(), false).await;
+                assert!(pushed.is_err() && !to.exists());
+            }
             _ => {}
         }
         let text = if place == "screen" {
@@ -168,7 +176,12 @@ async fn helper(
             "echo spoken".to_owned()
         };
         let (out, _taken) = mpsc::channel(64);
-        let _ = session.exec(None, &text, limit, out).await;
+        let ran = session.exec(None, &text, limit, out).await;
+        if place == "disk" {
+            // The session went on.
+            ran.unwrap();
+            host.disconnect().await;
+        }
     };
     tokio::join!(runs, fails);
 }
@@ -256,7 +269,12 @@ fn invariant_6_a_panic_of_the_front_end_ends_the_commands_and_the_program() {
     let (status, said) = panics_in("screen");
     let status = status.expect("the program hangs");
     assert_eq!(status.code(), Some(1), "{said}");
-    assert!(said.contains(PROGRAM_FAILED), "{said}");
+    // No more than that: something a command left behind can have got away, and let
+    // the helper in by another way (threat 12).
+    let sentence = "reachshell: an error in this program ended the host and, if there was one, \
+                    the session; the helper has no access to this computer through reachshell \
+                    any more\n";
+    assert!(said.ends_with(sentence), "{said}");
 }
 
 #[test]
@@ -275,4 +293,42 @@ fn a_session_that_ends_by_a_panic_is_no_success() {
     let status = status.expect("the program hangs");
     assert_eq!(status.code(), Some(1), "{said}");
     assert!(!said.contains(PROGRAM_FAILED), "{said}");
+}
+
+/// As in the app: the transfer fails, and the session goes on until somebody ends it.
+#[cfg(debug_assertions)]
+#[test]
+fn a_panic_in_a_step_on_the_disk_fails_only_that_step() {
+    let (status, said) = panics_in("disk");
+    let status = status.expect("the program hangs");
+    assert_eq!(status.code(), Some(0), "{said}");
+    assert!(said.contains("planted.rs"), "{said}");
+    assert!(!said.contains(PROGRAM_FAILED), "{said}");
+}
+
+/// Nobody may take the words, and nobody sees any more what the commands do.
+#[tokio::test]
+async fn invariant_5_a_panic_disconnects_before_it_says_anything() {
+    let folder = tempfile::tempdir().unwrap();
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: folder.path().join("host"),
+        command_files: Some(folder.path().join("command_files")),
+    };
+    let (_streams, near) = mpsc::channel(1);
+    let (host, _events) = Host::start_with(config, Streams { near, falls: None })
+        .await
+        .unwrap();
+    let (goes_on, waits) = std::sync::mpsc::channel::<()>();
+    let panics = host.clone();
+    std::thread::spawn(move || {
+        disconnects_and_says(Some(&panics), || {
+            // Words that nobody takes.
+            let _ = waits.recv_timeout(PATIENCE * 4);
+        });
+    });
+    let closed = timeout(PATIENCE / 3, host.closed()).await;
+    assert!(closed.is_ok(), "the host goes on while it is said");
+    drop(goes_on);
 }

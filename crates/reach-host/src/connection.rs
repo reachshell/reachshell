@@ -28,6 +28,7 @@ use crate::channels::{Channels, Request};
 use crate::events::{Backlog, EndReason, HostEvent};
 use crate::exec::{Commands, Fault};
 use crate::invite_state::{InviteState, SpendReason};
+use crate::panics::Failed;
 use crate::planted::Planted;
 use crate::policy::AdmissionPolicy;
 use crate::progress::{Progress, STREAM_PROGRESS_BYTES};
@@ -153,6 +154,7 @@ pub(crate) struct Setup {
     /// The command tasks that exist.
     pub(crate) live_tasks: Arc<AtomicUsize>,
     pub(crate) planted: Planted,
+    pub(crate) failed: Failed,
     /// Records the log takes before it fails, for the tests of a failing disk.
     #[cfg(test)]
     pub(crate) audit_records: Option<usize>,
@@ -381,8 +383,14 @@ where
         running.tasks.shutdown().await;
     }
     let mut outcome = outcome;
+    let mut reason = reason_text(outcome.end).to_owned();
+    if outcome.end == EndReason::HostFailed
+        && let Some(under) = link.session.as_ref().and_then(|setup| setup.failed.under())
+    {
+        reason = format!("{reason} under {under}");
+    }
     if let Some(log) = running.log.take()
-        && log.close(reason_text(outcome.end)).await.is_err()
+        && log.close(&reason).await.is_err()
     {
         // The host person is not to believe in a record that is not there,
         // whatever else ended the session.
@@ -533,6 +541,7 @@ impl FrontEnd<'_> {
                         backlog: setup.backlog.clone(),
                         live: setup.live_tasks.clone(),
                         planted: setup.planted.clone(),
+                        failed: setup.failed.clone(),
                         elevated,
                         handle: connection.handle.clone(),
                         channels: running.channels.clone(),

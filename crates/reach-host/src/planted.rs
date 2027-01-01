@@ -13,6 +13,8 @@ pub enum PanicAt {
     /// Once a command has written something, or a transfer has moved a block of
     /// its file.
     Work,
+    /// In a step on the disk of a push, on the thread of that step.
+    Disk,
     /// Outside of what looks after the request, so that only the task is lost.
     Outside,
 }

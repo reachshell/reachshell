@@ -69,7 +69,7 @@ A transfer that fails is shown and logged and does not count as refused; a heade
 
 Nothing that protects the host person waits for the helper: ending the session, killing, the audit records and the events come first, and what is still meant for the helper is sent afterwards, within a time limit.
 
-A command, a transfer or a request for information whose task panics ends the session in the same way, in the app and in terminal mode: kill, the end of the open record, the event, and then the end for the helper (the threat model, [What a panic does](threat-model.md#what-a-panic-does)).
+A command, a transfer or a request for information whose task panics ends the session in the same way, in the app and in terminal mode: kill, the end of the open record, the event, and then the end for the helper. A step on the disk that panics only fails, in both (the threat model, [What a panic does](threat-model.md#what-a-panic-does)).
 
 ### Host core and front end
 
@@ -338,8 +338,8 @@ crates/
                command runner, transfers. Emits events; knows no UI. What both
                executables say on standard error at their end is here too
                (`say_where_it_panicked`, `say_on_standard_error`), and what
-               tells their panic hooks whether a panic ends only its session
-               (`ends_its_session`): it is the one crate below both.
+               tells their panic hooks what a panic ends, a step, the session or
+               the program (`what_this_panic_ends`): it is the one crate below both.
   reach-client    helper core: SSH client role, session process, local IPC.
   reach-term      terminal front end over reach-host events (`host --no-gui`):
                the lines, markers and wrapping of the terminal over the rules of

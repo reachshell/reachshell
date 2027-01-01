@@ -9,9 +9,11 @@
 
 use std::io::{self, ErrorKind};
 use std::process::ExitCode;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use reach_host::{EndReason, Host, HostConfig, HostEvent, HostEvents, HostHandle, caught};
+use reach_host::{Ends, Host, HostConfig, HostEvent, HostEvents, HostHandle, caught};
 use reach_term::{CLOSE_TIMEOUT, Events, check_terminal, require_width, run as front_end};
 use tokio::io::{AsyncBufRead, AsyncWrite, BufReader};
 use tokio::task::unconstrained;
@@ -26,7 +28,7 @@ const NO_WINDOW: &str =
 const NOT_CLOSED: &str = "the host did not close in time; check that nothing the helper started \
 is still running";
 const PROGRAM_FAILED: &str = "an error in this program ended the host and, if there was one, the \
-session; the helper has no access to this computer any more";
+session; the helper has no access to this computer through reachshell any more";
 /// The exit code of a host that will not start.
 const WILL_NOT_START: u8 = 2;
 
@@ -53,14 +55,31 @@ pub(crate) fn run(args: HostArgs) -> ExitCode {
     on_a_runtime(serve(config))
 }
 
-/// Says where a panic was. It unwinds then, and whoever catches it ends the host,
-/// or the session if it is that of a request.
+/// The host of this program, for its panic hook.
+static HOST: OnceLock<HostHandle> = OnceLock::new();
+/// Whether there was a panic that ends the host.
+static PANICKED: AtomicBool = AtomicBool::new(false);
+
+/// Has every panic say where it was, and one that is not dealt with in the host core
+/// end the host: a part of it is missing, and nobody knows which. The panic unwinds
+/// then, and the program ends in order.
 fn catches_panics() {
     std::panic::set_hook(Box::new(|panic| {
-        // Kills what the session started, before the words, which can take a second.
-        let _ = reach_host::ends_its_session();
-        reach_host::say_where_it_panicked(panic);
+        // In this order: what ends just the session kills in this call.
+        let ends_the_host = reach_host::what_this_panic_ends() == Ends::Program;
+        PANICKED.fetch_or(ends_the_host, Ordering::SeqCst);
+        disconnects_and_says(HOST.get().filter(|_| ends_the_host), || {
+            reach_host::say_where_it_panicked(panic);
+        });
     }));
+}
+
+/// The words can take a second, and a helper's command would go on for as long.
+fn disconnects_and_says(host: Option<&HostHandle>, say: impl FnOnce()) {
+    if let Some(host) = host {
+        host.disconnect_now();
+    }
+    say();
 }
 
 /// The whole time of the host.
@@ -89,8 +108,6 @@ struct Watched<'a> {
 struct Reached {
     invited: bool,
     refused: bool,
-    /// The session ended because the host failed.
-    failed: bool,
 }
 
 impl Reached {
@@ -98,9 +115,6 @@ impl Reached {
         match event {
             HostEvent::InviteReady { .. } => self.invited = true,
             HostEvent::RelayFailed { .. } => self.refused = true,
-            HostEvent::SessionEnded {
-                reason: EndReason::HostFailed,
-            } => self.failed = true,
             _ => {}
         }
     }
@@ -172,6 +186,8 @@ async fn attend(
     screen: impl AsyncWrite + Unpin,
     interrupt: impl Future<Output = ()>,
 ) -> ExitCode {
+    // There is one in a program.
+    let _ = HOST.set(handle.clone());
     let mut reached = Reached::default();
     // Caught here and not by the runtime, which would wait for the keyboard.
     let ran = caught(front_end(
@@ -196,8 +212,15 @@ async fn attend(
     // with a command still running.
     handle.disconnect().await;
     let closed = timeout(CLOSE_TIMEOUT, handle.closed()).await.is_ok();
-    let ran = ran.ok().filter(|_| !handle.has_failed());
-    let (code, why) = report(ran, &reached, closed_at_return, closed);
+    let failed = handle.has_failed() || PANICKED.load(Ordering::SeqCst);
+    let ran = ran.ok().filter(|_| !failed);
+    let (code, why) = report(ran, reached.served(), closed_at_return, closed);
+    let code = if handle.a_request_failed() {
+        // The screen has said why, or what else ended the session.
+        code.max(1)
+    } else {
+        code
+    };
     if let Some(why) = why {
         output::complain(why);
     }
@@ -205,10 +228,10 @@ async fn attend(
 }
 
 /// The exit code of a host that has run, and what there is still to say. `ran` is
-/// what the front end came back with, and none if it or the host core panicked.
+/// what the front end came back with, and none if a panic ended the host.
 fn report(
     ran: Option<io::Result<()>>,
-    reached: &Reached,
+    served: bool,
     closed_at_return: bool,
     closed: bool,
 ) -> (u8, Option<String>) {
@@ -219,13 +242,7 @@ fn report(
         return (1, Some(PROGRAM_FAILED.to_owned()));
     };
     let (code, why) = ended(ran);
-    let code = match code {
-        _ if !reached.served() => WILL_NOT_START,
-        // The screen has said why.
-        0 if reached.failed => 1,
-        code => code,
-    };
-    (code, why)
+    (if served { code } else { WILL_NOT_START }, why)
 }
 
 fn ended(ran: io::Result<()>) -> (u8, Option<String>) {
@@ -288,17 +305,9 @@ mod tests {
         assert!(!said.contains("foreign-text-or-a-secret"), "{said}");
     }
 
-    fn served() -> Reached {
-        Reached {
-            invited: true,
-            ..Reached::default()
-        }
-    }
-
     #[test]
     fn a_host_that_did_not_close_in_time_is_never_silent() {
-        let report =
-            |ran, at_return, in_the_end| report(Some(ran), &served(), at_return, in_the_end);
+        let report = |ran, at_return, in_the_end| report(Some(ran), true, at_return, in_the_end);
         let ok = || Ok(());
         let late = || Err(std::io::Error::from(ErrorKind::TimedOut));
         assert_eq!(report(ok(), true, true), (0, None));
@@ -345,8 +354,7 @@ mod tests {
 
     #[test]
     fn a_host_that_never_reached_its_relay_or_was_refused_did_not_start() {
-        let never = Reached::default();
-        let report = |ran, at_return| report(Some(ran), &never, at_return, true);
+        let report = |ran, at_return| report(Some(ran), false, at_return, true);
         assert_eq!(report(Ok(()), true), (WILL_NOT_START, None));
         // What else went wrong is still said, and a command that may still run
         // matters more.
@@ -358,18 +366,12 @@ mod tests {
 
     #[test]
     fn a_host_that_panicked_is_no_success_and_says_so() {
-        for reached in [served(), Reached::default()] {
-            let (code, said) = report(None, &reached, true, true);
+        for served in [true, false] {
+            let (code, said) = report(None, served, true, true);
             assert_eq!((code, said.as_deref()), (1, Some(PROGRAM_FAILED)));
         }
         // What may still run matters more.
-        let (code, said) = report(None, &served(), true, false);
+        let (code, said) = report(None, true, true, false);
         assert_eq!((code, said.as_deref()), (1, Some(NOT_CLOSED)));
-        // Of one request: the live view has said it.
-        let mut reached = served();
-        reached.note(&HostEvent::SessionEnded {
-            reason: EndReason::HostFailed,
-        });
-        assert_eq!(report(Some(Ok(())), &reached, true, true), (1, None));
     }
 }

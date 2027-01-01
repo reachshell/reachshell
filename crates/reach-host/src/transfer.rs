@@ -37,13 +37,14 @@ use reach_proto::limits::{
     TRANSFER_IDLE_LIMIT,
 };
 use reach_proto::transfer::{ACK, Direction, Failure, PullHeader, PushHeader, REPLACED_LINE};
-use reach_transfer::{Credit, Incoming, Outgoing, blocking, resolve};
+use reach_transfer::{Credit, Incoming, Outgoing, resolve};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tokio::time::timeout;
 
 use crate::events::HostEvent;
 use crate::exec::{Commands, Fault, Moving, Open, Piece, Refusal, Wire, reason, send};
+use crate::panics::blocking;
 use crate::planted::PanicAt;
 use crate::runner::working_directory;
 
@@ -524,7 +525,9 @@ impl Commands {
                 Ok(Ok(Arrival::End(sha256))) => break Ok(sha256),
                 Ok(Err(failure)) | Err(failure) => break Err(failure),
             };
+            let planted = self.planted.clone();
             (incoming, *moved) = on_disk(move || {
+                planted.here(PanicAt::Disk);
                 incoming.write(&bytes)?;
                 let written = incoming.written();
                 Ok((incoming, written))

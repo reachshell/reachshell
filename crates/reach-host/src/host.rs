@@ -29,7 +29,6 @@ use reach_proto::limits::{
     MAX_EXTRA_CONNECTIONS, RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN,
     SESSION_ID_LEN,
 };
-use reach_transfer::blocking;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::Config;
@@ -46,7 +45,7 @@ use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
 use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
-use crate::panics::caught;
+use crate::panics::{Failed, blocking, caught};
 #[cfg(debug_assertions)]
 use crate::planted::PanicAt;
 use crate::planted::Planted;
@@ -71,6 +70,7 @@ pub struct HostHandle {
     runner: Arc<Runner>,
     done: watch::Receiver<bool>,
     live_tasks: Arc<AtomicUsize>,
+    failed: Failed,
     #[cfg(debug_assertions)]
     planted: Planted,
 }
@@ -130,6 +130,13 @@ impl HostHandle {
         self.runner.kill_all();
         self.stop.send_replace(true);
         self.runner.wait_for_starts();
+    }
+
+    /// Whether the task of a request panicked, whatever else the end of the session
+    /// has as its reason.
+    #[must_use]
+    pub fn a_request_failed(&self) -> bool {
+        self.failed.is_set()
     }
 
     /// Whether the host core ended by a panic. Everything it started is killed
@@ -264,10 +271,12 @@ pub(crate) async fn launch<C: Connector>(
     let backlog = Backlog::default();
     let live_tasks = Arc::new(AtomicUsize::new(0));
     let planted = Planted::default();
+    let failed = Failed::default();
     let setup = Arc::new(Setup {
         backlog: backlog.clone(),
         live_tasks: live_tasks.clone(),
         planted: planted.clone(),
+        failed: failed.clone(),
         runner: runner.clone(),
         audit_dir,
         session_id: identity.session_id,
@@ -331,6 +340,7 @@ pub(crate) async fn launch<C: Connector>(
         runner,
         done,
         live_tasks,
+        failed,
         #[cfg(debug_assertions)]
         planted,
     };

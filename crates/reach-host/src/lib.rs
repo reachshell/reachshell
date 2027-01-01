@@ -43,7 +43,7 @@ pub use events::{EndReason, HostEvent, HostEvents, MAX_EVENT_BACKLOG_BYTES};
 pub use host::{Host, HostHandle};
 pub use invite_state::{InviteState, SpendReason};
 pub use last_words::{say_on_standard_error, say_where_it_panicked};
-pub use panics::{Panicked, caught, ends_its_session};
+pub use panics::{Ends, Panicked, caught, what_this_panic_ends};
 #[doc(hidden)]
 pub use planted::PanicAt;
 pub use platform::{
