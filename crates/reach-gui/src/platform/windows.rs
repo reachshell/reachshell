@@ -14,7 +14,7 @@ use std::ptr;
 use std::sync::Arc;
 
 use eframe::egui_wgpu::WgpuSetupCreateNew;
-use reach_app::search_path::{with_entry, without_entry};
+use reach_app::search_path::{MOST_OF_PATH, can_be_entry, fits, with_entry, without_entry};
 use reach_app::{Elevation, SearchPath, ShowsFolder};
 use reach_host::is_elevated;
 use windows_sys::Win32::Foundation::{
@@ -279,7 +279,7 @@ pub(crate) fn is_in_search_path(key: UserKey, folder: &Path) -> bool {
 /// there, or as two.
 fn entry(folder: &Path) -> io::Result<&str> {
     let text = folder.to_str().filter(|_| folder.is_absolute());
-    text.filter(|text| !text.contains([';', '%', '"', '\0']))
+    text.filter(|text| can_be_entry(text))
         .ok_or_else(|| error(ERROR_BAD_PATHNAME))
 }
 
@@ -306,9 +306,6 @@ impl UserKey {
     /// Where the system keeps the variables of this user.
     pub(crate) const ENVIRONMENT: Self = Self("Environment");
 }
-
-/// As long as a variable can be, in units and with the zero behind it.
-const MOST_OF_PATH: usize = 32_767;
 
 /// The user's part of the search path as it stands there, its variables not filled in,
 /// and the type of the value. One that is not there is empty, and of the type Windows
@@ -363,10 +360,10 @@ pub(crate) fn user_path(key: UserKey) -> io::Result<(String, u32)> {
 ///
 /// It cannot be written, or is longer than a variable can be. Then it is as it was.
 pub(crate) fn set_user_path(key: UserKey, value: &str, kind: u32) -> io::Result<()> {
-    let value = with_zero(OsStr::new(value))?;
-    if value.len() > MOST_OF_PATH {
+    if !fits(value) {
         return Err(error(ERROR_BAD_ENVIRONMENT));
     }
+    let value = with_zero(OsStr::new(value))?;
     write_path(key, &value, kind)?;
     if key == UserKey::ENVIRONMENT {
         // On a thread of its own, since each window may take its time. If there is none,

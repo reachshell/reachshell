@@ -29,6 +29,23 @@ pub fn without_entry(path: &str, entry: &str) -> Option<String> {
     (others.len() < all.count()).then(|| others.join(";"))
 }
 
+/// Whether a folder stays one entry and itself there. A `;` would make two of it, `%`
+/// stands around the name of a variable, and a quotation mark is taken out.
+#[must_use]
+pub fn can_be_entry(folder: &str) -> bool {
+    !folder.is_empty() && !folder.contains([';', '%', '"', '\0'])
+}
+
+/// As long as a variable of Windows can be, in units of UTF-16 and with the zero behind
+/// it.
+pub const MOST_OF_PATH: usize = 32_767;
+
+/// Whether the path is no longer than that.
+#[must_use]
+pub fn fits(path: &str) -> bool {
+    path.encode_utf16().count() < MOST_OF_PATH
+}
+
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
@@ -101,6 +118,24 @@ mod tests {
             let both = with(&other);
             assert_eq!(both, format!("{other};{OURS}"));
             assert_eq!(without_entry(&both, OURS).as_deref(), Some(&*other));
+        }
+    }
+
+    #[test]
+    fn a_folder_that_would_be_read_as_another_cannot_be_an_entry() {
+        assert!(can_be_entry(OURS));
+        for odd in ["", r"C:\a;b", r"C:\%TEMP%\a", "C:\\a\"b", "C:\\a\0b"] {
+            assert!(!can_be_entry(odd), "{odd:?}");
+        }
+    }
+
+    /// In units, of which a letter can have two, and not in bytes or letters.
+    #[test]
+    fn a_path_is_as_long_as_a_variable_can_be_at_the_most() {
+        for (letter, units) in [("x", 1), ("ä", 1), ("\u{1f600}", 2)] {
+            let most = letter.repeat((MOST_OF_PATH - 1) / units);
+            assert!(fits(&most));
+            assert!(!fits(&format!("{most}{letter}")));
         }
     }
 
