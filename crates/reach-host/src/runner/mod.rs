@@ -64,7 +64,6 @@ use reach_audit::Exit;
 use reach_proto::exec::Shell;
 use reach_proto::limits::{CLEAN_UP_LIMIT, MAX_COMMAND_LEN};
 use reach_proto::relay::TOKEN_VARIABLE;
-use reach_transfer::blocking;
 use tempfile::TempPath;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -74,6 +73,8 @@ use tokio::time::Instant;
 use platform::{Group as _, OperatingSystem as _, Os, Process, Spawned as _};
 pub use run_dir::Leftover;
 use run_dir::RunDir;
+
+use crate::panics::blocking;
 
 /// Most bytes of output in one [`Chunk`].
 const CHUNK_LEN: usize = 32 * 1024;

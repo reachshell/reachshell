@@ -510,6 +510,27 @@ fn a_running_command_dies_with_the_host(end: impl FnOnce(&mut Terminal)) {
         .path();
     let verified = reach_audit::verify(&log).unwrap();
     assert!(verified.closed, "the host closed its log before it exited");
+    assert_no_command_files(&world);
+}
+
+/// The directory of the command files and its lock go with the host.
+fn assert_no_command_files(world: &World) {
+    let parent = world.dir.path().join("reachshell/command_files");
+    let left = std::fs::read_dir(parent).unwrap();
+    let left: Vec<_> = left.map(|entry| entry.unwrap().file_name()).collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn an_ordinary_end_leaves_no_directory_of_command_files() {
+    let Some(world) = World::new() else {
+        return;
+    };
+    let mut terminal = host(&world, 80);
+    let _ = terminal.invite();
+    terminal.signal(Signal::INT);
+    assert_eq!(terminal.end().code(), Some(0), "{}", terminal.quiet());
+    assert_no_command_files(&world);
 }
 
 #[test]

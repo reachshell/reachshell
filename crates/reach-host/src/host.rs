@@ -19,7 +19,7 @@
 
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, SessionId};
@@ -29,7 +29,6 @@ use reach_proto::limits::{
     MAX_EXTRA_CONNECTIONS, RECONNECT_BACKOFF_INITIAL, RECONNECT_BACKOFF_MAX, SECRET_LEN,
     SESSION_ID_LEN,
 };
-use reach_transfer::blocking;
 use russh::keys::ssh_key::private::Ed25519Keypair;
 use russh::keys::{HashAlg, PrivateKey};
 use russh::server::Config;
@@ -46,6 +45,10 @@ use crate::connector::{Connector, ConnectorError, RelayConnector};
 use crate::entropy::{EntropyError, random};
 use crate::events::{Backlog, HostEvent, HostEvents};
 use crate::invite_state::{InviteState, SpendReason};
+use crate::panics::{Failed, blocking, caught};
+#[cfg(debug_assertions)]
+use crate::planted::PanicAt;
+use crate::planted::Planted;
 use crate::policy::{AdmissionPolicy, InvitePolicy};
 use crate::runner::{RunError, Runner, is_elevated};
 use crate::ssh::server_config;
@@ -67,14 +70,61 @@ pub struct HostHandle {
     runner: Arc<Runner>,
     done: watch::Receiver<bool>,
     live_tasks: Arc<AtomicUsize>,
+    failed: Failed,
+    #[cfg(debug_assertions)]
+    planted: Planted,
+}
+
+/// A panic hook's hold on a running host. It does not keep the host, nor the
+/// directory of its command files, which goes with the last [`HostHandle`].
+pub struct HookHandle {
+    runner: Weak<Runner>,
+    stop: Weak<watch::Sender<bool>>,
+    failed: Failed,
+}
+
+impl HookHandle {
+    /// The host failed: [`HostHandle::disconnect_now`], and the reason in the audit
+    /// log and in the last event is that, not that somebody ended it. Does nothing
+    /// for a host that is gone.
+    pub fn fail_now(&self) {
+        let Some(runner) = self.runner.upgrade() else {
+            return;
+        };
+        runner.kill_all();
+        // Before the session hears that it is to end.
+        self.failed.set(None);
+        if let Some(stop) = self.stop.upgrade() {
+            stop.send_replace(true);
+        }
+        runner.wait_for_starts();
+    }
 }
 
 impl HostHandle {
+    /// For the panic hook of a program that lives on until the host has ended.
+    #[must_use]
+    pub fn for_a_panic_hook(&self) -> HookHandle {
+        HookHandle {
+            runner: Arc::downgrade(&self.runner),
+            stop: Arc::downgrade(&self.stop),
+            failed: self.failed.clone(),
+        }
+    }
+
     /// The command tasks that exist, for the tests of their bound.
     #[doc(hidden)]
     #[must_use]
     pub fn live_command_tasks(&self) -> usize {
         self.live_tasks.load(Ordering::SeqCst)
+    }
+
+    /// Has the next request of the helper panic here, for the tests of what comes of
+    /// it. No release build has this.
+    #[cfg(debug_assertions)]
+    #[doc(hidden)]
+    pub fn plant_a_panic(&self, at: PanicAt) {
+        self.planted.plant(at);
     }
 
     /// Answers the approval request. Ignored if none is open.
@@ -118,12 +168,27 @@ impl HostHandle {
         self.runner.wait_for_starts();
     }
 
+    /// Whether the task of a request panicked, or [`HookHandle::fail_now`] said that
+    /// something else did, whatever the end of the session has as its reason.
+    #[must_use]
+    pub fn had_a_panic(&self) -> bool {
+        self.failed.is_set()
+    }
+
+    /// Whether the host core ended by a panic. Everything it started is killed
+    /// then, its audit log is not closed, and no event says that it is over.
+    #[must_use]
+    pub fn has_failed(&self) -> bool {
+        self.done.has_changed().is_err() && !*self.done.borrow()
+    }
+
     /// Resolves once the host core has fully stopped: everything is killed, the
-    /// audit log is closed and the last event is sent. Keep taking events while
+    /// audit log is closed and the last event is sent, or it has
+    /// [failed](Self::has_failed). Keep taking events while
     /// waiting, or the host waits for the front end first.
     pub async fn closed(&self) {
         let mut done = self.done.clone();
-        // An error means the task is gone, which is just as closed.
+        // An error means that it failed, which is just as closed.
         let _ = done.wait_for(|&done| done).await;
     }
 }
@@ -241,9 +306,13 @@ pub(crate) async fn launch<C: Connector>(
 
     let backlog = Backlog::default();
     let live_tasks = Arc::new(AtomicUsize::new(0));
+    let planted = Planted::default();
+    let failed = Failed::default();
     let setup = Arc::new(Setup {
         backlog: backlog.clone(),
         live_tasks: live_tasks.clone(),
+        planted: planted.clone(),
+        failed: failed.clone(),
         runner: runner.clone(),
         audit_dir,
         session_id: identity.session_id,
@@ -293,9 +362,15 @@ pub(crate) async fn launch<C: Connector>(
     };
     let owned = runner.clone();
     tokio::spawn(async move {
-        core.serve(connector, text, taken).await;
+        let served = caught(core.serve(connector, text, taken)).await;
         owned.kill_all();
-        finished.send_replace(true);
+        // Before the word: the directory of the command files goes with the last of
+        // these, and the program can end at once then.
+        drop(owned);
+        // Dropped without a word it says that the host core failed.
+        if served.is_ok() {
+            finished.send_replace(true);
+        }
     });
 
     let handle = HostHandle {
@@ -304,6 +379,9 @@ pub(crate) async fn launch<C: Connector>(
         runner,
         done,
         live_tasks,
+        failed,
+        #[cfg(debug_assertions)]
+        planted,
     };
     Ok((handle, HostEvents::new(received, backlog)))
 }

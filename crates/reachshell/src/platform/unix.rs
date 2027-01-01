@@ -11,6 +11,10 @@ use rustix::fs::{Dir, Mode, OFlags};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+/// Nothing to do: neither system looks beside the program for a library that is
+/// asked for by its bare name.
+pub(crate) fn search_system_libraries_only() {}
+
 /// A path without what is no name at its end: a `.`, if it is there.
 pub(crate) fn without_no_name(path: &[u8]) -> &[u8] {
     path.strip_suffix(b".").unwrap_or(path)

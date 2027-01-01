@@ -67,9 +67,20 @@ pub(crate) fn install(driver: &Driver) -> io::Result<()> {
 /// runtime, which catches a panic, nobody would notice. The host is disconnected
 /// before anything else is tried, since nothing after that is sure to work.
 ///
+/// Except where it is known what is missing, and the host core deals with it. A
+/// panic in the task of a command, a transfer or a request for information ends the
+/// session, of which everything is killed here. To end the program would make that
+/// no safer, and would lose the end of the log and the screen that says what
+/// happened. A step of the host core on the disk fails by itself, as in terminal
+/// mode.
+///
 /// The hook that was there before is not called: it writes what the panic said, and
 /// that can quote anything, a helper's text or a secret among it.
 fn ends_by_panic(panic: &PanicHookInfo<'_>) {
+    // In this order: a session is killed in the call, before the words.
+    if reach_host::what_this_panic_ends() != reach_host::Ends::Program {
+        return reach_host::say_where_it_panicked(panic);
+    }
     disconnects_and_says(DRIVER.get(), || reach_host::say_where_it_panicked(panic));
     std::process::exit(PANICKED);
 }

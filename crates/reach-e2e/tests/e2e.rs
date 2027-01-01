@@ -635,3 +635,46 @@ async fn relay_with_access_token_end_to_end() {
     assert_eq!(said.ended, Ok(Exit::Code(0)));
     assert_eq!(said.stdout, b"hello\n");
 }
+
+/// The host fails under a command and a transfer. What its log has of them fits
+/// what an honest helper's has.
+#[cfg(debug_assertions)] // A panic can be planted in no other build.
+#[tokio::test]
+async fn the_logs_of_a_session_in_which_the_host_failed_agree() {
+    for what in ["command", "push", "pull"] {
+        let mut rig = Rig::start().await;
+        let session = rig.session().await;
+        let (here, there) = (rig.dir.path().join("here"), rig.dir.path().join("there"));
+        std::fs::write(&here, vec![7; 3 * TRANSFER_BLOCK]).unwrap();
+        let (from, to) = (here.to_str().unwrap(), there.to_str().unwrap());
+        rig.handle.plant_a_panic(reach_host::PanicAt::Work);
+        match what {
+            "command" => {
+                let slow = native("echo begun; sleep 600", "'begun'; Start-Sleep 600");
+                let ran = exec(&session, slow, Duration::from_secs(900)).await;
+                assert!(
+                    matches!(ran.ended, Ok(Exit::Killed) | Err(ExecError::Lost)),
+                    "{ran:?}"
+                );
+            }
+            "push" => drop(
+                within("a push", session.push(&here, to, false))
+                    .await
+                    .unwrap_err(),
+            ),
+            _ => drop(
+                within("a pull", session.pull(from, &there, false))
+                    .await
+                    .unwrap_err(),
+            ),
+        }
+        let (_, ended, _) = rig.spent().await;
+        assert_eq!(ended, Some(EndReason::HostFailed), "{what}");
+        within("disconnect", session.disconnect()).await;
+        assert!(!there.exists(), "{what}");
+
+        let found = compare(&only_log(&rig.helper_logs()), &only_log(&rig.host_logs())).unwrap();
+        assert_eq!(found.differences, [], "{what}");
+        assert_eq!(found.notes, [Note::CutShort { seq: 1 }], "{what}");
+    }
+}
