@@ -124,7 +124,8 @@ impl LogFile {
 }
 
 /// The names in `directory` of the logs of the helper's side, of the session whose ID
-/// begins with `id8` if that is given. At most one more than [`LOGS_LOOKED_AT`], which
+/// begins with `id8` if that is given, and every other that a file system may take for such
+/// a name: under one of those the writer of a log still finds it. At most one more than [`LOGS_LOOKED_AT`], which
 /// says that there are too many. None of a directory that is not there yet.
 ///
 /// # Errors
@@ -142,13 +143,21 @@ pub(crate) fn names(directory: &Path, id8: Option<&str>) -> io::Result<Vec<OsStr
     };
     entries
         .map(|entry| Ok(entry?.file_name()))
-        .filter(|name| name.as_ref().map_or(true, |name| ends_with(name, &end)))
+        .filter(|name| name.as_ref().map_or(true, |name| can_end_with(name, &end)))
         .take(LOGS_LOOKED_AT.saturating_add(1))
         .collect()
 }
 
-fn ends_with(name: &OsStr, end: &str) -> bool {
-    name.as_encoded_bytes().ends_with(end.as_bytes())
+/// Whether a file system can take `name` for one that ends with `end`, which is ASCII. Some
+/// make no difference between letters of either case, and each has rules of its own for which
+/// other characters are the same; so a name with any of those counts.
+fn can_end_with(name: &OsStr, end: &str) -> bool {
+    let name = name.as_encoded_bytes();
+    let its_end = name.len().checked_sub(end.len());
+    !name.is_ascii()
+        || its_end
+            .and_then(|start| name.get(start..))
+            .is_some_and(|its_end| its_end.eq_ignore_ascii_case(end.as_bytes()))
 }
 
 /// The first characters of a session ID, as the name of its log has them.
@@ -473,6 +482,55 @@ mod tests {
         let other = "20270102T101112Z-00000000-helper.jsonl";
         write(&directory, other, &[ours()]);
         assert_eq!(both(&directory), [Err("none"), Ok(other.to_owned())]);
+    }
+
+    /// A file system can take two names for one: that of macOS usually does so for letters of
+    /// either case and for some others. The writer of a log asks it for the name that it gave,
+    /// and finds the log under each of these. They are looked at as names, so that it does
+    /// not matter what the file system of this test does.
+    #[test]
+    fn a_name_that_can_stand_for_that_of_a_log_is_one() {
+        let (_temp, directory) = logs();
+        for (name, this_run, other) in [
+            (NAME, true, true),
+            ("20270102T101112Z-3fa9c1d2-HELPER.jsonl", true, true),
+            ("20270102T101112Z-3fa9c1d2-helper.JsonL", true, true),
+            ("20270102t101112z-3FA9C1D2-helper.jsonl", true, true),
+            // U+017F is an `s`, U+212A a `k`, and a letter can have its mark apart.
+            ("20270102T101112Z-3fa9c1d2-helper.j\u{17f}onl", true, true),
+            ("\u{212a}", true, true),
+            ("e\u{301}", true, true),
+            ("20270102T101112Z-00000000-HELPER.jsonl", false, true),
+            ("20270102T101112Z-3fa9c1d2-HOST.jsonl", false, false),
+            ("20270102T101112Z-3fa9c1d2-helper.jsonl.bak", false, false),
+            ("-helper.jsonl", false, true),
+            ("x", false, false),
+        ] {
+            let path = directory.join(name);
+            fs::write(&path, "").unwrap();
+            let listed = [Some("3fa9c1d2"), None].map(|id8| names(&directory, id8).unwrap().len());
+            let told = [usize::from(this_run), usize::from(other)];
+            assert_eq!(listed, told, "{name}");
+            fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_real_log_renamed_to_a_name_that_can_stand_for_its_own_is_not_passed_over() {
+        for renamed in [
+            "20270102T101112Z-3fa9c1d2-HELPER.jsonl",
+            "20270102T101112Z-3FA9C1D2-helper.jsonl",
+            "20270102T101112Z-3fa9c1d2-helper.j\u{17f}onl",
+        ] {
+            let (_temp, directory) = logs();
+            write(&directory, renamed, &[ours()]);
+            write(&directory, LATER, &[ours()]);
+            assert_eq!(
+                both(&directory),
+                [Err("several"), Err("several")],
+                "{renamed}"
+            );
+        }
     }
 
     /// Nothing says which of them the session process wrote.
