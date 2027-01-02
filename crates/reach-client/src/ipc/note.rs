@@ -40,6 +40,11 @@ const SUFFIX: &str = ".ended";
 /// lock or note is named so.
 const BESIDE_PREFIX: &str = ".note-";
 const BESIDE_SUFFIX: &str = ".ended-tmp";
+/// How often a note is moved into place, and the pause in between: what has the
+/// old one open and lets nobody replace it is waited for, for less than half a
+/// second.
+const MOVES: u32 = 10;
+const BETWEEN_MOVES: Duration = Duration::from_millis(50);
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -58,7 +63,9 @@ impl Note {
 
 impl LocalSockets {
     /// Writes the note of the session `name`, over an older one, readable by
-    /// its owner only. A link in its place is replaced, not followed.
+    /// its owner only. A link in its place is replaced, not followed. An older one
+    /// that is open is replaced too, and whoever reads it goes on with it; where
+    /// that is refused, it is tried again for less than half a second.
     ///
     /// Blocking file I/O, as the others here are.
     ///
@@ -82,8 +89,20 @@ impl LocalSockets {
         let mut file = beside(&directory)?;
         file.write_all(&text)?;
         file.as_file().sync_all()?;
-        file.persist(path).map_err(|failed| failed.error)?;
-        Ok(())
+        // An open handle would count as somebody who has the new note open.
+        let (file, written) = file.keep().map_err(|failed| failed.error)?;
+        drop(file);
+        // Over an old note that is open to be read, too. `persist` is refused there
+        // on Windows; `rename` then asks for the replacement that is not.
+        let moved = move_into_place(
+            || fs::rename(&written, &path),
+            platform::is_held_open,
+            || std::thread::sleep(BETWEEN_MOVES),
+        );
+        if moved.is_err() {
+            let _ = fs::remove_file(&written);
+        }
+        moved
     }
 
     /// The note of the session `name`, which is then gone. Of several that ask
@@ -217,6 +236,22 @@ fn beside(directory: &Path) -> io::Result<tempfile::NamedTempFile> {
         .prefix(BESIDE_PREFIX)
         .suffix(BESIDE_SUFFIX)
         .tempfile_in(directory)
+}
+
+/// Moves, and again after a pause if the refusal is one that `can_pass`. The last
+/// refusal is what is returned.
+fn move_into_place(
+    mut moves: impl FnMut() -> io::Result<()>,
+    can_pass: impl Fn(&io::Error) -> bool,
+    mut pause: impl FnMut(),
+) -> io::Result<()> {
+    for _ in 1..MOVES {
+        match moves() {
+            Err(error) if can_pass(&error) => pause(),
+            done => return done,
+        }
+    }
+    moves()
 }
 
 /// The note at `path`, read by `reader`, which is then gone.
@@ -445,6 +480,91 @@ mod tests {
         let mut text = Vec::new();
         reader.read_to_end(&mut text).unwrap();
         assert_eq!(parse(&text).unwrap().message, "old");
+    }
+
+    /// A refusal that can pass is waited for, and not for ever: what was refused
+    /// last is told. One that cannot pass is told at once.
+    #[test]
+    fn a_note_that_is_kept_out_for_too_long_is_told_as_an_error() {
+        const _: () = assert!(BETWEEN_MOVES.as_millis() * (MOVES as u128) <= 500);
+        let held = |error: &io::Error| error.kind() == io::ErrorKind::PermissionDenied;
+        let (mut moves, mut pauses) = (0, 0);
+        let refused = move_into_place(
+            || {
+                moves += 1;
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+            held,
+            || pauses += 1,
+        );
+        assert!(held(&refused.unwrap_err()));
+        assert_eq!((moves, pauses), (10, 9));
+
+        let (mut moves, mut pauses) = (0, 0);
+        let other = move_into_place(
+            || {
+                moves += 1;
+                Err(io::ErrorKind::NotFound.into())
+            },
+            held,
+            || pauses += 1,
+        );
+        assert_eq!(other.unwrap_err().kind(), io::ErrorKind::NotFound);
+        assert_eq!((moves, pauses), (1, 0));
+
+        let mut moves = 0;
+        let moved = move_into_place(
+            || {
+                moves += 1;
+                if moves == 3 {
+                    return Ok(());
+                }
+                Err(io::ErrorKind::PermissionDenied.into())
+            },
+            held,
+            || {},
+        );
+        assert!(moved.is_ok());
+        assert_eq!(moves, 3);
+    }
+
+    /// A program that lets nobody replace what it reads, as a virus scanner can.
+    #[cfg(windows)]
+    #[test]
+    fn a_note_that_nobody_may_replace_is_waited_for_and_then_told() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        /// `FILE_SHARE_READ` alone: neither written nor renamed nor deleted.
+        const READ_ONLY: u32 = 1;
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (directory, path) = left(&sockets, "old");
+        let hold = || {
+            let mut options = fs::File::options();
+            options
+                .read(true)
+                .share_mode(READ_ONLY)
+                .open(&path)
+                .unwrap()
+        };
+
+        // Longer than it is tried.
+        let held = hold();
+        let refused = sockets.leave_note("one", ErrorKind::Lost, "new");
+        assert!(platform::is_held_open(&refused.unwrap_err()));
+        assert_eq!(names(&directory), ["one.ended"]);
+        drop(held);
+        assert_eq!(sockets.read_note("one").unwrap().1, "old");
+
+        // For a moment.
+        let held = hold();
+        let lets_go = std::thread::spawn(move || {
+            std::thread::sleep(2 * BETWEEN_MOVES);
+            drop(held);
+        });
+        left(&sockets, "new");
+        lets_go.join().unwrap();
+        assert_eq!(taken(&sockets).as_deref(), Some("new"));
     }
 
     /// What is none is still removed, and is not put back.

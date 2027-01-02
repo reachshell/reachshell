@@ -7,7 +7,8 @@ use reach_transfer::windows::{Label, NO_WRITE_UP};
 mod unix;
 #[cfg(unix)]
 pub(crate) use unix::{
-    Listener, Place, create_private_dir, machine_name, open_own_file, open_to_others, user_name,
+    Listener, Place, create_private_dir, is_held_open, machine_name, open_own_file, open_to_others,
+    user_name,
 };
 
 /// Whether a named pipe owned by `owner` was made by somebody the process of
@@ -54,7 +55,8 @@ fn pipe_is_elevated(owner: &str, user: &str, label: Option<Label>, own: u32) -> 
 mod windows;
 #[cfg(windows)]
 pub(crate) use windows::{
-    Listener, Place, create_private_dir, machine_name, open_own_file, open_to_others, user_name,
+    Listener, Place, create_private_dir, is_held_open, machine_name, open_own_file, open_to_others,
+    user_name,
 };
 
 #[cfg(test)]

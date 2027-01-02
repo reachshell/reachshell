@@ -60,6 +60,15 @@ pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Whether a file may not have been replaced because somebody has it open. The
+/// system says the same where the user has no right to it.
+pub(crate) fn is_held_open(refused: &io::Error) -> bool {
+    matches!(
+        refused.raw_os_error(),
+        Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+    )
+}
+
 pub(crate) fn user_name() -> Option<String> {
     std::env::var("USERNAME").ok()
 }
@@ -89,6 +98,7 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// `READ_CONTROL`: only to ask an object for its owner and label.
 const READ_CONTROL: u32 = 0x0002_0000;
 const ERROR_ACCESS_DENIED: i32 = 5;
+const ERROR_SHARING_VIOLATION: i32 = 32;
 const ERROR_PIPE_BUSY: i32 = 231;
 /// Pause while every instance of a pipe is taken, and the first one after a
 /// client could not be accepted.

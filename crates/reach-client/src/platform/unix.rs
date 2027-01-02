@@ -53,6 +53,12 @@ pub(crate) fn open_own_file(path: &Path) -> io::Result<File> {
     }
 }
 
+/// Whether a file could not be replaced because somebody has it open. That keeps
+/// nobody from it here.
+pub(crate) fn is_held_open(_refused: &io::Error) -> bool {
+    false
+}
+
 /// Whether it is a regular file that only `user`, or root, can have written.
 fn written_only_by(found: &Metadata, user: u32) -> bool {
     found.is_file() && found.uid() == user && !open_to_others(found)
