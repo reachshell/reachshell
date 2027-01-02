@@ -326,11 +326,14 @@ impl Counts {
     /// The end of a transfer names its number and not its way, and the helper
     /// chooses the numbers. If two under one number go both ways, a whole file
     /// counts as sent and a failed one as broken off: nothing that may have left
-    /// this computer is left out.
+    /// this computer is left out. A file that replaced another was sent only if none under
+    /// that number came here, where the host core replaces. A helper's own computer has
+    /// files that one from the host replaces.
     pub(crate) fn transfer_ended(&mut self, seq: u64, result: &TransferResult, size: u64) {
         let going = |way| self.running.iter().position(|one| *one == (seq, way));
         let from_here = going(Direction::FromHost);
-        let Some(at) = going(Direction::ToHost).or(from_here) else {
+        let to_here = going(Direction::ToHost);
+        let Some(at) = to_here.or(from_here) else {
             return;
         };
         self.running.remove(at);
@@ -341,6 +344,9 @@ impl Counts {
                 }
             }
             TransferResult::Done if from_here.is_some() => self.sent = self.sent.saturating_add(1),
+            TransferResult::Replaced if to_here.is_none() => {
+                self.sent = self.sent.saturating_add(1);
+            }
             TransferResult::Done | TransferResult::Replaced => {
                 self.received = self.received.saturating_add(1);
             }

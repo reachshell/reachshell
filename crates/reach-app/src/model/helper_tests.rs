@@ -2991,6 +2991,35 @@ fn records_become_rows_and_counts() {
     assert_eq!(counts(&app), expected);
 }
 
+/// A file that replaces another goes either way: here the one that is replaced can be on the
+/// helper's own computer.
+#[test]
+fn a_file_that_replaced_another_counts_for_the_way_it_went() {
+    let now = Instant::now();
+    let replaced = |seq| Record::TransferFinished {
+        seq,
+        result: TransferResult::Replaced,
+        size: 1,
+        sha256: String::new(),
+    };
+    let mut app = at_work(now);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    let all = [
+        (9000, opened()),
+        (8000, file(1, Direction::FromHost)),
+        (7000, replaced(1)),
+    ];
+    nothing(&app.helper(records(MINE, all), now));
+    let counts = |app: &App| {
+        let counts = work_screen(app).counts.clone().unwrap();
+        (counts.files_to_other, counts.files_from_other)
+    };
+    assert_eq!(counts(&app), (0, 1));
+    let back = [(6000, file(2, Direction::ToHost)), (5000, replaced(2))];
+    nothing(&app.helper(records(MINE, back), now));
+    assert_eq!(counts(&app), (1, 1));
+}
+
 #[test]
 fn a_long_log_says_that_it_is_being_read() {
     let now = Instant::now();
