@@ -9,7 +9,8 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-# For the ends of commands and transfers, which some events carry.
+# For the ends of commands and transfers, which some events carry, and the records
+# of a helper's log.
 reach-audit = { workspace = true }
 # The helper's side: what a session name may be, and later the sessions themselves.
 reach-client = { workspace = true }

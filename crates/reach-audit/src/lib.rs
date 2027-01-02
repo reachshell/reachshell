@@ -18,7 +18,7 @@ mod writer;
 
 pub use compare::{CompareError, Comparison, Difference, Note, check_opening, compare};
 pub use follow::{FollowError, Follower, Following};
-pub use record::{Exit, OutputDigest, Record, Side, TransferResult};
+pub use record::{Exit, OutputDigest, Record, Side, TransferResult, kept_output};
 pub use stamp::utc_stamp;
 #[doc(hidden)]
 pub use verify::verify_reader;

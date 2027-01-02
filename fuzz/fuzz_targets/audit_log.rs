@@ -1,9 +1,11 @@
 //! The audit log, as it is verified whole and as it is followed while it grows: a log
-//! file is whatever someone left on the disk.
+//! file is whatever someone left on the disk. What was followed goes into the work view
+//! of the app, which has a bound for what it keeps.
 #![no_main]
 
 use data_encoding::HEXLOWER;
 use libfuzzer_sys::fuzz_target;
+use reach_app::{VIEW_KEPT_BYTES, work_view_keeps};
 use reach_audit::{
     AuditError, FollowError, Follower, MAX_LINE_LEN, Record, check_opening, verify_reader,
 };
@@ -85,6 +87,7 @@ fn follow(mut log: &[u8], cuts: &[u8]) {
     let closed = matches!(records.last(), Some((_, Record::SessionClosed { .. })));
     assert_eq!(follower.closed(), closed);
     assert_eq!(out, records);
+    assert!(work_view_keeps(&out) <= VIEW_KEPT_BYTES);
 }
 
 /// `data` with its own first line once more at its end: a session that is opened

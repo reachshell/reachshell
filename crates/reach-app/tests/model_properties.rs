@@ -15,12 +15,15 @@ use reach_app::{
     Action, App, CommandLine, Control, Effect, Elevation, InviteState, Language, Margin, Offer,
     Presence, Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetUp, SetupAtStart, Shown,
     ShowsFolder, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
+    work_view_keeps,
 };
-use reach_audit::{Exit, TransferResult};
+use reach_audit::{Exit, MAX_LINE_LEN, OutputDigest, Record, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
 use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
-use reach_proto::limits::{MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS};
+use reach_proto::limits::{
+    AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN,
+};
 use reach_proto::setup::RelaySetup;
 use reach_proto::transfer::Direction;
 use reach_text::{Begin, Kind, LineStep, Piece};
@@ -1672,5 +1675,105 @@ proptest! {
             let found = shown.iter().find(|(shown, _)| *shown == seq);
             prop_assert!(found.is_some_and(|(_, lines)| *lines == lines_of(&text)), "#{seq}");
         }
+    }
+}
+
+/// A record of a log, by how it is made: one that fails is printed, and its text
+/// can have millions of letters.
+#[derive(Clone, Debug)]
+enum Made {
+    /// The number, the letters of the text, and how long it is.
+    Command(u64, &'static str, usize),
+    Transfer(u64, &'static str, usize),
+    /// The number, and the bytes of each stream.
+    CommandEnd(u64, usize, usize),
+    TransferEnd(u64),
+    Info,
+    Closed,
+}
+
+impl Made {
+    fn record(&self) -> Record {
+        let text = |letters: &str, bytes: usize| letters.repeat(bytes / letters.len());
+        match *self {
+            Self::Command(seq, letters, bytes) => Record::CommandStarted {
+                seq,
+                shell: "bash".into(),
+                text: text(letters, bytes),
+                text_sha256: String::new(),
+            },
+            Self::Transfer(seq, letters, bytes) => Record::TransferStarted {
+                seq,
+                direction: Direction::FromHost,
+                path: text(letters, bytes),
+                force: false,
+            },
+            Self::CommandEnd(seq, stdout, stderr) => {
+                let kept = |bytes| {
+                    let mut digest = OutputDigest::new();
+                    digest.update(&vec![b'\t'; bytes]);
+                    digest.finish().1
+                };
+                Record::CommandFinished {
+                    seq,
+                    exit: Exit::Code(0),
+                    stdout_sha256: String::new(),
+                    stderr_sha256: String::new(),
+                    stdout: kept(stdout),
+                    stderr: kept(stderr),
+                    truncated: false,
+                }
+            }
+            Self::TransferEnd(seq) => Record::TransferFinished {
+                seq,
+                result: TransferResult::Done,
+                size: 1,
+                sha256: String::new(),
+            },
+            Self::Info => Record::InfoSent { seq: 0 },
+            Self::Closed => Record::SessionClosed { reason: "r".into() },
+        }
+    }
+}
+
+/// Starts without ends, ends without starts, and numbers that come again. What a
+/// text is made of is a carriage return most of the time: no byte costs more.
+fn any_records() -> impl Strategy<Value = Vec<Made>> {
+    let seq = || 0..48u64;
+    let letters = || {
+        prop_oneof![
+            4 => Just("\r"),
+            1 => prop::sample::select(vec!["\n", "x", "\u{20ac}"]),
+        ]
+    };
+    let record = move |longest: usize| {
+        let bytes = prop_oneof![1 => 0..longest + 1, 2 => Just(longest)];
+        let path = prop_oneof![9 => 0..MAX_TRANSFER_PATH_LEN + 1, 1 => 0..longest + 1];
+        let output = || prop_oneof![9 => 0usize..1000, 1 => Just(AUDIT_OUTPUT_CAP)];
+        prop_oneof![
+            12 => (seq(), letters(), bytes).prop_map(|(seq, c, n)| Made::Command(seq, c, n)),
+            2 => (seq(), letters(), path).prop_map(|(seq, c, n)| Made::Transfer(seq, c, n)),
+            3 => (seq(), output(), output()).prop_map(|(seq, a, b)| Made::CommandEnd(seq, a, b)),
+            1 => seq().prop_map(Made::TransferEnd),
+            1 => Just(Made::Info),
+            1 => Just(Made::Closed),
+        ]
+    };
+    prop_oneof![
+        3 => prop::collection::vec(record(MAX_COMMAND_LEN), 0..40),
+        // Few of those that only a forged log has: the test holds them all at once.
+        2 => prop::collection::vec(record(MAX_LINE_LEN / 2), 0..10),
+        1 => prop::collection::vec(record(MAX_LINE_LEN), 0..6),
+    ]
+}
+
+proptest! {
+    // Few, for the length of the texts.
+    #![proptest_config(ProptestConfig::with_cases(32))]
+
+    #[test]
+    fn the_work_view_stays_within_its_bound_for_any_records(records in any_records()) {
+        let records: Vec<_> = records.iter().map(|made| (0, made.record())).collect();
+        prop_assert!(work_view_keeps(&records) <= VIEW_KEPT_BYTES);
     }
 }

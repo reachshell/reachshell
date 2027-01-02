@@ -362,7 +362,10 @@ crates/
                outside; the watch that ends a session whose window should draw
                and does not; its sentences in English and German. That part has
                no I/O and no clock. `helping` is the helper's part: what a session
-               is called, and the sentence for the agent. Beside it the store of
+               is called, and the sentence for the agent. `view` makes the rows of
+               both sides: the live view of events, and the work view of the records
+               of a helper's log, which has a bound of its own for what runs.
+               Beside it the store of
                the setup text, the language and the helper's own name, on the
                disk, which neither calls: whoever has the window carries the one
                to the other. Its `platform` module opens the
@@ -390,7 +393,7 @@ Dependency direction, top to bottom:
 
 - `reachshell` → `reach-term`, `reach-host`, `reach-client`, `reach-relay`, and `reach-proto` and `reach-audit` for their types (its tests also dial the relay with `reach-tunnel`)
 - `reach-gui` → `reach-app`, `reach-host` for where a person's files are and whether the program runs elevated or as root, and `reach-proto` for the setup text; never `reach-text` or `reach-term`
-- `reach-app` → `reach-host`, `reach-client` for the helper's side (so far the rule for session names), `reach-text`, and `reach-proto` and `reach-audit` for the types the events carry; no window toolkit, and never `reach-term` (its tests also play the helper of a host with `reach-client`)
+- `reach-app` → `reach-host`, `reach-client` for the helper's side (so far the rule for session names), `reach-text`, `reach-proto` for the types the events carry, and `reach-audit` for those and for the records of a helper's log; no window toolkit, and never `reach-term` (its tests also play the helper of a host with `reach-client`)
 - `reach-term` → `reach-host`, `reach-text`, and `reach-proto` and `reach-audit` for the types its events carry (its tests also drive it with `reach-client`)
 - `reach-host`, `reach-client` → `reach-tunnel`, `reach-transfer`, `reach-audit`, `reach-proto`
 - `reach-relay` → `reach-proto` only

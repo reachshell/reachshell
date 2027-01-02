@@ -1,4 +1,5 @@
-//! The live view: what the helper does, as rows, and how much of it is kept.
+//! The live view: what the helper does, as rows, and how much of it is kept. The
+//! work view of a helper is the same over the records of their own audit log.
 //!
 //! A row is either a sentence of the program or a line of foreign text, never
 //! both, and its margin says which. The text of a command is always whole;
@@ -6,8 +7,10 @@
 //! has ended goes once too much is kept, the oldest first, and one that runs
 //! never does.
 
+mod input;
+
 use std::collections::{BTreeMap, VecDeque};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -24,6 +27,10 @@ use reach_text::{
 use crate::ended::may_have_left;
 use crate::screen::Note;
 use crate::{Filled, Text, Value};
+
+pub use input::work_view_keeps;
+pub(crate) use input::{Side, ViewInput};
+use input::{WORK_RUNNING_FULL, WORK_RUNNING_KEPT};
 
 /// Most bytes of one command's output, both streams together, that are shown:
 /// the first ones. The rest is counted.
@@ -116,6 +123,8 @@ enum Place {
     Note(usize),
     /// The row that says how many entries were dropped.
     Dropped,
+    /// The row that says how many entries were never kept, since too many ran.
+    NotKept,
     /// In an entry, by its number and the place in it. Output goes behind these.
     Entry(u64, usize),
     /// The last row of an entry, that said how long it had been running. Output
@@ -244,6 +253,20 @@ impl Body {
     fn line(&mut self, line: &Shown, of: Margin) {
         self.begin(of, of);
         self.run(line, of);
+    }
+
+    /// Adds the first row of a whole text, and nothing of the others.
+    fn first_row(&mut self, kind: Kind, text: &str, of: Margin) {
+        let mut step = LineStep::new(kind);
+        let mut rest = text;
+        while !rest.is_empty() && self.rows.len() < 2 {
+            let (now, later) = rest.split_at(rest.floor_char_boundary(STEP));
+            self.text(&mut step, now, of);
+            rest = later;
+        }
+        self.finish(&mut step, of);
+        self.text = self.text.part(0..self.bytes(0).end);
+        self.rows.truncate(1);
     }
 
     /// Gives back the room to grow, once nothing is added any more. No test can
@@ -426,11 +449,23 @@ struct Command {
     newest: Option<NonZeroU64>,
     /// How it ended, and after how long.
     end: Option<(Exit, Duration)>,
+    /// Whether the log says that it does not have all of the output.
+    cut: bool,
+    /// Whether only the first row of its text is kept, and no output.
+    short: bool,
+    /// How many rows of the body there are up to the first of standard error and with
+    /// it, in the work view, which has a heading above that one. So small because
+    /// [`ENTRY_COST`] has to hold an entry.
+    errors_from: Option<NonZeroU32>,
 }
 
 impl Command {
-    fn new(shell: Shell, text: &str, now: Instant, body: &mut Body) -> Self {
-        body.whole(Kind::CommandText, text, Margin::Text);
+    fn new(shell: Shell, text: &str, short: bool, now: Instant, body: &mut Body) -> Self {
+        if short {
+            body.first_row(Kind::CommandText, text, Margin::Text);
+        } else {
+            body.whole(Kind::CommandText, text, Margin::Text);
+        }
         Self {
             shell,
             bytes: text.len(),
@@ -443,6 +478,25 @@ impl Command {
             reader: Reader::default(),
             newest: None,
             end: None,
+            cut: false,
+            short,
+            errors_from: None,
+        }
+    }
+
+    /// Takes all there is of one stream, as a log has it.
+    fn whole_output(&mut self, body: &mut Body, stderr: bool, bytes: &[u8]) {
+        if self.short {
+            return;
+        }
+        let rows = body.rows.len();
+        self.output(body, stderr, bytes);
+        // A character that is cut off at the end is of this stream, and not behind
+        // the next one.
+        self.reader.finish(body);
+        if stderr && body.rows.len() > rows {
+            let first = u32::try_from(rows + 1).ok().and_then(NonZeroU32::new);
+            self.errors_from = self.errors_from.or(first);
         }
     }
 
@@ -463,14 +517,15 @@ impl Command {
     }
 
     /// The place of the last row of its body among all its rows.
-    fn last_row(&self, body: &Body) -> usize {
+    fn last_row(&self, body: &Body, side: Side) -> usize {
         // The head, and what is said before and after a long text.
-        let program = if self.is_long() { 3 } else { 1 };
-        program + body.rows.len().saturating_sub(1)
+        let program = if self.is_long(side) { 3 } else { 1 };
+        program + usize::from(self.errors_from.is_some()) + body.rows.len().saturating_sub(1)
     }
 
-    fn is_long(&self) -> bool {
-        self.bytes > LONG_COMMAND
+    /// Whether it is announced as long: to a host person, who is asked to read it.
+    fn is_long(&self, side: Side) -> bool {
+        side == Side::Host && self.bytes > LONG_COMMAND
     }
 
     fn finish(&mut self, body: &mut Body, exit: Exit, now: Instant) {
@@ -478,8 +533,8 @@ impl Command {
         self.end = Some((exit, now.saturating_duration_since(self.began)));
     }
 
-    fn walk(&self, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
-        let long = self.is_long();
+    fn walk(&self, side: Side, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
+        let long = self.is_long(side);
         let size = || {
             [
                 ("bytes", Value::Count(count(self.bytes))),
@@ -502,11 +557,27 @@ impl Command {
                 (Text::LongCommandBehind, values)
             });
         }
-        to.body(body, self.text_rows..seen.rows, seen.bytes);
+        if self.short {
+            to.program(|| (Text::RestOfCommandNotShown, Vec::new()));
+        }
+        let mut output = self.text_rows..seen.rows;
+        let errors = self
+            .errors_from
+            .and_then(|from| usize::try_from(from.get() - 1).ok());
+        if let Some(errors) = errors.filter(|from| *from < seen.rows) {
+            to.body(body, output.start..errors, seen.bytes);
+            to.program(|| (Text::ErrorOutput, Vec::new()));
+            output.start = errors;
+        }
+        to.body(body, output, seen.bytes);
         if seen.hidden {
             to.program(|| (Text::OutputNotShown, Vec::new()));
         }
         let Some((exit, took)) = self.end.as_ref().filter(|_| seen.end) else {
+            // Of a short one none will appear.
+            if side == Side::Helper && !self.short {
+                to.program(|| (Text::OutputWhenEnded, Vec::new()));
+            }
             if let Place::Entry(id, _) = to.at {
                 to.at = Place::Last(id);
             }
@@ -518,6 +589,9 @@ impl Command {
         }
         if self.missing > 0 {
             to.program(|| n(Text::OutputMissing, self.missing));
+        }
+        if self.cut {
+            to.program(|| (Text::LogLacksOutput, Vec::new()));
         }
         to.program(|| match exit {
             Exit::Code(code) => {
@@ -549,23 +623,35 @@ enum TransferEnd {
 }
 
 impl Transfer {
-    fn finish(&mut self, body: &mut Body, result: &TransferResult, size: u64, sha256: &str) {
+    fn finish(
+        &mut self,
+        body: &mut Body,
+        result: &TransferResult,
+        size: u64,
+        sha256: Option<&str>,
+    ) {
         // Of a failed one it is the hash of whatever part there was, which would
         // read as that of the file. The log has it.
-        if !matches!(result, TransferResult::Failed(_)) {
+        if let Some(sha256) = sha256.filter(|_| !matches!(result, TransferResult::Failed(_))) {
             body.line(&shown_line(sha256), Margin::Output);
         }
         self.end = Some(TransferEnd::Said(result.clone(), size));
     }
 
-    fn walk(&self, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
+    fn walk(&self, side: Side, seq: u64, body: &Body, seen: Seen, to: &mut Walk) {
         to.program(|| {
             let number = ("n", Value::Number(seq));
             let size = ("size", Value::Size(self.size));
-            match (self.direction, self.force) {
-                (Direction::FromHost, _) => (Text::FileFromThisComputer, vec![number]),
-                (Direction::ToHost, false) => (Text::FileToThisComputer, vec![number, size]),
-                (Direction::ToHost, true) => {
+            match (side, self.direction, self.force) {
+                (Side::Helper, Direction::FromHost, _) => {
+                    (Text::FileFromOtherComputer, vec![number])
+                }
+                (Side::Helper, Direction::ToHost, _) => (Text::FileToOtherComputer, vec![number]),
+                (Side::Host, Direction::FromHost, _) => (Text::FileFromThisComputer, vec![number]),
+                (Side::Host, Direction::ToHost, false) => {
+                    (Text::FileToThisComputer, vec![number, size])
+                }
+                (Side::Host, Direction::ToHost, true) => {
                     (Text::FileToThisComputerMayReplace, vec![number, size])
                 }
             }
@@ -574,6 +660,16 @@ impl Transfer {
         let Some(end) = self.end.as_ref().filter(|_| seen.end) else {
             return;
         };
+        // The result and the size: a file that replaced another one has both rows.
+        if side == Side::Helper
+            && let TransferEnd::Said(TransferResult::Done | TransferResult::Replaced, size) = end
+        {
+            to.program(|| (Text::FileTransferred, vec![("size", Value::Size(*size))]));
+            if matches!(end, TransferEnd::Said(TransferResult::Replaced, _)) {
+                to.program(|| (Text::FileReplaced, Vec::new()));
+            }
+            return;
+        }
         to.program(|| match end {
             TransferEnd::Unsaid => (Text::FileEndNotSaid, Vec::new()),
             // Without the size: of a failed one it can be more than what left.
@@ -591,7 +687,7 @@ impl Transfer {
             }
             TransferEnd::Said(TransferResult::Done | TransferResult::Replaced, _) => false,
         };
-        if left && self.direction == Direction::FromHost {
+        if left && side == Side::Host && self.direction == Direction::FromHost {
             to.program(|| (Text::FileMayHaveLeft, Vec::new()));
         }
         to.body(body, self.path_rows..seen.rows, seen.bytes);
@@ -662,7 +758,7 @@ impl Entry {
         }
     }
 
-    fn walk(&self, id: u64, now: Instant, to: &mut Walk) {
+    fn walk(&self, side: Side, id: u64, now: Instant, to: &mut Walk) {
         let seen = match &self.still {
             None => self.all(now),
             Some(Still::Ran(seen)) => **seen,
@@ -670,9 +766,12 @@ impl Entry {
         };
         to.at = Place::Entry(id, 0);
         match &self.what {
-            What::Command(command) => command.walk(self.seq, &self.body, seen, to),
-            What::Transfer(transfer) => transfer.walk(self.seq, &self.body, seen, to),
-            What::Info => to.program(|| (Text::InfoAsked, Vec::new())),
+            What::Command(command) => command.walk(side, self.seq, &self.body, seen, to),
+            What::Transfer(transfer) => transfer.walk(side, self.seq, &self.body, seen, to),
+            What::Info => to.program(|| match side {
+                Side::Host => (Text::InfoAsked, Vec::new()),
+                Side::Helper => (Text::AgentAskedInfo, Vec::new()),
+            }),
         }
     }
 
@@ -693,9 +792,9 @@ impl Entry {
     }
 
     /// How many rows are shown.
-    fn rows(&self, now: Instant) -> usize {
+    fn rows(&self, side: Side, now: Instant) -> usize {
         let mut walk = Walk::new(usize::MAX..usize::MAX);
-        self.walk(0, now, &mut walk);
+        self.walk(side, 0, now, &mut walk);
         usize::MAX - walk.skip
     }
 
@@ -757,7 +856,8 @@ pub struct View {
     /// By a number of their own, which rises.
     entries: BTreeMap<u64, Entry>,
     next: u64,
-    /// The entries that run. The host core bounds them.
+    /// The entries that run. The host core bounds them, and in the work view
+    /// [`View::place`] does.
     running: Vec<u64>,
     /// How many outputs there were that are in a row.
     outputs: u64,
@@ -771,6 +871,10 @@ pub struct View {
     /// [`VIEW_KEPT_BYTES`]; less in a test.
     most_kept: usize,
     dropped: u64,
+    /// How many began while [`WORK_RUNNING_KEPT`] ran, in the work view. Nothing else
+    /// is known of them.
+    not_kept: u64,
+    side: Side,
     now: Instant,
     /// None while the view follows its end.
     standing: Option<Standing>,
@@ -779,7 +883,7 @@ pub struct View {
 }
 
 impl View {
-    pub(crate) fn new(notes: &[Note], now: Instant) -> Self {
+    pub(crate) fn new(notes: &[Note], side: Side, now: Instant) -> Self {
         let mut view = Self {
             notes: Vec::new(),
             notes_shown: 0,
@@ -793,6 +897,8 @@ impl View {
             kept: 0,
             most_kept: VIEW_KEPT_BYTES,
             dropped: 0,
+            not_kept: 0,
+            side,
             now,
             standing: None,
             over: false,
@@ -821,7 +927,7 @@ impl View {
     }
 
     fn rows_above_entries(&self) -> usize {
-        self.note_rows() + usize::from(self.dropped > 0)
+        self.note_rows() + usize::from(self.dropped > 0) + usize::from(self.not_kept() > 0)
     }
 
     /// A copy of these rows, or of those of them that are shown.
@@ -837,6 +943,11 @@ impl View {
             let n = ("n", Value::Count(self.dropped));
             walk.program(|| (Text::EarlierNotShown, vec![n]));
         }
+        if self.not_kept() > 0 {
+            walk.at = Place::NotKept;
+            let n = ("n", Value::Count(self.not_kept()));
+            walk.program(|| (Text::CommandsNotShown, vec![n]));
+        }
         for (group, rows) in &self.groups {
             if walk.skip >= *rows {
                 walk.skip -= rows;
@@ -846,7 +957,7 @@ impl View {
                 if walk.left == 0 {
                     return walk.rows;
                 }
-                entry.walk(id, self.now, &mut walk);
+                entry.walk(self.side, id, self.now, &mut walk);
             }
         }
         walk.rows
@@ -864,6 +975,12 @@ impl View {
     #[must_use]
     pub fn dropped_entries(&self) -> u64 {
         self.dropped
+    }
+
+    /// How many entries of a log were never kept, because [`WORK_RUNNING_KEPT`] ran
+    /// when they began. They are not among those that were dropped.
+    pub(crate) fn not_kept(&self) -> u64 {
+        self.not_kept
     }
 
     /// Whether the window keeps the last row in sight.
@@ -946,9 +1063,9 @@ impl View {
             let Some(entry) = self.entries.get_mut(&id) else {
                 continue;
             };
-            let before = (entry.rows(self.now), 0);
+            let before = (entry.rows(self.side, self.now), 0);
             entry.still = None;
-            let after = (entry.rows(self.now), 0);
+            let after = (entry.rows(self.side, self.now), 0);
             self.count(id, before, after);
         }
         true
@@ -966,6 +1083,10 @@ impl View {
             // There is no such note: the first row behind them.
             Place::Note(_) => (0, Some(0)),
             Place::Dropped => return (place, said_at),
+            Place::NotKept => {
+                let row = self.rows_above_entries().saturating_sub(1);
+                return (place, row.min(end));
+            }
             Place::Entry(id, row) => (id, Some(row)),
             Place::Last(id) => (id, None),
         };
@@ -981,8 +1102,10 @@ impl View {
         let group = id / GROUP;
         let groups: usize = self.groups.range(..group).map(|(_, rows)| rows).sum();
         let before = self.entries.range(group * GROUP..id);
-        let entries: usize = before.map(|(_, entry)| entry.rows(self.now)).sum();
-        let last = entry.rows(self.now).saturating_sub(1);
+        let entries: usize = before
+            .map(|(_, entry)| entry.rows(self.side, self.now))
+            .sum();
+        let last = entry.rows(self.side, self.now).saturating_sub(1);
         let (place, row) = match row {
             Some(row) => (Place::Entry(id, row.min(last)), row.min(last)),
             None => (place, last),
@@ -1009,7 +1132,7 @@ impl View {
             Some(NewestOutput {
                 command: entry.seq,
                 count: command.newest?.get(),
-                row: RowId(Place::Entry(id, command.last_row(&entry.body))),
+                row: RowId(Place::Entry(id, command.last_row(&entry.body, self.side))),
                 is_new: since < OUTPUT_IS_NEW,
             })
         });
@@ -1037,57 +1160,66 @@ impl View {
     }
 
     /// Takes what the host core said, if it is of a row.
+    pub(crate) fn event(&mut self, event: &HostEvent) {
+        if let Some(input) = input::input_of(event, self.now) {
+            self.take(&input);
+        }
+    }
+
+    /// Takes one thing of the host core or of a log.
     ///
     /// The host core says the begin of a command or transfer before anything else
     /// of it, and gives no number twice, so what is said of a number that does not
-    /// run is of nothing that could be shown.
-    pub(crate) fn event(&mut self, event: &HostEvent) {
-        let now = self.now;
-        match event {
-            HostEvent::CommandStarted { seq, shell, text } => {
+    /// run is of nothing that could be shown. A log can have anything in it: an end
+    /// without a begin is ignored, and of a number that runs twice the older entry
+    /// takes what is said.
+    pub(crate) fn take(&mut self, input: &ViewInput<'_>) {
+        match input {
+            ViewInput::CommandStarted {
+                seq,
+                shell,
+                text,
+                at,
+            } => {
+                let Some(short) = self.place() else { return };
                 let mut body = Body::default();
-                let command = Command::new(*shell, text, now, &mut body);
+                let command = Command::new(*shell, text, short, *at, &mut body);
                 self.add(*seq, What::Command(command), body);
             }
-            HostEvent::CommandOutput { seq, stderr, bytes } => {
-                let count = self.outputs + 1;
-                let mut shown = false;
-                self.change(*seq, |what, body| match what {
-                    What::Command(command) => {
-                        let before = body.cost();
-                        command.output(body, *stderr, bytes);
-                        shown = body.cost() != before;
-                        if shown {
-                            command.newest = NonZeroU64::new(count);
-                        }
-                    }
-                    What::Transfer(_) | What::Info => {}
-                });
-                if shown {
-                    self.outputs = count;
-                }
-            }
-            HostEvent::CommandFinished {
+            ViewInput::Output { seq, stderr, bytes } => self.output(*seq, *stderr, bytes),
+            ViewInput::CommandFinished {
                 seq,
                 exit,
-                output_skipped,
-            } => self.change(*seq, |what, body| {
+                cut,
+                skipped,
+                at,
+            } => self.change(*seq, *at, |what, body| {
                 if let What::Command(command) = what {
-                    command.missing = *output_skipped;
-                    command.finish(body, exit.clone(), now);
+                    command.missing = *skipped;
+                    command.cut = *cut;
+                    command.finish(body, exit.clone(), *at);
                 }
             }),
-            HostEvent::TransferStarted {
+            ViewInput::TransferStarted {
                 seq,
-                direction,
+                to_host,
                 path,
                 size,
                 force,
+                at: _,
             } => {
+                // Whole in every place: a path that is cut reads as another one.
+                if self.place().is_none() {
+                    return;
+                }
                 let mut body = Body::default();
                 body.whole(Kind::Name, path, Margin::Text);
                 let transfer = Transfer {
-                    direction: *direction,
+                    direction: if *to_host {
+                        Direction::ToHost
+                    } else {
+                        Direction::FromHost
+                    },
                     size: size.unwrap_or_default(),
                     force: *force,
                     path_rows: body.rows.len(),
@@ -1095,26 +1227,77 @@ impl View {
                 };
                 self.add(*seq, What::Transfer(transfer), body);
             }
-            HostEvent::TransferFinished {
+            ViewInput::TransferFinished {
                 seq,
                 result,
                 size,
                 sha256,
-            } => self.change(*seq, |what, body| {
+                at,
+            } => self.change(*seq, *at, |what, body| {
                 if let What::Transfer(transfer) = what {
-                    transfer.finish(body, result, *size, sha256);
+                    transfer.finish(body, result, *size, *sha256);
                 }
             }),
-            HostEvent::InfoSent { seq } => self.add(*seq, What::Info, Body::default()),
-            HostEvent::SessionEnded { .. } => {
+            // Nothing is said of it later, so its number is not kept.
+            ViewInput::InfoSent { at: _ } => self.add(0, What::Info, Body::default()),
+            ViewInput::SessionEnded { at } => {
                 self.over = true;
-                self.end_all();
+                self.end_all(*at);
             }
-            _ => {}
         }
     }
 
-    fn add(&mut self, seq: u64, what: What, body: Body) {
+    /// Whether there is a place for one more entry that runs, and whether a command
+    /// there is short. If there is none, it is counted.
+    ///
+    /// Every entry in full began with fewer than [`WORK_RUNNING_FULL`] running, so
+    /// there are never more of them than that.
+    fn place(&mut self) -> Option<bool> {
+        if self.side == Side::Host || self.running.len() < WORK_RUNNING_FULL {
+            return Some(false);
+        }
+        if self.running.len() < WORK_RUNNING_KEPT {
+            return Some(true);
+        }
+        self.not_kept = self.not_kept.saturating_add(1);
+        if self.not_kept == 1
+            && let Some(standing) = &mut self.standing
+            && let Place::Entry(..) | Place::Last(_) = standing.top
+        {
+            // The row that says so is new above it.
+            standing.row += 1;
+        }
+        None
+    }
+
+    fn output(&mut self, seq: u64, stderr: bool, bytes: &[u8]) {
+        let count = self.outputs + 1;
+        let (side, now) = (self.side, self.now);
+        let mut shown = false;
+        self.change(seq, now, |what, body| match what {
+            What::Command(command) => {
+                let before = body.cost();
+                match side {
+                    Side::Host => command.output(body, stderr, bytes),
+                    Side::Helper => command.whole_output(body, stderr, bytes),
+                }
+                shown = body.cost() != before;
+                if shown {
+                    command.newest = NonZeroU64::new(count);
+                }
+            }
+            What::Transfer(_) | What::Info => {}
+        });
+        if shown {
+            self.outputs = count;
+        }
+    }
+
+    fn add(&mut self, seq: u64, what: What, mut body: Body) {
+        if self.side == Side::Helper {
+            // Nothing is added before the output comes, all at once.
+            body.close();
+        }
         let still = self.standing.as_ref().map(|_| Still::Unseen);
         let entry = Entry {
             seq,
@@ -1127,28 +1310,29 @@ impl View {
         if entry.runs() {
             self.running.push(id);
         }
-        self.count(id, (0, 0), (entry.rows(self.now), entry.cost()));
+        self.count(id, (0, 0), (entry.rows(self.side, self.now), entry.cost()));
         self.entries.insert(id, entry);
         if self.over {
             // Its begin was on its way when everything was ended.
-            self.end_all();
+            self.end_all(self.now);
         }
         self.make_room();
     }
 
-    /// Changes the entry that runs under this number, if there is one.
-    fn change(&mut self, seq: u64, change: impl FnOnce(&mut What, &mut Body)) {
+    /// Changes the entry that runs under this number, if there is one. `at` is when it
+    /// ended, if that is the change.
+    fn change(&mut self, seq: u64, at: Instant, change: impl FnOnce(&mut What, &mut Body)) {
         let runs = |id: &&u64| self.entries.get(id).is_some_and(|entry| entry.seq == seq);
         if let Some(id) = self.running.iter().find(runs).copied() {
-            self.change_entry(id, change);
+            self.change_entry(id, at, change);
         }
     }
 
-    fn change_entry(&mut self, id: u64, change: impl FnOnce(&mut What, &mut Body)) {
+    fn change_entry(&mut self, id: u64, at: Instant, change: impl FnOnce(&mut What, &mut Body)) {
         let Some(entry) = self.entries.get_mut(&id) else {
             return;
         };
-        let before = (entry.rows(self.now), entry.cost());
+        let before = (entry.rows(self.side, self.now), entry.cost());
         change(&mut entry.what, &mut entry.body);
         let ended = !entry.runs();
         if ended {
@@ -1156,23 +1340,22 @@ impl View {
             let has_output = matches!(&entry.what, What::Command(one) if one.newest.is_some());
             self.running.retain(|one| *one != id);
             if has_output {
-                self.ended.push_back((id, self.now));
+                self.ended.push_back((id, at));
                 if self.ended.len() > ENDED_TOLD {
                     self.ended.pop_front();
                 }
             }
         }
-        let after = (entry.rows(self.now), entry.cost());
+        let after = (entry.rows(self.side, self.now), entry.cost());
         self.count(id, before, after);
         self.make_room();
     }
 
     /// The session is over, and everything it started with it.
-    fn end_all(&mut self) {
-        let now = self.now;
+    fn end_all(&mut self, at: Instant) {
         for id in self.running.clone() {
-            self.change_entry(id, |what, body| match what {
-                What::Command(command) => command.finish(body, Exit::Killed, now),
+            self.change_entry(id, at, |what, body| match what {
+                What::Command(command) => command.finish(body, Exit::Killed, at),
                 What::Transfer(transfer) => transfer.end = Some(TransferEnd::Unsaid),
                 What::Info => {}
             });
@@ -1203,38 +1386,43 @@ impl View {
         while self.kept > self.most_kept {
             let ended = self.entries.iter().find(|(_, entry)| !entry.runs());
             let Some((&id, entry)) = ended else { return };
-            let size = (entry.rows(self.now), entry.cost());
+            let size = (entry.rows(self.side, self.now), entry.cost());
             self.entries.remove(&id);
             self.dropped = self.dropped.saturating_add(1);
             let said_at = self.note_rows();
             if let Some(standing) = &mut self.standing
                 && let Place::Entry(top, _) | Place::Last(top) = standing.top
+                && top == id
             {
-                if top == id {
-                    // What was below it is what the person reads on, and the row
-                    // that says so can be far above that.
-                    let below = self.entries.range(id..standing.unseen).next();
-                    if let Some((&next, _)) = below {
-                        let row = match standing.top {
-                            Place::Entry(_, row) => row,
-                            _ => size.0.saturating_sub(1),
-                        };
-                        standing.top = Place::Entry(next, 0);
-                        standing.row = standing.row + size.0 - row;
-                    } else {
-                        standing.top = Place::Dropped;
-                        standing.row = said_at;
-                    }
+                // What was below it is what the person reads on, and the row
+                // that says so can be far above that.
+                let below = self.entries.range(id..standing.unseen).next();
+                if let Some((&next, _)) = below {
+                    let row = match standing.top {
+                        Place::Entry(_, row) => row,
+                        _ => size.0.saturating_sub(1),
+                    };
+                    standing.top = Place::Entry(next, 0);
+                    standing.row = standing.row + size.0 - row;
+                } else {
+                    standing.top = Place::Dropped;
+                    standing.row = said_at;
                 }
-                if self.dropped == 1 && standing.top != Place::Dropped {
-                    // The row that says so is new above it.
-                    standing.row += 1;
-                }
+            }
+            if self.dropped == 1
+                && let Some(standing) = &mut self.standing
+                && let Place::Entry(..) | Place::Last(_) | Place::NotKept = standing.top
+            {
+                // The row that says so is new above it.
+                standing.row += 1;
             }
             self.count(id, size, (0, 0));
         }
     }
 }
+
+#[cfg(test)]
+mod work_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1334,7 +1522,7 @@ mod tests {
     }
 
     /// A row with its margin in front, a sentence of the program with `# `.
-    fn draw(row: &Row) -> String {
+    pub(super) fn draw(row: &Row) -> String {
         let margin = match row.margin {
             Margin::Text => '>',
             Margin::Output => ' ',
@@ -1894,7 +2082,7 @@ mod tests {
     }
 
     /// Texts that count for as much as a text of their length can.
-    fn worst_text() -> String {
+    pub(super) fn worst_text() -> String {
         "\r".repeat(MAX_COMMAND_LEN)
     }
 
@@ -2537,7 +2725,7 @@ mod tests {
     #[test]
     fn output_is_told_of_while_its_command_runs_and_for_a_moment_after() {
         let now = Instant::now();
-        let mut view = View::new(&[], now);
+        let mut view = View::new(&[], Side::Host, now);
         for seq in [1, 2, 3] {
             view.event(&started(seq, "x"));
         }
@@ -2572,7 +2760,7 @@ mod tests {
     /// Of what is not shown nobody can be told where it is.
     #[test]
     fn output_without_a_row_is_none_to_tell_of() {
-        let mut view = View::new(&[], Instant::now());
+        let mut view = View::new(&[], Side::Host, Instant::now());
         view.event(&started(1, "x"));
         view.event(&output(1, false, ""));
         // The begin of a character whose rest may come.
@@ -2587,7 +2775,7 @@ mod tests {
 
     #[test]
     fn of_many_commands_that_end_at_once_it_tells_of_the_last_ones() {
-        let mut view = View::new(&[], Instant::now());
+        let mut view = View::new(&[], Side::Host, Instant::now());
         view.event(&started(1, "x"));
         view.event(&output(1, false, "it runs"));
         let last = 3000;
@@ -2604,7 +2792,7 @@ mod tests {
 
     #[test]
     fn output_that_was_dropped_is_not_told_of() {
-        let mut view = View::new(&[], Instant::now());
+        let mut view = View::new(&[], Side::Host, Instant::now());
         for seq in [1, 2] {
             view.event(&started(seq, "x"));
             view.event(&output(seq, false, "x"));
@@ -2766,7 +2954,7 @@ mod tests {
     fn is_kept(view: &View, row: &Row) -> bool {
         match row.id.0 {
             Place::Entry(id, _) | Place::Last(id) => view.entries.contains_key(&id),
-            Place::Note(_) | Place::Dropped => true,
+            Place::Note(_) | Place::Dropped | Place::NotKept => true,
         }
     }
 
@@ -2785,7 +2973,7 @@ mod tests {
             most_kept in prop_oneof![1 => Just(usize::MAX), 3 => 0usize..40_000],
         ) {
             let now = Instant::now();
-            let mut view = View::new(&[], now);
+            let mut view = View::new(&[], Side::Host, now);
             view.most_kept = most_kept;
             let mut places = Places::default();
             let mut seqs = 1..;
@@ -2810,7 +2998,7 @@ mod tests {
                     }
                     // It has ended since, so its last row is another one.
                     Place::Last(id) if !view.running.contains(&id) => {
-                        let rows = view.entries[&id].rows(view.now);
+                        let rows = view.entries[&id].rows(view.side, view.now);
                         prop_assert_eq!(named.id, RowId(Place::Entry(id, rows - 1)));
                     }
                     _ => prop_assert_eq!(named.id, row.id),
@@ -2849,7 +3037,7 @@ mod tests {
             most_kept in prop_oneof![1 => Just(usize::MAX), 3 => 0usize..4_000],
         ) {
             let mut now = Instant::now();
-            let (mut view, mut twin) = (View::new(&[], now), View::new(&[], now));
+            let (mut view, mut twin) = (View::new(&[], Side::Host, now), View::new(&[], Side::Host, now));
             view.most_kept = most_kept;
             twin.most_kept = most_kept;
             let (mut places, mut twins) = (Places::default(), Places::default());
@@ -2918,7 +3106,7 @@ mod tests {
             steps in prop::collection::vec(step(), 0..40),
             most_kept in 0usize..40_000,
         ) {
-            let mut view = View::new(&[], Instant::now());
+            let mut view = View::new(&[], Side::Host, Instant::now());
             view.most_kept = most_kept;
             let mut places = Places::default();
             for (seq, step) in (1..).zip(steps) {
@@ -2957,7 +3145,7 @@ mod tests {
             most_kept in 0usize..40_000,
         ) {
             let now = Instant::now();
-            let mut view = View::new(&[], now);
+            let mut view = View::new(&[], Side::Host, now);
             view.most_kept = most_kept;
             let mut places = Places::default();
             for (seq, step) in (1..).zip(steps) {
