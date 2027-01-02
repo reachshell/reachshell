@@ -17,8 +17,8 @@ use crate::helping::{
     EndFailed, HelperOrder, LogFound, NoSentence, Over, SessionName, Why, agent_sentence,
 };
 use crate::screen::{
-    HelperEndedScreen, LeaveRunningScreen, LogShown, Problem, Screen, SessionEndingScreen,
-    WorkScreen,
+    EndedScreen, HelperEndedScreen, LeaveRunningScreen, LogShown, Problem, Screen,
+    SessionEndingScreen, WorkScreen,
 };
 use crate::view::View;
 
@@ -212,7 +212,9 @@ impl App {
             }
             Err(why) => {
                 if !self.end_has_failed(&[name], why) && was_waited_for {
-                    self.says_that_one_did_not_end(why, now);
+                    self.helping.could_not_end(name, why);
+                    self.show_sessions();
+                    self.says_who_did_not_end(now);
                 }
             }
         }
@@ -236,21 +238,79 @@ impl App {
         true
     }
 
-    /// The same on Start, now or when the person is there. Its row can be pressed again.
-    fn says_that_one_did_not_end(&mut self, why: EndFailed, now: Instant) {
-        let more = match why {
-            EndFailed::NoAnswer => None,
-            EndFailed::OtherVersion => Some(Text::SessionOfOtherVersion),
-        };
-        for sentence in [Text::SessionNotEnded].into_iter().chain(more) {
-            self.keep_for_start(Problem {
-                of: None,
-                sentence,
-                rows: Vec::new(),
-            });
+    /// The same on Start, for as long as it is so of any of them, now or when the person
+    /// is there. Its row can be pressed again.
+    pub(super) fn says_who_did_not_end(&mut self, now: Instant) {
+        if self.host != HostIs::Absent {
+            return;
         }
-        self.show_sessions();
-        self.says_what_was_kept(now);
+        let wanted = self.that_some_did_not_end();
+        if let Screen::Start(start) = &mut self.screen {
+            let is_of_it = |problem: &Problem| {
+                let sentence = problem.sentence;
+                sentence == Text::SessionNotEnded || sentence == Text::SessionOfOtherVersion
+            };
+            if start
+                .problems
+                .iter()
+                .filter(|one| is_of_it(one))
+                .eq(&wanted)
+            {
+                return;
+            }
+            start.problems.retain(|problem| !is_of_it(problem));
+            start.problems.extend(wanted);
+            self.helping.moved(now);
+            self.raise();
+        }
+    }
+
+    /// What there is to say of the sessions that did not end. The sentences name none, so
+    /// each is there once.
+    pub(super) fn that_some_did_not_end(&self) -> Vec<Problem> {
+        let mut whys = self.helping.who_did_not_end().peekable();
+        if whys.peek().is_none() {
+            return Vec::new();
+        }
+        let other = whys.any(|why| why == EndFailed::OtherVersion);
+        let more = other.then_some(Text::SessionOfOtherVersion);
+        let sentences = [Text::SessionNotEnded].into_iter().chain(more);
+        let said = sentences.map(|sentence| Problem {
+            of: None,
+            sentence,
+            rows: Vec::new(),
+        });
+        said.collect()
+    }
+
+    /// The end screen of a driver that has failed without a host, where a session of the
+    /// helper is or was known. It denies none, and says that one may still run only if one
+    /// was told to end: for any other there is no sentence. None if nothing is known.
+    /// Before [`Helping::lets_go_of_all`](crate::helping::Helping::lets_go_of_all).
+    pub(super) fn end_beside_sessions(&self) -> Option<EndedScreen> {
+        if self.host != HostIs::Absent || !self.helping.knows_of_any() {
+            return None;
+        }
+        let mut whys: Vec<_> = self.helping.who_did_not_end().collect();
+        let mut may_run = self.helping.waits_for_an_end() || !whys.is_empty();
+        if let Screen::SessionEnding(screen) = &self.screen {
+            may_run = true;
+            whys.extend(screen.failed);
+        }
+        let other = may_run && whys.contains(&EndFailed::OtherVersion);
+        let sentence = if may_run {
+            Text::SessionNotEnded
+        } else {
+            Text::EndProgramError
+        };
+        // A session that was heard of counts, whatever started its host.
+        let had_host = self.had_host || self.heard.session.is_some();
+        Some(EndedScreen {
+            reason: other.then_some(Text::SessionOfOtherVersion),
+            folder: self.folder_not_opened(),
+            no_other_invite: Some(Text::NoOtherInvite),
+            ..EndedScreen::beside_sessions(sentence, had_host)
+        })
     }
 
     /// Puts on Start what was kept for it, if that is the screen and no host is behind
@@ -278,11 +338,13 @@ impl App {
         }
         // Of some it can be the screen, and of others the list on Start.
         let has = |screen: &Screen, name| matches!(screen, Screen::SessionEnding(screen) if screen.names.contains(name));
-        let others = late.iter().any(|name| !has(&self.screen, name));
-        self.end_has_failed(&late, EndFailed::NoAnswer);
-        if others {
-            self.says_that_one_did_not_end(EndFailed::NoAnswer, now);
+        let others = late.iter().filter(|name| !has(&self.screen, name));
+        for name in others {
+            self.helping.could_not_end(*name, EndFailed::NoAnswer);
         }
+        self.end_has_failed(&late, EndFailed::NoAnswer);
+        self.show_sessions();
+        self.says_who_did_not_end(now);
     }
 
     /// This session has ended, for this reason if it is known.

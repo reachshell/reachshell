@@ -729,6 +729,8 @@ pub struct App {
     screen: Screen,
     revision: u64,
     host: HostIs,
+    /// Whether one was started in this run.
+    had_host: bool,
     asked: Option<Asked>,
     /// Whether the system was asked to start the app as administrator, and has not
     /// said that it did not. No host is started then: the lock of the app is given
@@ -814,6 +816,7 @@ impl App {
             screen,
             revision: 0,
             host: HostIs::Absent,
+            had_host: false,
             asked: None,
             elevating: false,
             for_start: Vec::new(),
@@ -1640,6 +1643,7 @@ impl App {
             _ => None,
         };
         let effects = does(self);
+        self.says_who_did_not_end(now);
         if let (Some((language, before)), Screen::Start(start)) = (before, &self.screen)
             && (language != self.language || !start.keeps_the_rows_of(&before))
         {
@@ -1682,6 +1686,7 @@ impl App {
             return Vec::new();
         }
         self.host = HostIs::Running;
+        self.had_host = true;
         self.notes.clear();
         self.heard = Heard::default();
         self.end_shown_early = false;
@@ -1964,6 +1969,9 @@ impl App {
     /// as it is. Of any other host it says what was heard and what is known to
     /// have been done here, and nothing that a lost event could make untrue. Each
     /// says besides why no other invite can be made.
+    ///
+    /// Without a host, where a session of the helper is or was known, it denies none. It
+    /// says that one may still run if one was told to end and nobody said that it has.
     pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
@@ -1972,6 +1980,7 @@ impl App {
         self.driver_failed = true;
         // Nothing is stored any more that the helper's task might still have checked.
         self.helping.relay.entered = None;
+        let beside_sessions = self.end_beside_sessions();
         // Nor does anybody hear what comes of a start or of a session.
         self.helping.lets_go_of_all();
         self.raise();
@@ -1990,6 +1999,10 @@ impl App {
                 return;
             }
             _ => {}
+        }
+        if let Some(ended) = beside_sessions {
+            self.screen = Screen::Ended(ended);
+            return;
         }
         let ended = self.end(now);
         self.screen = Screen::Ended(match self.host {
@@ -2061,8 +2074,10 @@ impl App {
     /// Start, with what was kept for it.
     fn first_screen(&mut self) -> Screen {
         let (sessions, more) = self.helping.rows();
+        let mut problems = std::mem::take(&mut self.for_start);
+        problems.extend(self.that_some_did_not_end());
         Screen::Start(StartScreen {
-            problems: std::mem::take(&mut self.for_start),
+            problems,
             sessions,
             more,
             ..first_screen(&self.start)

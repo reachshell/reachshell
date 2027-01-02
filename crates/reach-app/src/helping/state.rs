@@ -6,7 +6,7 @@ use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, IPC_REQUEST_TIMEOUT};
 use zeroize::Zeroizing;
 
 use super::log::SessionLog;
-use super::{Listed, SessionName, SessionState};
+use super::{EndFailed, Listed, SessionName, SessionState};
 use crate::screen::{CameFrom, SessionRow, StartScreen};
 
 /// The most sessions that Start shows. The others are counted.
@@ -123,6 +123,11 @@ pub(crate) struct Helping {
     listed: Vec<Listed>,
     /// Those that were told to end, and when. One that is not answered for does not stay.
     ending: Vec<(SessionName, Instant)>,
+    /// Those of which Start says that they did not end, each once and as long as that is
+    /// so.
+    not_ended: Vec<(SessionName, EndFailed)>,
+    /// Whether this run started a session or had one in view.
+    had_one: bool,
     /// When the rows on Start came to stand somewhere else.
     moved_at: Option<Instant>,
     own: Vec<Own>,
@@ -138,6 +143,7 @@ impl Helping {
         listed.dedup_by_key(|one| one.name);
         let has = |name| listed.iter().any(|one| one.name == name);
         self.ending.retain(|(name, _)| has(*name));
+        self.not_ended.retain(|(name, _)| has(*name));
         // A name is free again after its session, and the next one that has it is not
         // this one. The newest can have begun after this was looked for.
         let in_view = self.session.in_view;
@@ -160,7 +166,9 @@ impl Helping {
     pub(crate) fn begins(&mut self, name: SessionName, now: Instant) {
         // Of sessions before it that had the name.
         self.ending.retain(|(one, _)| *one != name);
+        self.not_ended.retain(|(one, _)| *one != name);
         self.own.retain(|own| own.name != name);
+        self.had_one = true;
         self.own.push(Own {
             name,
             began: Some(now),
@@ -172,6 +180,7 @@ impl Helping {
 
     /// This one comes into view.
     pub(crate) fn is_seen(&mut self, name: SessionName) {
+        self.had_one = true;
         if !self.is_of_this_run(name) {
             self.own.push(Own {
                 name,
@@ -225,6 +234,7 @@ impl Helping {
     pub(crate) fn is_over(&mut self, name: SessionName) -> SessionLog {
         self.listed.retain(|one| one.name != name);
         self.ending.retain(|(one, _)| *one != name);
+        self.not_ended.retain(|(one, _)| *one != name);
         let at = self.own.iter().position(|own| own.name == name);
         at.map_or_else(SessionLog::default, |at| self.own.swap_remove(at).log)
     }
@@ -232,6 +242,7 @@ impl Helping {
     /// Nobody hears of any of them any more.
     pub(crate) fn lets_go_of_all(&mut self) {
         self.ending.clear();
+        self.not_ended.clear();
         self.own.clear();
         self.over = None;
         self.session.starts = None;
@@ -285,6 +296,28 @@ impl Helping {
         let before = self.ending.len();
         self.ending.retain(|(one, _)| *one != name);
         self.ending.len() != before
+    }
+
+    /// This one was told to end, and did not.
+    pub(crate) fn could_not_end(&mut self, name: SessionName, why: EndFailed) {
+        self.not_ended.retain(|(one, _)| *one != name);
+        self.not_ended.push((name, why));
+    }
+
+    /// What Start says of those.
+    pub(crate) fn who_did_not_end(&self) -> impl Iterator<Item = EndFailed> {
+        self.not_ended.iter().map(|(_, why)| *why)
+    }
+
+    /// Whether any is told to end, and that is not answered yet.
+    pub(crate) fn waits_for_an_end(&self) -> bool {
+        !self.ending.is_empty()
+    }
+
+    /// Whether there was a session that anybody here knows of, or one can have come of a
+    /// start.
+    pub(crate) fn knows_of_any(&self) -> bool {
+        self.had_one || !self.listed.is_empty() || self.session.starts.is_some()
     }
 
     /// Those of which nothing was heard in the time for it. They are not waited for any

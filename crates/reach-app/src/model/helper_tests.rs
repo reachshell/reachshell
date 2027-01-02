@@ -3665,9 +3665,13 @@ fn an_end_on_start_that_fails_says_so_and_frees_the_row() {
         app.action(Action::Cancel, now);
         app.report(closed(true), now);
         app.action(Action::LeaveSettings, now);
-        assert_eq!(said_on_start(&app), both[..1]);
-        app.action(Action::OpenSettings, now);
-        app.action(Action::LeaveSettings, now);
+        // It is of that session, and stays as long as that is so.
+        for _ in 0..2 {
+            assert_eq!(said_on_start(&app), both[..1]);
+            app.action(Action::OpenSettings, now);
+            app.action(Action::LeaveSettings, now);
+        }
+        app.helper(listed(&["anna"]), now);
         assert!(said_on_start(&app).is_empty());
     }
     // Behind a host that was cancelled too, whose closing brings the list back.
@@ -3698,4 +3702,229 @@ fn no_debug_says_what_is_in_a_log() {
         !said.contains("the-secret") && !said.contains("123456"),
         "{said}"
     );
+}
+
+/// At Start with these, each told to end and not ended, as was answered.
+fn not_ended(all: &[(&str, EndFailed)], now: Instant) -> App {
+    let mut app = with_sessions(&["anna", "bert", "carl"], now);
+    for (name, why) in all {
+        let end = Action::EndSession(named(name));
+        app.action(end, now);
+        app.helper(answered(name, Err(*why)), now);
+        // The sentence holds the presses.
+        app.helping
+            .moved(now.checked_sub(LIST_HOLDS_PRESSES).unwrap());
+    }
+    app
+}
+
+#[test]
+fn that_a_session_did_not_end_is_said_until_it_has() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let said = [Text::SessionNotEnded];
+    let ways: [fn(&mut App, Instant); 3] = [
+        |app, now| drop(app.helper(answered("bert", Ok(())), now)),
+        |app, now| drop(app.helper(over("bert", None), now)),
+        |app, now| drop(app.helper(listed(&["anna", "carl"]), now)),
+    ];
+    for (at, ends) in ways.iter().enumerate() {
+        let mut app = not_ended(&[("bert", EndFailed::NoAnswer)], now);
+        // Found again, and of another one that ends nothing is taken back.
+        app.helper(listed(&["anna", "bert", "carl"]), now);
+        app.helper(answered("anna", Ok(())), now);
+        assert_eq!(said_on_start(&app), said, "{at}");
+        let end = Action::EndSession(named("bert"));
+        let later = now + LIST_HOLDS_PRESSES;
+        assert_eq!(told_to_end(&app.action(end, later)), ["bert"]);
+        assert_eq!(said_on_start(&app), said, "{at}: it has not ended yet");
+        let drawn = app.revision();
+        ends(&mut app, later);
+        assert!(app.revision() > drawn, "{at}: the window would not know");
+        assert!(said_on_start(&app).is_empty(), "{at}");
+        // What stood above the rows is gone, and they moved.
+        nothing(&app.action(Action::EndSession(named("carl")), later));
+    }
+    // While the person is elsewhere.
+    for goes_on in [Action::OpenSettings, Action::GetHelp] {
+        let mut app = not_ended(&[("bert", EndFailed::NoAnswer)], now);
+        app.action(goes_on, now);
+        app.helper(answered("bert", Ok(())), now);
+        app.action(Action::Cancel, now);
+        app.report(closed(true), now);
+        app.action(Action::LeaveSettings, now);
+        assert!(said_on_start(&app).is_empty());
+    }
+    // A Start that has just come has it from the first, and its rows stand where they are.
+    let mut app = not_ended(&[("bert", EndFailed::NoAnswer)], now);
+    app.action(Action::OpenSettings, now);
+    app.action(Action::LeaveSettings, now);
+    assert_eq!(said_on_start(&app), said);
+    let end = Action::EndSession(named("bert"));
+    assert_eq!(told_to_end(&app.action(end, now)), ["bert"]);
+    // A later session of that name has nothing to do with it.
+    let mut app = not_ended(&[("bert", EndFailed::NoAnswer)], now);
+    app.start.program = shipped();
+    app.action(Action::GiveHelp, now);
+    let (mut app, number) = connecting_with(app, now);
+    app.helper(started(number, "bert"), now);
+    app.action(Action::LeaveSettings, now);
+    assert!(said_on_start(&app).is_empty());
+}
+
+#[test]
+fn of_two_sessions_that_did_not_end_it_is_said_until_both_have() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let both = [Text::SessionNotEnded, Text::SessionOfOtherVersion];
+    for order in [["anna", "bert"], ["bert", "anna"]] {
+        let of = [
+            ("anna", EndFailed::NoAnswer),
+            ("bert", EndFailed::OtherVersion),
+        ];
+        let mut app = not_ended(&of, now);
+        assert_eq!(said_on_start(&app), both);
+        app.helper(answered(order[0], Ok(())), now);
+        // The second sentence is only about "bert".
+        let left = if order[0] == "anna" { 2 } else { 1 };
+        assert_eq!(said_on_start(&app), both[..left]);
+        app.helper(answered(order[1], Ok(())), now);
+        assert!(said_on_start(&app).is_empty());
+    }
+}
+
+/// The sentence is not lost to another one that takes the place of what was said.
+#[test]
+fn what_else_is_said_on_start_stands_beside_that_a_session_did_not_end() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let mut app = not_ended(&[("bert", EndFailed::NoAnswer)], now);
+    app.start.can_elevate = true;
+    app.action(Action::RestartElevated, now);
+    let failed = Elevation::Failed("denied".into());
+    app.report(Report::Elevation(failed), now);
+    let both = [Text::RestartFailed, Text::SessionNotEnded];
+    assert_eq!(said_on_start(&app), both);
+    app.helper(answered("bert", Ok(())), now);
+    assert_eq!(said_on_start(&app), both[..1]);
+}
+
+/// The end screen after the driver has failed, and then closes it.
+#[track_caller]
+fn failed(mut app: App, now: Instant) -> crate::EndedScreen {
+    app.driver_has_failed(now);
+    // The driver says so of every host, also of none.
+    app.report(closed(true), now);
+    let Screen::Ended(ended) = app.screen().clone() else {
+        panic!("{:?}", app.screen());
+    };
+    assert_eq!(ended.no_other_invite, Some(Text::NoOtherInvite));
+    // Nobody could carry out an answer.
+    exits(&app.action(Action::CloseWindow, now));
+    ended
+}
+
+#[test]
+fn a_failed_driver_does_not_deny_the_session_of_a_helper() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let mut on_start = at_work(now);
+    on_start.action(Action::LeaveSettings, now);
+    let mut is_over = at_work(now);
+    is_over.helper(over(MINE, None), now);
+    let (behind, _) = connecting_with(prepared(now), now);
+    for app in [
+        at_code(now),
+        at_work(now),
+        on_start,
+        is_over,
+        at_the_question(now),
+        // One can have begun of it.
+        behind,
+        with_sessions(&["anna"], now),
+    ] {
+        let was = format!("{:?}", app.screen());
+        let ended = failed(app, now);
+        assert_eq!(ended.heading, Text::Title, "{was}");
+        assert_eq!(ended.sentence, Text::EndProgramError, "{was}");
+        assert_eq!((ended.reason, &ended.summary), (None, &None), "{was}");
+        // No host ran here.
+        assert_eq!(ended.access, Some(Text::NobodyHadAccess), "{was}");
+    }
+}
+
+#[test]
+fn a_failed_driver_says_that_a_session_that_was_told_to_end_may_still_run() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let mut on_the_list = with_sessions(&["anna"], now);
+    on_the_list.action(Action::EndSession(named("anna")), now);
+    let mut behind = with_sessions(&["anna"], now);
+    behind.action(Action::EndSession(named("anna")), now);
+    behind.action(Action::OpenSettings, now);
+    let mut answered_already = at_a_session_that_ends(now);
+    let other = Err(EndFailed::OtherVersion);
+    answered_already.helper(answered(MINE, other), now);
+    let other = Some(Text::SessionOfOtherVersion);
+    for (app, reason) in [
+        (at_a_session_that_ends(now), None),
+        (on_the_list, None),
+        (behind, None),
+        (not_ended(&[("bert", EndFailed::NoAnswer)], now), None),
+        (answered_already, other),
+        (not_ended(&[("bert", EndFailed::OtherVersion)], now), other),
+    ] {
+        let ended = failed(app, now);
+        assert_eq!(ended.heading, Text::Title);
+        assert_eq!(ended.sentence, Text::SessionNotEnded);
+        assert_eq!(ended.reason, reason);
+    }
+}
+
+#[test]
+fn a_failed_driver_says_what_it_did_where_no_session_of_a_helper_is_known() {
+    let now = Instant::now();
+    for app in [at_start(now), prepared(now)] {
+        let ended = failed(app, now);
+        assert_eq!(ended.heading, Text::NoSessionHeading);
+        assert_eq!(ended.sentence, Text::EndProgramError);
+        assert_eq!(ended.access, Some(Text::NobodyHadAccess));
+    }
+}
+
+/// Whatever is known of a helper's session behind it.
+#[test]
+fn a_failed_driver_says_of_a_host_what_it_did() {
+    let now = Instant::now();
+    let host = |has_sessions: bool| {
+        let mut app = at_start(now);
+        if has_sessions {
+            app = with_sessions(&["anna"], now);
+        }
+        app.action(Action::GetHelp, now);
+        app
+    };
+    let says = |mut app: App| {
+        app.driver_has_failed(now);
+        let before = shown(&app);
+        app.report(closed(true), now);
+        (before, shown(&app))
+    };
+    assert_eq!(says(host(true)), says(host(false)));
+    let ended = |has_sessions| {
+        let mut app = host(has_sessions);
+        app.report(Report::StartFailed(reach_host::HostError::Randomness), now);
+        app
+    };
+    assert_eq!(says(ended(true)), says(ended(false)));
+}
+
+/// Somebody may have had access by the host before, and has it no more.
+#[test]
+fn a_failed_driver_does_not_deny_the_host_before_either() {
+    let now = Instant::now();
+    let mut app = at_live(now);
+    app.event(super::tests::spent(SpendReason::SessionEnded), now);
+    app.report(closed(true), now);
+    app.action(Action::BackToStart, now);
+    app.helper(listed(&["anna"]), now);
+    let ended = failed(app, now);
+    assert_eq!(ended.heading, Text::Title);
+    assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+    assert!(ended.summary.is_none());
 }

@@ -1419,8 +1419,16 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
     // Whether the watch over the window put up the end screen, before the host
     // core said why.
     let mut early = false;
+    // Whether the helper's side can know of a session, and whether the failure came
+    // without a host.
+    let (mut helps, mut alone) = (false, false);
     for (input, wait) in inputs {
         now += Duration::from_millis(*wait);
+        helps |= match input {
+            Input::Listed(found) => !found.is_empty(),
+            Input::Act(Act::Connect(_)) => true,
+            _ => false,
+        };
         match (input, app.screen()) {
             (Input::Event(SESSION_ENDED, pick), _) => {
                 let reason = ENDS[pick % ENDS.len()];
@@ -1455,6 +1463,7 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             (Input::DriverFailed, _) => {
                 // It has told the host to disconnect, if there is one.
                 let gone = closed || never_was;
+                alone = gone;
                 lost = !(gone || over || end_said);
                 (failed, told, over, closed) = (true, true, over || gone, gone);
                 late &= !never_was;
@@ -1565,6 +1574,19 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             prop_assert_eq!(ended.no_other_invite, line);
             prop_assert_ne!(ended.sentence, Text::NoOtherInvite);
             prop_assert_ne!(ended.reason, Some(Text::NoOtherInvite));
+            // There is no host, and a session of the helper that must not be denied.
+            if ended.heading == Text::Title {
+                prop_assert!(failed && alone && helps);
+                prop_assert!(matches!(
+                    ended.sentence,
+                    Text::EndProgramError | Text::SessionNotEnded
+                ));
+                prop_assert!(ended.summary.is_none() && ended.detail.is_empty());
+                if session {
+                    prop_assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+                }
+                continue;
+            }
             if matches!(input, Input::DriverFailed)
                 && let Screen::Ended(before) = &before
             {

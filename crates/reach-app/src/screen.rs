@@ -653,7 +653,8 @@ pub struct LiveScreen {
 #[derive(Clone, Debug)]
 pub struct EndedScreen {
     /// [`Text::EndedHeading`], [`Text::NoSessionHeading`] or
-    /// [`Text::NotClosedHeading`].
+    /// [`Text::NotClosedHeading`]. [`Text::Title`] where there is no host and the app has
+    /// failed beside a session of the helper, of which nothing is claimed.
     pub heading: Text,
     /// Why, in one sentence.
     pub sentence: Text,

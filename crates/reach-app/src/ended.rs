@@ -405,6 +405,17 @@ impl EndedScreen {
         }
     }
 
+    /// The app has failed without a host, and a session in which this computer helps is or
+    /// was there. The heading speaks of none: whether it goes on is not known, and that
+    /// there was none is not so. `had_host` is whether this run had one, which is closed.
+    pub(crate) fn beside_sessions(sentence: Text, had_host: bool) -> Self {
+        Self {
+            heading: Text::Title,
+            access: Some(nobody(had_host)),
+            ..Self::new(sentence, None)
+        }
+    }
+
     /// Not from [`Heard`]: there is no host, so nothing was heard of one.
     pub(crate) fn start_failed(error: &HostError, log_folder: &Path) -> Self {
         let (sentence, detail) = match error {

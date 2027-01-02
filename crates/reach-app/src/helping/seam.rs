@@ -130,6 +130,10 @@ pub enum HelperReport {
     },
     /// What the look for the log of a session came to. There is one look: another answer
     /// for the same session changes nothing.
+    ///
+    /// Which file on the disk it is, the task decides, in a module of its own:
+    /// `helping/log.rs` is there already and is the model's part, what it makes of the
+    /// records.
     Log {
         /// Of which session.
         name: SessionName,
@@ -139,6 +143,12 @@ pub enum HelperReport {
     /// The next records of the log that was found, each with its time in Unix
     /// milliseconds. Every one was verified, from the first line on, and is one that a
     /// session process writes.
+    ///
+    /// `SessionClosed` is to be held back for as long as the session process says that the
+    /// session is active. The model takes it at its word: what ran is shown as stopped, the
+    /// time stands still, and nothing that comes later takes that back,
+    /// [`LogStops`](Self::LogStops) neither. In a log that somebody else wrote it can stand
+    /// while the session goes on. If that is so, send `LogStops` in its place.
     Records {
         /// Of which session.
         name: SessionName,
@@ -157,7 +167,17 @@ pub enum HelperReport {
         path: Shown,
     },
     /// What came of [`HelperOrder::End`]. Each of those is answered, one that found
-    /// nobody too.
+    /// nobody too; only an [`Over`](Self::Over) of the same session can stand in its place.
+    ///
+    /// Ok reads as "ended on this computer" today, and the model takes it as the reason: a
+    /// true one that comes later in `Over` is then not shown. Nor does it look whether
+    /// anybody waits for this answer, since one that comes after the 55 seconds that the
+    /// model waits still counts. So the task has to see to both:
+    ///
+    /// - Ok only if this order ended the session. If it was gone already, send `Over` in
+    ///   its place, with what is known of why.
+    /// - No answer for a session that is not the one the order was given for. Another one
+    ///   can have taken its name since, and would be shown as ended while it runs.
     EndAnswered {
         /// Which.
         name: SessionName,
