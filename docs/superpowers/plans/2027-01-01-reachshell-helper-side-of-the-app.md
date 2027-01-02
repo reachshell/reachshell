@@ -706,8 +706,10 @@ The host's side changes here, in the two ways the design allows. The helper's ac
 
 ### Task 13: The helper's task and `RealHelpers`
 
+> Ruled while Task 13 was built, 2027-01-02: the log of a session is the one its session process names over the local channel (ADR 0020, which overrides the maintainer's decision 3 and awaits the maintainer's confirmation); the search through the folder, `LOGS_LOOKED_AT` and the functions this task names for it are gone. "A helper's session outlives the window" is ADR 0021. The task was built in several commits.
+
 **Files:**
-- Create: `crates/reach-app/src/helping/{task.rs,real.rs,log.rs}`, `crates/reach-app/src/helping/tests.rs` (the scripted `Helpers`), `docs/adr/0020-a-helpers-session-outlives-the-window.md`
+- Create: `crates/reach-app/src/helping/{task.rs,real.rs,log.rs}`, `crates/reach-app/src/helping/tests.rs` (the scripted `Helpers`), `docs/adr/0021-a-helpers-session-outlives-the-window.md`
 - Modify: `crates/reach-app/src/{driver.rs,lib.rs}`, `crates/reach-app/src/driver/{for_window.rs,tests.rs}`, every caller of `Driver::spawn` (C1): `crates/reach-gui/src/{lib.rs,life.rs,settings.rs,app/tests.rs}` and `crates/reach-e2e/src/window.rs` (the tests hand in a scripted `Helpers` that lists nothing, `open()` the real one; Task 14 gives that one the shipped program), no `Cargo.toml` (`std::fs` on a blocking thread, no `fs` of tokio; C14), `docs/architecture/overview.md` (the helper's task; "Session process and local IPC": who reads notes; Files: the app reads the helper's logs), `docs/architecture/threat-model.md` (rows 11, 16, 26, 29; invariant 13), `docs/engineering/testing.md` (the `Helpers` seam, the test entry points of `RealHelpers`), `GLOSSARY.md` (*Work view*, *Setup text*, *Session name* if it has an entry)
 - Test: `helping/tests.rs`, `helping/log.rs`, `driver/tests.rs`
 
@@ -791,7 +793,7 @@ The host's side changes here, in the two ways the design allows. The helper's ac
   ```
 - [ ] **Step 2:** Run. Expected: `Helpers` has no functions; `Driver::spawn` takes no helpers.
 - [ ] **Step 3:** Implement. Guards seen red: look for the log again at the next round → `the_log_is_looked_for_once_…` fails; count the files that were there before → `a_log_that_was_there_before_…` fails; take the last known `Status` at a closing record → `an_active_status_from_before_…` fails. The report lists the guards of S1 (`helping/log.rs`) one by one with what was seen red.
-- [ ] **Step 4:** ADR 0020: a helper's session outlives the window (the app's executable contains the helper core; the session is a process of its own; the alternative of holding it in the app, and why not). Documents of this task.
+- [ ] **Step 4:** ADR 0021: a helper's session outlives the window (the app's executable contains the helper core; the session is a process of its own; the alternative of holding it in the app, and why not). Documents of this task.
 - [ ] **Step 5:** Gates. Commit `feat(reach-app): the helper's task, and the real session processes behind it`.
 
 ### Task 14: The app starts its own program, and only that
