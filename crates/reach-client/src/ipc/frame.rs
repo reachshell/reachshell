@@ -4,6 +4,7 @@
 //! Both directions are input from outside: a length over [`MAX_IPC_MESSAGE`]
 //! is refused before anything is allocated for it.
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use reach_proto::exec::Shell;
@@ -219,10 +220,14 @@ pub enum Reply {
         /// NUL in it, is not read.
         #[serde(deserialize_with = "log_path")]
         path: String,
-        /// The SHA-256 of its first line without the line's end, in lowercase
-        /// hex: what the second line has as `prev`.
+        /// How many records the process has written to it. A reply with none is
+        /// not read.
+        records: NonZeroU64,
+        /// The SHA-256 of the line of the last of them without the line's end, in
+        /// lowercase hex: what the next line has as `prev`. Through the chain it
+        /// stands for all lines up to this one.
         #[serde(deserialize_with = "digest")]
-        first_line: String,
+        last_line: String,
     },
     /// The session has no audit log before it is approved.
     NoLogYet,
@@ -394,11 +399,12 @@ mod tests {
 
         let hash = "0123456789abcdef".repeat(4);
         let named = format!(
-            "\0\0\0\x73{{\"ev\":\"log\",\"path\":\"/logs/a.jsonl\",\"first_line\":\"{hash}\"}}"
+            "\0\0\0\x7f{{\"ev\":\"log\",\"path\":\"/logs/a.jsonl\",\"records\":17,\"last_line\":\"{hash}\"}}"
         );
         let log = Reply::Log {
             path: "/logs/a.jsonl".to_owned(),
-            first_line: hash,
+            records: NonZeroU64::new(17).unwrap(),
+            last_line: hash,
         };
         let none = b"\0\0\0\x13{\"ev\":\"no_log_yet\"}";
         for (bytes, reply) in [(named.as_bytes(), log), (none, Reply::NoLogYet)] {

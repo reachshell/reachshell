@@ -485,10 +485,17 @@ fn a_transferred_reply_whose_digest_is_none_is_not_read() {
 #[test]
 fn a_log_reply_without_a_usable_path_or_hash_is_not_read() {
     let good = "0123456789abcdef".repeat(4);
-    let reply = |path: &str, hash: &str| {
-        let json = format!(r#"{{"ev":"log","path":"{path}","first_line":"{hash}"}}"#);
+    let counted = |path: &str, records: &str, hash: &str| {
+        let json =
+            format!(r#"{{"ev":"log","path":"{path}","records":{records},"last_line":"{hash}"}}"#);
         decode_reply(&framed(&json))
     };
+    let reply = |path: &str, hash: &str| counted(path, "1", hash);
+    assert!(counted("/a", &u64::MAX.to_string(), &good).is_ok());
+    for records in ["0", "-1", "1.5", "null", "18446744073709551616"] {
+        let read = counted("/a", records, &good);
+        assert!(matches!(read, Err(IpcError::Protocol)), "{records}");
+    }
     assert!(reply("/a", &good).is_ok());
     let longest = "a".repeat(MAX_LOG_PATH_LEN);
     assert!(reply(&longest, &good).is_ok());
@@ -500,7 +507,7 @@ fn a_log_reply_without_a_usable_path_or_hash_is_not_read() {
     }
     // Bytes that are no UTF-8.
     let mut frame = framed(&format!(
-        r#"{{"ev":"log","path":"/ab","first_line":"{good}"}}"#
+        r#"{{"ev":"log","path":"/ab","records":1,"last_line":"{good}"}}"#
     ));
     let at = frame.windows(3).position(|bytes| bytes == b"/ab").unwrap();
     frame[at + 1] = 0xff;
@@ -1500,8 +1507,8 @@ async fn a_transfer_outlives_the_command_that_asked_for_it() {
     ended(daemon).await;
 }
 
-/// The one log that a session process has made here, and the SHA-256 of its first line.
-fn its_log(rig: &Rig) -> (PathBuf, String) {
+/// The one log that a session process has made here, as that has to name it.
+fn its_log(rig: &Rig) -> (PathBuf, Reply) {
     let logs: Vec<_> = std::fs::read_dir(rig.dir.path().join("helper"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1509,29 +1516,37 @@ fn its_log(rig: &Rig) -> (PathBuf, String) {
     let [path] = &logs[..] else {
         panic!("{logs:?}");
     };
-    let log = std::fs::read(path).unwrap();
-    let first = log.split(|byte| *byte == b'\n').next().unwrap();
-    (path.clone(), HEXLOWER.encode(&Sha256::digest(first)))
+    let log = std::fs::read_to_string(path).unwrap();
+    let last = log.lines().last().unwrap();
+    let named = Reply::Log {
+        path: path.to_str().unwrap().to_owned(),
+        records: u64::try_from(log.lines().count())
+            .unwrap()
+            .try_into()
+            .unwrap(),
+        last_line: HEXLOWER.encode(&Sha256::digest(last)),
+    };
+    (path.clone(), named)
 }
 
 #[tokio::test]
-async fn a_session_process_names_its_own_log_once_there_is_one() {
+async fn a_session_process_names_its_own_log_as_far_as_it_is_written() {
     let mut rig = Rig::new().await;
     let sockets = rig.sockets();
     let (code, daemon) = rig.pending("one").await;
     assert_eq!(all(&sockets, "one", Request::Log).await, [Reply::NoLogYet]);
     rig.handle.decide(Decision::Code(code)).await;
     assert_eq!(all(&sockets, "one", Request::Wait).await, [Reply::Approved]);
-    let (path, first_line) = its_log(&rig);
+    let (path, opened) = its_log(&rig);
     assert!(path.is_absolute());
-    let named = [Reply::Log {
-        path: path.to_str().unwrap().to_owned(),
-        first_line,
-    }];
-    assert_eq!(all(&sockets, "one", Request::Log).await, named);
-    // It is the first line that counts, whatever was recorded since.
+    assert_eq!(
+        all(&sockets, "one", Request::Log).await,
+        std::slice::from_ref(&opened)
+    );
     run(&sockets, "one", hello()).await;
-    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    let (_, later) = its_log(&rig);
+    assert_ne!(later, opened);
+    assert_eq!(all(&sockets, "one", Request::Log).await, [later]);
     all(&sockets, "one", Request::Disconnect).await;
     ended(daemon).await;
 }
@@ -1544,17 +1559,16 @@ async fn a_log_that_was_altered_or_replaced_is_named_as_it_was_written() {
     let mut rig = Rig::new().await;
     let sockets = rig.sockets();
     let daemon = rig.active("one").await;
-    let (path, first_line) = its_log(&rig);
-    let named = [Reply::Log {
-        path: path.to_str().unwrap().to_owned(),
-        first_line: first_line.clone(),
-    }];
+    let (path, named) = its_log(&rig);
     let log = std::fs::read_to_string(&path).unwrap();
     std::fs::write(&path, log.replace(LABEL, "anna@lapdog")).unwrap();
-    assert_ne!(its_log(&rig).1, first_line);
-    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    assert_ne!(its_log(&rig).1, named);
+    assert_eq!(
+        all(&sockets, "one", Request::Log).await,
+        std::slice::from_ref(&named)
+    );
     std::fs::remove_file(&path).unwrap();
-    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    assert_eq!(all(&sockets, "one", Request::Log).await, [named]);
     all(&sockets, "one", Request::Disconnect).await;
     ended(daemon).await;
 }

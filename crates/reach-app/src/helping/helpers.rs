@@ -1,6 +1,7 @@
 //! What the helper's task has of the session processes of this user, the relay and the
 //! disk. Tests put another in the place of [`RealHelpers`](super::RealHelpers).
 
+use std::num::NonZeroU64;
 use std::path::PathBuf;
 
 use reach_audit::{FollowError, Record};
@@ -73,11 +74,13 @@ pub trait Helpers: Send + Sync + 'static {
     fn named_log(&self, name: SessionName) -> impl Future<Output = Option<NamedLog>> + Send;
 
     /// Opens the log that a session process named, if it is the one that process wrote and
-    /// that of the wanted session. Else there is none, and nothing else is looked for.
+    /// that of the wanted session. Else there is none, and nothing else is looked for. To
+    /// know it, it reads and verifies all that was named, by 64 MiB at most: of a longer log
+    /// there is none.
     fn open_log(&self, named: &NamedLog, wanted: &Wanted) -> Option<Self::Log>;
 
-    /// Reads on in a log, by 16 MiB at most.
-    /// True if its end was reached.
+    /// Reads on in a log, by 16 MiB at most. True if its end was reached. What was read to
+    /// know the log comes first, also in pieces of no more than that.
     ///
     /// # Errors
     ///
@@ -118,6 +121,8 @@ pub enum Wanted {
 pub struct NamedLog {
     /// Where the process created it.
     pub path: PathBuf,
-    /// The SHA-256 of its first line, in lowercase hex.
-    pub first_line: String,
+    /// How many records the process had written when it was asked.
+    pub records: NonZeroU64,
+    /// The SHA-256 of the line of the last of them, in lowercase hex.
+    pub last_line: String,
 }

@@ -1,28 +1,32 @@
 //! Which log on the disk is that of a session.
 //!
 //! The work view shows what is in it, so a log that someone else put there must not be
-//! taken for it. The session process says which one is its own: where it created it, and the
-//! hash of the first line that it wrote there. That file and no other is opened, wherever it
-//! lies, and it is taken only if its first line has that hash and is the opening of this
-//! session. Nothing is searched for. In any other case there is no log: a work view without
+//! taken for it. The session process says which one is its own: where it created it, how many
+//! records it has written there, and the hash of the line of the last one. That file and no
+//! other is opened, wherever it lies. It is taken only if its chain verifies up to that
+//! record and has that hash there, so that it is all that the process wrote until then, and
+//! if it begins with the opening of this session. Nothing is searched for, and nothing of a
+//! log is shown before that is known. In any other case there is no log: a work view without
 //! rows misleads nobody.
 //!
 //! This is against mistakes and against files that come from elsewhere. A program of the same
 //! user can still have a log of its own shown: threat 16 in the threat model says how.
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use reach_audit::{FollowError, Following, Record, Side};
 
 use super::helpers::{NamedLog, Wanted};
-use super::{FIRST_LINE_READ, LOG_READ_AT_ONCE};
+use super::{FIRST_LINE_READ, LOG_LOOKED_AT, LOG_READ_AT_ONCE};
 
 /// The log of a session, held open: another file that gets its name changes nothing.
 pub struct LogFile {
     path: PathBuf,
     following: Following,
-    /// What was read while it was looked at.
-    early: Vec<(u64, Record)>,
+    /// What was read while it was looked at, as it was read: no piece is of more than
+    /// [`LOG_READ_AT_ONCE`] bytes, but for a line that began in the one before.
+    early: VecDeque<Vec<(u64, Record)>>,
 }
 
 impl LogFile {
@@ -32,28 +36,48 @@ impl LogFile {
         if !named.path.is_absolute() {
             return None;
         }
-        let mut following = Following::open(&named.path).ok()?;
-        let mut early = Vec::new();
-        // An error comes back at the next reading, after the records before it.
-        let _ = following.read_more(FIRST_LINE_READ, &mut early);
-        let written_by_it = following.first_line().as_ref() == Some(&named.first_line);
-        let (_, first) = early.first()?;
-        (written_by_it && opens(first, wanted)).then(|| Self {
+        let records = usize::try_from(named.records.get()).ok()?;
+        let mut log = Self {
+            following: Following::open_to(&named.path, records).ok()?,
             path: named.path.clone(),
-            following,
-            early,
-        })
+            early: VecDeque::new(),
+        };
+        let mut ended = log.look(FIRST_LINE_READ);
+        let (_, first) = log.early.front()?.first()?;
+        if !opens(first, wanted) {
+            return None;
+        }
+        let mut left = LOG_LOOKED_AT.saturating_sub(FIRST_LINE_READ);
+        loop {
+            if let Some(hash) = log.following.hash_there() {
+                return (hash == named.last_line).then_some(log);
+            }
+            // It has less than the process has written, does not verify or is too long.
+            if ended || left == 0 {
+                return None;
+            }
+            let step = left.min(LOG_READ_AT_ONCE);
+            left = left.saturating_sub(step);
+            ended = log.look(step);
+        }
+    }
+
+    /// Reads on by `at_most` bytes and keeps what is there. True if there is no more now, or
+    /// never: an error comes back at the next reading, after the records before it.
+    fn look(&mut self, at_most: usize) -> bool {
+        let mut piece = Vec::new();
+        let read = self.following.read_more(at_most, &mut piece);
+        self.early.push_back(piece);
+        read.unwrap_or(true)
     }
 
     /// As [`Helpers::read_log`](super::Helpers::read_log).
     pub(crate) fn read(&mut self, out: &mut Vec<(u64, Record)>) -> Result<bool, FollowError> {
-        let at_most = if self.early.is_empty() {
-            LOG_READ_AT_ONCE
-        } else {
-            LOG_READ_AT_ONCE.saturating_sub(FIRST_LINE_READ)
-        };
-        out.append(&mut self.early);
-        self.following.read_more(at_most, out)
+        if let Some(mut piece) = self.early.pop_front() {
+            out.append(&mut piece);
+            return Ok(false);
+        }
+        self.following.read_more(LOG_READ_AT_ONCE, out)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -137,14 +161,14 @@ mod tests {
     /// count from `time`.
     fn log_from(time: u64, path: &Path, records: &[Record]) -> (AuditWriter, NamedLog) {
         let mut writer = AuditWriter::create(path).unwrap();
+        let mut hash = [0; 32];
         for (time, record) in (time..).zip(records) {
-            writer.append(time, record).unwrap();
+            hash = writer.append(time, record).unwrap();
         }
-        let mut following = Following::open(path).unwrap();
-        following.read_more(1 << 24, &mut Vec::new()).unwrap();
         let named = NamedLog {
             path: path.to_owned(),
-            first_line: following.first_line().unwrap(),
+            records: u64::try_from(records.len()).unwrap().try_into().unwrap(),
+            last_line: hash.iter().map(|byte| format!("{byte:02x}")).collect(),
         };
         (writer, named)
     }
@@ -249,20 +273,147 @@ mod tests {
         }
     }
 
-    /// What the hash does not show: who can read the real log can begin another with its
-    /// first line. Threat 16 says so.
+    /// Its first line is the real one, and all lines verify.
     #[test]
-    fn a_log_that_begins_with_the_real_first_line_passes_for_the_real_one() {
+    fn a_log_that_begins_as_the_real_one_and_goes_on_otherwise_is_none() {
+        let (_temp, directory) = logs();
+        for planted in [
+            &[ours(), info(7)][..],
+            &[ours(), info(7), info(2)],
+            &[ours(), info(1), info(7), info(3)],
+        ] {
+            let path = directory.join(format!("{planted:?}").len().to_string());
+            let (writer, named) = log(&path, &[ours(), info(1), info(2)]);
+            drop(writer);
+            let other = directory.join("planted");
+            log(&other, planted);
+            fs::rename(&other, &named.path).unwrap();
+            reach_audit::verify(&named.path).unwrap();
+            assert_eq!(both(&named), [None, None], "{planted:?}");
+        }
+    }
+
+    /// The writer does not notice it, and the last line is as it was named.
+    #[test]
+    fn a_log_with_a_line_altered_in_the_same_length_is_none() {
+        let (_temp, directory) = logs();
+        let (writer, named) = log(&directory.join(NAME), &[ours(), info(1), info(2), info(3)]);
+        drop(writer);
+        let good = fs::read_to_string(&named.path).unwrap();
+        assert_eq!(both(&named), shown(&[ours(), info(1), info(2), info(3)]));
+        for (was, is) in [
+            ("Dana", "Dora"),
+            ("\"seq\":1", "\"seq\":7"),
+            ("\"seq\":2", "\"seq\":7"),
+            ("\"seq\":3", "\"seq\":7"),
+        ] {
+            let other = good.replace(was, is);
+            assert_eq!(other.len(), good.len());
+            assert_ne!(other, good);
+            fs::write(&named.path, other).unwrap();
+            assert_eq!(both(&named), [None, None], "{was}");
+        }
+    }
+
+    /// Cut, or from before: what is there is good, and less than the process has written.
+    #[test]
+    fn a_log_with_fewer_records_than_named_is_none() {
+        let (_temp, directory) = logs();
+        let records = [ours(), info(1), info(2)];
+        let (writer, named) = log(&directory.join(NAME), &records);
+        drop(writer);
+        let good = fs::read(&named.path).unwrap();
+        // Without the end of its last line, too, that line is not there.
+        fs::write(&named.path, &good[..good.len() - 1]).unwrap();
+        assert_eq!(both(&named), [None, None]);
+        let (_writer, shorter) = log(&directory.join("shorter"), &records[..2]);
+        fs::copy(&shorter.path, &named.path).unwrap();
+        assert_eq!(both(&named), [None, None]);
+        // Nor does the hash of its own last line help it.
+        let more = NamedLog {
+            records: 3.try_into().unwrap(),
+            ..shorter
+        };
+        assert_eq!(both(&more), [None, None]);
+    }
+
+    /// Between the answer and the look, and after it.
+    #[test]
+    fn a_log_that_grows_during_the_look_is_taken_and_read_on() {
+        let (_temp, directory) = logs();
+        let (mut writer, named) = log(&directory.join(NAME), &[ours(), info(1)]);
+        writer.append(2, &info(2)).unwrap();
+        assert_eq!(both(&named), shown(&[ours(), info(1), info(2)]));
+        let mut found = LogFile::open(&named, &OTHER).unwrap();
+        writer.append(3, &info(3)).unwrap();
+        let mut out = Vec::new();
+        while !found.read(&mut out).unwrap() {}
+        assert_eq!(out.len(), 4);
+        assert_eq!(out.last(), Some(&(3, info(3))));
+    }
+
+    /// What no answer can show: what follows the last record that was named. Whoever has
+    /// the whole log can add to a copy of it. Threat 16 says so.
+    #[test]
+    fn a_copy_of_the_whole_log_with_lines_added_passes_for_the_real_one() {
         let (_temp, directory) = logs();
         let (writer, named) = log(&directory.join(NAME), &[ours(), info(1)]);
         drop(writer);
         let planted = directory.join("planted");
-        log(&planted, &[ours(), info(7)]);
+        log(&planted, &[ours(), info(1), info(7)]);
         fs::rename(&planted, &named.path).unwrap();
-        assert_eq!(both(&named), shown(&[ours(), info(7)]));
+        assert_eq!(both(&named), shown(&[ours(), info(1), info(7)]));
     }
 
-    /// A good log, named with the hash of its first line by whoever answers for the session.
+    /// A record whose line is `length` long with its end, as the second of a log.
+    fn long(length: usize) -> Record {
+        let (_temp, directory) = logs();
+        let opening = log(&directory.join("x"), &[ours()]).1.path;
+        let none = Record::SessionClosed {
+            reason: String::new(),
+        };
+        let with = log(&directory.join("y"), &[ours(), none]).1.path;
+        let shortest = with.metadata().unwrap().len() - opening.metadata().unwrap().len();
+        Record::SessionClosed {
+            reason: "x".repeat(length - usize::try_from(shortest).unwrap()),
+        }
+    }
+
+    /// Every step reads no more than any other reading, and every one is told apart.
+    #[test]
+    fn a_log_longer_than_one_reading_is_bound_in_steps_up_to_the_bound() {
+        let (_temp, directory) = logs();
+        let first = log(&directory.join("x"), &[ours()]).1.path;
+        let first = usize::try_from(first.metadata().unwrap().len()).unwrap();
+        // Of lines as long as half a reading, so that the last one ends at the bound.
+        let half = LOG_READ_AT_ONCE / 2;
+        for (over, taken) in [(0, true), (1, false)] {
+            let mut records = vec![ours()];
+            for _ in 1..LOG_LOOKED_AT / half {
+                records.push(long(half));
+            }
+            records.push(long(half - first + over));
+            let path = directory.join(format!("{over}"));
+            let (mut writer, named) = log(&path, &records);
+            writer.append(99, &info(9)).unwrap();
+            let found = LogFile::open(&named, &OTHER);
+            assert_eq!(found.is_some(), taken, "{over}");
+            let Some(mut found) = found else {
+                continue;
+            };
+            let (mut told, mut ended) = (Vec::new(), false);
+            while !ended {
+                let mut out = Vec::new();
+                ended = found.read(&mut out).unwrap();
+                assert!(out.len() <= 3, "{}", out.len());
+                told.extend(out.into_iter().map(|(_, record)| record));
+            }
+            records.push(info(9));
+            assert!(told == records);
+        }
+    }
+
+    /// A good log, named with its records and the hash of the last by whoever answers for the session.
     #[test]
     fn a_log_of_another_session_or_of_the_hosts_side_is_none() {
         let twin = "3fa9c1d2ffffffffffffffffffffffff";
@@ -294,7 +445,7 @@ mod tests {
             fs::write(&path, content).unwrap();
             let named = NamedLog {
                 path: path.clone(),
-                first_line: good.first_line.clone(),
+                ..good.clone()
             };
             assert_eq!(both(&named), [None, None]);
         }
@@ -361,7 +512,8 @@ mod tests {
         assert!(made.unwrap().success());
         let named = NamedLog {
             path,
-            first_line: "0".repeat(64),
+            records: 1.try_into().unwrap(),
+            last_line: "0".repeat(64),
         };
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || tell.send(both(&named)));
@@ -446,7 +598,7 @@ mod tests {
 
     /// What came before the damage is told, then the error.
     #[test]
-    fn damage_behind_the_first_line_shows_when_the_log_is_read() {
+    fn damage_behind_the_last_named_record_shows_when_the_log_is_read() {
         let (_temp, directory) = logs();
         let (writer, named) = log(&directory.join(NAME), &[ours()]);
         drop(writer);
@@ -457,6 +609,7 @@ mod tests {
         file.write_all(b"damaged\n").unwrap();
         let mut log = LogFile::open(&named, &OTHER).unwrap();
         let mut out = Vec::new();
+        assert!(!log.read(&mut out).unwrap());
         assert!(log.read(&mut out).is_err());
         assert_eq!(out, [(0, ours())]);
         assert!(log.read(&mut out).is_err());

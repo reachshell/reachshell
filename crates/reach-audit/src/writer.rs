@@ -30,6 +30,8 @@ pub struct AuditWriter {
     /// Where the file was created, and has to stay.
     path: PathBuf,
     last_hash: [u8; 32],
+    /// How many records it has written.
+    records: u64,
     /// How long the file is if nobody else has touched it.
     written: u64,
     /// Set when a write failed: the end of the file is then unknown.
@@ -55,6 +57,7 @@ impl AuditWriter {
             file,
             path: path.to_owned(),
             last_hash: [0; 32],
+            records: 0,
             written: 0,
             failed: false,
         })
@@ -105,7 +108,15 @@ impl AuditWriter {
         }
         self.written = self.written.saturating_add(line.len() as u64);
         self.last_hash = hash;
+        self.records = self.records.saturating_add(1);
         Ok(hash)
+    }
+
+    /// How many records this writer has written, and the hash of the line of the last
+    /// one, which is zeros if there is none. From memory: the file is not looked at.
+    #[must_use]
+    pub fn so_far(&self) -> (u64, [u8; 32]) {
+        (self.records, self.last_hash)
     }
 
     /// Fails unless the file is as long as what was written to it.
@@ -133,8 +144,10 @@ mod tests {
         for (name, change) in [("shorter", -1_i64), ("longer", 1)] {
             let path = dir.path().join(name);
             let mut writer = AuditWriter::create(&path).unwrap();
+            assert_eq!(writer.so_far(), (0, [0; 32]));
             writer.append(1, &record).unwrap();
-            writer.append(2, &record).unwrap();
+            let so_far = (2, writer.append(2, &record).unwrap());
+            assert_eq!(writer.so_far(), so_far);
             let length = std::fs::metadata(&path).unwrap().len();
             let changed = length.checked_add_signed(change).unwrap();
             writer.file.set_len(changed).unwrap();
@@ -142,6 +155,8 @@ mod tests {
             // Nor once the length fits again.
             writer.file.set_len(length).unwrap();
             assert!(writer.append(4, &record).is_err(), "{name}");
+            // What was not written does not count.
+            assert_eq!(writer.so_far(), so_far);
         }
     }
 

@@ -39,8 +39,10 @@ pub enum FollowError {
 #[derive(Default)]
 pub struct Follower {
     last_hash: [u8; 32],
-    /// That of the first line, once it was taken.
-    first_line: Option<[u8; 32]>,
+    /// The number of the line whose hash is kept, counted from 1.
+    kept: usize,
+    /// That hash, once the line was taken.
+    hash_there: Option<[u8; 32]>,
     /// The whole lines that were taken.
     lines: usize,
     /// The start of the next line, at most [`MAX_LINE_LEN`] bytes.
@@ -109,7 +111,9 @@ impl Follower {
                 }
                 self.opened = true;
             }
-            self.first_line.get_or_insert(self.last_hash);
+            if number == self.kept {
+                self.hash_there = Some(self.last_hash);
+            }
             self.closed = matches!(record, Record::SessionClosed { .. });
             self.lines = number;
             out.push((time, record));
@@ -152,10 +156,24 @@ impl Following {
     ///
     /// Says what is wrong, without the path.
     pub fn open(path: &Path) -> io::Result<Self> {
+        // Lines are counted from 1.
+        Self::open_to(path, 0)
+    }
+
+    /// [`open`](Self::open), and keeps the hash of the line with the number `line`, counted
+    /// from 1, for [`hash_there`](Self::hash_there).
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open).
+    pub fn open_to(path: &Path, line: usize) -> io::Result<Self> {
         Ok(Self {
             file: platform::open_log(path)?,
             read: 0,
-            follower: Follower::new(),
+            follower: Follower {
+                kept: line,
+                ..Follower::new()
+            },
         })
     }
 
@@ -181,12 +199,13 @@ impl Following {
         read
     }
 
-    /// The SHA-256 of the first line without its end, in lowercase hex, if that line
-    /// was read and taken: what the second line has as `prev`, and what
-    /// [`AuditWriter::append`](crate::AuditWriter::append) gave for it.
+    /// The SHA-256 of the line that [`open_to`](Self::open_to) was given, without its end,
+    /// in lowercase hex, once all lines up to it were read and taken. It is what
+    /// [`AuditWriter::append`](crate::AuditWriter::append) gave for it, and through the chain
+    /// it stands for all those lines.
     #[must_use]
-    pub fn first_line(&self) -> Option<String> {
-        self.follower.first_line.map(|hash| HEXLOWER.encode(&hash))
+    pub fn hash_there(&self) -> Option<String> {
+        self.follower.hash_there.map(|hash| HEXLOWER.encode(&hash))
     }
 
     fn read_on(
@@ -457,28 +476,35 @@ mod tests {
 
     /// In steps of any size, and whatever comes after it.
     #[test]
-    fn the_hash_of_the_first_line_is_the_one_its_writer_gave() {
+    fn the_hash_of_a_line_is_the_one_its_writer_gave() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("log");
         let mut writer = crate::AuditWriter::create(&path).unwrap();
-        let first = HEXLOWER.encode(&writer.append(0, &opened()).unwrap());
-        let length = usize::try_from(fs::metadata(&path).unwrap().len()).unwrap();
-        writer.append(1, &info(1)).unwrap();
-        for step in [1, length, 1 << 20] {
-            let mut following = Following::open(&path).unwrap();
-            let mut out = Vec::new();
-            assert_eq!(following.first_line(), None);
-            while !following.read_more(step, &mut out).unwrap() {
-                let told = (!out.is_empty()).then(|| first.clone());
-                assert_eq!(following.first_line(), told);
+        let hashes: Vec<_> = timed(&[opened(), info(1), info(2)])
+            .iter()
+            .map(|(time, record)| HEXLOWER.encode(&writer.append(*time, record).unwrap()))
+            .collect();
+        for step in [1_usize, 300, 1 << 20] {
+            for asked in 0..5_usize {
+                let mut following = Following::open_to(&path, asked).unwrap();
+                let mut out = Vec::new();
+                let of_it = asked.checked_sub(1).and_then(|at| hashes.get(at)).cloned();
+                loop {
+                    let ended = following.read_more(step, &mut out).unwrap();
+                    let told = of_it.clone().filter(|_| out.len() >= asked);
+                    assert_eq!(following.hash_there(), told, "{asked} in {step}");
+                    if ended {
+                        break;
+                    }
+                }
             }
-            assert_eq!(following.first_line(), Some(first.clone()));
         }
         // A line that is not taken has none.
-        fs::write(&path, "damaged\n").unwrap();
-        let mut following = Following::open(&path).unwrap();
+        let good = fs::read_to_string(&path).unwrap();
+        fs::write(&path, good.replace("\"seq\":1", "\"seq\":7")).unwrap();
+        let mut following = Following::open_to(&path, 3).unwrap();
         assert!(following.read_more(1 << 20, &mut Vec::new()).is_err());
-        assert_eq!(following.first_line(), None);
+        assert_eq!(following.hash_there(), None);
     }
 
     #[test]

@@ -56,3 +56,6 @@ const ID_CHARS_AGAIN: usize = 8;
 const FIRST_LINE_READ: usize = 64 * 1024;
 /// The most that is read of a log at once, in bytes.
 const LOG_READ_AT_ONCE: usize = 16 * 1024 * 1024;
+/// The most that is read of a log to know whether it is that of a session, in bytes. It is
+/// kept in memory until it is known, and a session with a longer log has no work view.
+const LOG_LOOKED_AT: usize = 4 * LOG_READ_AT_ONCE;

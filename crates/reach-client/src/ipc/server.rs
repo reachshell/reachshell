@@ -13,6 +13,7 @@
 //! not read. So the connections that exist are those of the limit, and beside
 //! them as many again whose clients were turned away.
 
+use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -272,8 +273,8 @@ where
                 let pending = matches!(*shared.phase.borrow(), Phase::Pending);
                 let reply = match shared.session() {
                     Ok(session) => {
-                        let (path, first_line) = session.own_log();
-                        its_log(path, &first_line)
+                        let (path, so_far) = session.own_log();
+                        its_log(path, so_far)
                     }
                     Err(_) if pending => Reply::NoLogYet,
                     Err((kind, why)) => failed(kind, &why),
@@ -371,11 +372,15 @@ fn transferable(shared: &Shared, local: &Path, remote: &str) -> Result<Arc<Activ
 
 /// Which log is that of the session. A path that is no text or too long to be told is not
 /// told in another form, which could be the path of another file.
-fn its_log(path: &Path, first_line: &[u8; 32]) -> Reply {
+fn its_log(path: &Path, (records, last_line): (u64, [u8; 32])) -> Reply {
+    let Some(records) = NonZeroU64::new(records) else {
+        return Reply::NoLogYet;
+    };
     match path.to_str().filter(|path| frame::is_log_path(path)) {
         Some(path) => Reply::Log {
             path: path.to_owned(),
-            first_line: HEXLOWER.encode(first_line),
+            records,
+            last_line: HEXLOWER.encode(&last_line),
         },
         None => failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD),
     }
@@ -534,15 +539,16 @@ mod tests {
 
     #[test]
     fn a_log_whose_path_cannot_be_told_is_not_named() {
-        let hash = [0xab; 32];
+        let so_far = (3, [0xab; 32]);
         let told = Reply::Log {
             path: "/logs/a".to_owned(),
-            first_line: "ab".repeat(32),
+            records: NonZeroU64::new(3).unwrap(),
+            last_line: "ab".repeat(32),
         };
-        assert_eq!(its_log(Path::new("/logs/a"), &hash), told);
+        assert_eq!(its_log(Path::new("/logs/a"), so_far), told);
         let longest = "a".repeat(MAX_LOG_PATH_LEN);
         assert!(matches!(
-            its_log(Path::new(&longest), &hash),
+            its_log(Path::new(&longest), so_far),
             Reply::Log { .. }
         ));
         #[cfg(unix)]
@@ -557,8 +563,10 @@ mod tests {
         };
         for path in [no_text, format!("{longest}a").into()] {
             let refused = failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD);
-            assert_eq!(its_log(Path::new(&path), &hash), refused);
+            assert_eq!(its_log(Path::new(&path), so_far), refused);
         }
+        // Without a record there is nothing that it could be known by.
+        assert_eq!(its_log(Path::new("/logs/a"), (0, [0; 32])), Reply::NoLogYet);
     }
 
     /// A local client hears that the file is in place, in the words of the

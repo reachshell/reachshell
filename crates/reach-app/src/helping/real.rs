@@ -251,9 +251,14 @@ fn approval_in(reply: Result<Reply, IpcError>) -> Result<(), (ErrorKind, String)
 
 fn named_in(reply: Result<Reply, IpcError>) -> Option<NamedLog> {
     match reply {
-        Ok(Reply::Log { path, first_line }) => Some(NamedLog {
+        Ok(Reply::Log {
+            path,
+            records,
+            last_line,
+        }) => Some(NamedLog {
             path: path.into(),
-            first_line,
+            records,
+            last_line,
         }),
         // There is none yet, or the process does not know the question or cannot say.
         Ok(_) | Err(_) => None,
@@ -399,15 +404,14 @@ mod tests {
             elevated: None,
             version: "0.1.0".into(),
         };
-        AuditWriter::create(&log)
+        let hash = AuditWriter::create(&log)
             .unwrap()
             .append(7, &opening)
             .unwrap();
-        let mut following = reach_audit::Following::open(&log).unwrap();
-        following.read_more(1 << 20, &mut Vec::new()).unwrap();
         let named = NamedLog {
             path: log.clone(),
-            first_line: following.first_line().unwrap(),
+            records: 1.try_into().unwrap(),
+            last_line: hash.iter().map(|byte| format!("{byte:02x}")).collect(),
         };
 
         let note = (ErrorKind::Lost, "why".to_owned());
@@ -416,7 +420,7 @@ mod tests {
         let mut found = helpers.open_log(&named, &wanted).expect("it is there");
         assert_eq!(helpers.log_path(&found), log);
         let mut out = Vec::new();
-        assert!(helpers.read_log(&mut found, &mut out).unwrap());
+        while !helpers.read_log(&mut found, &mut out).unwrap() {}
         assert_eq!(out, [(7, opening)]);
 
         helpers.elevated = true;
@@ -462,12 +466,14 @@ mod tests {
         let helpers = over(dir.path().join("reachshell"), dir.path());
         let named = NamedLog {
             path: "/logs/a.jsonl".into(),
-            first_line: "0123456789abcdef".repeat(4),
+            records: 17.try_into().unwrap(),
+            last_line: "0123456789abcdef".repeat(4),
         };
         let log = |path: &str| {
             encode(&Reply::Log {
                 path: path.to_owned(),
-                first_line: named.first_line.clone(),
+                records: named.records,
+                last_line: named.last_line.clone(),
             })
             .unwrap()
         };

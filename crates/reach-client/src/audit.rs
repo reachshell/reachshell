@@ -8,6 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use reach_audit::{AuditWriter, Record, utc_stamp};
 use reach_proto::ids::SessionId;
 use reach_transfer::blocking;
+use tokio::sync::watch;
 
 /// A record could not be made durable. After that the writer takes no more.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +19,9 @@ pub(crate) struct AuditLog {
     writer: Arc<Mutex<Option<AuditWriter>>>,
     /// Where it was created, as an absolute path.
     path: PathBuf,
+    /// [`AuditWriter::so_far`] after the last record. Kept apart from the writer, which is
+    /// locked for as long as the disk takes.
+    so_far: watch::Sender<(u64, [u8; 32])>,
 }
 
 impl AuditLog {
@@ -36,6 +40,7 @@ impl AuditLog {
         Ok(Self {
             writer: Arc::new(Mutex::new(Some(writer))),
             path: absolute,
+            so_far: watch::Sender::new((0, [0; 32])),
         })
     }
 
@@ -43,9 +48,13 @@ impl AuditLog {
         &self.path
     }
 
-    /// Returns the hash of the record's line once that is on disk. Fails after
-    /// [`Self::close`].
-    pub(crate) async fn append(&self, record: Record) -> Result<[u8; 32], AuditFailed> {
+    /// How many records are on disk, and the hash of the line of the last one.
+    pub(crate) fn so_far(&self) -> (u64, [u8; 32]) {
+        *self.so_far.borrow()
+    }
+
+    /// Returns once the record is on disk. Fails after [`Self::close`].
+    pub(crate) async fn append(&self, record: Record) -> Result<(), AuditFailed> {
         self.write(record, false).await
     }
 
@@ -55,8 +64,9 @@ impl AuditLog {
         let _ = self.write(record, true).await;
     }
 
-    async fn write(&self, record: Record, last: bool) -> Result<[u8; 32], AuditFailed> {
+    async fn write(&self, record: Record, last: bool) -> Result<(), AuditFailed> {
         let writer = self.writer.clone();
+        let so_far = self.so_far.clone();
         blocking(move || {
             // A poisoned lock means a write was interrupted: write nothing
             // after it.
@@ -68,10 +78,11 @@ impl AuditLog {
                     u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
                 });
             let written = writer.append(time, &record);
+            so_far.send_replace(writer.so_far());
             if last {
                 *slot = None;
             }
-            written.map_err(|_| AuditFailed)
+            written.map(|_| ()).map_err(|_| AuditFailed)
         })
         .await
         .unwrap_or(Err(AuditFailed))
@@ -113,9 +124,9 @@ mod tests {
         let relative = Path::new(dir.path().file_name().unwrap());
         let session = SessionId::from_bytes([7; 16]);
         let log = AuditLog::create(relative, &session).await.unwrap();
-        let hash = log.append(record("one")).await.unwrap();
+        log.append(record("one")).await.unwrap();
         assert!(log.path().is_absolute(), "{:?}", log.path());
         let text = std::fs::read_to_string(log.path()).unwrap();
-        assert_eq!(hash, *Sha256::digest(text.trim_end()));
+        assert_eq!(log.so_far(), (1, Sha256::digest(text.trim_end()).into()));
     }
 }
