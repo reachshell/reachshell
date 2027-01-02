@@ -706,7 +706,7 @@ The host's side changes here, in the two ways the design allows. The helper's ac
 
 ### Task 13: The helper's task and `RealHelpers`
 
-> Ruled while Task 13 was built, 2027-01-02: the log of a session is the one its session process names over the local channel (ADR 0020, which overrides the maintainer's decision 3 and awaits the maintainer's confirmation); the search through the folder, `LOGS_LOOKED_AT` and the functions this task names for it are gone. "A helper's session outlives the window" is ADR 0021. The task was built in several commits.
+> Ruled while Task 13 was built, 2027-01-02: the log of a session is the one its session process names over the local channel (ADR 0020, which overrides the maintainer's decision 3 confirmed by the maintainer on 2027-01-03); the search through the folder, `LOGS_LOOKED_AT` and the functions this task names for it are gone. "A helper's session outlives the window" is ADR 0021. The task was built in several commits.
 
 **Files:**
 - Create: `crates/reach-app/src/helping/{task.rs,real.rs,log.rs}`, `crates/reach-app/src/helping/tests.rs` (the scripted `Helpers`), `docs/adr/0021-a-helpers-session-outlives-the-window.md`

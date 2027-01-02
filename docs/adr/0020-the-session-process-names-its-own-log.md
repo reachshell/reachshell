@@ -1,5 +1,5 @@
 ---
-status: accepted by the coordinator; the maintainer's confirmation is outstanding
+status: accepted; ruled by the coordinator on 2027-01-02, confirmed by the maintainer on 2027-01-03
 ---
 # The session process names its own log, and the app shows no other
 

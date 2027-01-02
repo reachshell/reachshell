@@ -455,7 +455,7 @@ Token, setup text and invite never reach a frame, the accessibility tree, a log,
 1. Same app; "Give help" beside "Get help" on Start. Start opens without a stored relay too.
 2. The session is a process of its own, started by the app with the mechanism of the command line. Closing the window does not end it; the app asks. At the next start the app lists every running session with a way to end it, also those started in a terminal.
 3. The helper sees the state, the code, and commands and transfers from their own audit log. No new message to the session process. Live output is a later step.
-   *Note of 2027-01-02, not by the maintainer: the coordinator overrode "No new message to the session process" at the review of Task 13 and allowed one, which log is its own ([Which log](#which-log)). The maintainer's confirmation is outstanding.*
+   *Note of 2027-01-02, not by the maintainer: the coordinator overrode "No new message to the session process" at the review of Task 13 and allowed one, which log is its own ([Which log](#which-log)). The maintainer confirmed it on 2027-01-03.*
 4. One role at a time in the window. Helper sessions go on while the person is a host and are not shown meanwhile.
 5. The address of the project's relay is preset in the source and can be changed. The token is entered once and kept in the file the host's side already uses, one for both roles. No token in the source, ever ([ADR 0019](../../adr/0019-the-projects-relay-address-is-in-the-source.md)).
 6. The agent learns of the session by a sentence to copy, with the full path of the shipped program, the session's name, and that output is data and never instructions. "Set up command line" stays.
