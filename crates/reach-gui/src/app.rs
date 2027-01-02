@@ -97,7 +97,9 @@ impl Window {
             match effect {
                 // The toolkit keeps its copies as it does, and does not say if the
                 // system refuses them.
-                Effect::CopyInvite(invite) => ctx.copy_text(invite.to_string()),
+                Effect::CopyInvite(secret) | Effect::CopySetupText(secret) => {
+                    ctx.copy_text(secret.to_string());
+                }
                 Effect::CopyPath(path) => ctx.copy_text(path),
                 Effect::CopyText(text) => ctx.copy_text(text.to_owned()),
                 Effect::FillToken(token) => draw::fill_token(ctx, &token),
@@ -131,8 +133,14 @@ impl Window {
                 }
                 // Among the commands above.
                 Effect::RaiseWindow => {}
+                // Nobody keeps it yet.
+                Effect::StoreHelperName(_) => {}
                 // The driver's own, and the helper's task's, which never come here.
-                Effect::StartHost | Effect::Decide(_) | Effect::Disconnect | Effect::Helper(_) => {}
+                Effect::StartHost
+                | Effect::Decide(_)
+                | Effect::Disconnect
+                | Effect::WantSetupText
+                | Effect::Helper(_) => {}
             }
         }
     }

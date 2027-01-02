@@ -22,7 +22,9 @@ mod watch;
 
 pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
-pub use helping::{HelperOrder, HelperReport, Listed, NoSentence, SessionName, SessionState};
+pub use helping::{
+    HelperOrder, HelperReport, Listed, NoSentence, SessionName, SessionState, StartFailed, Waited,
+};
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,
     KEYS_AFTER, Offer, Removed, Report, SetUp, SetupAtStart, Shipped, ShowsFolder, Start,
@@ -34,10 +36,11 @@ pub use reach_client::Checked;
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
-    ApprovalScreen, CameFrom, CommandLine, EndedScreen, GiveHelp, HelperRelayScreen, InviteScreen,
-    InviteState, LiveScreen, Note, PrepareScreen, Problem, Relay, RelayAtStart, RelayEntry, Screen,
-    SearchPath, SessionRow, SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen,
-    Summary, relay_of, title,
+    ApprovalScreen, CameFrom, CodeScreen, CommandLine, ConnectingScreen, EndedScreen, GiveHelp,
+    HelperEndedScreen, HelperRelayScreen, InviteScreen, InviteState, LiveScreen, Note,
+    PrepareScreen, Problem, Relay, RelayAtStart, RelayEntry, Screen, SearchPath, SessionRow,
+    SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen, Summary, WorkScreen, relay_of,
+    title,
 };
 pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};

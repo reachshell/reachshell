@@ -2,7 +2,9 @@
 
 use std::time::{Duration, Instant};
 
-use super::{Listed, SessionName};
+use zeroize::Zeroizing;
+
+use super::{Listed, SessionName, SessionState};
 use crate::screen::{CameFrom, SessionRow, StartScreen};
 
 /// The most sessions that Start shows. The others are counted.
@@ -55,6 +57,34 @@ pub(crate) struct OwnRelay {
     pub(crate) behind_setup: Option<(CameFrom, String)>,
 }
 
+/// What the model keeps of the session that is being prepared, started or looked at,
+/// besides the screen. Nothing of an invite is here. The code is, until the approval is
+/// decided; its type leaves it out of `Debug`.
+#[derive(Default, Debug)]
+pub(crate) struct OwnSession {
+    /// What was typed for who is helped.
+    pub(crate) person: String,
+    /// What was typed for the helper's own name since "Connect" was pressed last. None
+    /// if the field has the name that is kept.
+    pub(crate) own_name: Option<String>,
+    /// The start that is waited for.
+    pub(crate) starts: Option<u64>,
+    pub(crate) last_number: u64,
+    /// What the helper's task was told last.
+    pub(crate) in_view: Option<SessionName>,
+    /// The verification code of the session on the screen.
+    pub(crate) code: Option<Zeroizing<[u8; 6]>>,
+    /// Whether the person has hidden it.
+    pub(crate) is_hidden: bool,
+}
+
+impl OwnSession {
+    pub(crate) fn forgets_the_code(&mut self) {
+        self.code = None;
+        self.is_hidden = false;
+    }
+}
+
 /// The sessions in which this computer's agents help, and the relay for them.
 #[derive(Default)]
 pub(crate) struct Helping {
@@ -64,7 +94,10 @@ pub(crate) struct Helping {
     ending: Vec<SessionName>,
     /// When the rows on Start came to stand somewhere else.
     moved_at: Option<Instant>,
+    /// Those that this run of the app started, and when their code came.
+    began: Vec<(SessionName, Instant)>,
     pub(crate) relay: OwnRelay,
+    pub(crate) session: OwnSession,
 }
 
 impl Helping {
@@ -74,7 +107,33 @@ impl Helping {
         listed.dedup_by_key(|one| one.name);
         self.ending
             .retain(|name| listed.iter().any(|one| one.name == *name));
+        // A name is free again after its session, and the next one that has it is not
+        // this one. The newest can have begun after this was looked for.
+        let in_view = self.session.in_view;
+        self.began.retain(|(name, _)| {
+            in_view == Some(*name) || listed.iter().any(|one| one.name == *name)
+        });
         self.listed = listed;
+    }
+
+    /// How this one was when it was last looked for.
+    pub(crate) fn state_of(&self, name: SessionName) -> Option<SessionState> {
+        let one = self.listed.iter().find(|one| one.name == name);
+        one.map(|one| one.state)
+    }
+
+    /// This one was started here, and its code has just come.
+    pub(crate) fn begins(&mut self, name: SessionName, now: Instant) {
+        // Of sessions before it that had the name.
+        self.ending.retain(|one| *one != name);
+        self.began.retain(|(one, _)| *one != name);
+        self.began.push((name, now));
+    }
+
+    /// When the code of this one came, if this run of the app started it.
+    pub(crate) fn began(&self, name: SessionName) -> Option<Instant> {
+        let one = self.began.iter().find(|(one, _)| *one == name);
+        one.map(|(_, at)| *at)
     }
 
     /// The rows for Start, and how many more there are.

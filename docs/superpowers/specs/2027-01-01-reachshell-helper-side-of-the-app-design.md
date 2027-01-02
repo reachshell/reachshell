@@ -177,7 +177,7 @@ On `Continue` the model looks at the form of both with `RelayUrl::parse` and `Ac
 - Both are stored as a whole: a changed address never keeps the old token, which would hand it to another relay.
 - **No token** is accepted for an address of the person's own, since a relay can run without one, and refused for the project's address, with a sentence and without asking the relay.
 - **A text that begins `rss1.` or `rs1.` is not taken into the address field**, which shows what it holds: the paste is dropped and a sentence says where it belongs. The same is said for the token field.
-- `UseSetupText` leads to `Setup`, for a helper who got a setup text from somebody. `Setup` takes it as always. Opened from here, its accepted text is not stored at once but goes back to this screen and through the same check, so that everything a helper enters is checked.
+- `UseSetupText` leads to `Setup`, for a helper who got a setup text from somebody. `Setup` takes it as always. Opened from here, its accepted text is not stored at once but goes back to this screen and through the same check, so that everything a helper enters is checked. Ruled at the review of Task 10, 2027-01-02: a pasted setup text on the helper's way fills the relay screen, and the relay is asked only on the press there.
 
 If the settings file beside the program is in use, it serves the helper too. `ChangeRelay` stores a setup of their own, which wins from then on, as today. If others on this computer can read or change that file, `Prepare` says so with the two sentences the settings have for it, because the relay in it goes on to the other person with "Copy setup text".
 

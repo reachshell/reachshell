@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
+use reach_app::{Frame, Language, Problem, Screen, SessionName, Text, Value, fill};
 
 use crate::draw::scripted::{
     DENIED, LINE, OWN_RELAY, SESSION, SHIPPED, TARGET, UNUSABLE_FILE, ask, connecting, ended,
@@ -348,6 +348,28 @@ fn own_relay(address: &'static str, not_asked: bool) -> Vec<Says> {
     says
 }
 
+/// Nor these.
+fn prepare() -> Vec<Says> {
+    let says = [
+        Text::PrepareHeading,
+        Text::CopySetupText,
+        Text::WhoYouHelp,
+        Text::InviteFieldHint,
+        Text::PasteFromClipboard,
+        Text::YourName,
+        Text::ChangeRelay,
+        Text::Back,
+        Text::Connect,
+    ];
+    says.map(S).into()
+}
+
+fn code(toggle: Text) -> Vec<Says> {
+    [Text::TellCode, toggle, Text::Cancel, Text::Back]
+        .map(S)
+        .into()
+}
+
 /// The table.
 fn has_to_say(name: &str) -> Vec<Says> {
     match name {
@@ -361,7 +383,16 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Your relay, not a token" | "Your relay, refused" | "Your relay, not stored" => {
             own_relay(OWN_RELAY, false)
         }
-        "Prepare" => vec![S(Text::PrepareHeading), S(Text::Back)],
+        "Prepare" | "Prepare, without its program" => prepare(),
+        "Connecting" => vec![S(Text::ConnectingToHost), S(Text::Cancel)],
+        "Code" => code(Text::HideCode),
+        "Code, hidden" => code(Text::ShowCode),
+        "Work" => {
+            let name = Value::Session(SessionName::parse(SESSION).unwrap());
+            let title = F(Text::ConnectedSession, vec![("name", name)]);
+            vec![title, S(Text::Disconnect), S(Text::Back)]
+        }
+        "A helper's session is over" => vec![S(Text::HelpEndedNoApproval), S(Text::Close)],
         "Settings" | "Settings, the disk is asked" => settings(usual_relay(), true),
         "Settings, the disk is late" => late(settings(usual_relay(), true)),
         "Settings, beside" => {

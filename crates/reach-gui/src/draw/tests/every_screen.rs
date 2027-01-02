@@ -102,7 +102,13 @@ fn a_click_on_each_control_gives_its_action() {
         Control::TryAgain => Action::TryAgain,
         Control::StoreAnyway => Action::StoreAnyway,
         Control::ChangeRelay => Action::ChangeRelay,
+        Control::CopySetupText => Action::CopySetupText,
+        Control::HideCode => Action::HideCode(true),
+        Control::ShowCode => Action::HideCode(false),
         // Of a field with nothing in it.
+        Control::Connect => Action::Connect {
+            invite: String::new().into(),
+        },
         Control::Continue => {
             if let Screen::HelperRelay(relay) = screen {
                 Action::ContinueRelay {
@@ -118,6 +124,9 @@ fn a_click_on_each_control_gives_its_action() {
         | Control::SetupField
         | Control::RelayAddress
         | Control::TokenField
+        | Control::PersonField
+        | Control::InviteField
+        | Control::OwnNameField
         | Control::PasteToken
         | Control::PasteFromClipboard => panic!("no action"),
     };
@@ -131,6 +140,9 @@ fn a_click_on_each_control_gives_its_action() {
                         | Control::PasteFromClipboard
                         | Control::RelayAddress
                         | Control::TokenField
+                        | Control::PersonField
+                        | Control::InviteField
+                        | Control::OwnNameField
                         | Control::PasteToken
                 );
                 if !offer.enabled || gives_none {
@@ -304,7 +316,13 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
         let control = window.control(words);
         let is_field = matches!(
             offer.control,
-            Control::CodeBoxes | Control::SetupField | Control::RelayAddress | Control::TokenField
+            Control::CodeBoxes
+                | Control::SetupField
+                | Control::RelayAddress
+                | Control::TokenField
+                | Control::PersonField
+                | Control::InviteField
+                | Control::OwnNameField
         );
         assert!(
             Window::window_rect().contains_rect(control.rect),

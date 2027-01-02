@@ -126,6 +126,7 @@ impl Driver {
             | Report::SetupStored(_)
             | Report::SetupForgotten { .. }
             | Report::Elevation(_)
+            | Report::HelperNameStored(_)
             | Report::CommandLineIs(_)
             | Report::CommandLineSetUp(_)
             | Report::CommandLineRemoved(_) => {
@@ -345,12 +346,14 @@ impl Shared {
                         Told::Starting => {}
                         Told::Nobody => further.extend(closed(&mut model.app)),
                     },
-                    // Nobody takes it yet.
-                    Effect::Helper(_) => {}
+                    // Nobody takes them yet.
+                    Effect::Helper(_) | Effect::WantSetupText => {}
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
                     | Effect::CopyText(_)
                     | Effect::FillToken(_)
+                    | Effect::CopySetupText(_)
+                    | Effect::StoreHelperName(_)
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow
                     | Effect::StoreLanguage(_)

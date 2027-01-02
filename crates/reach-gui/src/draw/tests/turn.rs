@@ -293,6 +293,9 @@ fn no_slow_double_click_presses_what_the_next_screen_has_in_its_place() {
         words(Text::SetupFieldHint),
         words(Text::RelayAddress),
         words(Text::AccessToken),
+        words(Text::WhoYouHelp),
+        words(Text::InviteFieldHint),
+        words(Text::YourName),
     ];
     // No action comes of this one.
     let paste = words(Text::PasteFromClipboard);

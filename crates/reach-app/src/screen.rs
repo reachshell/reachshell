@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use reach_proto::setup::RelaySetup;
 use reach_text::{Shown, shown_line};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::Text;
 use crate::helping::{SessionName, SessionState};
-use crate::model::path;
+use crate::model::{Shipped, path};
+use crate::{Filled, Text, Value};
 
 /// The relay a host would use, as far as a screen may know it: no field can
 /// hold the access token.
@@ -93,7 +93,7 @@ pub struct Problem {
 
 /// The one screen the window shows.
 ///
-/// `Debug` leaves out the invite and the digits that were typed.
+/// `Debug` leaves out the invite, the digits that were typed and the verification code.
 #[derive(Clone, Debug)]
 pub enum Screen {
     /// Asks for a setup text, which names the relay to start a host with.
@@ -106,6 +106,14 @@ pub enum Screen {
     HelperRelay(HelperRelayScreen),
     /// A helper gets ready for a session.
     Prepare(PrepareScreen),
+    /// A helper's session is being started.
+    Connecting(ConnectingScreen),
+    /// The verification code, which the helper tells the other person.
+    Code(CodeScreen),
+    /// A helper's session that is active.
+    Work(WorkScreen),
+    /// A helper's session is over.
+    HelperEnded(HelperEndedScreen),
     /// The host is being started and has said nothing yet.
     Starting,
     /// The invite, or why there is none yet.
@@ -364,14 +372,99 @@ pub enum CameFrom {
     Prepare,
 }
 
-/// Prepare, for a helper with a relay.
+/// Prepare, for a helper with a relay. What is in the field for the invite is not here:
+/// the window hands it on with [`Action::Connect`](crate::Action::Connect), and the model
+/// keeps none.
 #[derive(Clone, Debug)]
 pub struct PrepareScreen {
+    /// The relay in use, whose setup text can be copied.
+    pub relay: Relay,
     /// Whether the relay was checked before it was stored. None if it was not entered by
     /// the helper in this run of the app.
     pub checked: Option<bool>,
-    /// That the disk is late, or what it could not do.
+    /// What was typed for who is helped.
+    pub person: String,
+    /// What the session will be called, as far as that is known before the invite is.
+    pub name_to_come: String,
+    /// What is in the field for the helper's own name.
+    pub own_name: String,
+    /// What the other person will read there, by the rules of the host.
+    pub other_sees: Shown,
+    /// That the disk is late, what it could not do, or what is wrong with the text that
+    /// was pasted for an invite.
     pub problems: Vec<Problem>,
+    /// Why there is no session, if one was to be started. It stands on top.
+    pub above: Option<Filled>,
+    /// What the session process said of that, on a row of its own.
+    pub reason: Option<Shown>,
+    /// The program that "Connect" needs. Without it the screen says what to do.
+    pub program: Shipped,
+    /// What others can do with the file beside the program, if that is in use.
+    pub beside_warning: Vec<Text>,
+}
+
+/// While a helper's session is being started.
+#[derive(Clone, Debug)]
+pub struct ConnectingScreen {
+    /// Host and port of the relay that the invite names.
+    pub relay: Shown,
+}
+
+/// The verification code of a helper's session, which waits for the approval.
+///
+/// The digits are wiped on drop, in every copy, and `Debug` leaves them out: they are
+/// what the two people compare by voice.
+#[derive(Clone)]
+pub struct CodeScreen {
+    /// What the session is called.
+    pub name: SessionName,
+    /// Each 0 to 9. None while they are hidden, and until the session has told them.
+    pub digits: Option<[u8; 6]>,
+    /// About how long there is for the approval. None for a session that this run of the
+    /// app did not start: it is not known since when that waits.
+    pub left: Option<Duration>,
+}
+
+impl CodeScreen {
+    /// How long there is, in whole minutes and rounded up: the host's clock decides.
+    #[must_use]
+    pub fn time_left(&self) -> Option<Filled> {
+        let minutes = self.left?.as_millis().div_ceil(60_000);
+        let minutes = Value::Count(u64::try_from(minutes).unwrap_or(u64::MAX));
+        Some((Text::CodeTimeLeft, vec![("time", minutes)]))
+    }
+}
+
+impl Drop for CodeScreen {
+    fn drop(&mut self) {
+        self.digits.zeroize();
+    }
+}
+
+impl std::fmt::Debug for CodeScreen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CodeScreen")
+            .field("name", &self.name)
+            .field("has_digits", &self.digits.is_some())
+            .field("left", &self.left)
+            .finish()
+    }
+}
+
+/// A helper's session that is active.
+#[derive(Clone, Debug)]
+pub struct WorkScreen {
+    /// What it is called.
+    pub name: SessionName,
+}
+
+/// The end of a helper's session, or of the wait for its approval.
+#[derive(Clone, Debug)]
+pub struct HelperEndedScreen {
+    /// Why it ended.
+    pub why: Filled,
+    /// What was said of that and is no sentence of the program's.
+    pub line: Option<Shown>,
 }
 
 /// The time before a helper connects.
@@ -559,6 +652,11 @@ pub fn title(screen: &Screen) -> Text {
         | Screen::Start(_)
         | Screen::HelperRelay(_)
         | Screen::Prepare(_)
+        // The other two are of access to this computer.
+        | Screen::Connecting(_)
+        | Screen::Code(_)
+        | Screen::Work(_)
+        | Screen::HelperEnded(_)
         | Screen::Starting
         | Screen::Invite(_)
         | Screen::Closing

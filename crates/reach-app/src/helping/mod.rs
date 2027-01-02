@@ -7,7 +7,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "the screens that name a session are not there yet"
+        reason = "the helper's task, which names a session, is not there yet"
     )
 )]
 mod name;
@@ -20,8 +20,8 @@ mod sentence;
 mod state;
 
 pub use name::SessionName;
-pub(crate) use name::own_label;
-pub use seam::{HelperOrder, HelperReport, Listed, SessionState};
+pub(crate) use name::{name_to_come, own_label};
+pub use seam::{HelperOrder, HelperReport, Listed, SessionState, StartFailed, Waited};
 pub use sentence::NoSentence;
 pub(crate) use state::Helping;
 #[cfg(test)]
@@ -40,7 +40,7 @@ const NAME_STEM_CHARS: usize = 23;
     not(test),
     expect(
         dead_code,
-        reason = "the screens that name a session are not there yet"
+        reason = "the helper's task, which names a session, is not there yet"
     )
 )]
 const ID_CHARS: usize = 4;

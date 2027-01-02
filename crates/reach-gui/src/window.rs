@@ -87,7 +87,10 @@ pub(crate) fn commands_for(
             | Effect::SetUpCommandLine { .. }
             | Effect::RemoveCommandLine { .. }
             | Effect::CopyText(_)
-            | Effect::FillToken(_) => {}
+            | Effect::FillToken(_)
+            | Effect::WantSetupText
+            | Effect::CopySetupText(_)
+            | Effect::StoreHelperName(_) => {}
         }
     }
     if let Some((title, language)) = title {

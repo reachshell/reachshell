@@ -6,16 +6,19 @@ use std::time::{Duration, Instant};
 
 use reach_client::Checked;
 use reach_host::SpendReason;
-use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
+use reach_proto::invite::Invite;
 
 use super::tests::{
     at_approval, at_end, at_invite, at_live, at_start, nothing, offer, on_every_screen,
-    opens_settings, start,
+    opens_settings, secs, start,
 };
 use super::*;
 use crate::helping::{LIST_HOLDS_PRESSES, MOST_ENTERED};
-use crate::screen::{CameFrom, HelperRelayScreen, PrepareScreen, RelayEntry, relay_of};
-use crate::{Listed, PROJECT_RELAY, SessionState};
+use crate::screen::{
+    CameFrom, CodeScreen, HelperRelayScreen, PrepareScreen, RelayEntry, relay_of, title,
+};
+use crate::{Listed, PROJECT_RELAY, SessionState, StartFailed, Waited};
 
 const STATES: [SessionState; 4] = [
     SessionState::Pending,
@@ -761,8 +764,10 @@ fn give_help_leads_to_the_relay_without_one_and_straight_on_with_one() {
     assert!(app.revision() > before, "the window would not know");
     // Nobody entered this one here, so nothing is said of a check.
     assert_eq!(prepare(&app).checked, None);
-    let only_back = [(Control::LanguageSwitch, true), (Control::Back, true)];
-    assert_eq!(controls(&app), only_back);
+    // Its command-line program is missing, and the rest can be used.
+    let disabled = |(_, enabled): &(Control, bool)| !enabled;
+    let disabled: Vec<_> = controls(&app).into_iter().filter(disabled).collect();
+    assert_eq!(disabled, [(Control::Connect, false)]);
     nothing(&app.action(Action::LeaveSettings, now));
     on_start(&app);
     // From "Change relay" the way back leads there, and to Start if there is no relay
@@ -1574,4 +1579,841 @@ fn the_token_is_in_no_screen_and_no_debug_of_the_model() {
     let effects = app.action(Action::PasteSetup(text.clone()), now);
     assert!(matches!(effects[..], [Effect::FillToken(_)]));
     is_silent(&format!("{effects:?} {:?}", app.screen()));
+}
+
+// Prepare, connecting with an invite, and the code.
+
+const INVITE_TOKEN: &str = "a-token-in-an-invite";
+const SESSION_ID: &str = "3fa90000000000000000000000000000";
+const CODE: [u8; 6] = [4, 7, 0, 1, 9, 2];
+
+/// Made up, and for a relay that is not the one in force.
+fn an_invite() -> Invite {
+    let mut id = [0; 16];
+    (id[0], id[1]) = (0x3f, 0xa9);
+    Invite {
+        relay: RelayUrl::parse("wss://of-the-invite.example:9443/ws").unwrap(),
+        access_token: Some(AccessToken::parse(INVITE_TOKEN).unwrap()),
+        session_id: SessionId::from_bytes(id),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([0xab; 32]),
+    }
+}
+
+/// Nothing of this prints the invite when a test fails: the type leaves it out.
+fn invite_text() -> Zeroizing<String> {
+    an_invite().encode()
+}
+
+fn connects(text: &str) -> Action {
+    Action::Connect {
+        invite: text.to_owned().into(),
+    }
+}
+
+fn shipped() -> Shipped {
+    Shipped::At(PathBuf::from("/app/reachshell"))
+}
+
+/// At Prepare, of an app that has its command-line program.
+fn prepared_with(start: Start, now: Instant) -> App {
+    let program = shipped();
+    let mut app = App::new(Start { program, ..start }, now);
+    nothing(&app.action(Action::GiveHelp, now));
+    prepare(&app);
+    app
+}
+
+fn prepared(now: Instant) -> App {
+    let relay = relay_of(&relay_setup(STORED, Some(TOKEN)), Source::Stored);
+    let setup = SetupAtStart::Ready(relay);
+    prepared_with(Start { setup, ..start() }, now)
+}
+
+/// The number of the one start that was ordered.
+#[track_caller]
+fn start_in(effects: &[Effect]) -> u64 {
+    match helper_orders(effects)[..] {
+        [HelperOrder::Start { number, .. }] => *number,
+        _ => panic!("not one start: {effects:?}"),
+    }
+}
+
+/// A start under way, and its number.
+fn connecting_with(mut app: App, now: Instant) -> (App, u64) {
+    let number = start_in(&app.action(connects(&invite_text()), now));
+    assert!(matches!(app.screen(), Screen::Connecting(_)));
+    (app, number)
+}
+
+pub(super) fn at_connecting(now: Instant) -> App {
+    connecting_with(prepared(now), now).0
+}
+
+fn started(number: u64, name: &str) -> HelperReport {
+    let result = Ok((named(name), CODE));
+    HelperReport::Started { number, result }
+}
+
+fn in_view(effects: &[Effect]) -> Option<Option<SessionName>> {
+    let mut orders = helper_orders(effects).into_iter();
+    orders.find_map(|order| match order {
+        HelperOrder::InView(name) => Some(*name),
+        _ => None,
+    })
+}
+
+const MINE: &str = "host-3fa9";
+
+/// The code of a session that this run started.
+pub(super) fn at_code(now: Instant) -> App {
+    let (mut app, number) = connecting_with(prepared(now), now);
+    let effects = app.helper(started(number, MINE), now);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(in_view(&effects), Some(Some(named(MINE))));
+    app
+}
+
+fn waited(name: &str, outcome: Waited) -> HelperReport {
+    let name = named(name);
+    HelperReport::Waited { name, outcome }
+}
+
+fn state(name: &str, state: Option<SessionState>, code: Option<[u8; 6]>) -> HelperReport {
+    let name = named(name);
+    HelperReport::State { name, state, code }
+}
+
+pub(super) fn at_work(now: Instant) -> App {
+    let mut app = at_code(now);
+    app.helper(waited(MINE, Waited::Approved), now);
+    work(&app);
+    app
+}
+
+pub(super) fn at_the_helpers_end(now: Instant) -> App {
+    let mut app = at_code(now);
+    app.helper(waited(MINE, Waited::NotApproved), now);
+    helper_ended(&app);
+    app
+}
+
+#[track_caller]
+fn code(app: &App) -> &CodeScreen {
+    match app.screen() {
+        Screen::Code(screen) => screen,
+        other => panic!("not the code: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn work(app: &App) -> SessionName {
+    match app.screen() {
+        Screen::Work(screen) => screen.name,
+        other => panic!("not Work: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn helper_ended(app: &App) -> Text {
+    match app.screen() {
+        Screen::HelperEnded(screen) => screen.why.0,
+        other => panic!("not the end of a helper's session: {other:?}"),
+    }
+}
+
+fn above(app: &App) -> Option<Text> {
+    prepare(app).above.as_ref().map(|(text, _)| *text)
+}
+
+fn says_on_prepare(app: &App) -> Vec<Text> {
+    let problems = prepare(app).problems.iter();
+    problems.map(|problem| problem.sentence).collect()
+}
+
+/// Two whole ones with a true checksum: of a version that is not there yet, and with an
+/// address that no invite may have.
+const NEWER: &str = "rs1.CQEBAQEBAQEBAQEBAQEBAQEDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAAATd3NzOi8vcmVsYXkuZXhhbXBsZbswSLc";
+const BAD_RELAY: &str = "rs1.AQEBAQEBAQEBAQEBAQEBAQEDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAAASd3M6Ly9yZWxheS5leGFtcGxlO18r7g";
+
+#[test]
+fn prepare_offers_what_the_design_lists() {
+    let now = Instant::now();
+    let mut app = prepared(now);
+    let all = [
+        Control::LanguageSwitch,
+        Control::CopySetupText,
+        Control::PersonField,
+        Control::InviteField,
+        Control::PasteFromClipboard,
+        Control::OwnNameField,
+        Control::ChangeRelay,
+        Control::Back,
+        Control::Connect,
+    ];
+    assert_eq!(controls(&app), all.map(|control| (control, true)));
+    assert!(matches!(
+        app.action(Action::CopySetupText, now)[..],
+        [Effect::WantSetupText]
+    ));
+    let screen = prepare(&app);
+    assert_eq!(screen.relay.host_and_port.as_str(), "stored.example:8443");
+    nothing(&app.action(Action::ChangeRelay, now));
+    assert_eq!(entry(&app).address, STORED);
+    assert_eq!(entry(&app).came_from, CameFrom::Prepare);
+}
+
+#[test]
+fn each_fault_of_an_invite_has_its_sentence_and_the_field_is_empty_afterwards() {
+    let now = Instant::now();
+    let long = "a".repeat(5000);
+    let setup = relay_setup(OWN, Some(TOKEN)).encode();
+    for (text, sentence) in [
+        ("hello", Text::InviteNotOne),
+        ("", Text::InviteNotOne),
+        (setup.as_str(), Text::InviteASetupText),
+        ("rs1.AAAA", Text::InviteDamaged),
+        (NEWER, Text::InviteNewer),
+        (long.as_str(), Text::InviteTooLong),
+        (BAD_RELAY, Text::InviteBadRelay),
+    ] {
+        let mut app = prepared(now);
+        nothing(&app.action(connects(text), now));
+        // That the window empties its field is tested where the window is; here is none.
+        assert_eq!(says_on_prepare(&app), [sentence]);
+        let said = shown(&app);
+        assert!(text.is_empty() || !said.contains(text), "{sentence:?}");
+        // One press too many does not take the sentence away.
+        nothing(&app.action(connects(""), now));
+        assert_eq!(says_on_prepare(&app), [sentence]);
+    }
+}
+
+#[test]
+fn a_pasted_invite_with_a_line_end_around_it_is_taken() {
+    let now = Instant::now();
+    let text = invite_text();
+    for around in ["\n", "\r\n", "  ", "\u{200b}", "\u{feff}\t"] {
+        let mut app = prepared(now);
+        let pasted = Zeroizing::new(format!("{around}{}{around}", *text));
+        let effects = app.action(connects(&pasted), now);
+        start_in(&effects);
+        let handed_on = helper_orders(&effects)
+            .into_iter()
+            .any(|order| matches!(order, HelperOrder::Start { invite, .. } if **invite == *text));
+        assert!(handed_on, "not the invite alone, around it {around:?}");
+    }
+}
+
+/// The field is empty after each "Connect", and a chat can leave what nobody sees.
+#[test]
+fn a_connect_with_nothing_to_see_in_the_field_leaves_what_was_said() {
+    let now = Instant::now();
+    let mut app = prepared(now);
+    nothing(&app.action(connects("hello"), now));
+    for empty in ["", " \r\n", "\u{200b}", "\u{feff}\t"] {
+        nothing(&app.action(connects(empty), now));
+        let said: Vec<_> = prepare(&app)
+            .problems
+            .iter()
+            .map(|one| one.sentence)
+            .collect();
+        assert_eq!(said, [Text::InviteNotOne], "{empty:?}");
+    }
+    // Something was said before: that the start was cancelled.
+    let mut app = prepared(now);
+    start_in(&app.action(connects(&invite_text()), now));
+    app.action(Action::Cancel, now);
+    nothing(&app.action(connects("\u{200b}"), now));
+    assert!(prepare(&app).above.is_some() && prepare(&app).problems.is_empty());
+}
+
+#[test]
+fn the_start_has_what_was_typed_and_what_is_no_secret_of_the_invite() {
+    let now = Instant::now();
+    let mut app = prepared(now);
+    nothing(&app.action(Action::PersonIs("Jörg M.".to_owned()), now));
+    assert_eq!(prepare(&app).person, "Jörg M.");
+    assert_eq!(prepare(&app).name_to_come, "joerg-m-…");
+    let effects = app.action(connects(&invite_text()), now);
+    let orders = helper_orders(&effects);
+    let [
+        HelperOrder::Start {
+            typed,
+            session_id,
+            host_key,
+            label,
+            ..
+        },
+    ] = &orders[..]
+    else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(typed, "Jörg M.");
+    assert_eq!(session_id, SESSION_ID);
+    assert_eq!(*host_key, HostKeyFingerprint([2; 32]).to_string());
+    assert_eq!(*label, None);
+}
+
+/// Of both texts in which a person gets a secret.
+#[track_caller]
+fn has_nothing_of(said: &str, secret: &str) {
+    let parts = secret.as_bytes().windows(12);
+    let speaks = parts
+        .filter_map(|part| std::str::from_utf8(part).ok())
+        .any(|part| said.contains(part));
+    assert!(!speaks, "a part of a secret is said");
+}
+
+#[test]
+fn the_model_keeps_nothing_of_the_invite_but_what_is_no_secret() {
+    let now = Instant::now();
+    let text = invite_text();
+    let kept = |app: &App| {
+        let session = &app.helping.session;
+        format!(
+            "{:?} {session:?} {:?} {:?}",
+            app.screen(),
+            app.start.helper_name,
+            app.start.setup
+        )
+    };
+    let is_silent = |said: &str| {
+        has_nothing_of(said, &text);
+        has_nothing_of(said, INVITE_TOKEN);
+    };
+    for action in [
+        connects(&text),
+        // Cut off, so refused.
+        connects(&text[..text.len() - 3]),
+        // Into another field.
+        Action::PersonIs(text.to_string()),
+        Action::OwnNameIs(text.to_string()),
+        Action::PersonIs(format!("Anna {}", *text)),
+        Action::OwnNameIs(format!("Anna{}", *text)),
+    ] {
+        is_silent(&format!("{action:?}"));
+        let mut app = prepared(now);
+        let effects = app.action(action, now);
+        is_silent(&format!("{effects:?}"));
+        is_silent(&kept(&app));
+        if let Screen::Connecting(_) = app.screen() {
+            let number = start_in(&effects);
+            is_silent(&format!("{:?}", app.helper(started(number, MINE), now)));
+            is_silent(&kept(&app));
+        }
+    }
+}
+
+/// The same for the two names: a setup text has the token of the relay in it.
+#[test]
+fn an_invite_or_a_setup_text_in_the_field_for_a_name_is_dropped() {
+    let now = Instant::now();
+    let setup = relay_setup(OWN, Some(TOKEN)).encode();
+    let invite = invite_text();
+    for secret in [&setup, &invite] {
+        for text in [secret.to_string(), format!("Anna {}", **secret)] {
+            let mut app = prepared(now);
+            app.action(Action::PersonIs("anna".to_owned()), now);
+            app.action(Action::OwnNameIs("bert".to_owned()), now);
+            nothing(&app.action(Action::PersonIs(text.clone()), now));
+            nothing(&app.action(Action::OwnNameIs(text), now));
+            assert!(prepare(&app).person == "anna", "it was taken");
+            assert!(prepare(&app).own_name == "bert", "it was taken");
+        }
+    }
+}
+
+#[test]
+fn of_a_name_only_so_much_is_kept() {
+    let now = Instant::now();
+    let mut app = prepared(now);
+    let long = "ä".repeat(MOST_ENTERED);
+    app.action(Action::PersonIs(long.clone()), now);
+    app.action(Action::OwnNameIs(long), now);
+    assert_eq!(prepare(&app).person.len(), MOST_ENTERED);
+    assert_eq!(prepare(&app).own_name.len(), MOST_ENTERED);
+    // Who is helped is asked anew each time.
+    app.action(Action::LeaveSettings, now);
+    app.action(Action::GiveHelp, now);
+    assert_eq!(prepare(&app).person, "");
+    assert_eq!(prepare(&app).name_to_come, "host-…");
+}
+
+#[test]
+fn connecting_names_the_relay_of_the_invite_not_the_stored_one() {
+    let now = Instant::now();
+    let app = at_connecting(now);
+    let Screen::Connecting(screen) = app.screen() else {
+        panic!("{:?}", app.screen());
+    };
+    assert_eq!(screen.relay.as_str(), "of-the-invite.example:9443");
+    let only = [(Control::LanguageSwitch, true), (Control::Cancel, true)];
+    assert_eq!(controls(&app), only);
+}
+
+#[test]
+fn connect_is_disabled_without_the_shipped_program_and_for_a_translocated_app() {
+    let now = Instant::now();
+    for (program, can) in [
+        (shipped(), true),
+        (Shipped::Missing, false),
+        (Shipped::Translocated, false),
+    ] {
+        let mut app = App::new(Start { program, ..start() }, now);
+        app.action(Action::GiveHelp, now);
+        assert_eq!(offer(&app, Control::Connect), Some(can));
+        // The screen says why.
+        assert_eq!(matches!(prepare(&app).program, Shipped::At(_)), can);
+        let effects = app.action(connects(&invite_text()), now);
+        assert_eq!(effects.len(), usize::from(can), "{effects:?}");
+    }
+}
+
+#[test]
+fn the_line_under_the_own_name_shows_what_the_host_will_show() {
+    let now = Instant::now();
+    // Whoever made it cleaned nothing.
+    let with = |helper_name: Option<&str>| {
+        let helper_name = helper_name.map(ToOwned::to_owned);
+        let default_label = "me\u{202e}@computer".to_owned();
+        let start = Start {
+            helper_name,
+            default_label,
+            ..start()
+        };
+        prepared_with(start, now)
+    };
+    let sees = |app: &App| prepare(app).other_sees.as_str().to_owned();
+    let app = with(Some("Anna"));
+    assert_eq!(prepare(&app).own_name, "Anna");
+    assert_eq!(sees(&app), "Anna");
+    let mut app = with(None);
+    assert_eq!(prepare(&app).own_name, "");
+    assert_eq!(sees(&app), "me@computer");
+    for (typed, seen) in [
+        (" Jörg \u{200b}  M. ", "Jörg M."),
+        ("\u{1f600}", "me@computer"),
+        ("", "me@computer"),
+        // By the host's rule for what is shown of a label.
+        ("code 470192", "code ######"),
+    ] {
+        nothing(&app.action(Action::OwnNameIs(typed.to_owned()), now));
+        assert_eq!(prepare(&app).own_name, typed);
+        assert_eq!(sees(&app), seen, "{typed:?}");
+    }
+}
+
+#[test]
+fn the_own_name_is_stored_at_connect_if_it_changed_and_a_failed_store_stops_nothing() {
+    let now = Instant::now();
+    let kept = || {
+        let helper_name = Some("Anna".to_owned());
+        prepared_with(
+            Start {
+                helper_name,
+                ..start()
+            },
+            now,
+        )
+    };
+    let label = |effects: &[Effect]| match &helper_orders(effects)[..] {
+        [HelperOrder::Start { label, .. }] => label.clone(),
+        _ => panic!("{effects:?}"),
+    };
+    // None if nothing is stored.
+    for (typed, stored, sent) in [
+        (None, None, Some("Anna")),
+        (Some(" Anna "), None, Some("Anna")),
+        (Some("Bert\u{200b}"), Some(Some("Bert")), Some("Bert")),
+        // The file goes.
+        (Some(""), Some(None), None),
+        (Some("\u{1f600}"), Some(None), None),
+    ] {
+        let mut app = kept();
+        if let Some(typed) = typed {
+            nothing(&app.action(Action::OwnNameIs(typed.to_owned()), now));
+        }
+        let effects = app.action(connects(&invite_text()), now);
+        let stores: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::StoreHelperName(name) => Some(name.as_deref()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stores, Vec::from_iter(stored), "{typed:?}");
+        assert_eq!(label(&effects).as_deref(), sent, "{typed:?}");
+        let before = shown(&app);
+        let failed = Report::HelperNameStored(Err("why".to_owned()));
+        nothing(&app.report(failed, now));
+        assert_eq!(shown(&app), before);
+        // The next one has it still, and has nothing to store.
+        app.action(Action::Cancel, now);
+        assert_eq!(prepare(&app).own_name, sent.unwrap_or_default());
+        let effects = app.action(connects(&invite_text()), now);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_eq!(label(&effects).as_deref(), sent);
+    }
+}
+
+#[test]
+fn each_way_a_start_fails_leads_back_to_prepare_with_its_sentence() {
+    let now = Instant::now();
+    let said = || StartFailed::Told(shown_line("the relay said no"));
+    for (why, sentence, reason) in [
+        (StartFailed::OtherVersion, Text::ConnectOtherVersion, None),
+        (StartFailed::NameInUse, Text::ConnectNameInUse, None),
+        (StartFailed::Silent, Text::ConnectNoReason, None),
+        (said(), Text::ConnectFailed, Some("the relay said no")),
+    ] {
+        let mut app = prepared(now);
+        app.action(Action::PersonIs("Anna".to_owned()), now);
+        let (mut app, number) = connecting_with(app, now);
+        let failed = |number| {
+            let result = Err(why.clone());
+            HelperReport::Started { number, result }
+        };
+        // Of another start nothing is believed.
+        nothing(&app.helper(failed(number + 1), now));
+        assert!(matches!(app.screen(), Screen::Connecting(_)));
+        nothing(&app.helper(failed(number), now));
+        assert_eq!(above(&app), Some(sentence));
+        assert_eq!(prepare(&app).reason.as_ref().map(Shown::as_str), reason);
+        // What was typed is there for the next invite.
+        assert_eq!(prepare(&app).person, "Anna");
+        // That one puts something else in the place of the sentence.
+        app.action(connects("hello"), now);
+        assert_eq!(above(&app), None);
+        assert!(prepare(&app).reason.is_none());
+        assert_eq!(says_on_prepare(&app), [Text::InviteNotOne]);
+        let (_, next) = connecting_with(app, now);
+        assert!(next > number);
+    }
+}
+
+/// That the start of this number is given up, and nothing else.
+#[track_caller]
+fn gives_up(effects: &[Effect], expected: u64) {
+    assert!(
+        matches!(effects, [Effect::Helper(HelperOrder::CancelStart { number })] if *number == expected),
+        "{effects:?}"
+    );
+}
+
+#[test]
+fn cancel_while_connecting_says_that_a_new_invite_may_be_needed() {
+    let now = Instant::now();
+    let (mut app, number) = connecting_with(prepared(now), now);
+    gives_up(&app.action(Action::Cancel, now), number);
+    assert_eq!(above(&app), Some(Text::ConnectCancelled));
+    // An answer that was on its way.
+    let before = shown(&app);
+    nothing(&app.helper(started(number, MINE), now));
+    assert_eq!(shown(&app), before);
+}
+
+#[test]
+fn closing_the_window_while_connecting_is_cancel() {
+    let now = Instant::now();
+    let (mut app, number) = connecting_with(prepared(now), now);
+    let effects = app.action(Action::CloseWindow, now);
+    let [orders @ .., Effect::Exit] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    gives_up(orders, number);
+    assert_eq!(above(&app), Some(Text::ConnectCancelled));
+}
+
+#[test]
+fn the_code_is_shown_large_and_hidden_on_a_press() {
+    let now = Instant::now();
+    let mut app = at_code(now);
+    assert_eq!(code(&app).digits, Some(CODE));
+    assert_eq!(code(&app).name, named(MINE));
+    assert_eq!(title(app.screen()), Text::Title);
+    let offers = |toggle| {
+        [
+            Control::LanguageSwitch,
+            toggle,
+            Control::Disconnect,
+            Control::Back,
+        ]
+        .map(|control| (control, true))
+    };
+    assert_eq!(controls(&app), offers(Control::HideCode));
+    let before = app.revision();
+    nothing(&app.action(Action::HideCode(true), now));
+    assert!(app.revision() > before, "the window would not know");
+    assert_eq!(code(&app).digits, None);
+    assert_eq!(controls(&app), offers(Control::ShowCode));
+    // What the task says of it again does not bring it back.
+    let again = state(MINE, Some(SessionState::Pending), Some(CODE));
+    nothing(&app.helper(again, now));
+    assert_eq!(code(&app).digits, None);
+    nothing(&app.action(Action::HideCode(false), now));
+    assert_eq!(code(&app).digits, Some(CODE));
+}
+
+/// It is what the two people compare by voice.
+#[test]
+fn no_debug_says_the_code_and_it_is_kept_until_the_decision_only() {
+    let now = Instant::now();
+    let digits = format!("{CODE:?}");
+    let digits = digits.trim_matches(['[', ']']);
+    for report in [
+        started(1, MINE),
+        state(MINE, Some(SessionState::Pending), Some(CODE)),
+    ] {
+        assert!(!format!("{report:?}").contains(digits));
+    }
+    let mut app = at_code(now);
+    let said = format!("{:?} {:?}", app.screen(), app.helping.session);
+    assert!(!said.contains(digits), "the code is said");
+    assert!(app.helping.session.code.is_some());
+    app.helper(waited(MINE, Waited::Approved), now);
+    assert!(app.helping.session.code.is_none());
+    for leaves in [Action::LeaveSettings, Action::Disconnect] {
+        let mut app = at_code(now);
+        app.action(leaves, now);
+        assert!(app.helping.session.code.is_none());
+    }
+    let mut app = at_code(now);
+    app.driver_has_failed(now);
+    assert!(app.helping.session.code.is_none());
+}
+
+#[test]
+fn the_time_left_is_about_five_minutes_and_never_below_zero() {
+    let now = Instant::now();
+    let mut app = at_code(now);
+    let says = |app: &App| {
+        let left = code(app).time_left().unwrap();
+        crate::fill(&left, Language::En)
+    };
+    assert_eq!(code(&app).left, Some(APPROVAL_TIMEOUT));
+    assert_eq!(says(&app), "About 5 minutes left");
+    for (passed, left, words) in [
+        (1, 299, "About 5 minutes left"),
+        (60, 240, "About 4 minutes left"),
+        (61, 239, "About 4 minutes left"),
+        (299, 1, "About 1 minutes left"),
+        (300, 0, "About 0 minutes left"),
+        (3 * 3600, 0, "About 0 minutes left"),
+    ] {
+        nothing(&app.tick(now + secs(passed)));
+        assert_eq!(code(&app).left, Some(secs(left)));
+        assert_eq!(says(&app), words);
+    }
+    // It goes on counting while nobody looks.
+    let mut app = at_code(now);
+    app.helper(
+        HelperReport::Listed(vec![one(MINE, SessionState::Pending)]),
+        now,
+    );
+    app.action(Action::LeaveSettings, now);
+    let later = now + secs(100);
+    app.action(Action::ShowSession(named(MINE)), later);
+    assert_eq!(code(&app).left, Some(secs(200)));
+}
+
+#[test]
+fn a_session_the_app_did_not_start_shows_its_code_without_a_time() {
+    let now = Instant::now();
+    let begin = now - LIST_HOLDS_PRESSES;
+    let mut app = at_start(begin);
+    let pending = one("anna", SessionState::Pending);
+    app.helper(HelperReport::Listed(vec![pending]), begin);
+    let effects = app.action(Action::ShowSession(named("anna")), now);
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(in_view(&effects), Some(Some(named("anna"))));
+    // Nobody has said it yet, so there is nothing to hide.
+    assert_eq!((code(&app).digits, code(&app).left), (None, None));
+    assert_eq!(offer(&app, Control::HideCode), Some(false));
+    // Of another session.
+    let pending = Some(SessionState::Pending);
+    nothing(&app.helper(state("bert", pending, Some([1; 6])), now));
+    assert_eq!(code(&app).digits, None);
+    nothing(&app.helper(state("anna", pending, Some(CODE)), now));
+    assert_eq!((code(&app).digits, code(&app).left), (Some(CODE), None));
+    assert!(code(&app).time_left().is_none());
+    nothing(&app.tick(now + secs(60)));
+    assert_eq!(code(&app).left, None);
+    // Back leaves it as it is.
+    let effects = app.action(Action::LeaveSettings, now);
+    assert_eq!(in_view(&effects), Some(None));
+    assert!(!is_ending(&app, "anna"));
+}
+
+#[test]
+fn a_connected_session_is_shown_at_once() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna"], now);
+    let effects = app.action(Action::ShowSession(named("anna")), now);
+    assert_eq!(work(&app), named("anna"));
+    assert_eq!(in_view(&effects), Some(Some(named("anna"))));
+    assert_eq!(effects.len(), 1, "nobody has to be called: {effects:?}");
+    // It was approved between the last look and the press.
+    let mut app = at_code(now);
+    let effects = app.helper(state(MINE, Some(SessionState::Active), None), now);
+    assert!(matches!(effects[..], [Effect::RaiseWindow]), "{effects:?}");
+    assert_eq!(work(&app), named(MINE));
+}
+
+#[test]
+fn approved_leads_to_work_and_asks_for_attention_once() {
+    let now = Instant::now();
+    let mut app = at_code(now);
+    nothing(&app.helper(waited("another", Waited::Approved), now));
+    code(&app);
+    let effects = app.helper(waited(MINE, Waited::Approved), now);
+    assert!(matches!(effects[..], [Effect::RaiseWindow]), "{effects:?}");
+    assert_eq!(work(&app), named(MINE));
+    assert_eq!(title(app.screen()), Text::Title);
+    nothing(&app.helper(waited(MINE, Waited::Approved), now));
+    nothing(&app.helper(state(MINE, Some(SessionState::Active), Some(CODE)), now));
+    work(&app);
+    // Somebody who went on hears nothing of it, and it is on the list.
+    let mut app = at_code(now);
+    app.action(Action::LeaveSettings, now);
+    nothing(&app.helper(waited(MINE, Waited::Approved), now));
+    on_start(&app);
+}
+
+#[test]
+fn refused_and_lost_before_the_approval_read_the_same() {
+    let now = Instant::now();
+    // The task says one thing of both.
+    let app = at_the_helpers_end(now);
+    assert_eq!(helper_ended(&app), Text::HelpEndedNoApproval);
+    let mut app = at_code(now);
+    let effects = app.helper(waited(MINE, Waited::EndedHere), now);
+    assert_eq!(in_view(&effects), Some(None));
+    assert_eq!(helper_ended(&app), Text::HelpEndedHere);
+    // It is gone, and nobody knows why.
+    for mut app in [at_code(now), at_work(now)] {
+        app.helper(state(MINE, None, None), now);
+        assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
+    }
+    let only = [(Control::LanguageSwitch, true), (Control::Close, true)];
+    assert_eq!(controls(&app), only);
+    let effects = app.action(Action::Close, now);
+    assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
+}
+
+/// "Cancel" on the code is a "Disconnect", and like each of them it asks nothing.
+#[test]
+fn disconnect_from_a_session_in_view_marks_it_and_leads_to_start() {
+    let now = Instant::now();
+    for mut app in [at_code(now), at_work(now)] {
+        let effects = app.action(Action::Disconnect, now);
+        assert_eq!(in_view(&effects), Some(None));
+        app.helper(listed(&[MINE]), now);
+        assert!(is_ending(&app, MINE));
+        // There is no host, and nobody tells one anything.
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert_eq!(app.host, HostIs::Absent);
+    }
+}
+
+#[test]
+fn prepare_warns_of_a_settings_file_that_others_can_change() {
+    let now = Instant::now();
+    let beside = || {
+        [Text::BesideCanBeRead, Text::BesideCanBeChanged].map(|sentence| Problem {
+            of: None,
+            sentence,
+            rows: Vec::new(),
+        })
+    };
+    let warns = |source, beside: &[Problem]| {
+        let relay = relay_of(&relay_setup(STORED, Some(TOKEN)), source);
+        let start = Start {
+            setup: SetupAtStart::Ready(relay),
+            beside: beside.to_vec(),
+            ..start()
+        };
+        prepare(&prepared_with(start, now)).beside_warning.clone()
+    };
+    let both = [Text::BesideCanBeRead, Text::BesideCanBeChanged];
+    assert_eq!(warns(Source::BesideProgram, &beside()), both);
+    assert_eq!(warns(Source::BesideProgram, &beside()[..1]), both[..1]);
+    assert!(warns(Source::BesideProgram, &[]).is_empty());
+    // It is not the one that is handed on.
+    assert!(warns(Source::Stored, &beside()).is_empty());
+}
+
+#[test]
+fn prepare_says_whether_the_relay_was_checked() {
+    let now = Instant::now();
+    assert_eq!(prepare(&prepared(now)).checked, None);
+    let mut app = at_relay(now);
+    let number = asks(&mut app, OWN, TOKEN, now);
+    app.helper(answer(number, Checked::Registered), now);
+    app.report(is_stored(OWN), now);
+    assert_eq!(prepare(&app).checked, Some(true));
+    let mut app = at_relay(now);
+    let number = asks(&mut app, OWN, TOKEN, now);
+    app.helper(answer(number, NOT_ASKED), now);
+    app.action(Action::StoreAnyway, now);
+    app.report(is_stored(OWN), now);
+    assert_eq!(prepare(&app).checked, Some(false));
+}
+
+/// Nobody pressed anything when the answer came, and the list is where something else
+/// was.
+#[test]
+fn a_start_that_an_answer_brings_holds_the_press_on_its_list() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna"], now);
+    opens_settings(&mut app, now);
+    app.action(Action::ForgetSetup, now);
+    let forgotten = Report::SetupForgotten {
+        failed: None,
+        setup: SetupAtStart::Missing,
+        beside: Vec::new(),
+    };
+    nothing(&app.report(forgotten, now));
+    on_start(&app);
+    let end = || Action::EndSession(named("anna"));
+    app.action(end(), now);
+    assert!(!is_ending(&app, "anna"));
+    app.action(end(), now + LIST_HOLDS_PRESSES);
+    assert!(is_ending(&app, "anna"));
+}
+
+/// The disk can answer while a session is in view, where there is no place to say what
+/// went wrong.
+#[test]
+fn what_the_disk_could_not_do_is_said_on_start_after_a_session() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna"], now);
+    opens_settings(&mut app, now);
+    app.action(Action::ForgetSetup, now);
+    let late = now + DISK_ANSWERS_WITHIN;
+    app.action(Action::LeaveSettings, late);
+    app.action(Action::ShowSession(named("anna")), late);
+    work(&app);
+    let forgotten = Report::SetupForgotten {
+        failed: Some("why".to_owned()),
+        setup: app.start.setup.clone(),
+        beside: Vec::new(),
+    };
+    nothing(&app.report(forgotten, late));
+    work(&app);
+    app.action(Action::LeaveSettings, late);
+    let [problem] = &on_start(&app).problems[..] else {
+        panic!("{:?}", app.screen());
+    };
+    assert_eq!(problem.sentence, Text::SetupNotForgotten);
+    // The same of the prompt of Windows, and once.
+    let mut app = with_sessions(&["anna"], now);
+    app.start.can_elevate = true;
+    app.action(Action::RestartElevated, now);
+    app.action(Action::ShowSession(named("anna")), now);
+    work(&app);
+    let failed = Elevation::Failed("why".to_owned());
+    app.report(Report::Elevation(failed), now);
+    app.action(Action::LeaveSettings, now);
+    assert_eq!(on_start(&app).problems.len(), 1);
 }

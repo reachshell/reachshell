@@ -9,14 +9,17 @@ use reach_app::{
     Action, App, Beside, Checked, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events,
     Found, HelperOrder, HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report,
     SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped, Source, Start, Text,
-    Unusable, relay_of,
+    Unusable, Waited, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
     HostHandle, SpendReason, Trouble,
 };
 use reach_proto::exec::Shell;
-use reach_proto::ids::{AccessToken, DeviceKeyFingerprint, RelayUrl};
+use reach_proto::ids::{
+    AccessToken, DeviceKeyFingerprint, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId,
+};
+use reach_proto::invite::Invite;
 use reach_proto::setup::{RelaySetup, SetupError};
 use reach_proto::transfer::Direction;
 use tempfile::TempDir;
@@ -172,7 +175,65 @@ fn the_helpers_relay(language: Language) -> Vec<(&'static str, App)> {
         ("Your relay, stored all the same", storing),
         ("Your relay, being stored", answered(Checked::Registered)),
         ("Your relay, not stored", not_stored),
-        ("Prepare", prepare),
+        ("Prepare", preparing(language)),
+        ("Prepare, without its program", prepare),
+    ]
+}
+
+/// At Prepare, with the program that "Connect" needs.
+pub(crate) fn preparing(language: Language) -> App {
+    let start = Start {
+        program: Shipped::At(PathBuf::from(SHIPPED)),
+        ..at_start(language, false)
+    };
+    let mut app = App::new(start, Instant::now());
+    app.action(Action::GiveHelp, Instant::now());
+    app
+}
+
+/// Made up, and nobody's.
+pub(crate) fn an_invite() -> Invite {
+    Invite {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: Some(AccessToken::parse(TOKEN).unwrap()),
+        session_id: SessionId::from_bytes([1; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([3; 32]),
+    }
+}
+
+/// From "Connect" to the end of it.
+fn a_session_of_the_helper(language: Language) -> Vec<(&'static str, App)> {
+    let now = Instant::now();
+    let name = SessionName::parse(SESSION).unwrap();
+    let connecting = || {
+        let mut app = preparing(language);
+        let invite = an_invite().encode();
+        let effects = app.action(Action::Connect { invite }, now);
+        let [Effect::Helper(HelperOrder::Start { number, .. })] = effects[..] else {
+            panic!("no start: {effects:?}");
+        };
+        (app, number)
+    };
+    let code = || {
+        let (mut app, number) = connecting();
+        let result = Ok((name, [1, 2, 3, 4, 5, 6]));
+        app.helper(HelperReport::Started { number, result }, now);
+        app
+    };
+    let waited = |outcome| {
+        let mut app = code();
+        app.helper(HelperReport::Waited { name, outcome }, now);
+        app
+    };
+    let mut hidden = code();
+    hidden.action(Action::HideCode(true), now);
+    vec![
+        ("Connecting", connecting().0),
+        ("Code", code()),
+        ("Code, hidden", hidden),
+        ("Work", waited(Waited::Approved)),
+        ("A helper's session is over", waited(Waited::NotApproved)),
     ]
 }
 
@@ -850,6 +911,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
     ];
     screens.extend(with_a_session_in_each_state(language));
     screens.extend(the_helpers_relay(language));
+    screens.extend(a_session_of_the_helper(language));
     screens.extend(command_line(language));
     screens
 }

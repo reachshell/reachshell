@@ -2620,6 +2620,10 @@ mod tests {
             Screen::Ended(_) => "ended",
             Screen::HelperRelay(_) => "helper's relay",
             Screen::Prepare(_) => "prepare",
+            Screen::Connecting(_) => "connecting",
+            Screen::Code(_) => "code",
+            Screen::Work(_) => "work",
+            Screen::HelperEnded(_) => "helper's end",
             Screen::AlreadyOpen => "already open",
         }
     }

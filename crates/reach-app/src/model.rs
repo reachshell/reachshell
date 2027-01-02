@@ -7,6 +7,7 @@
 //! that was not told to disconnect, the screen has an enabled way out.
 
 mod helper_relay;
+mod prepare;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -133,8 +134,8 @@ pub enum Control {
     GetHelp,
     /// Starts another one, from the end screen.
     NewInvite,
-    /// Gives up a host that has no session. In the settings it leaves a panel that asks,
-    /// and has nothing done.
+    /// Gives up a host that has no session, or the start of a helper's. In the settings it
+    /// leaves a panel that asks, and has nothing done.
     Cancel,
     /// Copies the invite.
     CopyInvite,
@@ -144,7 +145,7 @@ pub enum Control {
     Allow,
     /// Refuses the request.
     Deny,
-    /// Ends the session.
+    /// Ends the session. Beside the verification code it is called "Cancel".
     Disconnect,
     /// Goes back to the end of the live view. Offered just while something is
     /// kept that the view does not show, since it stands still.
@@ -211,6 +212,20 @@ pub enum Control {
     StoreAnyway,
     /// From Prepare to the helper's relay.
     ChangeRelay,
+    /// Copies the setup text of the relay in use, for the other person.
+    CopySetupText,
+    /// The field for who is helped.
+    PersonField,
+    /// The field for the invite, which shows dots.
+    InviteField,
+    /// The field for the helper's own name.
+    OwnNameField,
+    /// Starts a session with the invite in its field.
+    Connect,
+    /// Puts dots in the place of the verification code.
+    HideCode,
+    /// Shows it again.
+    ShowCode,
 }
 
 /// A control, and whether it can be used now.
@@ -233,7 +248,9 @@ pub struct Offer {
 /// in the [field](Control::SetupField) for a setup text or [that](Control::TokenField)
 /// for an access token, a paste by a button ([here](Control::PasteFromClipboard) and
 /// [there](Control::PasteToken)) included, is no action before "Continue", but for
-/// what `RelayAddressIs` says of the second. `ClickInWindow`, `CloseWindow`,
+/// what `RelayAddressIs` says of the second. The [field](Control::InviteField) for an
+/// invite gives none either, before "Connect"; [`Control::HideCode`] and
+/// [`Control::ShowCode`] give `HideCode`. `ClickInWindow`, `CloseWindow`,
 /// `Scrolled` and `Window` come from the window itself and are never offered; so
 /// does `FollowEnd` too, from the other ways to the end.
 ///
@@ -342,6 +359,21 @@ pub enum Action {
     StoreAnyway,
     /// "Change relay".
     ChangeRelay,
+    /// "Copy setup text".
+    CopySetupText,
+    /// The field for who is helped holds this now. Sent with each change of it. An invite
+    /// or a setup text is not taken, and wiped.
+    PersonIs(String),
+    /// The field for the helper's own name does, in the same way.
+    OwnNameIs(String),
+    /// "Connect", with what is in the field for the invite. It is wiped whether it counts
+    /// or not.
+    Connect {
+        /// From that field, which is empty afterwards.
+        invite: Zeroizing<String>,
+    },
+    /// "Hide code", or "Show code" if it is false.
+    HideCode(bool),
 }
 
 impl Action {
@@ -381,6 +413,12 @@ impl Action {
             Self::TryAgain => Control::TryAgain,
             Self::StoreAnyway => Control::StoreAnyway,
             Self::ChangeRelay => Control::ChangeRelay,
+            Self::CopySetupText => Control::CopySetupText,
+            Self::PersonIs(_) => Control::PersonField,
+            Self::OwnNameIs(_) => Control::OwnNameField,
+            Self::Connect { .. } => Control::Connect,
+            Self::HideCode(true) => Control::HideCode,
+            Self::HideCode(false) => Control::ShowCode,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
@@ -444,6 +482,12 @@ impl std::fmt::Debug for Action {
             Self::TryAgain => "TryAgain",
             Self::StoreAnyway => "StoreAnyway",
             Self::ChangeRelay => "ChangeRelay",
+            Self::CopySetupText => "CopySetupText",
+            // Each can be an invite that was pasted there.
+            Self::PersonIs(_) => "PersonIs(<redacted>)",
+            Self::OwnNameIs(_) => "OwnNameIs(<redacted>)",
+            Self::Connect { .. } => "Connect(<redacted>)",
+            Self::HideCode(hide) => return write!(f, "HideCode({hide})"),
         })
     }
 }
@@ -507,6 +551,14 @@ pub enum Effect {
     /// is yet. It came with a setup text whose address that screen shows now. The model
     /// keeps nothing of it, and it is in no frame.
     FillToken(AccessToken),
+    /// Have the setup text in force copied. The model does not have it: whoever has gives
+    /// the window [`CopySetupText`](Self::CopySetupText) for this.
+    WantSetupText,
+    /// Put the setup text on the clipboard. It has the access token of the relay.
+    CopySetupText(Zeroizing<String>),
+    /// Remember what the helper calls themselves, or forget it. Answered with
+    /// [`Report::HelperNameStored`], for which nothing waits.
+    StoreHelperName(Option<String>),
     /// For the helper's task.
     Helper(HelperOrder),
     /// Close the window and end the program.
@@ -568,6 +620,9 @@ pub enum Report {
     /// Whether the language was stored. If not it is the system's again at the
     /// next start; there is nothing to say of it.
     LanguageStored(Result<(), String>),
+    /// Whether the helper's own name was stored. If not it is asked for again at the next
+    /// start; there is nothing to say of it.
+    HelperNameStored(Result<(), String>),
     /// Whether the folder was shown. If not, the screen says where it is, for the
     /// person to find it by hand.
     FolderShown(Result<(), String>),
@@ -909,7 +964,14 @@ impl App {
                     offers.extend([offer(Control::Back, back), offer(Control::Continue, entry)]);
                 }
             },
-            Screen::Prepare(_) => offers.push(offer(Control::Back, can_change)),
+            Screen::Prepare(_) => offers.extend(self.offers_to_prepare(can_change, can_start)),
+            Screen::Connecting(_) => offers.push(offer(Control::Cancel, true)),
+            Screen::Code(_) => offers.extend(self.offers_at_the_code(can_change)),
+            Screen::Work(_) => offers.extend([
+                offer(Control::Disconnect, can_change),
+                offer(Control::Back, can_change),
+            ]),
+            Screen::HelperEnded(_) => offers.push(offer(Control::Close, true)),
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
                 if matches!(invite.state, InviteState::Ready { .. }) {
@@ -1122,6 +1184,7 @@ impl App {
         self.watching_the_rows(now, |app| {
             let mut effects = app.act(action, now);
             effects.extend(app.drops_what_was_left_behind());
+            effects.extend(app.follows_the_screen());
             effects.extend(app.looks_for_sessions_again());
             effects
         })
@@ -1133,6 +1196,8 @@ impl App {
         let paste = Zeroizing::new(match &mut action {
             Action::PasteCode(text)
             | Action::RelayAddressIs(text)
+            | Action::PersonIs(text)
+            | Action::OwnNameIs(text)
             | Action::ContinueRelay { address: text, .. } => std::mem::take(text),
             _ => String::new(),
         });
@@ -1163,8 +1228,24 @@ impl App {
                 self.show_sessions();
                 Vec::new()
             }
-            // Its screens are not there yet.
-            Action::ShowSession(_) => Vec::new(),
+            Action::ShowSession(name) => {
+                self.show_session(name, now);
+                Vec::new()
+            }
+            Action::CopySetupText => vec![Effect::WantSetupText],
+            Action::PersonIs(_) => {
+                self.person_is(&paste);
+                Vec::new()
+            }
+            Action::OwnNameIs(_) => {
+                self.own_name_is(&paste);
+                Vec::new()
+            }
+            Action::Connect { invite } => self.connect(&invite),
+            Action::HideCode(is_hidden) => {
+                self.hides_the_code(is_hidden);
+                Vec::new()
+            }
             Action::GiveHelp => {
                 self.give_help();
                 Vec::new()
@@ -1183,6 +1264,9 @@ impl App {
             Action::StoreAnyway => self.store_anyway(now),
             Action::Cancel if matches!(self.screen, Screen::HelperRelay(_)) => {
                 self.cancels_the_check()
+            }
+            Action::Cancel if matches!(self.screen, Screen::Connecting(_)) => {
+                self.cancels_the_start()
             }
             // Of a panel that asks.
             Action::Cancel if matches!(self.screen, Screen::Settings(_)) => {
@@ -1231,6 +1315,8 @@ impl App {
             }
             Action::Allow => self.allow(),
             Action::Deny => self.deny(),
+            // Without a host there is none to disconnect.
+            Action::Disconnect if self.leaves_and_ends() => Vec::new(),
             Action::Disconnect => self.disconnect(Did::Disconnected),
             Action::Scrolled { at_end: false, top } => self.scrolled_up(top),
             Action::Scrolled { at_end: true, top } => self.scrolled_to_end(top),
@@ -1439,13 +1525,23 @@ impl App {
     pub fn helper(&mut self, report: HelperReport, now: Instant) -> Vec<Effect> {
         self.refresh(now);
         self.helping.relay.asks_now = false;
-        self.watching_the_rows(now, |app| match report {
-            HelperReport::Listed(listed) => {
-                app.helping.found(listed);
-                app.show_sessions();
-                Vec::new()
-            }
-            HelperReport::Checked { number, outcome } => app.is_checked(number, outcome, now),
+        self.watching_the_rows(now, |app| {
+            let mut effects = match report {
+                HelperReport::Listed(listed) => {
+                    app.helping.found(listed);
+                    app.show_sessions();
+                    Vec::new()
+                }
+                HelperReport::Checked { number, outcome } => app.is_checked(number, outcome, now),
+                HelperReport::Started { number, result } => {
+                    app.is_started(number, result, now);
+                    Vec::new()
+                }
+                HelperReport::Waited { name, outcome } => app.is_decided(name, outcome),
+                HelperReport::State { name, state, code } => app.is_so(name, state, code),
+            };
+            effects.extend(app.follows_the_screen());
+            effects
         })
     }
 
@@ -1528,9 +1624,16 @@ impl App {
 
     /// Takes what came of an effect.
     pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
+        let was_at_start = matches!(self.screen, Screen::Start(_));
         self.watching_the_rows(now, |app| {
             let mut effects = app.take_report(report, now);
+            // Nobody pressed anything for that now: a press can be on its way to what was
+            // there before.
+            if !was_at_start && matches!(app.screen, Screen::Start(_)) {
+                app.helping.moved(now);
+            }
             effects.extend(app.drops_what_was_left_behind());
+            effects.extend(app.follows_the_screen());
             effects.extend(app.stores_what_waits(now));
             effects.extend(app.looks_for_sessions_again());
             effects
@@ -1572,8 +1675,8 @@ impl App {
                     (false, false) => Vec::new(),
                 }
             }
-            // There is no sentence for it; see the variant.
-            Report::LanguageStored(_) => Vec::new(),
+            // There is no sentence for either; see the variants.
+            Report::LanguageStored(_) | Report::HelperNameStored(_) => Vec::new(),
             Report::FolderShown(shown) => {
                 self.folder_shown(shown);
                 Vec::new()
@@ -1782,6 +1885,10 @@ impl App {
         self.driver_failed = true;
         // Nothing is stored any more that the helper's task might still have checked.
         self.helping.relay.entered = None;
+        // Nor does anybody hear what comes of a start.
+        self.helping.session.starts = None;
+        self.helping.session.in_view = None;
+        self.helping.session.forgets_the_code();
         self.raise();
         // Of a host that is closed all events came.
         self.heard.cut_off = self.host != HostIs::Absent && !self.heard.has_ended();
@@ -1857,6 +1964,8 @@ impl App {
             self.says(Vec::new());
             return;
         }
+        // Nobody goes back from a Setup that is left like this.
+        self.helping.relay.behind_setup = None;
         if self.problems().is_some() {
             self.screen = self.first_screen();
         }
@@ -1884,8 +1993,12 @@ impl App {
         } else {
             self.starts_over();
         }
-        if let (Some(why), Some(problems)) = (why, self.problems()) {
-            problems.insert(0, failed(Text::SetupNotForgotten, why));
+        if let Some(why) = why {
+            let why = failed(Text::SetupNotForgotten, why);
+            match self.problems() {
+                Some(problems) => problems.insert(0, why),
+                None => self.keeps_for_start(vec![why]),
+            }
         }
     }
 
@@ -1907,8 +2020,9 @@ impl App {
         if matches!(self.screen, Screen::HelperRelay(_)) {
             now.splice(0..0, self.unusable_file());
         }
-        if let Some(problems) = self.problems() {
-            *problems = now;
+        match self.problems() {
+            Some(problems) => *problems = now,
+            None => self.keeps_for_start(now),
         }
         self.raise();
     }
@@ -2062,6 +2176,11 @@ impl App {
                 }
             }
             Screen::Live(live) => set(&mut live.since, passed),
+            Screen::Code(code) => {
+                if let Some(left) = &mut code.left {
+                    set(left, APPROVAL_TIMEOUT.saturating_sub(passed));
+                }
+            }
             _ => {}
         }
         let copied_since = self.copied_at.map(|at| now.saturating_duration_since(at));
@@ -2255,6 +2374,7 @@ impl App {
         let effects = match self.host {
             HostIs::Absent | HostIs::Overdue => {
                 let mut effects = self.cancels_the_check();
+                effects.extend(self.cancels_the_start());
                 effects.push(Effect::Exit);
                 return effects;
             }
@@ -2291,6 +2411,10 @@ impl App {
             Screen::Start(_)
             | Screen::HelperRelay(_)
             | Screen::Prepare(_)
+            | Screen::Connecting(_)
+            | Screen::Code(_)
+            | Screen::Work(_)
+            | Screen::HelperEnded(_)
             | Screen::Setup(_)
             | Screen::Settings(_)
             | Screen::AlreadyOpen => return Vec::new(),
@@ -2801,6 +2925,10 @@ pub(crate) mod tests {
             at_start(now),
             at_the_helpers_relay(now),
             preparing(now),
+            helper_tests::at_connecting(now),
+            helper_tests::at_code(now),
+            helper_tests::at_work(now),
+            helper_tests::at_the_helpers_end(now),
             starting(now),
             at_invite(now),
             at_approval(now),
@@ -2817,6 +2945,10 @@ pub(crate) mod tests {
                 | Screen::Start(_)
                 | Screen::HelperRelay(_)
                 | Screen::Prepare(_)
+                | Screen::Connecting(_)
+                | Screen::Code(_)
+                | Screen::Work(_)
+                | Screen::HelperEnded(_)
                 | Screen::Starting
                 | Screen::Invite(_)
                 | Screen::Approval(_)

@@ -181,7 +181,8 @@ pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) 
         | Control::CopyInvite
         | Control::Allow
         | Control::NewInvite
-        | Control::Continue => Some(BLUE),
+        | Control::Continue
+        | Control::Connect => Some(BLUE),
         Control::Disconnect | Control::EndSession(_) => Some(DARK_RED),
         _ => None,
     };

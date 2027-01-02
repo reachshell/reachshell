@@ -166,6 +166,8 @@ fn every_session_of_a_long_list_can_be_reached() {
         let name = SessionName::parse(&all[1]).unwrap();
         are(&window.actions(), &[Action::ShowSession(name)]);
 
+        // That led to the session.
+        let mut window = Window::of_app(with_many(language));
         window.frame_with(vec![Event::PointerMoved(second.rect.center())]);
         window.frame_with(vec![super::rows::wheel(-9000.0)]);
         window.pass(1.0);

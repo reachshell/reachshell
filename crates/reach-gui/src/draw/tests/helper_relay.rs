@@ -6,7 +6,8 @@ use reach_app::{Action, App, Checked, Language, PROJECT_RELAY, RelayEntry, Scree
 
 use super::{are, click, tab_to};
 use crate::draw::scripted::{
-    NOT_ASKED, OWN_RELAY, TOKEN, asks_the_relay, at_the_helpers_relay, setup_for, the_relay_says,
+    NOT_ASKED, OWN_RELAY, TOKEN, an_invite, asks_the_relay, at_the_helpers_relay, preparing,
+    setup_for, the_relay_says,
 };
 use crate::draw::testing::Window;
 
@@ -54,6 +55,24 @@ fn entry(window: &Window) -> (&str, &RelayEntry) {
         Screen::HelperRelay(relay) => (&relay.address, &relay.state),
         other => panic!("not the helper's relay: {other:?}"),
     }
+}
+
+#[track_caller]
+fn prepare(window: &Window) -> &reach_app::PrepareScreen {
+    match window.screen() {
+        Screen::Prepare(screen) => screen,
+        other => panic!("not Prepare: {other:?}"),
+    }
+}
+
+/// Presses "Connect", and looks at what it hands on.
+#[track_caller]
+fn connects_with(window: &mut Window, invite: &str) {
+    window.pass(1.1);
+    window.actions();
+    click(window, words(Text::Connect));
+    let invite = invite.to_owned().into();
+    are(&window.actions(), &[Action::Connect { invite }]);
 }
 
 /// The relay could not be asked, and what was entered is with the helper's task still.
@@ -270,4 +289,110 @@ fn what_was_pasted_in_the_frame_of_continue_counts() {
         },
     ];
     are(&window.actions(), &expected);
+}
+
+/// Accepted or refused, the field is empty after that.
+#[test]
+fn the_invite_is_behind_dots_and_handed_on_once() {
+    let whole = an_invite().encode();
+    for (text, is_taken) in [(whole.as_str(), true), ("rs1.AAAAAAAAAAAA", false)] {
+        for around in ["", "\r\n"] {
+            let mut window = Window::of_app(preparing(EN));
+            paste(&mut window, &format!("{text}{around}"));
+            // The field says itself what an invite begins with.
+            says_nothing_of(&window, &text[4..12]);
+            connects_with(&mut window, &format!("{text}{around}"));
+            says_nothing_of(&window, &text[4..12]);
+            if is_taken {
+                assert!(matches!(window.screen(), Screen::Connecting(_)));
+                click(&mut window, words(Text::Cancel));
+            }
+            connects_with(&mut window, "");
+        }
+    }
+}
+
+#[test]
+fn what_was_pasted_for_the_invite_goes_with_the_screen() {
+    let mut window = Window::of_app(preparing(EN));
+    paste(&mut window, &an_invite().encode());
+    click(&mut window, words(Text::ChangeRelay));
+    window.pass(1.1);
+    click(&mut window, words(Text::Back));
+    connects_with(&mut window, "");
+}
+
+/// The fields for the two names show what they hold, and stand beside that of the invite.
+#[test]
+fn an_invite_pasted_for_a_name_is_never_drawn_and_a_name_goes_where_it_was_pasted() {
+    for of in [Text::WhoYouHelp, Text::YourName] {
+        for middle in [false, true] {
+            let pastes = |window: &mut Window, text: &str| {
+                let pos = window.control(words(of)).rect.center();
+                let text = text.to_owned();
+                window.frame_with(vec![if middle {
+                    Event::MiddleClickPaste { pos, text }
+                } else {
+                    Event::Paste(text)
+                }]);
+            };
+            let mut window = Window::of_app(preparing(EN));
+            click(&mut window, words(of));
+            pastes(&mut window, &an_invite().encode());
+            for _ in 0..3 {
+                says_nothing_of(&window, &an_invite().encode()[4..12]);
+                window.harness.step();
+            }
+            assert!(prepare(&window).person.is_empty() && prepare(&window).own_name.is_empty());
+            pastes(&mut window, "Anna");
+            window.type_text("s");
+            let screen = prepare(&window);
+            let (person, own_name) = (screen.person.clone(), screen.own_name.clone());
+            let holds = if of == Text::WhoYouHelp {
+                assert_eq!(own_name, "");
+                person
+            } else {
+                assert_eq!(person, "");
+                own_name
+            };
+            assert!(["Annas", "sAnna"].contains(&&*holds), "{holds}");
+            // Nothing of it is in the field for the invite.
+            connects_with(&mut window, "");
+        }
+    }
+}
+
+#[test]
+fn the_button_pastes_into_the_invite_field_also_from_a_name() {
+    let mut window = Window::of_app(preparing(EN));
+    click(&mut window, words(Text::WhoYouHelp));
+    let at = window
+        .control(words(Text::PasteFromClipboard))
+        .rect
+        .center();
+    window.pointer(at, true);
+    window.pointer(at, false);
+    let commands = window.commands().iter();
+    let asks = commands.filter(|one| matches!(one, ViewportCommand::RequestPaste));
+    assert_eq!(asks.count(), 1);
+    let whole = an_invite().encode();
+    paste(&mut window, &whole);
+    assert_eq!(prepare(&window).person, "");
+    connects_with(&mut window, &whole);
+}
+
+/// "Cancel" comes in the place of "Connect".
+#[test]
+fn a_double_click_on_connect_starts_once_and_does_not_cancel() {
+    let mut window = Window::quick(preparing(EN));
+    let whole = an_invite().encode();
+    paste(&mut window, &whole);
+    window.pass(1.1);
+    window.actions();
+    let at = window.control(words(Text::Connect)).rect.center();
+    window.tap(at);
+    window.tap(at);
+    let invite = whole.clone();
+    are(&window.actions(), &[Action::Connect { invite }]);
+    assert!(matches!(window.screen(), Screen::Connecting(_)));
 }

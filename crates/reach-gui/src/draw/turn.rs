@@ -16,7 +16,7 @@ use egui::{Event, Id, ImeEvent, Key, PointerButton, Pos2, Ui};
 use reach_app::{Control, Frame, KEYS_AFTER, RelayAtStart, Screen, Source};
 use zeroize::Zeroize as _;
 
-use super::name;
+use super::{CODE_TO_TELL, name};
 
 /// Seconds. Longer than two clicks of a double click are apart where nobody changed that:
 /// 0.5 for Windows, 0.4 for GNOME. The toolkit's own limit is 0.3. A person can set the
@@ -173,14 +173,18 @@ impl Turn {
             None => ui.input(|input| input.time),
         };
         let here_for = began - self.since;
+        // Not by the double click that brought the screen.
+        let not_soon = !ended.is_some_and(|(_, last)| last.soon);
         match control {
+            // The person reads "Cancel" there, and nobody has been let in yet.
+            Control::Disconnect if self.screen == CODE_TO_TELL => not_soon,
             // They take the access away, and wait for nothing.
             Control::Disconnect | Control::EndSession(_) | Control::Deny => true,
             // The other ways out: not by the double click that brought them, and by
             // any press after it, however fast a person goes on clicking.
-            Control::Cancel | Control::Close => !ended.is_some_and(|(_, last)| last.soon),
+            Control::Cancel | Control::Close => not_soon,
             // What starts or allows something waits as long as the code boxes do.
-            Control::GetHelp | Control::NewInvite | Control::Allow => {
+            Control::GetHelp | Control::NewInvite | Control::Allow | Control::Connect => {
                 once && here_for >= KEYS_AFTER.as_secs_f64()
             }
             // On a screen that has just come the press before may have been on the last

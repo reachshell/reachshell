@@ -1,5 +1,6 @@
 //! Setup: the field for the setup text, and what the window does so that nothing of
-//! it stays behind. The field for an access token at the helper's relay is the same.
+//! it stays behind. The field for an access token at the helper's relay is the same, and
+//! that for an invite on Prepare.
 //!
 //! The text carries the access token of the relay. So the toolkit, which copies what
 //! its field holds into its history for "undo", its layouts and what a screen reader
@@ -14,7 +15,7 @@ use egui::text::{CCursor, CCursorRange, CharIndex};
 use egui::text_edit::TextEditState;
 use egui::{Context, Event, Id, TextBuffer, Ui, ViewportCommand};
 use reach_app::{Control, SetupScreen, Text};
-use reach_proto::limits::MAX_SETUP_TEXT_LEN;
+use reach_proto::limits::{MAX_INVITE_LEN, MAX_SETUP_TEXT_LEN};
 use zeroize::Zeroizing;
 
 use super::look::{self, BUTTON_HEIGHT, GAP, Tone};
@@ -26,6 +27,8 @@ use super::{Pen, say, top};
 /// can put there, and more than one can have, so that the model says of a longer one
 /// that it is too long.
 const MOST_BYTES: usize = 4 * MAX_SETUP_TEXT_LEN;
+// The same of an invite.
+const _: () = assert!(MOST_BYTES >= 2 * MAX_INVITE_LEN);
 
 /// What was typed or pasted and is not handed on yet.
 struct Field {

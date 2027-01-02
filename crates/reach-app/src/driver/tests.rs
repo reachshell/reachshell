@@ -734,6 +734,34 @@ fn a_token_for_a_field_goes_with_its_screen() {
     }
 }
 
+/// It holds the access token, and the press was on Prepare.
+#[test]
+fn the_setup_text_for_the_window_is_dropped_when_prepare_is_left() {
+    let now = Instant::now();
+    let mut prepare = App::new(start(), now);
+    prepare.action(Action::GiveHelp, now);
+    assert!(matches!(prepare.screen(), Screen::Prepare(_)));
+    let name = crate::SessionName::parse("anna").unwrap();
+    let work = Screen::Work(crate::WorkScreen { name });
+    for (screen, copies, raises) in [
+        (prepare.screen(), true, false),
+        (&work, false, true),
+        (&Screen::Closing, false, false),
+    ] {
+        for (effect, is_sent) in [
+            (Effect::CopySetupText("made up".to_owned().into()), copies),
+            (Effect::RaiseWindow, raises),
+        ] {
+            let mut kept = super::for_window::ForWindow::default();
+            kept.keep(effect);
+            kept.shows(screen);
+            let (to_window, mut window) = mpsc::channel(1);
+            assert_eq!(kept.offer(&to_window).sent, is_sent);
+            assert_eq!(window.try_recv().is_ok(), is_sent);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_channel_that_filled_while_away_ends_nothing_when_the_window_comes_back() {
     let mut rig = Rig::with(1, Starts::Well, || {});

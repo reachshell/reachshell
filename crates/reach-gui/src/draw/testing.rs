@@ -61,6 +61,7 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::Deny => Text::Deny,
         Control::Disconnect => match &frame.screen {
             Screen::Live(live) if live.disconnecting => Text::Disconnecting,
+            Screen::Code(_) => Text::Cancel,
             _ => Text::Disconnect,
         },
         Control::NewActivity => Text::NewActivity,
@@ -108,6 +109,13 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::TryAgain => Text::TryAgain,
         Control::StoreAnyway => Text::StoreAnyway,
         Control::ChangeRelay => Text::ChangeRelay,
+        Control::CopySetupText => Text::CopySetupText,
+        Control::PersonField => Text::WhoYouHelp,
+        Control::InviteField => Text::InviteFieldHint,
+        Control::OwnNameField => Text::YourName,
+        Control::Connect => Text::Connect,
+        Control::HideCode => Text::HideCode,
+        Control::ShowCode => Text::ShowCode,
     };
     vec![text.in_language(frame.language)]
 }

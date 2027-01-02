@@ -17,7 +17,7 @@ use reach_text::shown_line;
 
 use super::{App, Effect, HostIs, Order, SetupAtStart, failed, trouble};
 use crate::helping::{Entered, HelperOrder, MOST_ENTERED, Step};
-use crate::screen::{CameFrom, HelperRelayScreen, PrepareScreen, Problem, RelayEntry, Screen};
+use crate::screen::{CameFrom, HelperRelayScreen, Problem, RelayEntry, Screen};
 use crate::{PROJECT_RELAY, Text};
 
 /// What can be done at the helper's relay now.
@@ -55,18 +55,13 @@ impl App {
 
     /// Prepare with a relay, and else the screen to enter one.
     pub(super) fn give_help(&mut self) {
+        // Somebody else may be helped this time.
+        self.helping.session.person.clear();
         if matches!(self.start.setup, SetupAtStart::Ready(_)) {
             self.show_prepare();
         } else {
             self.show_helper_relay(CameFrom::Start, PROJECT_RELAY.to_owned());
         }
-    }
-
-    fn show_prepare(&mut self) {
-        self.show(Screen::Prepare(PrepareScreen {
-            checked: self.helping.relay.checked,
-            problems: Vec::new(),
-        }));
     }
 
     /// The same screen with the address in use, and nothing of a token.
@@ -406,14 +401,14 @@ impl App {
 }
 
 /// What a chat leaves around a text that is copied out of it, and nobody sees.
-fn is_around(c: char) -> bool {
+pub(super) fn is_around(c: char) -> bool {
     c.is_whitespace() || matches!(c, '\u{200B}'..='\u{200D}' | '\u{2060}' | '\u{FEFF}')
 }
 
 /// That this is a setup text or an invite, each of which the reader of the other names,
 /// whatever a chat has put around it. Both hold a secret, and the address field shows
 /// what is in it.
-fn belongs_elsewhere(text: &str) -> Option<Text> {
+pub(super) fn belongs_elsewhere(text: &str) -> Option<Text> {
     match RelaySetup::decode(text) {
         Err(SetupError::AnInvite) => return Some(Text::RelayIsAnInvite),
         // Setup says more of it.

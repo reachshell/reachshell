@@ -117,7 +117,14 @@ fn the_words_of_a_button_are_in_its_middle() {
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
             let window = Window::of(frame);
-            let hints = [Text::SetupFieldHint, Text::RelayAddress, Text::AccessToken];
+            let hints = [
+                Text::SetupFieldHint,
+                Text::RelayAddress,
+                Text::AccessToken,
+                Text::WhoYouHelp,
+                Text::InviteFieldHint,
+                Text::YourName,
+            ];
             let hints = hints.map(|hint| hint.in_language(language));
             let controls = window.controls().into_iter();
             for control in controls.filter(|control| !hints.contains(&&*control.name)) {

@@ -15,13 +15,16 @@ use reach_app::{
     Action, App, Checked, CommandLine, Control, Effect, Elevation, HelperOrder, HelperReport,
     InviteState, Language, Listed, Margin, Offer, PROJECT_RELAY, Presence, Relay, Removed, Report,
     Row, RowText, Screen, SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped,
-    Shown, ShowsFolder, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
-    work_view_keeps,
+    Shown, ShowsFolder, Source, Start, StartFailed, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View,
+    Waited, relay_of, work_view_keeps,
 };
 use reach_audit::{Exit, MAX_LINE_LEN, OutputDigest, Record, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
 use reach_proto::exec::Shell;
-use reach_proto::ids::{DeviceKeyFingerprint, RelayUrl};
+use reach_proto::ids::{
+    DeviceKeyFingerprint, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId,
+};
+use reach_proto::invite::Invite;
 use reach_proto::limits::{
     AUDIT_OUTPUT_CAP, MAX_COMMAND_LEN, MAX_CONCURRENT_COMMANDS, MAX_TRANSFER_PATH_LEN,
 };
@@ -160,6 +163,12 @@ enum Input {
     Listed(Vec<(usize, SessionState)>),
     /// What came of asking the relay under one of the first numbers.
     Checked(u64, Checked),
+    /// What came of a start under one of them: one of the sessions, or none.
+    Started(u64, Option<usize>),
+    Waited(usize, Waited),
+    /// None for one that is gone.
+    State(usize, Option<SessionState>),
+    HelperNameStored(bool),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -206,10 +215,19 @@ enum Act {
     TryAgain,
     StoreAnyway,
     ChangeRelay,
+    CopySetupText,
+    PersonIs(&'static str),
+    OwnNameIs(&'static str),
+    /// With an invite, or with a text that is none.
+    Connect(bool),
+    HideCode(bool),
 }
 
 /// What a person enters as the address of their relay.
 const ADDRESSES: [&str; 4] = [PROJECT_RELAY, "wss://own.example", "own", "rss1.AAAA"];
+
+/// And for one of the two names.
+const TYPED: [&str; 3] = ["Anna", "", "rs1.AAAA"];
 
 /// One of three: few, so that a press finds one that is listed.
 const SESSIONS: usize = 3;
@@ -264,6 +282,16 @@ impl Act {
             Self::TryAgain => Action::TryAgain,
             Self::StoreAnyway => Action::StoreAnyway,
             Self::ChangeRelay => Action::ChangeRelay,
+            Self::CopySetupText => Action::CopySetupText,
+            Self::PersonIs(text) => Action::PersonIs(text.to_owned()),
+            Self::OwnNameIs(text) => Action::OwnNameIs(text.to_owned()),
+            Self::Connect(true) => Action::Connect {
+                invite: invite().encode(),
+            },
+            Self::Connect(false) => Action::Connect {
+                invite: "rs1.AAAA".to_owned().into(),
+            },
+            Self::HideCode(hide) => Action::HideCode(hide),
         }
     }
 
@@ -302,6 +330,12 @@ impl Act {
             Self::TryAgain => Control::TryAgain,
             Self::StoreAnyway => Control::StoreAnyway,
             Self::ChangeRelay => Control::ChangeRelay,
+            Self::CopySetupText => Control::CopySetupText,
+            Self::PersonIs(_) => Control::PersonField,
+            Self::OwnNameIs(_) => Control::OwnNameField,
+            Self::Connect(_) => Control::Connect,
+            Self::HideCode(true) => Control::HideCode,
+            Self::HideCode(false) => Control::ShowCode,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -352,6 +386,11 @@ fn act() -> impl Strategy<Value = Act> {
         2 => Just(Act::TryAgain),
         3 => Just(Act::StoreAnyway),
         1 => Just(Act::ChangeRelay),
+        1 => Just(Act::CopySetupText),
+        1 => prop::sample::select(&TYPED[..]).prop_map(Act::PersonIs),
+        1 => prop::sample::select(&TYPED[..]).prop_map(Act::OwnNameIs),
+        4 => any::<bool>().prop_map(Act::Connect),
+        2 => any::<bool>().prop_map(Act::HideCode),
     ]
 }
 
@@ -372,6 +411,25 @@ fn listed() -> impl Strategy<Value = Input> {
         SessionState::Elevated,
     ]);
     prop::collection::vec((0..SESSIONS, state), 0..4).prop_map(Input::Listed)
+}
+
+/// What the helper's task says of the sessions themselves.
+fn of_a_session() -> impl Strategy<Value = Input> {
+    let outcome = vec![Waited::Approved, Waited::NotApproved, Waited::EndedHere];
+    let state = vec![
+        None,
+        Some(SessionState::Pending),
+        Some(SessionState::Active),
+        Some(SessionState::Silent),
+    ];
+    prop_oneof![
+        3 => (1u64..4, prop::option::weighted(0.8, 0..SESSIONS))
+            .prop_map(|(number, which)| Input::Started(number, which)),
+        1 => (0..SESSIONS, prop::sample::select(outcome))
+            .prop_map(|(which, outcome)| Input::Waited(which, outcome)),
+        1 => (0..SESSIONS, prop::sample::select(state))
+            .prop_map(|(which, state)| Input::State(which, state)),
+    ]
 }
 
 fn presence() -> impl Strategy<Value = Presence> {
@@ -400,6 +458,8 @@ fn input() -> impl Strategy<Value = Input> {
         2 => any::<Option<bool>>().prop_map(Input::Elevation),
         2 => listed(),
         4 => checked(),
+        4 => of_a_session(),
+        1 => any::<bool>().prop_map(Input::HelperNameStored),
     ]
 }
 
@@ -825,6 +885,17 @@ fn says_what_the_table_has(inputs: &[(Input, u64)], says: Says) -> Result<(), Te
     Ok(())
 }
 
+/// Made up, and nobody's.
+fn invite() -> Invite {
+    Invite {
+        relay: setup().relay,
+        access_token: None,
+        session_id: SessionId::from_bytes([1; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([3; 32]),
+    }
+}
+
 fn setup() -> RelaySetup {
     RelaySetup {
         relay: RelayUrl::parse("wss://relay.example").unwrap(),
@@ -861,7 +932,7 @@ fn app(now: Instant, elevated: bool) -> App {
             version: "0.1.0",
             watch_frames: true,
             helper_name: None,
-            program: Shipped::Missing,
+            program: Shipped::At(PathBuf::from("/a")),
             runtime_dir: None,
             default_label: "me@computer".to_owned(),
         },
@@ -959,6 +1030,20 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
         &Input::Checked(number, outcome) => {
             app.helper(HelperReport::Checked { number, outcome }, now)
         }
+        &Input::Started(number, which) => {
+            let started = which.map(|which| (session(which), [1, 2, 3, 4, 5, 6]));
+            let result = started.ok_or(StartFailed::Silent);
+            app.helper(HelperReport::Started { number, result }, now)
+        }
+        &Input::Waited(which, outcome) => {
+            let name = session(which);
+            app.helper(HelperReport::Waited { name, outcome }, now)
+        }
+        &Input::State(which, state) => {
+            let (name, code) = (session(which), Some([6, 5, 4, 3, 2, 1]));
+            app.helper(HelperReport::State { name, state, code }, now)
+        }
+        Input::HelperNameStored(fine) => app.report(Report::HelperNameStored(said(*fine)), now),
     }
 }
 
@@ -1108,6 +1193,7 @@ fn reasons(said: Said, cause: Option<Cause>, session: bool) -> Vec<Text> {
 fn look(app: &App) -> String {
     let left_out = match app.screen() {
         Screen::Approval(approval) => format!("{:?}", *approval.digits),
+        Screen::Code(code) => format!("{:?}", code.digits),
         Screen::Invite(screen) => match &screen.state {
             InviteState::Ready { invite, .. } => invite.to_string(),
             _ => String::new(),
@@ -1635,6 +1721,11 @@ proptest! {
                             (Decision::Deny, Input::Act(Act::Deny)) => {}
                             other => return Err(TestCaseError::fail(format!("{other:?}"))),
                         }
+                    }
+                    // For a helper whose session was approved, which is no request here.
+                    Effect::RaiseWindow if matches!(app.screen(), Screen::Work(_)) => {
+                        let said = matches!(input, Input::Waited(..) | Input::State(..));
+                        prop_assert!(said, "{:?}", input);
                     }
                     Effect::RaiseWindow => {
                         prop_assert!(matches!(input, Input::Event(6, _)));

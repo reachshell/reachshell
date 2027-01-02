@@ -71,13 +71,21 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
     if !is_helper_relay {
         setup::forget(ui, Control::TokenField);
     }
+    let is_prepare = matches!(frame.screen, Screen::Prepare(_));
+    if !is_prepare {
+        setup::forget(ui, Control::InviteField);
+    }
     let mut pen = Pen { frame, turn, out };
     match &frame.screen {
         Screen::Setup(screen) => setup::setup(ui, screen, &mut pen),
         Screen::Settings(screen) => settings::settings(ui, screen, &mut pen),
         Screen::Start(screen) => start::start(ui, screen, &mut pen),
         Screen::HelperRelay(screen) => helper_relay::helper_relay(ui, screen, &mut pen),
-        Screen::Prepare(_) => helper_relay::prepare(ui, &mut pen),
+        Screen::Prepare(screen) => helper_relay::prepare(ui, screen, &mut pen),
+        Screen::Connecting(_) => helper_relay::connecting(ui, &mut pen),
+        Screen::Code(_) => helper_relay::code(ui, &mut pen),
+        Screen::Work(screen) => helper_relay::work(ui, screen, &mut pen),
+        Screen::HelperEnded(screen) => helper_relay::ended(ui, screen, &mut pen),
         Screen::Starting => start::starting(ui, &mut pen),
         Screen::Invite(screen) => invite::invite(ui, screen, &mut pen),
         Screen::Approval(screen) => approval::approval(ui, screen, &mut pen),
@@ -91,9 +99,10 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
         // this one just gave it to.
         ui.memory_mut(egui::Memory::stop_text_input);
     }
-    if is_setup || is_helper_relay || matches!(frame.screen, Screen::Approval(_)) {
+    let is_approval = matches!(frame.screen, Screen::Approval(_));
+    if is_setup || is_helper_relay || is_prepare || is_approval {
         // The toolkit keeps the input of a frame until the next one, and that can
-        // be long after the code, the setup text or the token was used.
+        // be long after the code, the setup text, the token or the invite was used.
         drop_keys(ui);
     }
 }
@@ -308,6 +317,8 @@ impl Pen<'_> {
             Control::Deny => Text::Deny,
             Control::Disconnect => match screen {
                 Screen::Live(live) if live.disconnecting => Text::Disconnecting,
+                // There is no connection yet that a person knows of.
+                Screen::Code(_) => Text::Cancel,
                 _ => Text::Disconnect,
             },
             Control::CopyPath => {
@@ -349,11 +360,18 @@ impl Pen<'_> {
             Control::TryAgain => Text::TryAgain,
             Control::StoreAnyway => Text::StoreAnyway,
             Control::ChangeRelay => Text::ChangeRelay,
+            Control::CopySetupText => Text::CopySetupText,
+            Control::Connect => Text::Connect,
+            Control::HideCode => Text::HideCode,
+            Control::ShowCode => Text::ShowCode,
             Control::CodeBoxes
             | Control::LanguageSwitch
             | Control::SetupField
             | Control::RelayAddress
-            | Control::TokenField => return None,
+            | Control::TokenField
+            | Control::PersonField
+            | Control::InviteField
+            | Control::OwnNameField => return None,
         })
     }
 
@@ -540,22 +558,35 @@ fn does(ui: &Ui, screen: &Screen, done: &[Action], control: Control) -> Option<A
         Control::EndSession(name) => Action::EndSession(name),
         Control::BackToStart => Action::BackToStart,
         Control::PasteFromClipboard => {
-            setup::ask_for_the_clipboard(ui);
+            if matches!(screen, Screen::Prepare(_)) {
+                helper_relay::paste_into(ui, Control::InviteField);
+            } else {
+                setup::ask_for_the_clipboard(ui);
+            }
             return None;
         }
         Control::PasteToken => {
-            helper_relay::paste_token(ui);
+            helper_relay::paste_into(ui, Control::TokenField);
             return None;
         }
         Control::UseSetupText => Action::UseSetupText,
         Control::TryAgain => Action::TryAgain,
         Control::StoreAnyway => Action::StoreAnyway,
         Control::ChangeRelay => Action::ChangeRelay,
+        Control::CopySetupText => Action::CopySetupText,
+        Control::Connect => Action::Connect {
+            invite: setup::hand_on(ui, Control::InviteField),
+        },
+        Control::HideCode => Action::HideCode(true),
+        Control::ShowCode => Action::HideCode(false),
         Control::CodeBoxes
         | Control::LanguageSwitch
         | Control::SetupField
         | Control::RelayAddress
-        | Control::TokenField => return None,
+        | Control::TokenField
+        | Control::PersonField
+        | Control::InviteField
+        | Control::OwnNameField => return None,
     })
 }
 
@@ -576,6 +607,9 @@ fn part(
     });
     part.response.rect.bottom()
 }
+
+/// The name of the screen on which "Disconnect" is called "Cancel".
+const CODE_TO_TELL: &str = "the code to tell";
 
 /// A name for each screen, for what the toolkit remembers. What the settings show in the
 /// place of everything else is a screen to whoever looks at it.
@@ -608,6 +642,10 @@ fn name(screen: &Screen) -> &'static str {
             | RelayEntry::NotStored(_) => "the helper's relay",
         },
         Screen::Prepare(_) => "prepare",
+        Screen::Connecting(_) => "connecting to a host",
+        Screen::Code(_) => CODE_TO_TELL,
+        Screen::Work(_) => "work",
+        Screen::HelperEnded(_) => "a helper's session is over",
         Screen::Starting => "starting",
         Screen::Invite(_) => "invite",
         Screen::Approval(_) => "approval",
