@@ -1,9 +1,9 @@
 ---
-status: accepted
+status: accepted by the coordinator; the maintainer's confirmation is outstanding
 ---
 # The session process names its own log, and the app shows no other
 
-The app's work view shows the helper's own audit log of a session. The app is not the one that writes it, and any program of the user, or a `pull` that a hostile host talks the agent into, can put a file among the logs that fits everything the app knows of the session: the chain of a log has no key, and session ID, host key and code are no secret from the host. So the app asks the session process, over the local channel, which log is its own. The answer is the absolute path at which the process created it, how many records it has written there, and the SHA-256 of the line of the last one, which the chain computes for every line anyway and which the process keeps in memory. The app opens that file and no other, and verifies its chain up to that record. It takes it only if it has that hash there and begins with the opening of this session, and then holds it open and reads on. Without such an answer there is no work view. Nothing about it goes to the host or the relay. It was decided on 2027-01-02, at the review of the first way, and is the one exception to the decision of 2027-01-01 that the work view needs no new message.
+The app's work view shows the helper's own audit log of a session. The app is not the one that writes it, and any program of the user, or a `pull` that a hostile host talks the agent into, can put a file among the logs that fits everything the app knows of the session: the chain of a log has no key, and session ID, host key and code are no secret from the host. So the app asks the session process, over the local channel, which log is its own. The answer is the absolute path at which the process created it, how many records it has written there, and the SHA-256 of the line of the last one, which the chain computes for every line anyway and which the process keeps in memory. The app opens that file and no other, and verifies its chain up to that record. It takes it only if it has that hash there and begins with the opening of this session, and then holds it open and reads on. Without such an answer there is no work view. Nothing about it goes to the host or the relay. It was decided on 2027-01-02, at the review of the first way, and is the one exception to the decision of 2027-01-01 that the work view needs no new message. That was a decision of the maintainer, which the coordinator overrode; the maintainer has yet to confirm it.
 
 ## Considered options
 
@@ -17,6 +17,6 @@ The app's work view shows the helper's own audit log of a session. The app is no
 
 - A session that a version without this request started has no work view. It is listed, can be used and can be ended.
 - The hash vouches for the log up to the moment of the answer, and for nothing behind it. Who has the whole real log can add to a copy, and put that in its place before the look on Unix. Threat 16 says what remains.
-- To know the log the app reads all of it that was named before it shows anything, and keeps that in memory meanwhile: up to 64 MiB. A session that was found running with a longer log has no work view.
+- To know the log the app reads all of it that was named before it shows anything, and keeps that in memory meanwhile: up to 64 MiB. A session that was found running with a longer log has no work view, and the host can make it longer: 24 commands that it answers with 1 MiB on both streams are enough.
 - Whoever stands in for the session process names whatever log they like. Other users are kept out; a program of the same user is not (threat 11).
 - A log can lie anywhere the session process may write, and its path has to be Unicode and at most 4096 bytes long. Otherwise there is no work view.
