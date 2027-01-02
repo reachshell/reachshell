@@ -5,8 +5,9 @@
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use reach_client::ipc::LocalSockets;
 use windows_sys::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_DELETE_ON_CLOSE, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -74,6 +75,11 @@ fn opened_to_remove(path: &Path) -> io::Result<File> {
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
         .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
+}
+
+/// Named pipes are in no directory.
+pub(crate) fn runtime_dir_of(_sockets: &LocalSockets) -> Option<PathBuf> {
+    None
 }
 
 #[cfg(test)]

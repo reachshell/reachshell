@@ -50,6 +50,9 @@ pub use daemon::{DaemonArgs, DaemonError, run_daemon};
 pub use device_key::{DeviceKey, DeviceKeyError};
 pub use ended::{Ended, ended_of};
 pub use reach_audit::Exit;
+/// The way off the async threads for what waits for the disk or a pipe. For the helper's
+/// side of the app, which has no edge to `reach-transfer`.
+pub use reach_transfer::blocking;
 pub use reach_tunnel::{Trouble, TunnelError};
 pub use ssh::{ActiveSession, Chunk, ConnectError, ExecError, PendingSession, default_label, open};
 pub use transfer::{TransferError, Transferred};

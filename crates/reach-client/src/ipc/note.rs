@@ -427,6 +427,26 @@ mod tests {
         assert_eq!(taken(&sockets).as_deref(), Some("new"));
     }
 
+    /// The app reads notes without taking them, so a session of the same name can
+    /// end while it has the last one open. On Windows that could keep the new note
+    /// from its name, and the reason of that end would be lost without a word.
+    #[test]
+    fn a_note_that_is_open_to_be_read_gives_way_to_a_newer_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let sockets = LocalSockets::at(&dir.path().join("run"));
+        let (_, path) = left(&sockets, "old");
+        let mut reader = platform::open_own_file(&path).unwrap();
+        sockets
+            .leave_note("one", ErrorKind::Lost, "new")
+            .expect("the reader keeps the new note out");
+        let (_, message) = sockets.read_note("one").unwrap();
+        assert_eq!(message, "new");
+        // Who reads the old one goes on with it.
+        let mut text = Vec::new();
+        reader.read_to_end(&mut text).unwrap();
+        assert_eq!(parse(&text).unwrap().message, "old");
+    }
+
     /// What is none is still removed, and is not put back.
     #[test]
     fn what_is_no_note_is_gone_after_one_look() {

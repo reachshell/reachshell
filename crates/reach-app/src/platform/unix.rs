@@ -3,8 +3,9 @@
 use std::fs::{DirBuilder, File, Metadata, OpenOptions};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use reach_client::ipc::LocalSockets;
 use rustix::fs::OFlags;
 use rustix::io::Errno;
 
@@ -105,6 +106,11 @@ pub fn folder_of(program: &Path) -> Option<&Path> {
         Some(bundle) if cfg!(target_os = "macos") => bundle.parent(),
         _ => Some(folder),
     }
+}
+
+/// The directory that `sockets` are in, private and there.
+pub(crate) fn runtime_dir_of(sockets: &LocalSockets) -> Option<PathBuf> {
+    sockets.runtime_dir().ok()
 }
 
 #[cfg(test)]

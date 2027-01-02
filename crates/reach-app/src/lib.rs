@@ -23,8 +23,8 @@ mod watch;
 pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use helping::{
-    EndFailed, HelperOrder, HelperReport, Listed, LogFound, NoSentence, SessionName, SessionState,
-    StartFailed, Waited, Why,
+    EndFailed, FoundLog, HelperOrder, HelperReport, Helpers, Listed, LogFound, NoSentence,
+    RealHelpers, SessionName, SessionState, StartFailed, Waited, Wanted, Why, sentence_runtime_dir,
 };
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,

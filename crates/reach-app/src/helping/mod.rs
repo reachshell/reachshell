@@ -3,6 +3,7 @@
 //! and of where the program is: the name of a session, the helper's own name, and the
 //! sentence for the agent.
 
+mod helpers;
 mod log;
 #[cfg_attr(
     not(test),
@@ -12,12 +13,16 @@ mod log;
     )
 )]
 mod name;
+mod real;
 mod seam;
 mod sentence;
 mod state;
+mod which_log;
 
+pub use helpers::{FoundLog, Helpers, Wanted};
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
+pub use real::{RealHelpers, sentence_runtime_dir};
 pub use seam::{
     EndFailed, HelperOrder, HelperReport, Listed, LogFound, SessionState, StartFailed, Waited, Why,
 };
@@ -45,3 +50,11 @@ const NAME_STEM_CHARS: usize = 23;
 const ID_CHARS: usize = 4;
 /// How many do if a session of the shorter name runs.
 const ID_CHARS_AGAIN: usize = 8;
+
+/// The most logs that are looked at for that of one session. With more there is none.
+const LOGS_LOOKED_AT: usize = 4096;
+/// How much of a log is read for its first line, in bytes. What a session process writes
+/// there is much shorter.
+const FIRST_LINE_READ: usize = 64 * 1024;
+/// The most that is read of a log at once, in bytes.
+const LOG_READ_AT_ONCE: usize = 16 * 1024 * 1024;

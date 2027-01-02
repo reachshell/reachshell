@@ -1,14 +1,18 @@
 //! Reading an audit log while it is written.
 
 use std::fs::File;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::verify::line;
-use crate::{AuditError, MAX_LINE_LEN, Record, platform};
+use crate::{AuditError, Line, MAX_LINE_LEN, Record, platform};
 
 /// How much is taken from the file in one step.
 const READ_AT_ONCE: usize = 64 * 1024;
+
+/// How much of the end of a file [`Following::ends_closed`] looks at. The record that
+/// closes a log is far shorter.
+const END_LOOKED_AT: u64 = 64 * 1024;
 
 /// Why a log cannot be followed any further.
 #[derive(Debug, thiserror::Error)]
@@ -176,6 +180,51 @@ impl Following {
         read
     }
 
+    /// Whether the last whole line, as the file is now, is a
+    /// [`Record::SessionClosed`]. It looks at no more than the last
+    /// 64 KiB, in the file that is open, and changes nothing about
+    /// where [`read_more`](Self::read_more) goes on. A last line without its end is
+    /// passed over.
+    ///
+    /// It is for taking a log out of a choice, and never vouches for one: nothing
+    /// is checked of the chain, and false is also the answer where the last whole
+    /// line does not begin within those bytes or cannot be read.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be read. If the place to read on from is lost with that,
+    /// every later call of [`read_more`](Self::read_more) fails.
+    pub fn ends_closed(&mut self) -> io::Result<bool> {
+        let told = self.look_at_the_end();
+        // `read_more` takes what comes next in the file.
+        if let Err(error) = self.file.seek(SeekFrom::Start(self.read)) {
+            self.follower.end();
+            return Err(error);
+        }
+        told
+    }
+
+    fn look_at_the_end(&mut self) -> io::Result<bool> {
+        let length = self.file.metadata()?.len();
+        let start = length.saturating_sub(END_LOOKED_AT);
+        self.file.seek(SeekFrom::Start(start))?;
+        let mut end = Vec::new();
+        // The file may grow meanwhile.
+        (&self.file).take(END_LOOKED_AT).read_to_end(&mut end)?;
+        let mut lines = end.rsplit(|byte| *byte == b'\n');
+        // What has no end yet, or nothing.
+        lines.next();
+        let Some(last) = lines.next() else {
+            return Ok(false);
+        };
+        // The first piece begins a line only where the file begins.
+        if lines.next().is_none() && start > 0 {
+            return Ok(false);
+        }
+        let last = serde_json::from_slice::<Line<String, Record>>(last);
+        Ok(last.is_ok_and(|line| matches!(line.record, Record::SessionClosed { .. })))
+    }
+
     fn read_on(
         &mut self,
         at_most: usize,
@@ -214,7 +263,7 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     use super::*;
-    use crate::{Line, Side};
+    use crate::Side;
 
     fn opened() -> Record {
         Record::SessionOpened {
@@ -425,6 +474,126 @@ mod tests {
         // It stays there, and goes on when there is more.
         assert!(following.read_more(1 << 20, &mut out).unwrap());
         assert_eq!(out.len(), 2);
+    }
+
+    /// A log of these bytes, opened.
+    fn following(log: &[u8]) -> (tempfile::TempDir, std::path::PathBuf, Following) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, log).unwrap();
+        let following = Following::open(&path).unwrap();
+        (dir, path, following)
+    }
+
+    fn ends_closed(log: &[u8]) -> bool {
+        following(log).2.ends_closed().unwrap()
+    }
+
+    #[test]
+    fn a_short_log_ends_closed_if_its_last_whole_line_says_so() {
+        let open = lines(&[opened(), info(1)]).concat();
+        let shut = lines(&[opened(), info(1), closed("r")]).concat();
+        assert!(!ends_closed(b""));
+        assert!(!ends_closed(b"\n"));
+        assert!(!ends_closed(&open));
+        assert!(ends_closed(&shut));
+        // The file begins with the line.
+        assert!(ends_closed(&lines(&[closed("r")]).concat()));
+        // Not the last one.
+        assert!(!ends_closed(
+            &lines(&[opened(), closed("r"), info(1)]).concat()
+        ));
+        // What only speaks of it is none.
+        let spoken = lines(&[opened(), closed("r")]).concat();
+        let spoken = String::from_utf8(spoken).unwrap();
+        let other = spoken.replace("session_closed", "closed");
+        assert_ne!(other, spoken);
+        assert!(!ends_closed(other.as_bytes()));
+    }
+
+    #[test]
+    fn a_long_log_ends_closed_if_its_last_whole_line_says_so() {
+        let long = closed(&"x".repeat(3 * READ_AT_ONCE));
+        for (last, told) in [(info(1), false), (closed("r"), true)] {
+            let log = lines(&[opened(), long.clone(), last]).concat();
+            assert!(log.len() as u64 > 2 * END_LOOKED_AT);
+            assert_eq!(ends_closed(&log), told);
+        }
+    }
+
+    #[test]
+    fn a_last_line_cut_while_it_is_written_is_passed_over() {
+        let log = lines(&[opened(), info(1), closed("r")]);
+        for cut in [1, log[2].len() - 1] {
+            let unfinished = [&log[0][..], &log[1], &log[2][..cut]].concat();
+            assert!(!ends_closed(&unfinished), "{cut}");
+        }
+        // And what stands before it counts.
+        let more = lines(&[opened(), closed("r"), info(1)]);
+        let unfinished = [&more[0][..], &more[1], &more[2][..9]].concat();
+        assert!(ends_closed(&unfinished));
+    }
+
+    /// The bound holds for the line with its end.
+    #[test]
+    fn a_last_line_that_begins_before_the_last_64_kib_says_nothing() {
+        let overhead = lines(&[opened(), closed("")])[1].len();
+        let most = usize::try_from(END_LOOKED_AT).unwrap();
+        for (over, told) in [(0, false), (1, true)] {
+            // The end of the line before has to be seen too.
+            let reason = "x".repeat(most - overhead - over);
+            let log = lines(&[opened(), closed(&reason)]);
+            assert_eq!(log[1].len(), most - over);
+            assert_eq!(ends_closed(&log.concat()), told, "{over}");
+        }
+        let long = closed(&"x".repeat(3 * most));
+        assert!(!ends_closed(&lines(&[opened(), long]).concat()));
+    }
+
+    #[test]
+    fn a_look_at_the_end_does_not_change_where_reading_goes_on() {
+        let records = [opened(), info(1), closed("r")];
+        let all = lines(&records);
+        let (_dir, _, mut following) = following(&all.concat());
+        let mut out = Vec::new();
+        assert!(following.ends_closed().unwrap());
+        assert!(!following.read_more(all[0].len() + 5, &mut out).unwrap());
+        assert!(following.ends_closed().unwrap());
+        assert!(following.read_more(1 << 20, &mut out).unwrap());
+        assert!(following.ends_closed().unwrap());
+        assert_eq!(out, timed(&records));
+    }
+
+    /// The look is at what is there, and that the file shrank is still found.
+    #[test]
+    fn a_look_at_the_end_of_a_file_that_shrank_hides_nothing() {
+        let records = [opened(), closed("r"), info(1)];
+        let all = lines(&records);
+        let (_dir, path, mut following) = following(&all.concat());
+        let mut out = Vec::new();
+        assert!(following.read_more(1 << 20, &mut out).unwrap());
+        assert!(!following.ends_closed().unwrap());
+        let file = OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len((all[0].len() + all[1].len()) as u64).unwrap();
+        assert!(following.ends_closed().unwrap());
+        file.set_len(0).unwrap();
+        assert!(!following.ends_closed().unwrap());
+        out.clear();
+        let error = following.read_more(1, &mut out).unwrap_err();
+        assert!(matches!(error, FollowError::Shrank), "{error:?}");
+        assert!(out.is_empty());
+    }
+
+    /// It is the file that is open, not the one that has the name.
+    #[cfg(unix)]
+    #[test]
+    fn a_look_at_the_end_stays_with_the_file_that_was_opened() {
+        let (dir, path, mut following) = following(&lines(&[opened()]).concat());
+        let other = dir.path().join("other");
+        fs::write(&other, lines(&[opened(), closed("r")]).concat()).unwrap();
+        fs::rename(&other, &path).unwrap();
+        assert!(!following.ends_closed().unwrap());
+        assert!(Following::open(&path).unwrap().ends_closed().unwrap());
     }
 
     #[test]
