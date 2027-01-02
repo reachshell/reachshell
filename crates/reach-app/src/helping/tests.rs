@@ -100,8 +100,8 @@ pub(crate) struct World {
     pub(crate) disk_is_stuck: bool,
     /// How many records are read at once.
     pub(crate) at_once: Option<usize>,
-    /// What happens while a log is read, once.
-    pub(crate) at_read: Option<Box<dyn FnOnce() + Send>>,
+    /// Whether it does so from the next time on that a log is read.
+    pub(crate) read_gets_stuck: bool,
     /// Everything that was asked.
     pub(crate) asked: Vec<String>,
     /// How many connections each session has not taken while it is stuck.
@@ -398,10 +398,10 @@ impl Helpers for Play {
     ) -> Result<bool, FollowError> {
         let named = usize::try_from(named.records.get()).unwrap();
         self.asks(format!("read {}", log.0.as_str()));
-        self.waits_for_the_disk();
-        if let Some(happens) = self.change(|world| world.at_read.take()) {
-            happens();
+        if self.change(|world| std::mem::take(&mut world.read_gets_stuck)) {
+            self.change(|world| world.disk_is_stuck = true);
         }
+        self.waits_for_the_disk();
         self.change(|world| {
             let records = &world.logs[&log.0];
             if world.is_another || named < log.1 || records.len() < named {
@@ -1406,16 +1406,17 @@ async fn a_log_is_read_on_only_while_somebody_sees_it() {
     let rig = Rig::new();
     let many = std::iter::once(opened()).chain((0..9).map(|_| command("sh")));
     at_work(&rig.play, "a", many, 10);
-    let orders = rig.orders.clone();
-    rig.play.change(|world| {
-        world.at_once = Some(1);
-        world.at_read = Some(Box::new(move || {
-            assert!(orders.gives(HelperOrder::InView(None)).is_none());
-            // It is taken before the thread of the disk says that it is done.
-            std::thread::sleep(Duration::from_millis(100));
-        }));
-    });
+    rig.play
+        .change(|world| (world.at_once, world.read_gets_stuck) = (Some(1), true));
     rig.views("a");
+    until(Duration::ZERO, || {
+        rig.play.change(|world| world.disk_is_stuck)
+    })
+    .await;
+    // It is left while the first record is read.
+    rig.orders(HelperOrder::InView(None));
+    passes(1).await;
+    rig.play.change(|world| world.disk_is_stuck = false);
     rig.after(5.0).await;
     assert_eq!(rig.play.count("read a"), 1);
     rig.views("a");
@@ -1492,10 +1493,10 @@ async fn a_disk_that_is_stuck_takes_one_thread_of_a_session_and_its_log() {
         let before = rig.play.count(begun);
         rig.views("a");
         rig.play.of("a", |one| one.has = HasLog::Of(2));
-        for _ in 0..5 {
-            passes(1).await;
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        // The next question about its log is due by then.
+        passes(1).await;
+        until(Duration::ZERO, || rig.play.count(begun) > before).await;
+        passes(5).await;
         assert_eq!(rig.play.count(begun), before + 1, "{begun}");
         assert!(!rig.lines().contains(&line.to_owned()));
         let lists = rig.play.count("list");
@@ -1726,21 +1727,19 @@ async fn an_end_without_a_word_is_told_after_a_second_and_its_reason_within_ten(
     rig.views("a");
     rig.after(0.5).await;
     rig.play.of("a", |one| {
-        // Over, and says nothing more.
+        // Over, and does not say so yet.
         (one.state, one.is_slow_to_say_how) = (State::Ended, true);
     });
     rig.after(1.0).await;
     let since = Instant::now();
-    rig.play.change(|world| {
-        let one = world.sessions.get_mut(&name("a")).unwrap();
-        one.is_slow_to_say_how = false;
+    // That it is over was asked before, and is all that it says: the reason and the log
+    // wait from the first question on. If it stood still only after some answers, there
+    // would be a race with the thread that reads the log.
+    rig.play.of("a", |one| {
+        (one.is_slow_to_say_how, one.is_stuck) = (false, true);
     });
-    tokio::task::yield_now().await;
-    while rig.play.count("wait a") < 1 {
-        tokio::task::yield_now().await;
-    }
-    rig.play.of("a", |one| one.is_stuck = true);
     rig.after(20.0).await;
+    assert_eq!(rig.play.count("wait a"), 1);
     let lines = rig.lines();
     assert!(lines.contains(&"over a".to_owned()), "{lines:?}");
     let after = |line| (rig.at(line) - since).as_secs_f64();
