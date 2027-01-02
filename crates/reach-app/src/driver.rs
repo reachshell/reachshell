@@ -350,6 +350,7 @@ impl Shared {
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
                     | Effect::CopyText(_)
+                    | Effect::FillToken(_)
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow
                     | Effect::StoreLanguage(_)

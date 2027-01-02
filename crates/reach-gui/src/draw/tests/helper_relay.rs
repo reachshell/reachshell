@@ -192,6 +192,45 @@ fn what_was_typed_for_the_token_goes_with_the_screen() {
     hands_on(&mut window, PROJECT_RELAY, "");
 }
 
+/// The relay of a setup text is asked only from the screen that shows its address.
+#[test]
+fn a_setup_text_fills_the_two_fields_and_a_double_click_asks_nobody() {
+    let setup = setup_for("stranger.example", true);
+    let mut window = Window::quick(at_the_helpers_relay(EN));
+    click(&mut window, words(Text::HaveSetupText));
+    window.pass(1.1);
+    paste(&mut window, &setup.encode());
+    window.actions();
+    let at = window.control(words(Text::Continue)).rect.center();
+    window.tap(at);
+    window.tap(at);
+    are(&window.actions(), &[Action::PasteSetup(setup.encode())]);
+    let token = setup.access_token.as_ref().unwrap().expose();
+    let none = RelayEntry::Entering { wrong: None };
+    assert_eq!(entry(&window), (setup.relay.as_str(), &none));
+    assert!(window.has_text(setup.relay.as_str()));
+    assert!(window.has_text(&"\u{2022}".repeat(token.len())));
+    says_nothing_of(&window, token);
+    says_nothing_of(&window, "rss1.");
+    // What is asked is what stands there, and it is not there a second time.
+    window.pass(1.1);
+    hands_on(&mut window, setup.relay.as_str(), token);
+    assert_eq!(entry(&window).1, &RelayEntry::Checking);
+    click(&mut window, words(Text::Cancel));
+    window.pass(1.1);
+    hands_on(&mut window, setup.relay.as_str(), "");
+    // One without a token leaves none of what was typed before.
+    let mut window = Window::of_app(at_the_helpers_relay(EN));
+    paste(&mut window, TOKEN);
+    click(&mut window, words(Text::HaveSetupText));
+    window.pass(1.1);
+    let setup = setup_for("open.example", false);
+    paste(&mut window, &setup.encode());
+    click(&mut window, words(Text::Continue));
+    window.pass(1.1);
+    hands_on(&mut window, setup.relay.as_str(), "");
+}
+
 /// Where "Cancel" was there is another button once the relay has answered.
 #[test]
 fn a_press_meant_for_cancel_does_not_continue() {

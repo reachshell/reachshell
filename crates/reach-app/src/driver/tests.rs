@@ -9,7 +9,7 @@ use std::thread;
 
 use reach_client::{DeviceKey, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvents};
-use reach_proto::ids::RelayUrl;
+use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{APPROVAL_TIMEOUT, INVITE_TTL};
 use tempfile::TempDir;
@@ -712,6 +712,25 @@ fn a_path_is_not_copied_once_its_screen_is_gone() {
             assert_eq!(kept.offer(&to_window).sent, is_copied);
             assert_eq!(window.try_recv().is_ok(), is_copied);
         }
+    }
+}
+
+/// A token is for the field of one screen, and for no other that comes later.
+#[test]
+fn a_token_for_a_field_goes_with_its_screen() {
+    let relay = Screen::HelperRelay(crate::HelperRelayScreen {
+        address: "wss://own.example".to_owned(),
+        state: crate::RelayEntry::Entering { wrong: None },
+        came_from: crate::CameFrom::Start,
+        problems: Vec::new(),
+    });
+    for (screen, is_sent) in [(relay, true), (Screen::Closing, false)] {
+        let mut kept = super::for_window::ForWindow::default();
+        kept.keep(Effect::FillToken(AccessToken::parse("a-token").unwrap()));
+        kept.shows(&screen);
+        let (to_window, mut window) = mpsc::channel(1);
+        assert_eq!(kept.offer(&to_window).sent, is_sent);
+        assert_eq!(window.try_recv().is_ok(), is_sent);
     }
 }
 

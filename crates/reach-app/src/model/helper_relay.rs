@@ -1,9 +1,10 @@
 //! The helper's relay: what of it a person enters, and that it is asked before it is
 //! stored.
 //!
-//! The access token is here only while "Continue" is carried out. From then on the
-//! helper's task holds what was entered, under a number, and every way on or out of the
-//! screen gives it an order for that number.
+//! The access token is here only while "Continue" is carried out. That of a setup text
+//! goes to the field for it, and the relay is asked once the person has its address in
+//! sight. From "Continue" on this screen the helper's task holds what was entered, under
+//! a number, and every way on or out of the screen gives it an order for that number.
 
 use std::time::Instant;
 
@@ -23,7 +24,8 @@ use crate::{PROJECT_RELAY, Text};
 pub(super) enum Open {
     /// The relay is being asked, or what was entered is with the disk.
     Checking {
-        /// Whether there is a way out: not from what the disk has, until it is late.
+        /// Whether there is a way out. There is none from what the disk has: a store
+        /// cannot be taken back, so its answer is waited for and said here.
         cancel: bool,
     },
     /// The fields.
@@ -128,44 +130,54 @@ impl App {
         }
     }
 
-    /// From that Setup with a setup text, which is checked as if its address and token
-    /// had been entered.
-    pub(super) fn checks_a_setup_text(&mut self, setup: RelaySetup) -> Vec<Effect> {
+    /// From that Setup with a setup text, whose address and token are in the fields then,
+    /// as if they had been entered. Nobody is asked before "Continue" there: Setup shows
+    /// dots, so the person has not seen yet which relay that would be.
+    pub(super) fn takes_apart(&mut self, setup: RelaySetup) -> Vec<Effect> {
         let Some((came_from, _)) = self.helping.relay.behind_setup.take() else {
             return Vec::new();
         };
         self.show_helper_relay(came_from, setup.relay.as_str().to_owned());
-        self.checks(setup)
+        setup
+            .access_token
+            .map(Effect::FillToken)
+            .into_iter()
+            .collect()
     }
 
     /// What there is to do on the screen, if it is the helper's relay.
     pub(super) fn open_at_the_relay(&self, screen: &HelperRelayScreen) -> Open {
         let can_change = self.host == HostIs::Absent && !self.driver_failed;
-        let is_late = self.asked.as_ref().is_some_and(|asked| asked.is_late);
-        // What is with the disk cannot be taken back, only left behind.
-        let out = can_change && (!self.is_with_the_disk(screen) || is_late);
+        let out = can_change && !self.is_with_the_disk();
         if screen.state == RelayEntry::Checking {
             return Open::Checking { cancel: out };
         }
-        let waits = matches!(
-            self.helping.relay.entered,
-            Some(Entered {
-                step: Step::Waits { .. },
-                ..
-            })
-        );
         Open::Fields {
-            entry: can_change && !waits && !self.is_with_the_disk(screen),
+            entry: out && !self.waits_for_its_turn(),
             not_asked: matches!(screen.state, RelayEntry::NotAsked(_)),
             back: out,
         }
     }
 
-    /// Whether what was entered on this screen was given to the disk: these two states
-    /// have something with the helper's task before that, and only then.
-    fn is_with_the_disk(&self, screen: &HelperRelayScreen) -> bool {
-        matches!(screen.state, RelayEntry::Checking | RelayEntry::NotAsked(_))
-            && self.helping.relay.entered.is_none()
+    /// Whether what was entered here was given to the disk, which has not answered.
+    fn is_with_the_disk(&self) -> bool {
+        self.helping.relay.storing.is_some()
+    }
+
+    /// Whether it is to be stored once the disk has answered something else.
+    fn waits_for_its_turn(&self) -> bool {
+        let entered = self.helping.relay.entered.as_ref();
+        entered.is_some_and(|entered| matches!(entered.step, Step::Waits { .. }))
+    }
+
+    /// Whether the person stays here although another order of the disk, which they had
+    /// left behind, may have put another relay in force. Only if what they entered is
+    /// stored right after, since that is in force then. If that fails, it is Start that
+    /// has to name the relay.
+    pub(super) fn stays_for_its_turn(&mut self) -> bool {
+        let stays = self.waits_for_its_turn();
+        self.helping.relay.changed |= stays;
+        stays
     }
 
     fn has_the_entry(&mut self, state: RelayEntry) {
@@ -263,8 +275,11 @@ impl App {
     }
 
     /// "Cancel", while the relay is asked, and the end of the app. What is with the disk
-    /// already is stored all the same.
+    /// already is stored all the same, so the screen does not say otherwise.
     pub(super) fn cancels_the_check(&mut self) -> Vec<Effect> {
+        if self.is_with_the_disk() {
+            return Vec::new();
+        }
         let effects = self.drops_the_entered();
         self.has_the_entry(RelayEntry::Entering { wrong: None });
         effects
@@ -363,32 +378,30 @@ impl App {
 
     /// The disk has stored a setup text, which is in force now.
     pub(super) fn is_stored(&mut self) {
-        let is_here = self.waits_here_for_the_disk();
         // None for one that was entered on the host's side.
         let checked = self.helping.relay.storing.take();
         self.helping.relay.checked = checked;
-        if checked.is_some() && is_here {
+        self.helping.relay.changed = false;
+        // Not if the driver has failed meanwhile.
+        if checked.is_some() && matches!(self.screen, Screen::HelperRelay(_)) {
             self.show_prepare();
         } else {
             self.starts_over();
         }
     }
 
-    /// It could not. What was in force before is so still.
+    /// It could not. What was in force before is so still, unless another order of the
+    /// disk has changed it just before.
     pub(super) fn is_not_stored(&mut self, said: &str) {
-        let is_here = self.waits_here_for_the_disk();
         if self.helping.relay.storing.take().is_none() {
             self.says(vec![failed(Text::SetupNotStored, said)]);
-        } else if is_here {
+        } else if std::mem::take(&mut self.helping.relay.changed) {
+            self.starts_over();
+            self.says(vec![failed(Text::RelayNotStored, said)]);
+        } else {
             self.says(Vec::new());
             self.has_the_entry(RelayEntry::NotStored(shown_line(said)));
-        } else {
-            self.says(vec![failed(Text::RelayNotStored, said)]);
         }
-    }
-
-    fn waits_here_for_the_disk(&self) -> bool {
-        matches!(&self.screen, Screen::HelperRelay(screen) if self.is_with_the_disk(screen))
     }
 }
 

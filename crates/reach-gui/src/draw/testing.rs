@@ -10,8 +10,8 @@ use egui::{Color32, CursorIcon, Event, Key, Modifiers, Pos2, Rect, Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::AccessKitNode;
 use reach_app::{
-    Action, App, CommandLine, Control, FRAME_ROWS, Frame, KEYS_AFTER, Language, Offer, Screen,
-    Text, View, title,
+    Action, App, CommandLine, Control, Effect, FRAME_ROWS, Frame, KEYS_AFTER, Language, Offer,
+    Screen, Text, View, title,
 };
 
 use super::scripted;
@@ -246,7 +246,11 @@ impl Window {
                     super::frame(ui, &state.frame, &mut done);
                     if let Some(app) = &mut state.app {
                         for action in &done {
-                            app.action(action.clone(), state.now);
+                            for effect in app.action(action.clone(), state.now) {
+                                if let Effect::FillToken(token) = effect {
+                                    super::fill_token(ui.ctx(), &token);
+                                }
+                            }
                         }
                         state.frame = frame_of(app);
                     }

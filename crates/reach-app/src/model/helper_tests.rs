@@ -919,7 +919,7 @@ fn a_right_check_waits_for_the_disk_and_leads_to_prepare() {
     app.action(Action::GiveHelp, now);
     assert_eq!(prepare(&app).checked, None);
 
-    // A late disk is said, and can be left. Its answer counts all the same.
+    // A late disk is said, and waited for.
     let late = now + DISK_ANSWERS_WITHIN;
     let mut app = at_relay(now);
     registered(&mut app);
@@ -929,18 +929,8 @@ fn a_right_check_waits_for_the_disk_and_leads_to_prepare() {
         problems.map(|problem| problem.sentence).collect()
     };
     assert_eq!(said(&app), [Text::DiskIsLate]);
-    let mut stays = app;
-    nothing(&stays.report(is_stored(OWN), late));
-    assert_eq!(prepare(&stays).checked, Some(true));
-    let mut app = at_relay(now);
-    registered(&mut app);
-    nothing(&app.tick(late));
-    nothing(&app.action(Action::Cancel, late));
-    assert_eq!(said(&app), [Text::DiskIsLate]);
-    nothing(&app.action(Action::LeaveSettings, late));
     nothing(&app.report(is_stored(OWN), late));
-    assert!(matches!(&on_start(&app).relay, RelayAtStart::Ready(relay)
-        if relay.host_and_port.as_str() == "own.example"));
+    assert_eq!(prepare(&app).checked, Some(true));
 
     // What the system said is foreign text.
     let mut app = at_relay(now);
@@ -951,6 +941,63 @@ fn a_right_check_waits_for_the_disk_and_leads_to_prepare() {
     assert_eq!(in_force(&app), None);
     assert_eq!(offer(&app, Control::StoreAnyway), None);
     registered(&mut app);
+}
+
+/// A store cannot be taken back. So nobody leaves it, however late the disk is, and its
+/// answer is said where they are.
+#[test]
+fn no_press_leaves_a_store_that_is_out() {
+    let now = Instant::now();
+    let late = now + DISK_ANSWERS_WITHIN;
+    let checked = || {
+        let mut app = changing(now);
+        let number = asks(&mut app, OWN, TOKEN, now);
+        nothing(&app.helper(answer(number, Checked::Registered), now));
+        app
+    };
+    let unchecked = || {
+        let mut app = changing(now);
+        let number = asks(&mut app, OWN, TOKEN, now);
+        nothing(&app.helper(answer(number, NOT_ASKED), now));
+        app.action(Action::StoreAnyway, now);
+        app
+    };
+    for (mut app, was_checked) in [(checked(), true), (unchecked(), false)] {
+        nothing(&app.tick(late));
+        assert_eq!(entry(&app).problems[0].sentence, Text::DiskIsLate);
+        let before = shown(&app);
+        for press in [
+            Action::Cancel,
+            Action::LeaveSettings,
+            continues(STORED, TOKEN),
+            Action::RelayAddressIs(STORED.to_owned()),
+            Action::UseSetupText,
+            Action::TryAgain,
+            Action::StoreAnyway,
+        ] {
+            nothing(&app.action(press, late));
+            assert_eq!(shown(&app), before);
+        }
+        for (control, enabled) in controls(&app) {
+            assert_eq!(enabled, control == Control::LanguageSwitch, "{control:?}");
+        }
+        nothing(&app.report(is_stored(OWN), late));
+        assert_eq!(prepare(&app).checked, Some(was_checked));
+        assert_eq!(in_force(&app), Some("own.example"));
+    }
+    for (mut app, mut closes) in [(checked(), checked()), (unchecked(), unchecked())] {
+        nothing(&app.tick(late));
+        nothing(&app.report(Report::SetupStored(Err("full".into())), late));
+        assert_eq!(entry(&app).state, RelayEntry::NotStored(shown_line("full")));
+        assert!(entry(&app).problems.is_empty());
+        assert_eq!(in_force(&app), Some("stored.example:8443"));
+        assert_eq!(offer(&app, Control::Back), Some(true));
+        // Nor does the end of the app give anything back to be entered.
+        let before = shown(&closes);
+        let effects = closes.action(Action::CloseWindow, now);
+        assert!(matches!(effects[..], [Effect::Exit]));
+        assert_eq!(shown(&closes), before);
+    }
 }
 
 #[test]
@@ -1124,22 +1171,20 @@ fn an_answer_after_cancel_changes_nothing() {
     nothing(&app.helper(answer(number, Checked::Registered), now));
     assert_eq!(shown(&app), before);
     assert!(app.asked.is_none() && !app.waits_for_the_store());
-    // The store of one that was given up is not taken for that of another.
+    // Only the report that had the disk asked may hand something on, and not the next.
     let mut app = at_relay(now);
-    let first = asks(&mut app, OWN, TOKEN, now);
-    app.helper(answer(first, Checked::Registered), now);
-    let late = now + DISK_ANSWERS_WITHIN;
-    app.action(Action::Cancel, late);
-    let second = asks(&mut app, OWN, TOKEN, late);
-    app.action(Action::Cancel, late);
-    nothing(&app.helper(answer(second, Checked::Registered), late));
+    let number = asks(&mut app, OWN, TOKEN, now);
+    app.helper(answer(number, Checked::Registered), now);
+    assert!(app.waits_for_the_store());
+    nothing(&app.helper(answer(number, Checked::Registered), now));
     assert!(app.asked.is_some() && !app.waits_for_the_store());
 }
 
-/// A late answer of the disk, of something else, takes nobody away from what they enter,
-/// and the file that cannot be used is named as long as it is one.
+/// A late answer of the disk, of something that is not the relay, takes nobody away from
+/// what they enter, and the file that cannot be used is named as long as it is one. If
+/// another relay is in force by it, Start says which.
 #[test]
-fn a_late_disk_leaves_whoever_enters_a_relay_where_they_are() {
+fn a_late_disk_changes_no_relay_without_a_word() {
     let now = Instant::now();
     let sentences = |problems: &[Problem]| -> Vec<_> {
         problems.iter().map(|problem| problem.sentence).collect()
@@ -1151,25 +1196,94 @@ fn a_late_disk_leaves_whoever_enters_a_relay_where_they_are() {
     nothing(&app.report(Report::CommandLineSetUp(Ok(SetUp::Done)), now));
     assert_eq!(entry(&app).problems, [unusable()]);
 
-    // "Forget", for whoever is at the Setup that the relay's screen has opened.
+    // "Forget" and a store of the host's side, for whoever enters a relay meanwhile.
     let begin = now - DISK_ANSWERS_WITHIN;
-    let mut app = with_a_stored_relay(begin);
-    opens_settings(&mut app, begin);
-    app.action(Action::ForgetSetup, begin);
-    app.action(Action::LeaveSettings, now);
-    app.action(Action::GiveHelp, now);
-    app.change_relay();
-    nothing(&app.action(Action::UseSetupText, now));
-    let forgotten = Report::SetupForgotten {
+    let left = |order: fn(&mut App, Instant)| {
+        let mut app = with_a_stored_relay(begin);
+        opens_settings(&mut app, begin);
+        order(&mut app, begin);
+        // Of Setup, and of the settings.
+        app.action(Action::LeaveSettings, now);
+        app.action(Action::LeaveSettings, now);
+        nothing(&app.action(Action::GiveHelp, now));
+        app.change_relay();
+        app
+    };
+    let forgets = || {
+        left(|app, now| {
+            app.action(Action::ForgetSetup, now);
+        })
+    };
+    let replaces = || {
+        left(|app, now| {
+            app.action(Action::ReplaceSetup, now);
+            app.action(Action::PasteSetup(relay_setup(OWN, None).encode()), now);
+        })
+    };
+    let forgotten = || Report::SetupForgotten {
         failed: None,
         setup: SetupAtStart::Missing,
         beside: Vec::new(),
     };
-    nothing(&app.report(forgotten, now));
-    assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problems.is_empty()));
-    let setup = relay_setup(OWN, Some(TOKEN));
-    let effects = app.action(Action::PasteSetup(setup.encode()), now);
-    check_in(&effects);
+    for at_setup in [false, true] {
+        let goes = |mut app: App| {
+            if at_setup {
+                nothing(&app.action(Action::UseSetupText, now));
+            }
+            app
+        };
+        let mut app = goes(replaces());
+        nothing(&app.report(is_stored(OWN), now));
+        assert!(matches!(&on_start(&app).relay, RelayAtStart::Ready(relay)
+            if relay.host_and_port.as_str() == "own.example"));
+        let mut app = goes(forgets());
+        nothing(&app.report(forgotten(), now));
+        assert!(matches!(on_start(&app).relay, RelayAtStart::Missing));
+        // A setup text is the host person's again after that.
+        nothing(&app.action(Action::GetHelp, now));
+        let text = relay_setup(OWN, None).encode();
+        let effects = app.action(Action::PasteSetup(text), now);
+        assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
+        // What failed changed nothing, and is said where they are.
+        let mut app = goes(replaces());
+        nothing(&app.report(Report::SetupStored(Err("full".into())), now));
+        let problems = match app.screen() {
+            Screen::HelperRelay(relay) => &relay.problems,
+            Screen::Setup(setup) => &setup.problems,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(sentences(problems), [Text::SetupNotStored]);
+    }
+    // What was being asked is dropped with its screen.
+    let mut app = forgets();
+    let number = asks(&mut app, OWN, TOKEN, now);
+    drops(&app.report(forgotten(), now), number);
+    on_start(&app);
+    // A store that waited for that follows at once. If it fails, the relay is another one
+    // than before all the same.
+    let mut app = forgets();
+    let number = asks(&mut app, OWN, TOKEN, now);
+    app.helper(answer(number, Checked::Registered), now);
+    let effects = app.report(forgotten(), now);
+    assert!(matches!(
+        effects[..],
+        [Effect::Helper(HelperOrder::StoreNow { .. })]
+    ));
+    nothing(&app.report(Report::SetupStored(Err("full".into())), now));
+    assert!(matches!(on_start(&app).relay, RelayAtStart::Missing));
+    assert_eq!(sentences(&on_start(&app).problems), [Text::RelayNotStored]);
+    // If it does not fail, Prepare follows, and the next one that fails is said there.
+    let mut app = forgets();
+    let number = asks(&mut app, OWN, TOKEN, now);
+    app.helper(answer(number, Checked::Registered), now);
+    app.report(forgotten(), now);
+    nothing(&app.report(is_stored(OWN), now));
+    prepare(&app);
+    app.change_relay();
+    let number = asks(&mut app, STORED, TOKEN, now);
+    app.helper(answer(number, Checked::Registered), now);
+    nothing(&app.report(Report::SetupStored(Err("full".into())), now));
+    assert_eq!(entry(&app).state, RelayEntry::NotStored(shown_line("full")));
 }
 
 /// Whoever goes away while something was entered has the task let go of it.
@@ -1338,14 +1452,21 @@ fn a_setup_text_a_helper_pastes_is_checked_before_it_is_stored() {
         nothing(&app.action(Action::PasteSetup("hello".to_owned().into()), now));
         assert!(matches!(app.screen(), Screen::Setup(setup)
             if setup.problems[0].sentence == Text::SetupNotOne));
+        // It fills the two fields and asks nobody: its address was never in sight.
         let setup = relay_setup(OWN, Some(TOKEN));
         let effects = app.action(pasted(&setup), now);
-        let (number, asked) = check_in(&effects);
-        assert_eq!(*asked, setup);
+        let [Effect::FillToken(token)] = &effects[..] else {
+            panic!("{effects:?}");
+        };
         assert!(app.asked.is_none());
-        assert_eq!(entry(&app).state, RelayEntry::Checking);
+        assert_eq!(entry(&app).state, RelayEntry::Entering { wrong: None });
         assert_eq!(entry(&app).address, OWN);
         assert_eq!(entry(&app).came_from, came_from);
+        // With "Continue" there, of what stands there.
+        let address = entry(&app).address.clone();
+        let effects = app.action(continues(&address, token.expose()), now);
+        let (number, asked) = check_in(&effects);
+        assert_eq!(*asked, setup);
         nothing(&app.helper(answer(number, Checked::Registered), now));
         nothing(&app.report(is_stored(OWN), now));
         assert_eq!(prepare(&app).checked, Some(true));
@@ -1353,6 +1474,8 @@ fn a_setup_text_a_helper_pastes_is_checked_before_it_is_stored() {
     // By the same rules.
     let mut app = opens(at_relay(now));
     nothing(&app.action(pasted(&relay_setup(PROJECT_RELAY, None)), now));
+    assert_eq!(entry(&app).state, RelayEntry::Entering { wrong: None });
+    nothing(&app.action(continues(PROJECT_RELAY, ""), now));
     let wrong = Some(Text::RelayNeedsToken);
     assert_eq!(entry(&app).state, RelayEntry::Entering { wrong });
     // Back leads to what was entered.
@@ -1446,4 +1569,9 @@ fn the_token_is_in_no_screen_and_no_debug_of_the_model() {
             ));
         }
     }
+    let mut app = at_relay(now);
+    app.action(Action::UseSetupText, now);
+    let effects = app.action(Action::PasteSetup(text.clone()), now);
+    assert!(matches!(effects[..], [Effect::FillToken(_)]));
+    is_silent(&format!("{effects:?} {:?}", app.screen()));
 }

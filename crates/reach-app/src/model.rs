@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use reach_host::{ConnectorError, Decision, HostError, HostEvent, Trouble};
 use reach_proto::code::VerificationCode;
+use reach_proto::ids::AccessToken;
 use reach_proto::limits::{APPROVAL_TIMEOUT, EVENT_SEND_TIMEOUT};
 use reach_proto::setup::RelaySetup;
 use reach_text::{Shown, shown_label, shown_line, shown_name};
@@ -502,6 +503,10 @@ pub enum Effect {
     },
     /// Put a text of the program's own on the clipboard.
     CopyText(&'static str),
+    /// Put this access token into the field for it at the helper's relay, where nothing
+    /// is yet. It came with a setup text whose address that screen shows now. The model
+    /// keeps nothing of it, and it is in no frame.
+    FillToken(AccessToken),
     /// For the helper's task.
     Helper(HelperOrder),
     /// Close the window and end the program.
@@ -1511,6 +1516,9 @@ impl App {
 
     /// Setup, with what is wrong with the file that is there.
     fn show_setup(&mut self, replacing: bool) {
+        // Whoever comes from the helper's relay sets it right after this. The two ways
+        // on from that Setup take it, and a late disk that leads to Start leaves it
+        // behind: then the setup text of a host person would go to the helper's relay.
         self.helping.relay.behind_setup = None;
         self.show(Screen::Setup(SetupScreen {
             problems: self.unusable_file(),
@@ -1802,7 +1810,7 @@ impl App {
     /// Takes a pasted setup text, or says why it is none. Nothing of it is kept.
     fn take_setup(&mut self, text: &str, now: Instant) -> Vec<Effect> {
         match RelaySetup::decode(text) {
-            Ok(setup) if self.setup_is_for_the_relay() => self.checks_a_setup_text(setup),
+            Ok(setup) if self.setup_is_for_the_relay() => self.takes_apart(setup),
             Ok(setup) => {
                 self.asks_the_disk(Order::Store, now);
                 vec![Effect::StoreSetup(setup.encode())]
@@ -1841,9 +1849,11 @@ impl App {
 
     /// With another setup in force the app is where it starts with that one, wherever
     /// the person went while the disk was late. Not if the driver has failed
-    /// meanwhile, nor if they are entering a relay of their own, which takes its place.
+    /// meanwhile, nor if a relay that they have entered is stored right after this, which
+    /// takes its place. Whoever is still entering one comes to Start too: it names the
+    /// relay, which never changes without a word.
     fn starts_over(&mut self) {
-        if matches!(self.screen, Screen::HelperRelay(_)) || self.setup_is_for_the_relay() {
+        if self.stays_for_its_turn() {
             self.says(Vec::new());
             return;
         }

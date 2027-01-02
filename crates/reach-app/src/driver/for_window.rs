@@ -30,7 +30,8 @@ impl ForWindow {
 
     /// Forgets what is about a screen that is gone. An invite is not worth copying
     /// then, and it is a secret; a path would take the place of what the person has
-    /// copied since; and nobody has to come for a request that is over.
+    /// copied since; nobody has to come for a request that is over; and a token is for a
+    /// field that is gone too.
     pub(super) fn shows(&mut self, screen: &Screen) {
         self.0.retain(|one| match one {
             Effect::CopyInvite(_) => matches!(screen, Screen::Invite(_)),
@@ -40,6 +41,7 @@ impl ForWindow {
             ),
             Effect::CopyText(_) => matches!(screen, Screen::Settings(_)),
             Effect::RaiseWindow => matches!(screen, Screen::Approval(_)),
+            Effect::FillToken(_) => matches!(screen, Screen::HelperRelay(_)),
             _ => true,
         });
     }

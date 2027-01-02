@@ -1519,6 +1519,8 @@ proptest! {
         let mut can_start = true;
         // The relay that is being asked for a helper.
         let mut checks: Option<u64> = None;
+        // Whether the disk stores what a helper entered: nobody leaves that screen then.
+        let mut for_helper = false;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             match input {
@@ -1528,10 +1530,10 @@ proptest! {
                     checks = None;
                     if *outcome == Checked::Registered && asked.is_none() {
                         prop_assert!(!host);
-                        asked = Some("store");
+                        (asked, for_helper) = (Some("store"), true);
                     }
                 }
-                Input::DriverFailed => checks = None,
+                Input::DriverFailed => (checks, for_helper) = (None, false),
                 Input::HostClosed(true) => host = false,
                 Input::StartFailed if !matches!(
                     app.screen(),
@@ -1539,6 +1541,7 @@ proptest! {
                 ) => host = false,
                 Input::SetupStored(fine) if asked == Some("store") => {
                     (asked, can_start) = (None, can_start || *fine);
+                    for_helper = false;
                 }
                 Input::SetupForgotten(fine) if asked == Some("forget") => {
                     (asked, can_start) = (None, can_start && !*fine);
@@ -1574,7 +1577,7 @@ proptest! {
                         HelperOrder::StoreNow { .. } | HelperOrder::StoreUnchecked { .. },
                     ) => {
                         prop_assert!(!host && asked.is_none());
-                        asked = Some("store");
+                        (asked, for_helper) = (Some("store"), true);
                     }
                     Effect::Helper(
                         HelperOrder::Check { number, .. } | HelperOrder::Again { number },
@@ -1583,6 +1586,7 @@ proptest! {
                     _ => {}
                 }
             }
+            prop_assert!(!for_helper || matches!(app.screen(), Screen::HelperRelay(_)));
         }
     }
 

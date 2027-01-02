@@ -165,18 +165,23 @@ fn take_pasted(ui: &Ui, of: Control, enabled: bool) {
         });
     });
     if let Some(text) = pasted.filter(|_| enabled) {
-        with_field(ui.ctx(), of, |field| field.paste(&text));
-        // In place of all that the toolkit has of the field: then it composes nothing
-        // there any more, and the system is told so too. Behind dots nobody would see
-        // that the next letter goes into the middle. A fresh state has its cursor at
-        // the end anyway; it is said here in case a later version puts it elsewhere,
-        // and no test fails without it.
-        let end = CCursorRange::one(CCursor::new(MOST_BYTES));
-        let mut state = TextEditState::default();
-        state.cursor.set_char_range(Some(end));
-        state.store(ui.ctx(), id);
-        ui.memory_mut(egui::Memory::interrupt_ime);
+        fill(ui.ctx(), of, &text);
     }
+}
+
+/// Puts this into the field, in the place of what is there.
+pub(super) fn fill(ctx: &Context, of: Control, text: &str) {
+    with_field(ctx, of, |field| field.paste(text));
+    // In place of all that the toolkit has of the field: then it composes nothing
+    // there any more, and the system is told so too. Behind dots nobody would see
+    // that the next letter goes into the middle. A fresh state has its cursor at
+    // the end anyway; it is said here in case a later version puts it elsewhere,
+    // and no test fails without it.
+    let end = CCursorRange::one(CCursor::new(MOST_BYTES));
+    let mut state = TextEditState::default();
+    state.cursor.set_char_range(Some(end));
+    state.store(ctx, Pen::id(of));
+    ctx.memory_mut(egui::Memory::interrupt_ime);
 }
 
 pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {

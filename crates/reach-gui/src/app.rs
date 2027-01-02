@@ -100,6 +100,7 @@ impl Window {
                 Effect::CopyInvite(invite) => ctx.copy_text(invite.to_string()),
                 Effect::CopyPath(path) => ctx.copy_text(path),
                 Effect::CopyText(text) => ctx.copy_text(text.to_owned()),
+                Effect::FillToken(token) => draw::fill_token(ctx, &token),
                 Effect::ShowFolder(folder) => {
                     let driver = self.driver.clone();
                     let answer = self

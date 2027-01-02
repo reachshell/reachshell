@@ -42,6 +42,9 @@ pub(crate) struct OwnRelay {
     pub(crate) last_number: u64,
     /// Whether the disk has something from there to store, and whether that was checked.
     pub(crate) storing: Option<bool>,
+    /// Whether another order of the disk may have put another relay in force while the
+    /// person was there, and no screen has named it yet.
+    pub(crate) changed: bool,
     /// Whether the last report of the helper's task had the disk asked to store.
     pub(crate) asks_now: bool,
     /// Whether the relay in force was checked. None if it was not entered there in this

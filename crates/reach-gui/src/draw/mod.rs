@@ -40,6 +40,8 @@ use reach_app::{
     SettingsScreen, Shown, Text, fill,
 };
 
+use reach_proto::ids::AccessToken;
+
 use look::{GAP, Tone};
 use reach_proto::ids::FINGERPRINT_LINE_LEN;
 use turn::{By, Turn, drop_keys};
@@ -492,6 +494,12 @@ impl Pen<'_> {
             |ui, pen| pen.buttons(ui, left, right),
         );
     }
+}
+
+/// Puts the token of a setup text into the field for it, which shows a dot for each
+/// character of it. That field is on the screen that comes next.
+pub(crate) fn fill_token(ctx: &egui::Context, token: &AccessToken) {
+    setup::fill(ctx, Control::TokenField, token.expose());
 }
 
 /// What a press of this button does. None for the controls that are no button, and for

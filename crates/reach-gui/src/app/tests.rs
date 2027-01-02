@@ -681,6 +681,48 @@ async fn a_pasted_setup_text_is_stored_and_start_names_its_relay() {
     assert!(found.into_setup() == Some(setup), "another text is stored");
 }
 
+/// The token of a setup text on its way to the field, through the driver's channel.
+#[tokio::test]
+async fn the_token_of_a_setup_text_comes_into_the_field_of_the_helpers_relay() {
+    let setup = scripted::setup_for("own.example", true);
+    let mut first = FirstStart::new(false);
+    // From the Setup that a first start opened.
+    for text in [Text::Back, Text::GiveHelp, Text::HaveSetupText] {
+        // The card has a heading with the same words.
+        let button = egui::accesskit::Role::Button;
+        let harness = &mut first.rig.harness;
+        harness
+            .get_by_role_and_label(button, text.in_language(EN))
+            .click();
+        // Each screen takes no press for a moment.
+        for _ in 0..8 {
+            first.rig.frame();
+        }
+    }
+    first.pastes(&setup.encode());
+    first.rig.frame();
+    let Screen::HelperRelay(relay) = first.rig.screen() else {
+        panic!("not the helper's relay");
+    };
+    assert_eq!(relay.address, setup.relay.as_str());
+    let token = setup.access_token.as_ref().unwrap().expose();
+    let dots = "\u{2022}".repeat(token.len());
+    let holds = |node: &egui_kittest::Node<'_>| {
+        use egui_kittest::kittest::NodeT as _;
+        node.accesskit_node().value().as_deref() == Some(&*dots)
+    };
+    let all = egui_kittest::kittest::By::new;
+    let nodes = first.rig.harness.query_all(all());
+    assert!(nodes.filter(holds).count() > 0, "the field is empty");
+    // Nothing was stored.
+    assert!(
+        FirstStart::store(&first.place)
+            .find()
+            .into_setup()
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn a_failed_store_is_reported_back_and_shown() {
     let mut first = FirstStart::new(true);
