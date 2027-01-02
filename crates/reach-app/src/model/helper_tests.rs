@@ -260,6 +260,123 @@ fn an_elevated_app_lists_and_ends_sessions_and_offers_neither_give_help_nor_show
     }
 }
 
+/// What stands above the list moves it as another order does. The press was meant for the
+/// row that was there.
+#[test]
+fn what_comes_or_goes_above_the_list_holds_the_press_on_it() {
+    let now = Instant::now();
+    let fails = || Report::Elevation(Elevation::Failed("denied".to_owned()));
+    #[track_caller]
+    fn is_held(mut app: App, moved: Instant) {
+        let ends = || Action::EndSession(named("bert"));
+        let just_before = LIST_HOLDS_PRESSES.checked_sub(Duration::from_millis(1));
+        for at in [moved, moved + just_before.unwrap()] {
+            nothing(&app.action(ends(), at));
+            assert!(!is_ending(&app, "bert"));
+        }
+        app.action(ends(), moved + LIST_HOLDS_PRESSES);
+        assert!(is_ending(&app, "bert"));
+    }
+    let restarting = || {
+        let begin = now - LIST_HOLDS_PRESSES;
+        let can = Start {
+            can_elevate: true,
+            ..start()
+        };
+        let mut app = App::new(can, begin);
+        nothing(&app.helper(listed(&["anna", "bert"]), begin));
+        app.action(Action::RestartElevated, now);
+        app
+    };
+    // A sentence comes, and goes with the next try.
+    let mut app = restarting();
+    nothing(&app.report(fails(), now));
+    assert_eq!(on_start(&app).problems.len(), 1);
+    is_held(app, now);
+    let mut app = restarting();
+    nothing(&app.report(fails(), now));
+    let later = now + LIST_HOLDS_PRESSES * 2;
+    app.action(Action::RestartElevated, later);
+    nothing(&app.report(Report::Elevation(Elevation::Refused), later));
+    assert_eq!(on_start(&app).problems.len(), 0);
+    is_held(app, later);
+    // The disk is late, which the time alone brings.
+    let mut app = with_sessions(&["anna", "bert"], now);
+    opens_settings(&mut app, now);
+    app.action(Action::ForgetSetup, now);
+    let late = now + DISK_ANSWERS_WITHIN;
+    app.screen = app.first_screen();
+    nothing(&app.tick(late));
+    assert_eq!(on_start(&app).problems.len(), 1);
+    is_held(app, late);
+    // Another language has other lines.
+    let mut app = with_sessions(&["anna", "bert"], now);
+    app.action(Action::SetLanguage(Language::De), now);
+    is_held(app, now);
+}
+
+/// Its name can need another number of lines.
+#[test]
+fn another_relay_on_start_moves_the_rows() {
+    let app = with_sessions(&["anna"], Instant::now());
+    let before = on_start(&app).clone();
+    assert!(before.keeps_the_rows_of(&before));
+    let mut after = before.clone();
+    after.relay = RelayAtStart::Missing;
+    assert!(!after.keeps_the_rows_of(&before));
+}
+
+/// The line that counts the rest stands below the rows. Without it a list that was
+/// scrolled to its end is shorter, and comes down.
+#[test]
+fn the_count_of_the_rest_holds_the_press_when_it_comes_or_goes() {
+    let now = Instant::now();
+    let all: Vec<String> = (0..34).map(|n| format!("anna-{n:02}")).collect();
+    let first = |count: usize| {
+        let names: Vec<&str> = all[..count].iter().map(String::as_str).collect();
+        listed(&names)
+    };
+    let begin = now - LIST_HOLDS_PRESSES;
+    for (before, after, is_held) in [(33, 32, true), (32, 33, true), (34, 33, false)] {
+        let mut app = at_start(begin);
+        nothing(&app.helper(first(before), begin));
+        nothing(&app.helper(first(after), now));
+        app.action(Action::EndSession(named("anna-31")), now);
+        assert_eq!(is_ending(&app, "anna-31"), !is_held, "{before} {after}");
+    }
+}
+
+/// Nothing moves then, and a way out takes every press.
+#[test]
+fn a_list_and_surroundings_that_stay_hold_no_press() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna", "bert", "carl"], now);
+    nothing(&app.helper(listed(&["carl", "anna", "bert"]), now));
+    nothing(&app.tick(now));
+    nothing(&app.report(Report::Elevation(Elevation::Refused), now));
+    // Another state changes what a row says, and not where it is.
+    let all = [
+        one("anna", SessionState::Silent),
+        one("bert", SessionState::Active),
+        one("carl", SessionState::Pending),
+    ];
+    nothing(&app.helper(HelperReport::Listed(all.to_vec()), now));
+    for name in ["anna", "bert", "carl"] {
+        app.action(Action::EndSession(named(name)), now);
+        assert!(is_ending(&app, name), "{name}");
+    }
+    // What is said elsewhere stands on a Start that comes after it from the first.
+    let mut app = with_sessions(&["anna"], now);
+    opens_settings(&mut app, now);
+    app.action(Action::ForgetSetup, now);
+    let late = now + DISK_ANSWERS_WITHIN;
+    nothing(&app.tick(late));
+    nothing(&app.action(Action::LeaveSettings, late));
+    assert_eq!(on_start(&app).problems.len(), 1);
+    app.action(Action::EndSession(named("anna")), late);
+    assert!(is_ending(&app, "anna"));
+}
+
 /// From "Get help" to the host's being closed, whatever screen that is.
 #[test]
 fn while_there_is_a_host_helper_actions_and_reports_change_no_screen() {
@@ -439,15 +556,33 @@ fn back_to_start_drops_the_rows_of_the_ended_session() {
     app.report(closed(true), now);
     app.action(Action::BackToStart, now);
     assert!(app.view_mut().is_none());
-    // Nor is anything of that host told of the next end, which comes without one.
-    assert_eq!(app.heard.label, Shown::new());
-    assert!(app.heard.session.is_none() && app.notes.is_empty());
+}
+
+/// The driver can fail once the person is back on Start. What was heard of the host
+/// before is still true then, and there is no newer one that the screen could speak of.
+#[test]
+fn a_failure_after_back_to_start_does_not_deny_the_session_before() {
+    let now = Instant::now();
+    let mut app = at_live(now);
+    app.event(super::tests::spent(SpendReason::SessionEnded), now);
+    app.report(closed(true), now);
+    app.action(Action::BackToStart, now);
     app.driver_has_failed(now);
     let Screen::Ended(ended) = app.screen() else {
         panic!("{:?}", app.screen());
     };
-    assert_eq!(ended.sentence, Text::EndProgramError);
-    assert!(ended.summary.is_none());
+    assert_ne!(ended.heading, Text::NoSessionHeading);
+    assert_ne!(ended.access, Some(Text::NobodyHadAccess));
+    assert_eq!(ended.heading, Text::EndedHeading);
+    assert_eq!(ended.access, Some(Text::NobodyHasAccess));
+    assert!(ended.summary.is_some());
+    // The next host is another one.
+    let mut app = at_live(now);
+    app.event(super::tests::spent(SpendReason::SessionEnded), now);
+    app.report(closed(true), now);
+    app.action(Action::BackToStart, now);
+    app.action(Action::GetHelp, now);
+    assert!(app.heard.session.is_none() && app.heard.label == Shown::new());
 }
 
 /// It is not cleaned where it is kept, and U+202E would turn round what stands behind

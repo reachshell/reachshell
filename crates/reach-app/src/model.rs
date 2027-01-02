@@ -1028,9 +1028,11 @@ impl App {
     /// not offered or not enabled: whatever the window sends, what it may do is
     /// decided here.
     pub fn action(&mut self, action: Action, now: Instant) -> Vec<Effect> {
-        let mut effects = self.act(action, now);
-        effects.extend(self.looks_for_sessions_again(now));
-        effects
+        self.watching_the_rows(now, |app| {
+            let mut effects = app.act(action, now);
+            effects.extend(app.looks_for_sessions_again());
+            effects
+        })
     }
 
     fn act(&mut self, mut action: Action, now: Instant) -> Vec<Effect> {
@@ -1052,8 +1054,9 @@ impl App {
         }
         match action {
             Action::GetHelp | Action::NewInvite => self.get_help(),
+            // What was heard of the host stays until the next one: if the driver fails,
+            // the end screen speaks of it again.
             Action::BackToStart => {
-                self.forget_the_host();
                 let first = self.first_screen();
                 self.show(first);
                 Vec::new()
@@ -1063,7 +1066,7 @@ impl App {
             }
             Action::EndSession(name) => {
                 self.helping.ends(name);
-                self.show_sessions(now);
+                self.show_sessions();
                 Vec::new()
             }
             // Their screens are not there yet.
@@ -1314,18 +1317,40 @@ impl App {
     /// known and nothing that is shown.
     pub fn helper(&mut self, report: HelperReport, now: Instant) -> Vec<Effect> {
         self.refresh(now);
-        match report {
-            HelperReport::Listed(listed) => self.helping.found(listed),
+        self.watching_the_rows(now, |app| {
+            match report {
+                HelperReport::Listed(listed) => app.helping.found(listed),
+            }
+            app.show_sessions();
+            Vec::new()
+        })
+    }
+
+    /// Does this, and holds the presses on the list if its rows stand somewhere else
+    /// afterwards. On a Start that has just come none was anywhere before.
+    fn watching_the_rows(
+        &mut self,
+        now: Instant,
+        does: impl FnOnce(&mut Self) -> Vec<Effect>,
+    ) -> Vec<Effect> {
+        let before = match &self.screen {
+            Screen::Start(start) => Some((self.language, start.clone())),
+            _ => None,
+        };
+        let effects = does(self);
+        if let (Some((language, before)), Screen::Start(start)) = (before, &self.screen)
+            && (language != self.language || !start.keeps_the_rows_of(&before))
+        {
+            self.helping.moved(now);
         }
-        self.show_sessions(now);
-        Vec::new()
+        effects
     }
 
     /// Brings the list on Start up to date.
-    fn show_sessions(&mut self, now: Instant) {
+    fn show_sessions(&mut self) {
         if self.host == HostIs::Absent
             && let Screen::Start(start) = &mut self.screen
-            && self.helping.show_on(start, now)
+            && self.helping.show_on(start)
         {
             self.raise();
         }
@@ -1334,13 +1359,13 @@ impl App {
     /// Has the helper's task go on once both are so, whichever came last: the host is
     /// gone, and the screen is Start. Until then nothing of it may take the place of
     /// what is said of the host.
-    fn looks_for_sessions_again(&mut self, now: Instant) -> Vec<Effect> {
+    fn looks_for_sessions_again(&mut self) -> Vec<Effect> {
         let on_start = matches!(self.screen, Screen::Start(_));
         if self.polls || self.host != HostIs::Absent || !on_start {
             return Vec::new();
         }
         self.polls = true;
-        self.show_sessions(now);
+        self.show_sessions();
         vec![
             Effect::Helper(HelperOrder::Polls(true)),
             Effect::Helper(HelperOrder::List),
@@ -1354,22 +1379,16 @@ impl App {
             return Vec::new();
         }
         self.host = HostIs::Running;
-        self.forget_the_host();
+        self.notes.clear();
+        self.heard = Heard::default();
+        self.end_shown_early = false;
+        self.watch.forget();
         self.show(Screen::Starting);
         let mut effects = vec![Effect::StartHost];
         if std::mem::take(&mut self.polls) {
             effects.push(Effect::Helper(HelperOrder::Polls(false)));
         }
         effects
-    }
-
-    /// Nothing of the host before is told of the next one, or after it.
-    fn forget_the_host(&mut self) {
-        self.view = None;
-        self.notes.clear();
-        self.heard = Heard::default();
-        self.end_shown_early = false;
-        self.watch.forget();
     }
 
     /// Setup, with what is wrong with the file that is there.
@@ -1386,9 +1405,11 @@ impl App {
 
     /// Takes what came of an effect.
     pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
-        let mut effects = self.take_report(report, now);
-        effects.extend(self.looks_for_sessions_again(now));
-        effects
+        self.watching_the_rows(now, |app| {
+            let mut effects = app.take_report(report, now);
+            effects.extend(app.looks_for_sessions_again());
+            effects
+        })
     }
 
     fn take_report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
@@ -1867,6 +1888,10 @@ impl App {
         {
             asked.is_late = true;
             self.says_if_late();
+            // That moves the list. Time passes in every call, so it is seen to here.
+            if matches!(self.screen, Screen::Start(_)) {
+                self.helping.moved(now);
+            }
             self.raise();
         }
         let since = |from: Option<Instant>| {

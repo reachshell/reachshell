@@ -16,7 +16,7 @@ use crate::model::path;
 
 /// The relay a host would use, as far as a screen may know it: no field can
 /// hold the access token.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Relay {
     /// Its host and port.
     pub host_and_port: Shown,
@@ -72,7 +72,7 @@ impl Source {
 }
 
 /// The file with a setup text that a [`Problem`] is of.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SettingsFile {
     /// The one the app stored, with its path.
     Stored(Shown),
@@ -81,7 +81,7 @@ pub enum SettingsFile {
 }
 
 /// What went wrong with the settings, drawn from top to bottom.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Problem {
     /// The file that cannot be used. None if it is of none, or the sentence names it.
     pub of: Option<SettingsFile>,
@@ -266,8 +266,25 @@ pub struct StartScreen {
     pub problems: Vec<Problem>,
 }
 
+impl StartScreen {
+    /// Whether each row of the list stands where it stood on this one, drawn in the same
+    /// language: the same sessions, and above them the same words. What a row says of its
+    /// session moves none. The line below the rows counts by being there: without it a
+    /// list that is scrolled to its end comes down.
+    pub(crate) fn keeps_the_rows_of(&self, before: &Self) -> bool {
+        let names = |start: &Self| {
+            let rows = start.sessions.iter().map(|row| row.name);
+            rows.collect::<Vec<_>>()
+        };
+        names(self) == names(before)
+            && (self.more > 0) == (before.more > 0)
+            && self.relay == before.relay
+            && self.problems == before.problems
+    }
+}
+
 /// What Start says of the relay.
-#[derive(Clone, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum RelayAtStart {
     /// This one is used.
     Ready(Relay),

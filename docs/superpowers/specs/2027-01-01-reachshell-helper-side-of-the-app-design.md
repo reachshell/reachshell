@@ -138,7 +138,7 @@ Names are proposals in the style of `reach-app`; the builder may change names, n
 
 `AlreadyOpen` does not list sessions: the open app does. It keeps its one sentence.
 
-**Presses.** The rules of milestone 3 hold: on a screen that has just come nothing has the focus and nothing can be started for a second; "Disconnect" and `EndSession` take every press, and ask no question, like every "Disconnect" of this program. One exception: the list on Start can move by itself, so for a second after its order has changed a press on one of its rows does nothing.
+**Presses.** The rules of milestone 3 hold: on a screen that has just come nothing has the focus and nothing can be started for a second; "Disconnect" and `EndSession` take every press, and ask no question, like every "Disconnect" of this program. One exception: the list on Start can move by itself, so for a second after its order has changed a press on one of its rows does nothing. Ruled at the review of Task 9, 2027-01-02: that holds for whatever moves a row of the list to another place, so also for a sentence above the list that comes or goes, and not only for its order.
 
 #### Start
 

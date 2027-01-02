@@ -1209,16 +1209,11 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
                 _ => {}
             }
         }
-        // Back on Start that host is over and done with. What is said from here on is said
-        // as before the first one.
+        // Back on Start the host is closed, if late. All else that was heard of it stays
+        // true until the next one begins.
         if matches!(before, Screen::Ended(_)) && matches!(app.screen(), Screen::Start(_)) {
             prop_assert!(closed && !failed, "Start before the host was closed");
-            (sent, end_said, never_was) = (false, false, false);
-            (said, cause) = (Said::default(), None);
-            (told, over, late) = (false, false, false);
-            (session, taken_back) = (false, false);
-            (person, window) = (false, false);
-            early = false;
+            late = false;
         }
         if failed {
             prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));

@@ -8,8 +8,8 @@ use crate::screen::{SessionRow, StartScreen};
 /// The most sessions that Start shows. The others are counted.
 pub(crate) const SESSIONS_SHOWN: usize = 32;
 
-/// How long a press on the list does nothing after its order changed: it was meant for
-/// the row that was there before.
+/// How long a press on the list does nothing after its rows moved: it was meant for the
+/// row that was there before.
 pub(crate) const LIST_HOLDS_PRESSES: Duration = Duration::from_secs(1);
 
 /// The sessions in which this computer's agents help.
@@ -19,7 +19,7 @@ pub(crate) struct Helping {
     listed: Vec<Listed>,
     /// Those of them that were told to end.
     ending: Vec<SessionName>,
-    /// When another session came to stand on a row that is in sight.
+    /// When the rows on Start came to stand somewhere else.
     moved_at: Option<Instant>,
 }
 
@@ -46,16 +46,17 @@ impl Helping {
     }
 
     /// Brings the rows of this screen up to date, and says whether that changed it.
-    pub(crate) fn show_on(&mut self, start: &mut StartScreen, now: Instant) -> bool {
+    pub(crate) fn show_on(&self, start: &mut StartScreen) -> bool {
         let (rows, more) = self.rows();
-        let names = |rows: &[SessionRow]| rows.iter().map(|row| row.name).collect::<Vec<_>>();
-        if names(&start.sessions) != names(&rows) {
-            self.moved_at = Some(now);
-        }
         let changed = start.sessions != rows || start.more != more;
         start.sessions = rows;
         start.more = more;
         changed
+    }
+
+    /// The rows stand somewhere else from now on.
+    pub(crate) fn moved(&mut self, now: Instant) {
+        self.moved_at = Some(now);
     }
 
     /// Whether the rows moved so recently that a press on one may be meant for another.

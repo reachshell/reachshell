@@ -566,7 +566,7 @@ mod tests {
 
         let (app, found) = begins(&store, Instance::CannotLock);
         assert!(matches!(app.screen(), Screen::Start(start)
-            if matches!(start.relay, RelayAtStart::Missing)));
+            if matches!(start.relay, RelayAtStart::Missing) && start.problems.is_empty()));
         assert_eq!(app.language(), Language::En);
         assert!(found.is_none());
 
