@@ -20,7 +20,7 @@ mod value;
 mod view;
 mod watch;
 
-pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
+pub use driver::{Driver, Events, Hosts, NoHosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use helping::{
     EndFailed, HelperOrder, HelperReport, Helpers, Listed, LogAnswer, LogFound, NamedLog,

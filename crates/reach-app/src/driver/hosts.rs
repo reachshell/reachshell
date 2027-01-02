@@ -37,6 +37,18 @@ pub trait Hosts: Send + 'static {
     ) -> impl Future<Output = Result<(HostHandle, Self::Events), HostError>> + Send;
 }
 
+/// No host, and none that can be started: for a test that is about the helper's side.
+#[doc(hidden)]
+pub struct NoHosts;
+
+impl Hosts for NoHosts {
+    type Events = HostEvents;
+
+    async fn start(&mut self, _: &RelaySetup) -> Result<(HostHandle, HostEvents), HostError> {
+        std::future::pending().await
+    }
+}
+
 /// Starts hosts of the host core at the relay of the setup text.
 pub struct RealHosts {
     audit_dir: PathBuf,

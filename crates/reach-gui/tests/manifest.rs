@@ -191,18 +191,21 @@ fn count(text: &str) -> usize {
 /// The entry points of the helper programs are there, and nothing of the app has them.
 #[test]
 fn the_app_runs_only_behind_its_window() {
-    // The last has the one before it.
+    // Two have the one before them.
     for (entry, named) in [
         ("run_without_a_window", 1),
+        ("app_with_rights", 2),
         ("app_of_a_helper", 2),
         ("gives_help", 1),
+        ("ends_with_its_window", 1),
     ] {
         assert_eq!(count(entry), named, "{entry}");
     }
 }
 
-/// The sessions are made in one place, from what `platform::shipped` says of the file that
-/// runs. That `open` does so, no test shows: it opens a window.
+/// A tripwire for what no test runs, since it opens a window: `open` hands on the file that
+/// runs and takes what `put_together` makes of it. What that does is tested with processes
+/// (`tests/program.rs`).
 #[test]
 fn the_app_gives_its_sessions_the_shipped_program_and_no_other() {
     assert_eq!(count("RealHelpers::new("), 1);
@@ -213,12 +216,18 @@ fn the_app_gives_its_sessions_the_shipped_program_and_no_other() {
     let (open, _) = open.split_once("\n}\n").unwrap();
     for step in [
         "let program = std::env::current_exe().ok();",
-        "let shipped = program.as_deref().map(platform::shipped);",
-        "let helpers = sessions_with(&shipped,",
-        "reach_app::sentence_runtime_dir(),",
+        "app_path: program.as_deref(),",
+        "elevated: reach_host::is_elevated(),",
+        "let (app, setup, helpers) = put_together(&store, &instance, around);",
+        "drive(app, hosts, helpers, setup, wake)",
+        // No second one in the place of the first.
+        "let program =",
+        "around =",
     ] {
         assert_eq!(open.matches(step).count(), 1, "{step}");
     }
+    assert_eq!(open.matches("helpers").count(), 2);
+    assert!(!open.contains("hipped"), "open knows of the program");
 }
 
 /// Nothing runs before `run`, whose first statement counts (below).
@@ -343,30 +352,55 @@ fn files_below(directory: &str) -> Vec<(PathBuf, String)> {
     files
 }
 
-/// The session process of a helper, by the one function for it, with the path that the app
-/// gives it. `Command` in `view.rs` is a row of the live view.
+/// The code of a source, without the lines that are comments.
+fn code(source: &str) -> String {
+    let lines = source.lines().filter(|l| !l.trim_start().starts_with("//"));
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// Whether a module `process` is taken or used here, also under another name. The word in
+/// a sentence is not that.
+fn takes_process(source: &str) -> bool {
+    source.match_indices("process").any(|(at, name)| {
+        let rest = source[at + name.len()..].trim_start();
+        ["::", "as ", ",", ";", "}"]
+            .iter()
+            .any(|next| rest.starts_with(next))
+    })
+}
+
+/// A tripwire: the session process of a helper is started by the one function for it, with
+/// the path that the app gives it, and nothing else names what starts a program. It sees
+/// the plain ways, under whatever name `std::process` is taken, and none that somebody
+/// hides, such as a macro, a call of the system itself or a function of another crate.
 #[test]
 fn one_place_in_the_app_without_its_window_starts_a_program() {
     let real = Path::new("helping").join("real.rs");
     let mut starts = 0;
     for (path, source) in files_below("crates/reach-app/src") {
-        let source = without_tests(&path, &source);
+        let source = code(&without_tests(&path, &source));
+        // Who the user is, the one thing of a module of that name that the app asks.
+        let source = source.replace("rustix::process::geteuid()", "");
         let place = path.display();
-        for other in ["process::Command", "process::{", "spawn_detached"] {
-            assert!(!source.contains(other), "{place}: {other}");
-        }
-        if path.ends_with("src/view.rs") {
-            assert!(source.contains("struct Command"), "{place}");
-        } else {
-            assert!(!source.contains("Command::new"), "{place}: Command::new");
+        assert!(!takes_process(&source), "{place}: process");
+        assert!(
+            !source.contains("spawn_detached"),
+            "{place}: spawn_detached"
+        );
+        // That of `view.rs` is a row of the live view.
+        if !source.contains("\nstruct Command {") {
+            assert!(!has_word(&source, "Command"), "{place}: Command");
         }
         if path.ends_with(&real) {
-            starts += source.matches("start_session(").count();
+            assert!(source.contains(" start_session(&request,"), "{place}");
+            starts += source.matches("start_session").count();
         } else {
             assert!(!source.contains("start_session"), "{place}: start_session");
         }
     }
-    assert_eq!(starts, 1, "calls in {}", real.display());
+    // Where it is taken from, and the one call. Another name for it, or the function with
+    // more to it, is one more or one less.
+    assert_eq!(starts, 2, "named in {}", real.display());
 }
 
 /// Whether a setup text with an access token is in this text, be it in pieces, as on

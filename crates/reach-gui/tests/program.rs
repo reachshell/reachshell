@@ -176,6 +176,46 @@ fn the_shipped_program_is_started_although_another_is_first_in_the_search_path_a
     assert_eq!(session.variables, [""; 0], "what the app was given");
 }
 
+/// The model offers no "Connect" then. This is what is behind it: no other program is
+/// started in the place of the one that is not there, wherever it lies.
+#[test]
+fn without_the_shipped_program_no_other_is_started() {
+    let world = World::new();
+    let first = world.plants("first");
+    if cfg!(unix) {
+        world.plants("home/.local/bin");
+    }
+    let (missing, program) = world.unpacks("unpacked");
+    std::fs::remove_file(program).unwrap();
+    let mut apps = vec![missing];
+    if cfg!(target_os = "macos") {
+        apps.push(world.unpacks("AppTranslocation/0B1C/d").0);
+    }
+    for app in apps {
+        let said = world.side_of(&app, first.parent(), "plain");
+        assert!(said.ends_with("start: NotFound\n"), "{app:?}: {said}");
+        assert!(world.started().is_empty(), "{app:?}");
+    }
+    // Else this would show nothing.
+    let (app, shipped) = world.unpacks("whole");
+    let said = world.side_of(&app, first.parent(), "plain");
+    assert!(said.ends_with("start: done\n"), "{said}");
+    assert_eq!(world.started()[0].program, shipped);
+}
+
+/// By what the system says, which here is the test's to say. That the app asks it, and is
+/// told the truth, shows in the tests `as_elevated_…` on Windows.
+#[test]
+fn an_app_with_administrator_rights_offers_no_help_and_reads_no_note() {
+    let world = World::new();
+    let (app, _) = world.unpacks("unpacked");
+    for (rights, answer) in [("elevated", false), ("plain", true)] {
+        let said = world.side_of(&app, None, rights);
+        let expected = format!("offered: {answer}\nnote read: {answer}\n");
+        assert!(said.starts_with(&expected), "{rights}: {said}");
+    }
+}
+
 /// The program would be gone with the app, and the agent's sentence would name it still.
 /// The app says so, and a press that comes all the same starts nothing.
 #[cfg(target_os = "macos")]

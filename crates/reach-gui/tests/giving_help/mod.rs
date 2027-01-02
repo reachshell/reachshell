@@ -84,21 +84,8 @@ impl World {
     /// Starts it. It has said whether it can connect, and the screen that led to, when
     /// this returns. `first` comes before all else in its search path.
     pub fn gives_help(&self, app: &Path, first: Option<&Path>) -> App {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let first = first.map(Path::to_owned).into_iter();
-        let path = std::env::join_paths(first.chain(std::env::split_paths(&path)));
-        let mut command = Command::new(example("gives_help"));
+        let mut command = self.command("gives_help", app, first);
         command
-            .arg(app)
-            .arg(self.at("config"))
-            .arg(self.at("state"))
-            .env("PATH", path.unwrap())
-            .env("HOME", self.at("home"))
-            .env("USERPROFILE", self.at("home"))
-            // As short as it can be: the path of a socket has room for 104 bytes.
-            .env("XDG_RUNTIME_DIR", self.place.path().join("run"))
-            .env("STAND_IN_TELLS", self.at("told"))
-            .env("REACHSHELL_RELAY_TOKEN", "made-up")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -121,6 +108,38 @@ impl World {
         app.can_connect = app.line() == "can connect: true";
         app.screen = app.line();
         app
+    }
+
+    /// What the side of a helper of this app says, with these rights
+    /// (`examples/helper_side.rs`).
+    #[allow(dead_code)] // Only `program.rs` asks.
+    pub fn side_of(&self, app: &Path, first: Option<&Path>, rights: &str) -> String {
+        let mut command = self.command("helper_side", app, first);
+        let output = command.arg(rights).stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .replace("\r\n", "\n")
+    }
+
+    /// This helper program in this world, for this app.
+    fn command(&self, program: &str, app: &Path, first: Option<&Path>) -> Command {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let first = first.map(Path::to_owned).into_iter();
+        let path = std::env::join_paths(first.chain(std::env::split_paths(&path)));
+        let mut command = Command::new(example(program));
+        command
+            .arg(app)
+            .arg(self.at("config"))
+            .arg(self.at("state"))
+            .env("PATH", path.unwrap())
+            .env("HOME", self.at("home"))
+            .env("USERPROFILE", self.at("home"))
+            // As short as it can be: the path of a socket has room for 104 bytes.
+            .env("XDG_RUNTIME_DIR", self.place.path().join("run"))
+            .env("STAND_IN_TELLS", self.at("told"))
+            .env("REACHSHELL_RELAY_TOKEN", "made-up");
+        command
     }
 
     /// Every session process that was started.

@@ -374,6 +374,18 @@ async fn an_exit_a_signal_and_a_panic_leave_a_session_process_running() {
     }
 }
 
+/// The system or a driver took the window, and nobody was asked. What the app does after
+/// its window is the same then as after a close, and it is the app's own here.
+#[tokio::test]
+async fn an_app_whose_window_is_gone_leaves_a_session_process_running() {
+    let world = World::new();
+    let (mut app, session) = with_a_session(&world);
+    app.tell("gone");
+    assert_eq!(app.line(), "closed");
+    assert_eq!(app.ended().code(), Some(0));
+    assert_goes_on(&world, &session);
+}
+
 /// The first close asks what becomes of the session, and the app stays. The second says
 /// that it goes on.
 #[tokio::test]

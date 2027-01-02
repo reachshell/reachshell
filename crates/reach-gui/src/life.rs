@@ -151,6 +151,9 @@ impl Ending {
 
     /// Disconnects, and the first time waits until the host is closed, and then until
     /// the settings are on the disk. Never the other way round: a disk can hang.
+    ///
+    /// It does nothing to the sessions of a helper, which go on: whoever wanted them ended
+    /// was asked by the model before the window closed (ADR 0021).
     pub(crate) fn end(&self) {
         self.0.driver.disconnect_now();
         if !self.0.is_done.swap(true, Ordering::SeqCst) {

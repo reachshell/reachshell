@@ -59,7 +59,7 @@ use crate::{
     Report, SessionName,
 };
 use for_window::ForWindow;
-pub use hosts::{Events, Hosts, RealHosts};
+pub use hosts::{Events, Hosts, NoHosts, RealHosts};
 
 /// How often the driver lets time pass for the model.
 pub const TICK: Duration = Duration::from_secs(1);

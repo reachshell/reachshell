@@ -38,6 +38,10 @@ name = "gives_help"
 test = false
 
 [[example]]
+name = "helper_side"
+test = false
+
+[[example]]
 name = "loads_by_name"
 test = false
 

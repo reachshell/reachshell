@@ -3,8 +3,8 @@
 //! of the app's own file, and the directories of its settings and of its logs.
 //!
 //! It presses "Connect" with a made-up invite, says whether that was offered and which
-//! screen it leads to, and then does what the test says: `exit`, `panic`, or `close` as
-//! often as it is told. An elevated app offers no help, and the runner of our tests on
+//! screen it leads to, and then does what the test says: `exit`, `panic`, `gone`, as when
+//! the system takes the window, or `close` as often as it is told. An elevated app offers no help, and the runner of our tests on
 //! Windows is elevated: there it has its sessions start one without the app's model.
 #![allow(clippy::expect_used)] // A helper program of a test.
 
@@ -12,25 +12,19 @@ use std::io::BufRead as _;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use reach_app::{Action, Control, Driver, Effect, Helpers as _, Hosts, Screen, SessionName, Store};
-use reach_host::{HostError, HostEvents, HostHandle};
+use reach_app::{Action, Control, Driver, Effect, Helpers as _, Screen, SessionName, Store};
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::setup::RelaySetup;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc::Receiver;
 
 /// Longest anything here waits. The test gives up earlier.
 const PATIENCE: Duration = Duration::from_secs(120);
 
-/// None comes of it: nobody asks for help here.
-struct NoHosts;
-
-impl Hosts for NoHosts {
-    type Events = HostEvents;
-
-    async fn start(&mut self, _: &RelaySetup) -> Result<(HostHandle, HostEvents), HostError> {
-        std::future::pending().await
-    }
-}
+/// How long an order that the end of the app gave has to get to a session process, before
+/// the app is gone and the order with it. None should be on its way.
+const ORDERS_ARRIVE_WITHIN: Duration = Duration::from_millis(500);
 
 fn relay() -> RelayUrl {
     RelayUrl::parse("wss://relay.example").expect("a relay")
@@ -56,7 +50,7 @@ fn main() {
     };
     let invite = invite.encode();
 
-    let runtime = tokio::runtime::Runtime::new().expect("a runtime");
+    let runtime = Runtime::new().expect("a runtime");
     if reach_host::is_elevated() {
         let (_, _, helpers) = reach_gui::testing::app_of_a_helper(&app, &config_dir, &state_dir);
         let name = SessionName::parse("made-up-by-a-test").expect("a name");
@@ -75,7 +69,7 @@ fn main() {
     }
     let (driver, mut effects) = {
         let _inside = runtime.enter();
-        reach_gui::testing::gives_help(&app, &config_dir, &state_dir, NoHosts).expect("an app")
+        reach_gui::testing::gives_help(&app, &config_dir, &state_dir).expect("an app")
     };
     driver.act(Action::GiveHelp);
     let offers = driver.frame(0..0).offers;
@@ -92,22 +86,30 @@ fn main() {
                 let _ = std::thread::spawn(panics).join();
                 println!("still there");
             }
+            "gone" => return ends(driver, effects, runtime),
             "close" => {
                 driver.act(Action::CloseWindow);
                 let exits = std::iter::from_fn(|| effects.try_recv().ok())
                     .any(|effect| matches!(effect, Effect::Exit));
                 if exits {
-                    // As the app ends when its window is closed.
-                    driver.disconnect_now();
-                    runtime.shutdown_background();
-                    println!("closed");
-                    return;
+                    return ends(driver, effects, runtime);
                 }
                 println!("{}", name_of(&driver));
             }
             _ => {}
         }
     }
+}
+
+/// As the app ends when its window is gone.
+fn ends(driver: Driver, effects: Receiver<Effect>, runtime: Runtime) {
+    {
+        let _inside = runtime.enter();
+        reach_gui::testing::ends_with_its_window(driver, effects).expect("a thread");
+    }
+    std::thread::sleep(ORDERS_ARRIVE_WITHIN);
+    runtime.shutdown_background();
+    println!("closed");
 }
 
 #[allow(clippy::panic)] // What the panic does to the program is the question.
