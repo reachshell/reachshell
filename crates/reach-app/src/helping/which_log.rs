@@ -3,13 +3,12 @@
 //! The work view shows what is in it, so a log that someone else put there must not be
 //! taken for it. A name and a time say nothing: any program of this user can give a file
 //! both. What counts is what the session process itself reported, and what stands in the
-//! first record of the log. If more than one log fits, or there are too many to look at,
-//! there is none: a work view without rows misleads nobody.
+//! first record of the log. If more than one log fits, if there are too many to look at, or
+//! if one that can be the right one cannot be opened or does not show what it is, there is
+//! none: a work view without rows misleads nobody.
 //!
-//! What this cannot tell: a program of the same user that reads the log of the session
-//! can write one that fits as well. Beside the real one that gives two and so none. Only
-//! one that also takes the real one away, which on Unix the session process notices at its
-//! next record and then ends the session, is shown in its place (threat 16).
+//! This is against mistakes and late files. A program of the same user can still have a log
+//! of its own shown, for a whole session: threat 16 in the threat model says how.
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
@@ -27,6 +26,15 @@ const HELPERS: &str = "-helper.jsonl";
 /// The first record is looked for in steps of this many bytes: it takes one, and there can
 /// be [`LOGS_LOOKED_AT`] logs.
 const FIRST_LINE_STEP: usize = 4 * 1024;
+
+/// Whether a log is the one that is wanted.
+enum Fit {
+    Yes,
+    /// It is that of another session.
+    No,
+    /// It can be the one and does not show it, so that no other may be taken for it.
+    InDoubt,
+}
 
 /// A log that was found, and is held open: another file that gets its name changes nothing.
 pub struct LogFile {
@@ -61,28 +69,41 @@ impl LogFile {
         self.early.first().map(|(_, record)| record)
     }
 
-    fn fits(&mut self, wanted: &Wanted) -> bool {
-        let Some(Record::SessionOpened {
-            side: Side::Helper,
-            session_id: its_session,
-            host_key: its_key,
-            verification_code: its_code,
-            ..
-        }) = self.first()
-        else {
-            return false;
+    fn fits(&mut self, wanted: &Wanted) -> Fit {
+        let Some(first) = self.first() else {
+            return Fit::InDoubt;
+        };
+        let opening = match first {
+            Record::SessionOpened {
+                side: Side::Helper,
+                session_id,
+                host_key,
+                verification_code,
+                ..
+            } => Some((session_id, host_key, verification_code.as_bytes())),
+            _ => None,
         };
         match wanted {
+            // It has the name of this session's log. With another opening it is that log
+            // all the same, altered, or a file that was put there.
             Wanted::OfThisRun {
                 session_id,
                 host_key,
                 code,
                 ..
-            } => its_session == session_id && its_key == host_key && its_code.as_bytes() == code,
-            // What cannot be read to its end is not taken either.
-            Wanted::Other { code } => {
-                its_code.as_bytes() == code && matches!(self.following.ends_closed(), Ok(false))
-            }
+            } => match opening {
+                Some(its) if its == (session_id, host_key, &code[..]) => Fit::Yes,
+                _ => Fit::InDoubt,
+            },
+            Wanted::Other { code } => match opening {
+                // One that is closed is not of a session that runs, unless somebody else
+                // closed it.
+                Some((.., its_code)) if its_code == code => match self.following.ends_closed() {
+                    Ok(false) => Fit::Yes,
+                    Ok(true) | Err(_) => Fit::InDoubt,
+                },
+                _ => Fit::No,
+            },
         }
     }
 
@@ -159,14 +180,19 @@ pub(crate) fn find(directory: &Path, wanted: &Wanted) -> FoundLog<LogFile> {
     }
     let mut found = None;
     for name in names {
+        // A name from before the code can have been given up since and be the real log's
+        // now, whatever stands in it.
         if there_before.contains(&name) {
-            continue;
+            return FoundLog::None;
         }
+        // The real log can be kept from being read while its writer goes on.
         let Some(mut log) = LogFile::open(directory.join(name)) else {
-            continue;
+            return FoundLog::None;
         };
-        if log.fits(wanted) && found.replace(log).is_some() {
-            return FoundLog::Several;
+        match log.fits(wanted) {
+            Fit::Yes if found.replace(log).is_some() => return FoundLog::Several,
+            Fit::Yes | Fit::No => {}
+            Fit::InDoubt => return FoundLog::None,
         }
     }
     found.map_or(FoundLog::None, FoundLog::One)
@@ -295,7 +321,8 @@ mod tests {
     }
 
     /// The first 8 characters of the ID are in the invite, which others may have seen, and
-    /// a program of this user can have put a log there long before.
+    /// a program of this user can have put a log there long before. While anything stands
+    /// under such a name nobody knows what it is, so then no later one is taken either.
     #[test]
     fn a_log_that_was_there_before_the_code_is_not_this_sessions() {
         let (_temp, directory) = logs();
@@ -304,21 +331,130 @@ mod tests {
         assert_eq!(before, [NAME]);
         assert_eq!(found(&directory, &of_this_run(before.clone())), Err("none"));
         write(&directory, LATER, &[ours()]);
+        assert_eq!(found(&directory, &of_this_run(before.clone())), Err("none"));
+        fs::remove_file(directory.join(NAME)).unwrap();
         assert_eq!(
             found(&directory, &of_this_run(before)),
             Ok(LATER.to_owned())
         );
     }
 
-    /// A file with a good name, a newer one among them, is nothing by that.
+    /// A writer of the real log under `name`, which has its first record.
+    fn real(directory: &Path, name: &str) -> AuditWriter {
+        let mut writer = AuditWriter::create(&directory.join(name)).unwrap();
+        writer.append(0, &ours()).unwrap();
+        writer
+    }
+
+    /// The names of the seconds to come are made, noted and removed, and the real log gets
+    /// one of them. What it holds then does not matter: it is not passed over.
+    #[test]
+    fn a_log_that_got_a_name_noted_before_it_is_not_passed_over_for_a_planted_one() {
+        for altered in [false, true] {
+            let (_temp, directory) = logs();
+            fs::write(directory.join(NAME), "").unwrap();
+            let before = names(&directory, Some("3fa9c1d2")).unwrap();
+            fs::remove_file(directory.join(NAME)).unwrap();
+            let mut writer = real(&directory, NAME);
+            write(&directory, LATER, &[ours()]);
+            if altered && !other_code(&directory.join(NAME)) {
+                continue;
+            }
+            assert_eq!(found(&directory, &of_this_run(before)), Err("none"));
+            writer.append(1, &info(1)).expect("it notices nothing");
+        }
+    }
+
+    /// Gives the code in a log that is being written another digit, in place. False where
+    /// the writer keeps everybody from it, which is Windows.
+    fn other_code(log: &Path) -> bool {
+        let good = fs::read_to_string(log).unwrap();
+        let other = good.replace("483921", "483922");
+        assert_eq!(other.len(), good.len());
+        let opened = fs::OpenOptions::new().write(true).open(log);
+        if cfg!(windows) {
+            assert!(opened.is_err());
+            return false;
+        }
+        opened.unwrap().write_all(other.as_bytes()).unwrap();
+        true
+    }
+
+    /// The writer compares only the length and the file. For a session that was found
+    /// running such a log looks like that of another one, and the planted one is taken:
+    /// threat 16 says so.
+    #[test]
+    fn a_real_log_altered_in_place_leaves_a_session_of_this_run_without_one() {
+        let (_temp, directory) = logs();
+        let mut writer = real(&directory, NAME);
+        write(&directory, LATER, &[ours()]);
+        if !other_code(&directory.join(NAME)) {
+            return;
+        }
+        assert_eq!(both(&directory), [Err("none"), Ok(LATER.to_owned())]);
+        writer.append(1, &info(1)).expect("it notices nothing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_real_log_that_may_not_be_opened_is_not_passed_over_for_a_planted_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (_temp, directory) = logs();
+        let mut writer = real(&directory, NAME);
+        write(&directory, LATER, &[ours()]);
+        let path = directory.join(NAME);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&path).is_ok() {
+            eprintln!("skipped: root opens it all the same");
+            return;
+        }
+        assert_eq!(both(&directory), [Err("none"), Err("none")]);
+        writer.append(1, &info(1)).expect("it notices nothing");
+    }
+
+    /// Whoever opens a file there can keep others from reading it.
+    #[cfg(windows)]
+    #[test]
+    fn a_real_log_that_is_held_from_readers_is_not_passed_over_for_a_planted_one() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        /// `FILE_SHARE_WRITE`: what the writer has to be allowed, and nothing else.
+        const SHARE_WRITE: u32 = 2;
+        let (_temp, directory) = logs();
+        let mut writer = real(&directory, NAME);
+        write(&directory, LATER, &[ours()]);
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_WRITE)
+            .open(directory.join(NAME))
+            .unwrap();
+        assert!(fs::File::open(directory.join(NAME)).is_err());
+        assert_eq!(both(&directory), [Err("none"), Err("none")]);
+        writer.append(1, &info(1)).expect("it notices nothing");
+        drop(held);
+        assert_eq!(both(&directory), [Err("several"), Err("several")]);
+    }
+
+    /// On Unix anyone who may write a log can add this to the real one.
+    #[test]
+    fn a_real_log_with_a_closing_record_added_is_not_passed_over_for_a_planted_one() {
+        let (_temp, directory) = logs();
+        write(&directory, NAME, &[ours(), closed()]);
+        write(&directory, LATER, &[ours()]);
+        assert_eq!(both(&directory), [Err("several"), Err("none")]);
+    }
+
+    /// A file with a good name is nothing by that, and a newer one not better than an older
+    /// one. What has no first record could be the log that is looked for, damaged: then
+    /// none is taken.
     #[test]
     fn a_name_and_a_time_alone_make_no_match() {
-        let (_temp, directory) = logs();
-        write(&directory, NAME, &[ours()]);
-        fs::write(directory.join(LATER), "planted\n").unwrap();
-        fs::write(directory.join(LATER.replace("13Z", "14Z")), "").unwrap();
-        let ours = || Ok(NAME.to_owned());
-        assert_eq!(both(&directory), [ours(), ours()]);
+        for planted in ["planted\n", "", "{"] {
+            let (_temp, directory) = logs();
+            fs::write(directory.join(LATER), planted).unwrap();
+            assert_eq!(both(&directory), [Err("none"), Err("none")]);
+            write(&directory, NAME, &[ours()]);
+            assert_eq!(both(&directory), [Err("none"), Err("none")]);
+        }
     }
 
     /// And neither is a good log without the name.
@@ -365,17 +501,16 @@ mod tests {
         }
     }
 
-    /// Two sessions of this person whose IDs begin alike.
+    /// Two sessions whose IDs begin alike are one chance in four thousand million. So a log
+    /// with the 8 characters of this one and another opening is rather its own, altered.
     #[test]
-    fn a_log_of_another_session_whose_id_begins_alike_is_passed_over() {
+    fn a_log_with_the_name_of_this_session_and_another_opening_leaves_none() {
         let (_temp, directory) = logs();
-        let twin = opening(Side::Helper, TWIN, KEY, "483921");
+        let twin = opening(Side::Helper, TWIN, KEY, "483922");
         write(&directory, NAME, &[twin]);
         write(&directory, LATER, &[ours()]);
-        assert_eq!(
-            found(&directory, &of_this_run(Vec::new())),
-            Ok(LATER.to_owned())
-        );
+        // Of a session of another run nothing says what its log is called.
+        assert_eq!(both(&directory), [Err("none"), Ok(LATER.to_owned())]);
     }
 
     /// The opening that comes later counts for nothing, and neither do lines that are none.
@@ -397,12 +532,11 @@ mod tests {
     }
 
     /// That a log is not closed, which one can have from a process that was killed, or is,
-    /// which anyone can write, vouches for none: beside the real one a forged one only
-    /// takes itself out, or both.
+    /// which anyone can write, vouches for none: beside the real one there is then none.
     #[test]
     fn a_closing_record_vouches_for_no_log() {
         for (planted, told) in [
-            (&[ours(), closed()][..], [Err("several"), Ok(NAME.into())]),
+            (&[ours(), closed()][..], [Err("several"), Err("none")]),
             (&[ours()][..], [Err("several"), Err("several")]),
         ] {
             let (_temp, directory) = logs();
@@ -474,20 +608,18 @@ mod tests {
     #[test]
     fn more_logs_than_the_bound_show_none() {
         let (_temp, directory) = logs();
+        let other = opening(Side::Helper, TWIN, KEY, "483922");
+        let other = fs::read(write(&directory, "other", &[other])).unwrap();
         write(&directory, NAME, &[ours()]);
         for number in 1..LOGS_LOOKED_AT {
-            fs::write(
-                directory.join(format!("{number}-3fa9c1d2-helper.jsonl")),
-                "",
-            )
-            .unwrap();
+            let name = format!("{number}-00000000-helper.jsonl");
+            fs::write(directory.join(name), &other).unwrap();
         }
         // What is no log of this side counts for nothing.
         fs::write(directory.join("x-3fa9c1d2-host.jsonl"), "").unwrap();
-        let ours = || Ok(NAME.to_owned());
-        assert_eq!(both(&directory), [ours(), ours()]);
-        fs::write(directory.join("x-3fa9c1d2-helper.jsonl"), "").unwrap();
-        assert_eq!(both(&directory), [Err("none"), Err("none")]);
+        assert_eq!(found(&directory, &OTHER), Ok(NAME.to_owned()));
+        fs::write(directory.join("x-00000000-helper.jsonl"), &other).unwrap();
+        assert_eq!(found(&directory, &OTHER), Err("none"));
     }
 
     /// A list of what was there before that was cut lacks some of it.

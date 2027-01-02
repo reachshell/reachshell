@@ -69,7 +69,7 @@ pub trait Helpers: Send + Sync + 'static {
 
     /// The names of the logs that by their name can be of the session whose ID begins
     /// with these 8 characters: what is there before a session is approved is not its
-    /// log.
+    /// log, and under such a name none is taken later.
     ///
     /// # Errors
     ///
@@ -112,7 +112,8 @@ pub enum Wanted {
         there_before: Vec<OsString>,
     },
     /// That of a session which the app found running, of which it has only the
-    /// verification code. A log that is closed is not of one that runs.
+    /// verification code. A log that is closed is not of one that runs, and if one with
+    /// this code is, none is taken.
     Other {
         /// The verification code that its process gives.
         code: [u8; 6],
@@ -124,7 +125,8 @@ pub enum Wanted {
 pub enum FoundLog<L> {
     /// The only one that fits.
     One(L),
-    /// None fits, or there are more than are looked at.
+    /// None fits, there are more than are looked at, or one that can be the right one cannot
+    /// be read or does not show what it is.
     None,
     /// More than one fits.
     Several,
