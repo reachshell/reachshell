@@ -182,8 +182,12 @@ fn the_helpers_relay(language: Language) -> Vec<(&'static str, App)> {
 
 /// At Prepare, with the program that "Connect" needs.
 pub(crate) fn preparing(language: Language) -> App {
+    preparing_with(language, PathBuf::from(SHIPPED))
+}
+
+fn preparing_with(language: Language, program: PathBuf) -> App {
     let start = Start {
-        program: Shipped::At(PathBuf::from(SHIPPED)),
+        program: Shipped::At(program),
         ..at_start(language, false)
     };
     let mut app = App::new(start, Instant::now());
@@ -200,6 +204,28 @@ pub(crate) fn an_invite() -> Invite {
         host_key: HostKeyFingerprint([2; 32]),
         secret: OneTimeSecret::from_bytes([3; 32]),
     }
+}
+
+/// At work, with a program whose path is whole on every system.
+pub(crate) fn at_work(language: Language, program: PathBuf) -> App {
+    let mut app = preparing_with(language, program);
+    goes_to_work(&mut app);
+    app
+}
+
+/// From Prepare to an approved session.
+pub(crate) fn goes_to_work(app: &mut App) {
+    let now = Instant::now();
+    let name = SessionName::parse(SESSION).unwrap();
+    let invite = an_invite().encode();
+    let effects = app.action(Action::Connect { invite }, now);
+    let [Effect::Helper(HelperOrder::Start { number, .. })] = effects[..] else {
+        panic!("no start: {effects:?}");
+    };
+    let result = Ok((name, [1, 2, 3, 4, 5, 6]));
+    app.helper(HelperReport::Started { number, result }, now);
+    let outcome = Waited::Approved;
+    app.helper(HelperReport::Waited { name, outcome }, now);
 }
 
 /// From "Connect" to the end of it.

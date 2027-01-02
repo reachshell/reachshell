@@ -8,6 +8,9 @@
 
 use std::path::{Path, PathBuf};
 
+use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::setup::RelaySetup;
+
 /// Untrusted text reaches the window only as `reach-app` hands it over.
 #[test]
 fn the_window_has_no_edge_to_the_text_rules_or_the_terminal() {
@@ -176,14 +179,46 @@ fn other_programs_are_reached_only_from_the_app_itself() {
     }
 }
 
-/// The entry point of the helper programs is there, and nothing of the app has it.
+/// How often this is in the source.
+fn count(text: &str) -> usize {
+    let sources = sources();
+    let counts = sources
+        .iter()
+        .map(|(_, source)| source.matches(text).count());
+    counts.sum()
+}
+
+/// The entry points of the helper programs are there, and nothing of the app has them.
 #[test]
 fn the_app_runs_only_behind_its_window() {
-    let named = sources()
-        .iter()
-        .map(|(_, source)| source.matches("run_without_a_window").count())
-        .sum::<usize>();
-    assert_eq!(named, 1);
+    // The last has the one before it.
+    for (entry, named) in [
+        ("run_without_a_window", 1),
+        ("app_of_a_helper", 2),
+        ("gives_help", 1),
+    ] {
+        assert_eq!(count(entry), named, "{entry}");
+    }
+}
+
+/// The sessions are made in one place, from what `platform::shipped` says of the file that
+/// runs. That `open` does so, no test shows: it opens a window.
+#[test]
+fn the_app_gives_its_sessions_the_shipped_program_and_no_other() {
+    assert_eq!(count("RealHelpers::new("), 1);
+    assert_eq!(count("RealHelpers::for_tests"), 0);
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/lib.rs");
+    let lib = std::fs::read_to_string(lib).unwrap().replace("\r\n", "\n");
+    let (_, open) = lib.split_once("\nfn open() -> Over {\n").unwrap();
+    let (open, _) = open.split_once("\n}\n").unwrap();
+    for step in [
+        "let program = std::env::current_exe().ok();",
+        "let shipped = program.as_deref().map(platform::shipped);",
+        "let helpers = sessions_with(&shipped,",
+        "reach_app::sentence_runtime_dir(),",
+    ] {
+        assert_eq!(open.matches(step).count(), 1, "{step}");
+    }
 }
 
 /// Nothing runs before `run`, whose first statement counts (below).
@@ -222,4 +257,160 @@ fn the_app_first_of_all_says_where_libraries_come_from() {
         .skip(1)
         .find(|line| !line.is_empty() && !line.starts_with("//"));
     assert_eq!(first, Some("platform::search_system_libraries_only();"));
+}
+
+/// What a manifest gives the program itself, in every table for it: without comments, and
+/// without what only tests have.
+fn built_in(manifest: &str) -> String {
+    let mut is_for_tests = false;
+    let lines = manifest.lines().map(str::trim).filter(|line| {
+        if line.starts_with('[') {
+            is_for_tests = line.contains("dev-dependencies");
+        }
+        !is_for_tests && !line.starts_with('#')
+    });
+    lines.collect::<Vec<_>>().join("\n")
+}
+
+/// The sessions of a helper, and what their processes and logs say, reach the window only
+/// as `reach-app` hands them over.
+#[test]
+fn the_window_has_no_edge_to_the_helper_core() {
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    let manifest = std::fs::read_to_string(manifest).unwrap();
+    let manifest = built_in(&manifest);
+    assert!(
+        manifest.contains("[dependencies]") && manifest.contains("[target."),
+        "the tables were not found"
+    );
+    assert!(!manifest.contains("reach-client"), "{manifest}");
+    let planted = "[dev-dependencies]\na = 1\n[target.'cfg(unix)'.dependencies]\nreach-client = 1";
+    assert!(built_in(planted).contains("reach-client"));
+}
+
+/// Whether this word is in a text, and not only a longer one that holds it.
+fn has_word(text: &str, word: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+        .any(|one| one == word)
+}
+
+/// As with the events of a host: what a session process answers, and what is in a log,
+/// goes to the model in `reach-app`.
+#[test]
+fn the_window_names_no_record_reply_or_request() {
+    for (path, source) in sources() {
+        for name in ["Record", "Reply", "Request", "reach_client"] {
+            assert!(!has_word(&source, name), "{}: {name}", path.display());
+        }
+    }
+}
+
+/// The source without its tests: nothing of a file of tests, and without the blocks
+/// `mod tests` of the others.
+fn without_tests(path: &Path, source: &str) -> String {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let is_test = |part: &std::ffi::OsStr| part == "tests";
+    let src = path.iter().skip_while(|part| *part != "src");
+    if name == "tests.rs" || name.ends_with("_tests.rs") || src.into_iter().any(is_test) {
+        return String::new();
+    }
+    // A checkout on Windows can have its own line ends.
+    let source = source.replace("\r\n", "\n");
+    let Some(begin) = source.find("mod tests {\n") else {
+        return source;
+    };
+    let (before, tests) = source.split_at(begin);
+    let after = tests.split_once("\n}\n").map_or("", |(_, after)| after);
+    format!("{before}{after}")
+}
+
+/// Every file below this directory of the workspace that is text, with its place.
+fn files_below(directory: &str) -> Vec<(PathBuf, String)> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut directories = vec![root.join(directory)];
+    let mut files = Vec::new();
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(&directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else if let Ok(text) = std::fs::read_to_string(&path) {
+                files.push((path, text));
+            }
+        }
+    }
+    assert!(files.len() > 1, "{directory} was not found");
+    files
+}
+
+/// The session process of a helper, by the one function for it, with the path that the app
+/// gives it. `Command` in `view.rs` is a row of the live view.
+#[test]
+fn one_place_in_the_app_without_its_window_starts_a_program() {
+    let real = Path::new("helping").join("real.rs");
+    let mut starts = 0;
+    for (path, source) in files_below("crates/reach-app/src") {
+        let source = without_tests(&path, &source);
+        let place = path.display();
+        for other in ["process::Command", "process::{", "spawn_detached"] {
+            assert!(!source.contains(other), "{place}: {other}");
+        }
+        if path.ends_with("src/view.rs") {
+            assert!(source.contains("struct Command"), "{place}");
+        } else {
+            assert!(!source.contains("Command::new"), "{place}: Command::new");
+        }
+        if path.ends_with(&real) {
+            starts += source.matches("start_session(").count();
+        } else {
+            assert!(!source.contains("start_session"), "{place}: start_session");
+        }
+    }
+    assert_eq!(starts, 1, "calls in {}", real.display());
+}
+
+/// Whether a setup text with an access token is in this text, be it in pieces, as on
+/// several lines.
+fn holds_a_token(text: &str) -> bool {
+    let is_of_one = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    text.match_indices("rss1.").any(|(at, begin)| {
+        let rest = &text[at + begin.len()..];
+        let mut whole = begin.to_owned();
+        let pieces = rest.split(|c: char| !is_of_one(c));
+        // More than one of the longest has on lines of 70 characters.
+        pieces
+            .filter(|piece| !piece.is_empty())
+            .take(16)
+            .any(|piece| {
+                whole.push_str(piece);
+                RelaySetup::decode(&whole).is_ok_and(|setup| setup.access_token.is_some())
+            })
+    })
+}
+
+/// A token in a program or beside it would be everybody's who has the download.
+#[test]
+fn no_text_in_the_source_is_a_setup_text_with_a_token() {
+    let token = AccessToken::parse("made-up-by-this-test").unwrap();
+    let mut setup = RelaySetup {
+        relay: RelayUrl::parse("wss://relay.example").unwrap(),
+        access_token: Some(token),
+    };
+    let text = setup.encode();
+    assert!(holds_a_token(&format!("see \"{}\", or", *text)));
+    let (one, two) = text.split_at(text.len() / 2);
+    assert!(holds_a_token(&format!("rss1. \"{one}\\\n    {two}\"")));
+    setup.access_token = None;
+    assert!(!holds_a_token(&setup.encode()));
+
+    for (path, source) in files_below("crates") {
+        let is_source =
+            path.extension().is_some_and(|it| it == "rs") && path.iter().any(|part| part == "src");
+        let source = without_tests(&path, &source);
+        // Not the text, which would be in the log.
+        assert!(!is_source || !holds_a_token(&source), "{}", path.display());
+    }
+    for (path, text) in files_below("packaging") {
+        assert!(!holds_a_token(&text), "{}", path.display());
+    }
 }

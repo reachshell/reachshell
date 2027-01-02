@@ -113,6 +113,18 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     DirBuilder::new().recursive(true).mode(0o700).create(path)
 }
 
+/// The path of the app's own file without the links in it, through one of which it can
+/// have been started. None if the file is not there any more.
+pub(crate) fn resolved(app_path: &Path) -> Option<PathBuf> {
+    app_path.canonicalize().ok()
+}
+
+/// Whether macOS runs the app from a place that it made for it: one that was downloaded
+/// and not moved since. That place is gone when the app ends, and the program in it.
+pub(crate) fn is_translocated(app_path: &Path) -> bool {
+    cfg!(target_os = "macos") && app_path.iter().any(|part| part == "AppTranslocation")
+}
+
 /// Where the command-line program is that came with the app, whose own file is in this
 /// folder: of a bundle the one within it, which holds both.
 pub(crate) fn shipped_program(app_dir: &Path) -> PathBuf {

@@ -9,11 +9,14 @@
 
 #[cfg_attr(not(windows), allow(dead_code))] // The helper programs.
 mod common;
+#[cfg_attr(not(windows), allow(dead_code))] // How the app ends is in `life.rs`.
+mod giving_help;
 
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::PROGRAM;
+use giving_help::World;
 
 /// Runs a program to its end. One that opened a window instead would never get
 /// there, so it is killed after a while.
@@ -143,9 +146,61 @@ fn as_root_the_app_refuses_and_names_terminal_mode() {
     let _ = writeln!(std::io::stderr(), "as root: checked");
 }
 
+/// Another one can be older, or not ours at all. That of the profile is where "Set up
+/// command line" puts it; on Windows that place is the system's to say and real, so no
+/// test writes there.
+#[test]
+fn the_shipped_program_is_started_although_another_is_first_in_the_search_path_and_in_the_profile()
+{
+    let world = World::new();
+    let (app, shipped) = world.unpacks("unpacked");
+    let first = world.plants("first");
+    if cfg!(unix) {
+        world.plants("home/.local/bin");
+    }
+    let app = world.gives_help(&app, first.parent());
+    // Elevated, as the runner for Windows is, the program goes another way to the start.
+    if reach_host::is_elevated() {
+        assert_eq!(app.screen, "elevated");
+    } else {
+        assert!(app.can_connect);
+    }
+    let started = world.started();
+    let [session] = &started[..] else {
+        panic!("not one: {started:?}");
+    };
+    assert_eq!(session.program, shipped);
+    // Windows can name one directory in two ways.
+    let real = |path: &std::path::Path| path.canonicalize().unwrap();
+    assert_eq!(real(&session.directory), real(&world.at("home")));
+    assert_eq!(session.variables, [""; 0], "what the app was given");
+}
+
+/// The program would be gone with the app, and the agent's sentence would name it still.
+/// The app says so, and a press that comes all the same starts nothing.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_translocated_app_starts_no_session() {
+    let world = World::new();
+    let bundle = "0B1C/d/reachshell.app/Contents/MacOS";
+    let (app, _) = world.unpacks(&format!("AppTranslocation/{bundle}"));
+    let moved = world.gives_help(&app, None);
+    assert!(!moved.can_connect);
+    assert_eq!(moved.screen, "prepare");
+    assert!(world.started().is_empty());
+    // The same app where a person put it.
+    let (app, _) = world.unpacks(&format!("Applications/{bundle}"));
+    assert!(world.gives_help(&app, None).can_connect);
+    assert_eq!(world.started().len(), 1);
+}
+
 #[cfg(windows)]
 mod on_windows {
     use std::path::PathBuf;
+
+    use reach_app::{Action, Control, Helpers as _, LogAnswer, RealHelpers, Screen, SessionName};
+    use reach_client::ipc::frame::ErrorKind;
+    use reach_client::places::usual_places;
 
     use super::common::example;
     use super::*;
@@ -189,6 +244,65 @@ mod on_windows {
         assert!(said.contains(text), "{said}");
         assert!(!said.contains("dropped"), "{said}");
         assert!(said.ends_with("exit: Some(2)\n"), "{said}");
+    }
+
+    /// Says that the test does its checks, or that it does not (testing.md, "Tests that
+    /// need an elevated process").
+    fn is_checked() -> bool {
+        use std::io::Write as _;
+        let asked = std::env::var_os("REQUIRE_ELEVATED_TESTS").is_some();
+        let elevated = reach_host::is_elevated();
+        assert!(elevated || !asked, "this process is not elevated");
+        let said: &[u8] = if elevated {
+            b"as elevated: checked\n"
+        } else {
+            b"SKIPPED: this process is not elevated\n"
+        };
+        std::io::stderr().write_all(said).unwrap();
+        elevated
+    }
+
+    /// Its session would be elevated too, and out of the reach of an agent that is not.
+    #[test]
+    fn as_elevated_give_help_is_not_offered() {
+        if !is_checked() {
+            return;
+        }
+        let world = World::new();
+        let (file, _) = world.unpacks("unpacked");
+        let (config, state) = (world.at("config"), world.at("state"));
+        let (mut app, _, _) = reach_gui::testing::app_of_a_helper(&file, &config, &state);
+        let offers = app.offers();
+        assert!(!offers.iter().any(|one| one.control == Control::GiveHelp));
+        app.action(Action::GiveHelp, Instant::now());
+        assert!(matches!(app.screen(), Screen::Start(_)));
+    }
+
+    /// Programs without the rights can write both. That a log is not opened either, if one
+    /// was named, is tested in `reach-app`, where a log can be made.
+    #[tokio::test]
+    async fn as_elevated_no_note_or_log_is_read() {
+        if !is_checked() {
+            return;
+        }
+        let world = World::new();
+        let (file, _) = world.unpacks("unpacked");
+        let (config, state) = (world.at("config"), world.at("state"));
+        let places = usual_places(&config, &state).unwrap();
+        // No session of this user has the name.
+        let name = "as-elevated-no-note";
+        let lost = ErrorKind::Lost;
+        places.sockets.leave_note(name, lost, "why").unwrap();
+        let name = SessionName::parse(name).unwrap();
+
+        // Else this would show nothing.
+        let other = RealHelpers::new(None, Some(&config), Some(&state), None, false);
+        assert_eq!(other.read_note(name), Some((lost, "why".to_owned())));
+        assert_eq!(other.named_log(name).await, LogAnswer::NotNow);
+
+        let (_, _, helpers) = reach_gui::testing::app_of_a_helper(&file, &config, &state);
+        assert_eq!(helpers.read_note(name), None);
+        assert_eq!(helpers.named_log(name).await, LogAnswer::None);
     }
 
     #[test]

@@ -132,7 +132,7 @@ The app, with a window:
   Windows  reachshell-app.exe
   macOS    reachshell.app
   Linux    reachshell-app
-The command-line program, which the app does not need:
+The command-line program, which is needed to give help:
   Windows  command-line\reachshell.exe
   macOS    reachshell.app/Contents/MacOS/reachshell
   Linux    reachshell

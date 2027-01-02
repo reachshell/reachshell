@@ -14,6 +14,8 @@ use crate::command_line::Places;
 /// What is to be kept, or not any more.
 pub(crate) enum Keep {
     Language(Language),
+    /// What the helper calls themselves. None if they left that open again.
+    HelperName(Option<String>),
     Setup(Zeroizing<String>),
     NoSetup,
     /// Nothing is kept: the app is told what there is.
@@ -28,11 +30,12 @@ pub(crate) enum Keep {
 
 impl Keep {
     /// Whether this makes one needless that waits before it: the language that was chosen
-    /// last counts, and the last look sees what one before it would have.
+    /// last counts, and so does the last name, and the last look sees what one before it would have.
     fn takes_the_place_of(&self, other: &Self) -> bool {
         matches!(
             (self, other),
             (Self::Language(_), Self::Language(_))
+                | (Self::HelperName(_), Self::HelperName(_))
                 | (Self::ALookAtCommandLine, Self::ALookAtCommandLine)
         )
     }
@@ -55,8 +58,8 @@ struct Desk {
 
 #[derive(Default)]
 struct Waiting {
-    /// At most one for the language and one look, the newest, and one other: of those the
-    /// app gives none before the answer to the last.
+    /// At most one for the language, one for the helper's name and one look, each the
+    /// newest, and one other: of those the app gives none before the answer to the last.
     orders: Vec<Keep>,
     /// Whether the thread is at one that it took.
     is_busy: bool,
@@ -128,8 +131,8 @@ impl Settings {
         Ok(Self(Arc::new(Hand(desk))))
     }
 
-    /// Has this kept, without waiting for it. A language or a look takes the place of one
-    /// that still waits, for whose answer nobody does. Everything else has its turn, and a
+    /// Has this kept, without waiting for it. A language, a name or a look takes the place
+    /// of one that still waits, for whose answer nobody does. Everything else has its turn, and a
     /// look comes after it.
     pub(crate) fn keep(&self, what: Keep) {
         let mut waiting = self.0.0.waiting();
@@ -158,6 +161,10 @@ fn carry_out(store: &Store, driver: &Driver, places: &Places, what: Keep) -> Rep
     match what {
         Keep::Language(language) => {
             Report::LanguageStored(store.set_language(language).map_err(words))
+        }
+        Keep::HelperName(name) => {
+            let stored = store.set_helper_name(name.as_deref());
+            Report::HelperNameStored(stored.map_err(words))
         }
         Keep::Setup(text) => {
             let stored = store.store(&text).map(|setup| {
@@ -531,6 +538,44 @@ mod tests {
             )
         });
         rig.until("fresh look", nothing).await;
+    }
+
+    /// It is asked for at every "Connect" with another name, and nobody waits for it.
+    #[tokio::test]
+    async fn the_name_of_a_helper_is_kept_and_taken_away_again() {
+        let place = tempfile::tempdir().unwrap();
+        let rig = Rig::new(store(place.path()));
+        for name in [Some("Dana"), Some("Dana B"), None] {
+            let name = name.map(str::to_owned);
+            let effect = reach_app::Effect::StoreHelperName(name.clone());
+            crate::app::keeps(effect, &rig.settings);
+            assert!(rig.settings.finish(PATIENCE));
+            assert_eq!(store(place.path()).helper_name(), name);
+        }
+    }
+
+    #[tokio::test]
+    async fn of_the_names_that_wait_the_last_is_kept() {
+        let rig = Rig::new(Store::new(None, None));
+        let (goes_on, waits) = channel::<()>();
+        let (tell, told) = channel();
+        let settings = Settings::over(rig.driver.clone(), move |what| {
+            if let Keep::HelperName(name) = what {
+                tell.send(name).unwrap();
+            }
+            let _ = waits.recv_timeout(PATIENCE);
+            Report::HelperNameStored(Ok(()))
+        })
+        .unwrap();
+        settings.keep(Keep::HelperName(None));
+        assert_eq!(told.recv_timeout(PATIENCE), Ok(None));
+        for name in ["Dana", "Dana B"] {
+            settings.keep(Keep::HelperName(Some(name.to_owned())));
+        }
+        drop(goes_on);
+        assert!(settings.finish(PATIENCE));
+        let kept: Vec<_> = told.try_iter().collect();
+        assert_eq!(kept, [Some("Dana B".to_owned())]);
     }
 
     /// Somebody removed the copy by hand while the app was open.

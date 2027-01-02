@@ -4,6 +4,10 @@
 //! Every way out of the program first disconnects the host, which kills what its
 //! commands started in the call itself. What waits for more than that, for the end
 //! of the audit log above all, comes after it.
+//!
+//! None of them touches a helper's session, which is another process and outlives the
+//! window (ADR 0021): it is ended by its helper, here or in a terminal, by its agent, or
+//! by the host.
 
 use std::fs::{File, TryLockError};
 use std::io;

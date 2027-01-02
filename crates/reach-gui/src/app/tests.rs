@@ -412,6 +412,36 @@ async fn the_line_for_the_shell_is_copied_in_the_frame_of_the_press_and_only_the
     assert!(rig.copied().is_empty());
 }
 
+/// With the token in it, which is what the other person needs.
+#[tokio::test(start_paused = true)]
+async fn the_setup_text_is_copied_for_the_other_person_and_only_once() {
+    let mut rig = Rig::new(scripted::preparing(EN));
+    assert!(rig.copied().is_empty());
+    rig.driver.act(Action::CopySetupText);
+    rig.frame();
+    assert!(
+        rig.copied() == [scripted::setup().encode().to_string()],
+        "another text, or none"
+    );
+    rig.frame();
+    assert!(rig.copied().is_empty(), "copied twice");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_sentence_for_the_agent_is_copied_as_it_is_on_the_screen() {
+    let program = std::env::current_exe().unwrap();
+    let mut rig = Rig::new(scripted::at_work(EN, program));
+    let Screen::Work(screen) = rig.screen() else {
+        panic!("another screen");
+    };
+    assert!(rig.copied().is_empty());
+    rig.driver.act(Action::CopyAgentSentence);
+    rig.frame();
+    assert_eq!(rig.copied(), [screen.sentence.unwrap()]);
+    rig.frame();
+    assert!(rig.copied().is_empty());
+}
+
 /// A session whose logs are in this folder, with this in the place of the file manager,
 /// after a press of the button and the answer to it.
 fn after_show_log_folder(
@@ -607,6 +637,27 @@ async fn the_language_a_person_chose_is_kept_for_the_next_start() {
     };
     let kept = tokio::time::timeout(Duration::from_secs(60), is_kept).await;
     assert!(kept.is_ok(), "it is on no disk");
+}
+
+/// With "Connect", and for the next start of the app.
+#[tokio::test]
+async fn the_name_of_the_helper_is_kept_for_the_next_start() {
+    let place = tempfile::tempdir().unwrap();
+    let store = || Store::new(Some(place.path().to_owned()), None);
+    let (ends, end) = oneshot::channel();
+    let app = scripted::preparing(EN);
+    let window = over_store(app, NeverStarted(end), Duration::ZERO, store());
+    let settings = window.settings.clone();
+    let mut rig = Rig::of(window, ends);
+    rig.driver.act(Action::OwnNameIs("Dana".to_owned()));
+    rig.frame();
+    assert!(settings.finish(PATIENCE));
+    assert_eq!(store().helper_name(), None, "before it was used");
+    let invite = scripted::an_invite().encode();
+    rig.driver.act(Action::Connect { invite });
+    rig.frame();
+    assert!(settings.finish(PATIENCE));
+    assert_eq!(store().helper_name().as_deref(), Some("Dana"));
 }
 
 /// The window over this store, and frames until the disk has answered.

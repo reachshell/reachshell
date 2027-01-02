@@ -129,13 +129,12 @@ impl Window {
                 | Effect::ForgetSetup
                 | Effect::LookAtCommandLine
                 | Effect::SetUpCommandLine { .. }
-                | Effect::RemoveCommandLine { .. } => {
+                | Effect::RemoveCommandLine { .. }
+                | Effect::StoreHelperName(_) => {
                     keeps(effect, &self.settings);
                 }
                 // Among the commands above.
                 Effect::RaiseWindow => {}
-                // Nobody keeps it yet.
-                Effect::StoreHelperName(_) => {}
                 // The driver's own, and the helper's task's, which never come here.
                 Effect::StartHost
                 | Effect::Decide(_)
@@ -161,6 +160,7 @@ pub(crate) fn keeps(effect: Effect, settings: &Settings) {
         Effect::LookAtCommandLine => Keep::ALookAtCommandLine,
         Effect::SetUpCommandLine { may_replace } => Keep::CommandLine { may_replace },
         Effect::RemoveCommandLine { although_other } => Keep::NoCommandLine { although_other },
+        Effect::StoreHelperName(name) => Keep::HelperName(name),
         _ => return,
     });
 }

@@ -34,11 +34,19 @@ name = "ends_by_panic"
 test = false
 
 [[example]]
+name = "gives_help"
+test = false
+
+[[example]]
 name = "loads_by_name"
 test = false
 
 [[example]]
 name = "renderer_setup"
+test = false
+
+[[example]]
+name = "session_process"
 test = false
 
 [[example]]

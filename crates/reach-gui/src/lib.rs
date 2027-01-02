@@ -116,18 +116,23 @@ fn open() -> Over {
     let program = std::env::current_exe().ok();
     let program_dir = program.as_deref().and_then(reach_app::folder_of);
     let store = Store::new(config_dir.clone(), program_dir.map(Path::to_owned));
+    let shipped = program.as_deref().map(platform::shipped);
+    let shipped = shipped.unwrap_or(Shipped::Missing);
     let state_dir = reach_host::state_dir();
     let log_folder = log_folder(state_dir.clone());
     let system = sys_locale::get_locale();
     let app_dir = program.as_deref().and_then(Path::parent);
     let places = Places::of(app_dir, reach_host::is_elevated());
     let command_line = places.look();
+    let helpers = sessions_with(&shipped, config_dir.as_deref(), state_dir.as_deref());
     let (app, setup) = first(
         &store,
         &instance,
         log_folder,
         command_line,
         system.as_deref(),
+        shipped,
+        reach_app::sentence_runtime_dir(),
     );
 
     let window: Arc<OnceLock<egui::Context>> = Arc::default();
@@ -140,14 +145,6 @@ fn open() -> Over {
         }
     };
     let hosts = RealHosts::of(&app);
-    // Nobody looks for the command-line program yet, so no session is started.
-    let helpers = RealHelpers::new(
-        None,
-        config_dir.as_deref(),
-        state_dir.as_deref(),
-        None,
-        reach_host::is_elevated(),
-    );
     let Ok((driver, effects)) = drive(app, hosts, helpers, setup, wake) else {
         return Over::NeverOpened;
     };
@@ -187,15 +184,34 @@ fn open() -> Over {
     over
 }
 
+/// The sessions of this user, of which each new one is started with the program that came
+/// with the app. Without that none is started: nobody looks for another.
+fn sessions_with(
+    shipped: &Shipped,
+    config_dir: Option<&Path>,
+    state_dir: Option<&Path>,
+) -> RealHelpers {
+    let program = match shipped {
+        Shipped::At(program) => Some(program.clone()),
+        Shipped::Missing | Shipped::Translocated => None,
+    };
+    let (home, elevated) = (platform::home_dir(), reach_host::is_elevated());
+    RealHelpers::new(program, config_dir, state_dir, home, elevated)
+}
+
 /// The app as it is first shown, and what its driver starts hosts with. The only
 /// look at the settings, before there is a window that would wait for the disk.
-/// `system` is the language the system names, for a person who has chosen none.
+/// `system` is the language the system names, for a person who has chosen none. `program`
+/// is what a helper's sessions are started with, and `runtime_dir` where they are, both
+/// for the sentence for the agent.
 fn first(
     store: &Store,
     instance: &Instance,
     log_folder: PathBuf,
     command_line: CommandLine,
     system: Option<&str>,
+    program: Shipped,
+    runtime_dir: Option<PathBuf>,
 ) -> (App, Option<RelaySetup>) {
     let of_system = || system.map_or(Language::En, Language::from_tag);
     let language = store.language().unwrap_or_else(of_system);
@@ -209,6 +225,8 @@ fn first(
         beside,
         command_line,
         helper_name: store.helper_name(),
+        program,
+        runtime_dir,
         ..start(setup, log_folder)
     };
     (App::new(start, Instant::now()), found.into_setup())
@@ -284,7 +302,6 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
         version: env!("CARGO_PKG_VERSION"),
         watch_frames: true,
         helper_name: None,
-        // Nobody looks for the two yet.
         program: Shipped::Missing,
         runtime_dir: None,
         default_label: reach_app::default_label(),
@@ -325,8 +342,15 @@ pub mod testing {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use reach_app::{App, Driver, Hosts, NoHelpers, Removed, SetupAtStart, Source, relay_of};
+    use reach_app::{
+        App, CommandLine, Driver, Effect, Hosts, NoHelpers, RealHelpers, Removed, SetupAtStart,
+        Source, Store, relay_of,
+    };
     use reach_proto::setup::RelaySetup;
+    use tokio::sync::mpsc;
+
+    use crate::life::Instance;
+    use crate::platform;
 
     /// The driver of the app at this relay, over the hosts that `hosts` gives for
     /// it, with the ways the program can end looked after as the app does it, and
@@ -353,6 +377,47 @@ pub mod testing {
         // Taken and not carried out, `Exit` included: like a window that hangs.
         std::thread::spawn(move || while effects.blocking_recv().is_some() {});
         driver
+    }
+
+    /// The app whose own file has this path as it is first shown, with its settings and
+    /// logs below these two directories, the setup text that it starts with, and its side
+    /// of a helper: as the app puts them together, but for the places.
+    #[must_use]
+    pub fn app_of_a_helper(
+        app_path: &Path,
+        config_dir: &Path,
+        state_dir: &Path,
+    ) -> (App, Option<RelaySetup>, RealHelpers) {
+        let shipped = platform::shipped(app_path);
+        let helpers = crate::sessions_with(&shipped, Some(config_dir), Some(state_dir));
+        let (app, setup) = crate::first(
+            &Store::new(Some(config_dir.to_owned()), None),
+            &Instance::CannotLock,
+            crate::log_folder(Some(state_dir.to_owned())),
+            CommandLine::NotShipped,
+            None,
+            shipped,
+            reach_app::sentence_runtime_dir(),
+        );
+        (app, setup, helpers)
+    }
+
+    /// The driver of that app, with the ways the program can end looked after as the app
+    /// does it, and what it has for the window, whose part the caller plays. `hosts` are
+    /// the caller's: this is for a helper, and starts none of the app's own. Call it once
+    /// in a program, inside a runtime.
+    ///
+    /// # Errors
+    ///
+    /// An end cannot be looked after.
+    pub fn gives_help(
+        app_path: &Path,
+        config_dir: &Path,
+        state_dir: &Path,
+        hosts: impl Hosts,
+    ) -> io::Result<(Driver, mpsc::Receiver<Effect>)> {
+        let (app, setup, helpers) = app_of_a_helper(app_path, config_dir, state_dir);
+        crate::drive(app, hosts, helpers, setup, || {})
     }
 
     /// As the app does it, in its first statement.
@@ -395,7 +460,9 @@ mod tests {
     use reach_app::{Action, NoHelpers, RelayAtStart, Screen, Text};
 
     use super::*;
-    use crate::draw::scripted::{NeverStarted, Script, scripted_host, setup, started};
+    use crate::draw::scripted::{
+        NeverStarted, Script, goes_to_work, scripted_host, setup, started,
+    };
 
     const PATIENCE: Duration = Duration::from_secs(60);
 
@@ -571,6 +638,8 @@ mod tests {
                 PathBuf::from("/logs"),
                 CommandLine::NotShipped,
                 None,
+                Shipped::Missing,
+                None,
             )
         };
 
@@ -600,6 +669,34 @@ mod tests {
         assert!(found.is_none());
     }
 
+    /// Both are in what the agent is told.
+    #[test]
+    fn the_app_starts_with_its_program_and_the_place_of_its_sessions() {
+        let place = tempfile::tempdir().unwrap();
+        let (program, run) = (place.path().join("ours"), place.path().join("run"));
+        let store = Store::new(Some(place.path().join("config")), None);
+        store.store(&setup().encode()).unwrap();
+        let (mut app, _) = first(
+            &store,
+            &Instance::CannotLock,
+            PathBuf::from("/logs"),
+            CommandLine::NotShipped,
+            None,
+            Shipped::At(program.clone()),
+            Some(run.clone()),
+        );
+        app.action(Action::GiveHelp, Instant::now());
+        goes_to_work(&mut app);
+        let Screen::Work(screen) = app.screen() else {
+            panic!("{:?}", app.screen());
+        };
+        let sentence = screen.sentence.as_ref().unwrap();
+        for path in [program, run] {
+            let quoted = format!("\"{}\"", path.display());
+            assert!(sentence.contains(&quoted), "{sentence}");
+        }
+    }
+
     #[test]
     fn the_app_can_be_restarted_as_administrator_on_windows_only() {
         let start = start(SetupAtStart::Missing, PathBuf::from("/logs"));
@@ -617,6 +714,8 @@ mod tests {
                 PathBuf::from("/logs"),
                 CommandLine::NotShipped,
                 system,
+                Shipped::Missing,
+                None,
             );
             app.language()
         };

@@ -284,6 +284,18 @@ pub(crate) fn create_private_dir(path: &Path) -> io::Result<()> {
     std::fs::create_dir_all(path)
 }
 
+/// The path of the app's own file as it is. What the system makes of it begins with
+/// `\\?\`, which no sentence for an agent can have.
+#[allow(clippy::unnecessary_wraps)] // As on Unix.
+pub(crate) fn resolved(app_path: &Path) -> Option<PathBuf> {
+    Some(app_path.to_owned())
+}
+
+/// Only macOS does that.
+pub(crate) fn is_translocated(_app_path: &Path) -> bool {
+    false
+}
+
 /// Where the command-line program is that came with the app, whose own file is in this
 /// folder.
 pub(crate) fn shipped_program(app_dir: &Path) -> PathBuf {

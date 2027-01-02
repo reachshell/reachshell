@@ -11,6 +11,7 @@
 )]
 
 mod common;
+mod giving_help;
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -18,6 +19,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{example, nobody_reads};
+use giving_help::{Started, World, kill};
 use reach_app::CLOSE_TIMEOUT;
 use reach_client::{ActiveSession, DeviceKey, ExecError, Exit, open};
 use reach_e2e::{Family, LABEL, exec, only_log, process, start_relay, tunnel, within};
@@ -334,4 +336,78 @@ async fn an_end_while_a_host_is_starting_leaves_no_host() {
     within("the end", host.read_to_end(&mut request))
         .await
         .unwrap();
+}
+
+/// An app that gives help in this world, and its session process.
+fn with_a_session(world: &World) -> (giving_help::App, Started) {
+    let (app, _) = world.unpacks("unpacked");
+    let app = world.gives_help(&app, None);
+    assert_eq!(app.screen, "work");
+    let mut started = world.started();
+    assert_eq!(started.len(), 1, "{started:?}");
+    (app, started.remove(0))
+}
+
+/// It runs, and nobody has asked it to end.
+fn assert_goes_on(world: &World, session: &Started) {
+    let told = world.at("told");
+    let was_told = told.join(format!("{}.was_told_to_end", session.number));
+    assert!(!was_told.exists(), "it was told to end");
+    assert!(process::alive(session.number), "it ended with the app");
+}
+
+/// The agent works on without a window (ADR 0021).
+#[tokio::test]
+async fn an_exit_a_signal_and_a_panic_leave_a_session_process_running() {
+    for (how, code) in [("exit", 0), ("TERM", 0), ("panic", 101)] {
+        let world = World::new();
+        let (mut app, session) = with_a_session(&world);
+        if how == "TERM" {
+            kill(how, app.number());
+        } else {
+            app.tell(how);
+        }
+        assert_eq!(app.ended().code(), Some(code), "{how}");
+        assert_goes_on(&world, &session);
+        session.ends();
+        assert!(!process::alive(session.number), "{how}");
+    }
+}
+
+/// The first close asks what becomes of the session, and the app stays. The second says
+/// that it goes on.
+#[tokio::test]
+async fn the_question_at_closing_is_asked_and_a_second_close_closes() {
+    let world = World::new();
+    let (mut app, session) = with_a_session(&world);
+    app.tell("close");
+    assert_eq!(app.line(), "the question");
+    assert!(app.is_there());
+    app.tell("close");
+    assert_eq!(app.line(), "closed");
+    assert_eq!(app.ended().code(), Some(0));
+    assert_goes_on(&world, &session);
+}
+
+/// Whether the system still has an entry of this process: one that ended keeps it until
+/// its parent asks how, and takes a signal for as long.
+fn has_an_entry(number: u32) -> bool {
+    let mut kill = std::process::Command::new("/bin/kill");
+    let kill = kill.args(["-0", &number.to_string()]).stderr(Stdio::null());
+    kill.status().unwrap().success()
+}
+
+/// An app that is open for weeks would otherwise keep one of each session.
+#[tokio::test]
+async fn a_session_that_ended_leaves_no_zombie_of_the_app() {
+    let world = World::new();
+    let (mut app, session) = with_a_session(&world);
+    assert!(has_an_entry(session.number));
+    session.ends();
+    let end = Instant::now() + GONE_WITHIN * 10;
+    while has_an_entry(session.number) {
+        assert!(Instant::now() < end, "its entry stays");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(app.is_there(), "it went with the app");
 }
