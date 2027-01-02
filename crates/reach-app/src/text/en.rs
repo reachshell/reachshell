@@ -211,6 +211,7 @@ pub(super) fn en(text: Text) -> &'static str {
 
         // Rows of the live view: commands.
         Text::CommandHead => "#{n} · {shell}",
+        Text::CommandHeadNoShell => "#{n}",
         Text::LongCommandAhead => {
             "The next command is unusually long (bytes: {bytes}, lines: {lines}). Read it to the \
              end."

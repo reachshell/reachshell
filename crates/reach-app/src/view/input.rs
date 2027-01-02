@@ -9,7 +9,7 @@
 use std::borrow::Cow;
 use std::time::Instant;
 
-use reach_audit::{Exit, Record, TransferResult, kept_output};
+use reach_audit::{DEFAULT_SHELL, Exit, Record, TransferResult, kept_output};
 use reach_host::HostEvent;
 use reach_proto::exec::Shell;
 use reach_proto::limits::{
@@ -61,7 +61,9 @@ pub(crate) enum Side {
 pub(crate) enum ViewInput<'a> {
     CommandStarted {
         seq: u64,
-        shell: Shell,
+        /// None if the helper named none, which only a log says: a host knows which
+        /// one it took.
+        shell: Option<Shell>,
         text: &'a str,
         at: Instant,
     },
@@ -112,7 +114,7 @@ pub(super) fn input_of(event: &HostEvent, at: Instant) -> Option<ViewInput<'_>> 
     Some(match event {
         HostEvent::CommandStarted { seq, shell, text } => ViewInput::CommandStarted {
             seq: *seq,
-            shell: *shell,
+            shell: Some(*shell),
             text,
             at,
         },
@@ -188,9 +190,13 @@ pub(crate) fn inputs_of<'a>(
             if text.len() > MAX_COMMAND_LEN {
                 return Err(NotOfASession);
             }
+            let shell = match shell.as_str() {
+                DEFAULT_SHELL => None,
+                named => Some(named.parse().map_err(|_| NotOfASession)?),
+            };
             out.push(ViewInput::CommandStarted {
                 seq: *seq,
-                shell: shell.parse().map_err(|_| NotOfASession)?,
+                shell,
                 text,
                 at,
             });

@@ -6,6 +6,10 @@ use reach_proto::transfer::{Direction, Failure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// What the helper's log has in the place of a shell for a command that was sent
+/// without naming one: the host then takes its own, and its log names that.
+pub const DEFAULT_SHELL: &str = "default";
+
 /// One event of a session.
 ///
 /// Hashes are lowercase hex SHA-256; output is standard base64 with padding.
@@ -42,7 +46,7 @@ pub enum Record {
     CommandStarted {
         /// Number the helper gave the command.
         seq: u64,
-        /// Shell that runs it.
+        /// Shell that runs it; in a helper's log [`DEFAULT_SHELL`] if none was named.
         shell: String,
         /// Command text.
         text: String,

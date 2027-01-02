@@ -239,6 +239,8 @@ texts! {
 
     // Rows of the live view: commands.
     CommandHead,
+    /// In the work view, of a command that was sent without naming a shell.
+    CommandHeadNoShell,
     LongCommandAhead,
     LongCommandBehind,
     /// `n` is a count of whole seconds.
@@ -681,7 +683,8 @@ mod tests {
 
     #[test]
     fn few_sentences_are_the_same_in_both() {
-        // The last one is the head of a command: a number and a shell.
+        // The last two are the heads of a command: a number, and a shell if one is
+        // known.
         const SAME: &[&str] = &[
             "Relay",
             "OK",
@@ -690,6 +693,7 @@ mod tests {
             "Version",
             "reachshell",
             "#{n} · {shell}",
+            "#{n}",
         ];
         for text in Text::ALL {
             let english = text.in_language(Language::En);

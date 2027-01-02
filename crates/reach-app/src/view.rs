@@ -432,7 +432,7 @@ fn stream(stderr: bool) -> Margin {
 }
 
 struct Command {
-    shell: Shell,
+    shell: Option<Shell>,
     /// Bytes and lines of its text.
     bytes: usize,
     lines: usize,
@@ -460,7 +460,7 @@ struct Command {
 }
 
 impl Command {
-    fn new(shell: Shell, text: &str, short: bool, now: Instant, body: &mut Body) -> Self {
+    fn new(shell: Option<Shell>, text: &str, short: bool, now: Instant, body: &mut Body) -> Self {
         if short {
             body.first_row(Kind::CommandText, text, Margin::Text);
         } else {
@@ -546,9 +546,12 @@ impl Command {
         if long {
             to.program(|| (Text::LongCommandAhead, size().into()));
         }
-        to.program(|| {
-            let shell = ("shell", Value::Shell(self.shell));
-            (Text::CommandHead, vec![number.clone(), shell])
+        to.program(|| match self.shell {
+            Some(shell) => {
+                let shell = ("shell", Value::Shell(shell));
+                (Text::CommandHead, vec![number.clone(), shell])
+            }
+            None => (Text::CommandHeadNoShell, vec![number.clone()]),
         });
         to.body(body, 0..self.text_rows, seen.bytes);
         if long {

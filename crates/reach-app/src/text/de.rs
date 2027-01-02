@@ -240,6 +240,7 @@ pub(super) fn de(text: Text) -> &'static str {
 
         // Rows of the live view: commands.
         Text::CommandHead => "#{n} · {shell}",
+        Text::CommandHeadNoShell => "#{n}",
         Text::LongCommandAhead => {
             "Der nächste Befehl ist ungewöhnlich lang (Bytes: {bytes}, Zeilen: {lines}). Lies \
              ihn bis zum Ende."

@@ -40,7 +40,7 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use data_encoding::HEXLOWER;
-use reach_audit::{Exit, OutputDigest, Record, Side};
+use reach_audit::{DEFAULT_SHELL, Exit, OutputDigest, Record, Side};
 use reach_proto::code::VerificationCode;
 use reach_proto::exec::{AuthPassword, ExecHeader, Shell};
 use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, SessionId};
@@ -718,7 +718,7 @@ impl ActiveSession {
         let announced = self.announce(&write, |seq| {
             let record = Record::CommandStarted {
                 seq,
-                shell: shell.map_or_else(|| "default".to_owned(), |shell| shell.to_string()),
+                shell: shell.map_or_else(|| DEFAULT_SHELL.to_owned(), |shell| shell.to_string()),
                 text: text.to_owned(),
                 text_sha256: HEXLOWER.encode(&Sha256::digest(text.as_bytes())),
             };

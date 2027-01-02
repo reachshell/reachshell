@@ -1,8 +1,14 @@
 //! The work view: records of a helper's log as rows, and what a log that promises
 //! nothing can make of them.
 
-use reach_audit::{OutputDigest, Record};
+use reach_audit::{DEFAULT_SHELL, OutputDigest, Record};
+use reach_client::{DeviceKey, open};
+use reach_host::{Connector, ConnectorError, Decision, Host, HostConfig};
+use reach_proto::ids::RelayUrl;
+use reach_proto::invite::Invite;
 use reach_proto::limits::{AUDIT_OUTPUT_CAP, MAX_TRANSFER_PATH_LEN};
+use tokio::io::DuplexStream;
+use tokio::sync::mpsc;
 
 use super::input::{MOST_OF_A_SHORT_ONE, NotOfASession, inputs_of};
 use super::tests::{draw, worst_text};
@@ -412,6 +418,156 @@ fn everything_out_of_a_log_is_shown_text() {
     assert_eq!(shown[4], format!("! {clean}"));
     assert_eq!(shown[7], format!("> {clean}"));
     assert!(!shown.concat().contains(['\u{202e}', '\u{1b}']));
+}
+
+/// As the log says it of a command that the agent named no shell for.
+#[test]
+fn a_command_without_a_named_shell_has_its_number_alone() {
+    let with = |seq: u64, name: &str| {
+        let mut record = began(seq, "a");
+        if let Record::CommandStarted { shell, .. } = &mut record {
+            *shell = name.into();
+        }
+        record
+    };
+    let shown = work_after([with(1, DEFAULT_SHELL), with(2, "sh")]);
+    assert_eq!(shown[0], "# #1");
+    assert!(shown.contains(&"# #2 · sh".to_owned()), "{shown:?}");
+    for name in ["Default", "default ", "fish2"] {
+        assert!(!is_of_a_session(&with(1, name)), "{name}");
+    }
+}
+
+/// One stream to a host, and no other.
+struct OneStream(Option<DuplexStream>);
+
+impl Connector for OneStream {
+    type Stream = DuplexStream;
+
+    async fn next(&mut self) -> Result<DuplexStream, ConnectorError> {
+        self.0.take().ok_or(ConnectorError::Closed)
+    }
+}
+
+/// The log that `reach-client` writes of a session with a host of the host core.
+/// Nothing in it is made up here, so that what the writer says and what the work
+/// view takes cannot drift apart: each text of each record is in it in every form
+/// that the writer has for it.
+async fn written_log() -> Vec<(u64, Record)> {
+    let dir = tempfile::tempdir().unwrap();
+    let at = |name: &str| dir.path().join(name);
+    let (near, far) = tokio::io::duplex(64 * 1024);
+    let config = HostConfig {
+        relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+        access_token: None,
+        audit_dir: at("host"),
+        command_files: Some(at("command_files")),
+    };
+    let started = Host::start_with(config, OneStream(Some(far))).await;
+    let (host, mut events) = started.unwrap();
+    let invite = loop {
+        if let Some(HostEvent::InviteReady { invite, .. }) = events.recv().await {
+            break Invite::decode(&invite).ok().unwrap();
+        }
+    };
+    let key = DeviceKey::load_or_create(&at("device_key")).unwrap();
+    let pending = open(near, &invite, &key, "anna@laptop").await;
+    let pending = pending.expect("the helper signs in");
+    let (code, person) = (pending.code(), host.clone());
+    let events = tokio::spawn(async move {
+        while let Some(event) = events.recv().await {
+            if let HostEvent::ApprovalRequested { .. } = event {
+                person.decide(Decision::Code(code)).await;
+            }
+        }
+    });
+    let session = pending.approved(&at("helper")).await.ok().unwrap();
+
+    // A shell that this computer does not have is refused, and recorded all the same.
+    let named = [
+        Shell::Sh,
+        Shell::Bash,
+        Shell::Pwsh,
+        Shell::Powershell,
+        Shell::Cmd,
+    ];
+    let longest = format!("exit 3{}", " ".repeat(MAX_COMMAND_LEN - 6));
+    let commands = named.map(|shell| (Some(shell), "echo out"));
+    let unnamed = [(None, "echo out"), (None, longest.as_str())];
+    for (shell, text) in unnamed.into_iter().chain(commands) {
+        let (out, mut chunks) = mpsc::channel(8);
+        let read = async { while chunks.recv().await.is_some() {} };
+        let _ = tokio::join!(session.exec(shell, text, secs(60), out), read);
+    }
+
+    // There and back, over a file that is there, and each way without an end.
+    let here = at("here");
+    std::fs::write(&here, "content").unwrap();
+    let there = at("there").to_str().unwrap().to_owned();
+    let nowhere = at("no").join("where").to_str().unwrap().to_owned();
+    session.push(&here, &there, false).await.unwrap();
+    session.push(&here, &there, true).await.unwrap();
+    session.push(&here, &nowhere, false).await.unwrap_err();
+    session.pull(&there, &at("back"), false).await.unwrap();
+    session
+        .pull(&nowhere, &at("none"), false)
+        .await
+        .unwrap_err();
+    let path = "x".repeat(MAX_TRANSFER_PATH_LEN);
+    session.pull(&path, &at("none"), false).await.unwrap_err();
+    session.info().await.unwrap();
+    session.disconnect().await;
+    host.disconnect().await;
+    host.closed().await;
+    drop(host);
+    events.await.unwrap();
+
+    let mut logs = std::fs::read_dir(at("helper")).unwrap();
+    let log = logs.next().unwrap().unwrap().path();
+    reach_audit::verify(&log).unwrap().records
+}
+
+#[tokio::test]
+async fn every_record_of_a_true_log_is_taken() {
+    let records = written_log().await;
+    // Opened, seven commands and six transfers with their ends, the question, closed.
+    assert_eq!(records.len(), 1 + 2 * 7 + 2 * 6 + 1 + 1);
+    let now = Instant::now();
+    let mut view = View::new(&[], Side::Helper, now);
+    for record in &records {
+        let mut inputs = Vec::new();
+        let told = inputs_of(record, |_| now, &mut inputs);
+        let what = format!("{:.200}", format!("{:?}", record.1));
+        assert_eq!(told, Ok(()), "{what}");
+        let has_a_row = !matches!(
+            record.1,
+            Record::SessionOpened { .. } | Record::SessionClosed { .. }
+        );
+        assert_eq!(!inputs.is_empty(), has_a_row, "{what}");
+        inputs.iter().for_each(|input| view.take(input));
+    }
+    assert!(view.running.is_empty(), "every one of them has its end");
+    let drawn = work_drawn(&view);
+    let heads: Vec<_> = drawn.iter().filter(|row| row.starts_with("# #")).collect();
+    assert_eq!(
+        heads,
+        [
+            "# #1",
+            "# #2",
+            "# #3 · sh",
+            "# #4 · bash",
+            "# #5 · pwsh",
+            "# #6 · powershell",
+            "# #7 · cmd",
+            "# #8 · File to the other computer",
+            "# #9 · File to the other computer",
+            "# #10 · File to the other computer",
+            "# #11 · File from the other computer",
+            "# #12 · File from the other computer",
+            "# #13 · File from the other computer",
+        ]
+    );
+    assert_eq!(drawn[1..3], ["> echo out", "  out"]);
 }
 
 /// Whether a record gives inputs. If it gives none, it leaves those before it.
