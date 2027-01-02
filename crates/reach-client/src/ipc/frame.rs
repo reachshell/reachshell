@@ -228,6 +228,9 @@ pub enum Reply {
         /// stands for all lines up to this one.
         #[serde(deserialize_with = "digest")]
         last_line: String,
+        /// Whether the session is over and the process writes nothing more to it, so
+        /// that the last of them is the last there is.
+        closed: bool,
     },
     /// The session has no audit log before it is approved.
     NoLogYet,
@@ -398,16 +401,27 @@ mod tests {
         assert_eq!(decode(request).unwrap(), Request::Log);
 
         let hash = "0123456789abcdef".repeat(4);
-        let named = format!(
-            "\0\0\0\x7f{{\"ev\":\"log\",\"path\":\"/logs/a.jsonl\",\"records\":17,\"last_line\":\"{hash}\"}}"
-        );
-        let log = Reply::Log {
+        let named = |length: char, closed: bool| {
+            format!(
+                "\0\0\0{length}{{\"ev\":\"log\",\"path\":\"/logs/a.jsonl\",\"records\":17,\"last_line\":\"{hash}\",\"closed\":{closed}}}"
+            )
+            .chars()
+            .map(|c| u8::try_from(c).unwrap())
+            .collect::<Vec<_>>()
+        };
+        let log = |closed| Reply::Log {
             path: "/logs/a.jsonl".to_owned(),
             records: NonZeroU64::new(17).unwrap(),
-            last_line: hash,
+            last_line: hash.clone(),
+            closed,
         };
+        let (open, closed) = (named('\u{8e}', false), named('\u{8d}', true));
         let none = b"\0\0\0\x13{\"ev\":\"no_log_yet\"}";
-        for (bytes, reply) in [(named.as_bytes(), log), (none, Reply::NoLogYet)] {
+        for (bytes, reply) in [
+            (&open[..], log(false)),
+            (&closed, log(true)),
+            (none, Reply::NoLogYet),
+        ] {
             assert_eq!(encode(&reply).unwrap(), bytes, "{reply:?}");
             assert_eq!(decode_reply(bytes).unwrap(), reply);
         }

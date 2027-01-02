@@ -125,4 +125,6 @@ pub struct NamedLog {
     pub records: NonZeroU64,
     /// The SHA-256 of the line of the last of them, in lowercase hex.
     pub last_line: String,
+    /// Whether the process writes nothing more: the last of them is the last there is.
+    pub closed: bool,
 }

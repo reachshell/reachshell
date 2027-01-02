@@ -318,7 +318,7 @@ This needs no second start to ask, and nothing can change between asking and sta
 The first record, `SessionOpened`, carries side, session ID, host key and verification code. None of this is secret from the helper's agent, and the host knows session ID, host key and, once it was typed, the code. The chain has no key, so a file that matches and verifies can be written by anyone who can write in the folder. So none of it decides which log is a session's. What decides is what only its session process knows for sure: which file it made, and what it wrote there.
 
 - The session process makes its log and writes the first record **before** it says that the session is approved. From then on it holds in memory the absolute path, how many records it has written, and the SHA-256 of the line of the last one.
-- Asked with `Log`, it answers with these three, or that there is no log yet. It reads nothing back from the disk. Once the session is over it names none.
+- Asked with `Log`, it answers with these three, or that there is no log yet. It reads nothing back from the disk. A process that was asked during the session goes on naming its log after the end, until one answer was given that says that the log is closed, for 3 seconds at most. One that nobody asked ends as before and names none.
 - While the session runs, its log is under its own name. On Windows nobody else can write, rename or remove it. On Unix a log that was replaced, cut or added to is noticed at the next record, and the session ends.
 
 **For every session**, started by this run of the app or found running:

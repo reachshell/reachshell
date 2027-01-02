@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 
-use crate::ipc::server::{self, Shared};
+use crate::ipc::server::{self, LastLog, Shared};
 use crate::ipc::{IpcError, LocalSockets, validate_name};
 use crate::session::Phase;
 use crate::{ConnectError, DeviceKey, ended, open};
@@ -202,6 +202,7 @@ impl LocalSockets {
         let (stop, mut stopped) = mpsc::channel(1);
         let (release, released) = watch::channel(false);
         let (shut, shutdown) = oneshot::channel::<()>();
+        let last_log = Arc::new(LastLog::default());
         let shared = Shared {
             phase: phases,
             code: code.to_string(),
@@ -211,6 +212,7 @@ impl LocalSockets {
             stall_limit: self.stall_limit,
             others: server::others(),
             turned_away: server::turned_away(),
+            last_log: last_log.clone(),
         };
         let server = tokio::spawn(server::serve(listener, shared, release, async {
             let _ = shutdown.await;
@@ -266,9 +268,12 @@ impl LocalSockets {
                 if let Some(active) = &active {
                     // Also after the host has ended it: this closes the log.
                     active.disconnect().await;
+                    last_log.is_closed(active.own_log());
                 }
             };
             tokio::join!(note, goodbye);
+            // Whoever watched the log is not left without its last records.
+            last_log.is_told().await;
             let _ = shut.send(());
             let _ = server.await;
         };

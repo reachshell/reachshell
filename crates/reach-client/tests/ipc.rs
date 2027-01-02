@@ -486,8 +486,9 @@ fn a_transferred_reply_whose_digest_is_none_is_not_read() {
 fn a_log_reply_without_a_usable_path_or_hash_is_not_read() {
     let good = "0123456789abcdef".repeat(4);
     let counted = |path: &str, records: &str, hash: &str| {
-        let json =
-            format!(r#"{{"ev":"log","path":"{path}","records":{records},"last_line":"{hash}"}}"#);
+        let json = format!(
+            r#"{{"ev":"log","path":"{path}","records":{records},"last_line":"{hash}","closed":false}}"#
+        );
         decode_reply(&framed(&json))
     };
     let reply = |path: &str, hash: &str| counted(path, "1", hash);
@@ -505,10 +506,18 @@ fn a_log_reply_without_a_usable_path_or_hash_is_not_read() {
     for hash in ["", "ab", &good[1..], &good.to_uppercase()] {
         assert!(matches!(reply("/a", hash), Err(IpcError::Protocol)));
     }
+    // Whether there is more to come is never guessed.
+    for closed in ["", r#","closed":null"#, r#","closed":1"#] {
+        let json =
+            format!(r#"{{"ev":"log","path":"/a","records":1,"last_line":"{good}"{closed}}}"#);
+        let read = decode_reply(&framed(&json));
+        assert!(matches!(read, Err(IpcError::Protocol)), "{closed}");
+    }
     // Bytes that are no UTF-8.
     let mut frame = framed(&format!(
-        r#"{{"ev":"log","path":"/ab","records":1,"last_line":"{good}"}}"#
+        r#"{{"ev":"log","path":"/ab","records":1,"last_line":"{good}","closed":false}}"#
     ));
+    assert!(decode_reply(&frame).is_ok());
     let at = frame.windows(3).position(|bytes| bytes == b"/ab").unwrap();
     frame[at + 1] = 0xff;
     assert!(matches!(decode_reply(&frame), Err(IpcError::Protocol)));
@@ -1509,6 +1518,10 @@ async fn a_transfer_outlives_the_command_that_asked_for_it() {
 
 /// The one log that a session process has made here, as that has to name it.
 fn its_log(rig: &Rig) -> (PathBuf, Reply) {
+    its_log_when(rig, false)
+}
+
+fn its_log_when(rig: &Rig, closed: bool) -> (PathBuf, Reply) {
     let logs: Vec<_> = std::fs::read_dir(rig.dir.path().join("helper"))
         .unwrap()
         .map(|entry| entry.unwrap().path())
@@ -1525,6 +1538,7 @@ fn its_log(rig: &Rig) -> (PathBuf, Reply) {
             .try_into()
             .unwrap(),
         last_line: HEXLOWER.encode(&Sha256::digest(last)),
+        closed,
     };
     (path.clone(), named)
 }
@@ -1573,7 +1587,92 @@ async fn a_log_that_was_altered_or_replaced_is_named_as_it_was_written() {
     ended(daemon).await;
 }
 
-/// On Unix, where a connection can be made before the end and used after it.
+/// Whoever watched the log gets its last records too, whoever ended the session: the
+/// process stays until they have asked once more, and no longer.
+#[tokio::test]
+async fn a_log_that_was_asked_for_is_named_once_more_after_its_last_record() {
+    for by_host in [true, false] {
+        let mut rig = Rig::new().await;
+        let sockets = rig.sockets();
+        let daemon = rig.active("one").await;
+        all(&sockets, "one", Request::Log).await;
+        run(&sockets, "one", hello()).await;
+        let ends = sockets.clone();
+        let since = std::time::Instant::now();
+        let ending = tokio::spawn(async move {
+            if !by_host {
+                let done = all(&ends, "one", Request::Disconnect).await;
+                assert_eq!(done, [Reply::Done]);
+            }
+        });
+        if by_host {
+            rig.handle.disconnect().await;
+        }
+        // Until it says so, the session process is asked as an app asks it.
+        let last = loop {
+            let replies = all(&sockets, "one", Request::Log).await;
+            let [reply @ Reply::Log { closed, .. }] = &replies[..] else {
+                panic!("{replies:?}");
+            };
+            if *closed {
+                break reply.clone();
+            }
+        };
+        ending.await.unwrap();
+        ended(daemon).await;
+        // It was told, so nobody was waited for. The goodbye has its own time.
+        assert!(since.elapsed() < Duration::from_secs(3), "{by_host}");
+        let (path, named) = its_log_when(&rig, true);
+        assert_eq!(last, named, "{by_host}");
+        let log = std::fs::read_to_string(path).unwrap();
+        assert!(log.lines().last().unwrap().contains("session_closed"));
+    }
+}
+
+/// Who watched and is gone costs the process three seconds, and nobody else anything.
+#[tokio::test]
+async fn a_session_process_stays_three_seconds_for_who_watched_and_else_not_at_all() {
+    for watched in [false, true] {
+        let mut rig = Rig::new().await;
+        let sockets = rig.sockets();
+        let daemon = rig.active("one").await;
+        if watched {
+            all(&sockets, "one", Request::Log).await;
+        }
+        let since = std::time::Instant::now();
+        let done = all(&sockets, "one", Request::Disconnect).await;
+        assert_eq!(done, [Reply::Done]);
+        ended(daemon).await;
+        assert_eq!(since.elapsed() >= Duration::from_secs(3), watched);
+    }
+}
+
+/// After the end a command is refused as ever, also while the process stays for who
+/// watched the log.
+#[tokio::test]
+async fn while_it_waits_to_name_its_log_a_session_process_does_nothing_more() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    all(&sockets, "one", Request::Log).await;
+    rig.handle.disconnect().await;
+    while !matches!(
+        all(&sockets, "one", Request::Status).await[..],
+        [Reply::Status {
+            state: State::Ended,
+            ..
+        }]
+    ) {}
+    let replies = all(&sockets, "one", exec("echo hi")).await;
+    assert_eq!(error_kind(&replies), ErrorKind::NotActive);
+    let replies = all(&sockets, "one", Request::Wait).await;
+    assert_eq!(error_kind(&replies), ErrorKind::NotActive);
+    assert!(!daemon.is_finished());
+    ended(daemon).await;
+}
+
+/// On Unix, where a connection can be made before the end and used after it. Nobody has
+/// asked for the log before.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_session_that_is_over_names_no_log() {

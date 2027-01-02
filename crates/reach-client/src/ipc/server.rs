@@ -16,6 +16,7 @@
 use std::num::NonZeroU64;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -25,7 +26,7 @@ use reach_proto::limits::{
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout};
 
@@ -45,6 +46,10 @@ const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 /// host keeps its place until it has ended, with or without its client, so no
 /// more of them run than there are places.
 const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
+
+/// How long the session process, once its log is closed, waits for the client that
+/// watches that log to ask for it once more.
+pub(crate) const LAST_LOG_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The most clients that are waited for after they were told [`BUSY`], or that
 /// their request is none. They keep
@@ -74,6 +79,35 @@ pub(crate) struct Shared {
     pub(crate) others: Arc<Semaphore>,
     /// See [`TURNED_AWAY`].
     pub(crate) turned_away: Arc<Semaphore>,
+    pub(crate) last_log: Arc<LastLog>,
+}
+
+/// What a session process says of its log once the session is over, to a client that
+/// asked for it before. Nobody else is told, and for nobody else the process stays.
+#[derive(Default)]
+pub(crate) struct LastLog {
+    /// Whether the log was named while the session was active.
+    watched: AtomicBool,
+    /// The answer once the log is closed.
+    answer: watch::Sender<Option<Reply>>,
+    /// Woken once a client has that.
+    told: Notify,
+}
+
+impl LastLog {
+    /// Nothing more is written to the log.
+    pub(crate) fn is_closed(&self, log: (&Path, (u64, [u8; 32]))) {
+        let (path, so_far) = log;
+        self.answer.send_replace(Some(its_log(path, so_far, true)));
+    }
+
+    /// Waits until the client that watched the log has the last answer, and no longer
+    /// than [`LAST_LOG_TIMEOUT`]. At once if none watched it.
+    pub(crate) async fn is_told(&self) {
+        if self.watched.load(Ordering::SeqCst) {
+            let _ = timeout(LAST_LOG_TIMEOUT, self.told.notified()).await;
+        }
+    }
 }
 
 /// The places of [`Shared::others`].
@@ -270,13 +304,25 @@ where
                 send(&mut to, &reply).await
             }
             Request::Log => {
+                let last = &shared.last_log;
                 let pending = matches!(*shared.phase.borrow(), Phase::Pending);
                 let reply = match shared.session() {
                     Ok(session) => {
                         let (path, so_far) = session.own_log();
-                        its_log(path, so_far)
+                        last.watched.store(true, Ordering::SeqCst);
+                        its_log(path, so_far, false)
                     }
                     Err(_) if pending => Reply::NoLogYet,
+                    Err(_) if last.watched.load(Ordering::SeqCst) => {
+                        // The goodbye can take a while, and the last record comes after
+                        // it. The process ends in any case, and this with it.
+                        let mut answer = last.answer.subscribe();
+                        let closed = answer.wait_for(Option::is_some).await;
+                        let closed = closed.ok().and_then(|reply| reply.clone()).ok_or(())?;
+                        send(&mut to, &closed).await?;
+                        last.told.notify_one();
+                        return Ok(());
+                    }
                     Err((kind, why)) => failed(kind, &why),
                 };
                 send(&mut to, &reply).await
@@ -372,7 +418,7 @@ fn transferable(shared: &Shared, local: &Path, remote: &str) -> Result<Arc<Activ
 
 /// Which log is that of the session. A path that is no text or too long to be told is not
 /// told in another form, which could be the path of another file.
-fn its_log(path: &Path, (records, last_line): (u64, [u8; 32])) -> Reply {
+fn its_log(path: &Path, (records, last_line): (u64, [u8; 32]), closed: bool) -> Reply {
     let Some(records) = NonZeroU64::new(records) else {
         return Reply::NoLogYet;
     };
@@ -381,6 +427,7 @@ fn its_log(path: &Path, (records, last_line): (u64, [u8; 32])) -> Reply {
             path: path.to_owned(),
             records,
             last_line: HEXLOWER.encode(&last_line),
+            closed,
         },
         None => failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD),
     }
@@ -544,11 +591,12 @@ mod tests {
             path: "/logs/a".to_owned(),
             records: NonZeroU64::new(3).unwrap(),
             last_line: "ab".repeat(32),
+            closed: false,
         };
-        assert_eq!(its_log(Path::new("/logs/a"), so_far), told);
+        assert_eq!(its_log(Path::new("/logs/a"), so_far, false), told);
         let longest = "a".repeat(MAX_LOG_PATH_LEN);
         assert!(matches!(
-            its_log(Path::new(&longest), so_far),
+            its_log(Path::new(&longest), so_far, false),
             Reply::Log { .. }
         ));
         #[cfg(unix)]
@@ -563,10 +611,11 @@ mod tests {
         };
         for path in [no_text, format!("{longest}a").into()] {
             let refused = failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD);
-            assert_eq!(its_log(Path::new(&path), so_far), refused);
+            assert_eq!(its_log(Path::new(&path), so_far, false), refused);
         }
         // Without a record there is nothing that it could be known by.
-        assert_eq!(its_log(Path::new("/logs/a"), (0, [0; 32])), Reply::NoLogYet);
+        let nothing = its_log(Path::new("/logs/a"), (0, [0; 32]), false);
+        assert_eq!(nothing, Reply::NoLogYet);
     }
 
     /// A local client hears that the file is in place, in the words of the
@@ -593,7 +642,24 @@ mod tests {
             stall_limit: IPC_STALL_LIMIT,
             others: others(),
             turned_away: turned_away(),
+            last_log: Arc::default(),
         }
+    }
+
+    /// As long as a client that watched may need to ask again, and not for the others.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_answer_about_the_log_is_waited_for_three_seconds_at_most() {
+        let last = LastLog::default();
+        let since = Instant::now();
+        last.is_told().await;
+        assert_eq!(since.elapsed(), Duration::ZERO, "nobody watches");
+        last.watched.store(true, Ordering::SeqCst);
+        last.is_told().await;
+        assert_eq!(since.elapsed().as_secs(), 3);
+        // Also if it was told before anybody waits for that.
+        last.told.notify_one();
+        last.is_told().await;
+        assert_eq!(since.elapsed().as_secs(), 3);
     }
 
     #[tokio::test(start_paused = true)]

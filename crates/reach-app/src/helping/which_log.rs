@@ -169,6 +169,7 @@ mod tests {
             path: path.to_owned(),
             records: u64::try_from(records.len()).unwrap().try_into().unwrap(),
             last_line: hash.iter().map(|byte| format!("{byte:02x}")).collect(),
+            closed: false,
         };
         (writer, named)
     }
@@ -514,6 +515,7 @@ mod tests {
             path,
             records: 1.try_into().unwrap(),
             last_line: "0".repeat(64),
+            closed: false,
         };
         let (tell, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || tell.send(both(&named)));

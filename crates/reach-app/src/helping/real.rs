@@ -255,10 +255,12 @@ fn named_in(reply: Result<Reply, IpcError>) -> Option<NamedLog> {
             path,
             records,
             last_line,
+            closed,
         }) => Some(NamedLog {
             path: path.into(),
             records,
             last_line,
+            closed,
         }),
         // There is none yet, or the process does not know the question or cannot say.
         Ok(_) | Err(_) => None,
@@ -412,6 +414,7 @@ mod tests {
             path: log.clone(),
             records: 1.try_into().unwrap(),
             last_line: hash.iter().map(|byte| format!("{byte:02x}")).collect(),
+            closed: false,
         };
 
         let note = (ErrorKind::Lost, "why".to_owned());
@@ -468,12 +471,14 @@ mod tests {
             path: "/logs/a.jsonl".into(),
             records: 17.try_into().unwrap(),
             last_line: "0123456789abcdef".repeat(4),
+            closed: true,
         };
         let log = |path: &str| {
             encode(&Reply::Log {
                 path: path.to_owned(),
                 records: named.records,
                 last_line: named.last_line.clone(),
+                closed: true,
             })
             .unwrap()
         };
