@@ -297,7 +297,8 @@ pub enum HelperOrder {
         /// Which.
         number: u64,
     },
-    /// Give up asking if that goes on, and wipe what was entered.
+    /// Give up asking if that goes on, and wipe what was entered under this number or an
+    /// earlier one.
     Drop {
         /// Which.
         number: u64,

@@ -34,13 +34,6 @@ impl LocalSockets {
     /// limit, so that nothing was sent, and the others of [`IpcError`] if it
     /// cannot be asked.
     pub async fn request(&self, name: &str, request: Request) -> Result<Replies, IpcError> {
-        validate_name(name)?;
-        if let Request::Exec { text, .. } = &request
-            && text.len() > MAX_COMMAND_LEN
-        {
-            return Err(IpcError::CommandTooLong);
-        }
-        let message = frame::encode(&request)?;
         let limit: Option<Duration> = match request {
             Request::Status | Request::Log => Some(self.request_timeout),
             Request::Disconnect => Some(IPC_DISCONNECT_TIMEOUT),
@@ -49,6 +42,41 @@ impl LocalSockets {
                 None
             }
         };
+        self.request_within(name, request, limit).await
+    }
+
+    /// As [`request`](Self::request), but no reply has a time limit, whatever is asked: they
+    /// end with the connection. It holds no thread meanwhile.
+    ///
+    /// For a program that would ask again. A connection that the session process has not
+    /// taken keeps its place among those that wait, also once it was given up. On macOS
+    /// there are 128, and with all of them taken the next is refused, which reads as
+    /// [`IpcError::NoSession`] although the process is there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`request`](Self::request).
+    pub async fn request_unlimited(
+        &self,
+        name: &str,
+        request: Request,
+    ) -> Result<Replies, IpcError> {
+        self.request_within(name, request, None).await
+    }
+
+    async fn request_within(
+        &self,
+        name: &str,
+        request: Request,
+        limit: Option<Duration>,
+    ) -> Result<Replies, IpcError> {
+        validate_name(name)?;
+        if let Request::Exec { text, .. } = &request
+            && text.len() > MAX_COMMAND_LEN
+        {
+            return Err(IpcError::CommandTooLong);
+        }
+        let message = frame::encode(&request)?;
         let connect = self.place.connect(name);
         let connection = send(connect, &message, self.request_timeout).await?;
 

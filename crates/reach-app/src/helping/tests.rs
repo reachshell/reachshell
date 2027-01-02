@@ -13,11 +13,12 @@ use reach_client::start::StartError;
 use reach_client::{Checked, Trouble};
 use reach_proto::ids::{AccessToken, RelayUrl};
 use reach_proto::setup::RelaySetup;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, sleep};
 use zeroize::Zeroizing;
 
+use super::session::CONNECTIONS;
 use super::*;
 
 pub(crate) const CODE: [u8; 6] = *b"483921";
@@ -35,10 +36,23 @@ pub(crate) struct Played {
     /// Whether it answers nothing, or only not how it is.
     pub(crate) is_stuck: bool,
     pub(crate) is_slow_to_say_how: bool,
+    /// Whether who waits is not told yet, or who asks for the log.
+    pub(crate) is_slow_to_say_why: bool,
+    pub(crate) is_slow_to_name: bool,
     pub(crate) has: HasLog,
     /// What comes of an order to end it. None if it just ends.
     pub(crate) end_fails: Option<IpcError>,
+    /// What comes of the next wait, whatever the session does.
+    pub(crate) wait_fails: Option<(ErrorKind, String)>,
+    /// Whether others have taken all places for a connection.
+    pub(crate) is_full: bool,
+    /// Whether its process has administrator rights, and tells an app without them nothing.
+    pub(crate) is_elevated: bool,
 }
+
+/// How many connections macOS lets wait for a process that takes none. Those that were
+/// closed wait as well, and one more is refused as if nobody listened.
+const ROOM: usize = 128;
 
 /// What a session process says of its log.
 #[derive(Clone, Copy, PartialEq)]
@@ -58,8 +72,13 @@ pub(crate) fn played(state: State) -> Played {
         why: (ErrorKind::Lost, String::new()),
         is_stuck: false,
         is_slow_to_say_how: false,
+        is_slow_to_say_why: false,
+        is_slow_to_name: false,
         has: HasLog::NotNow,
         end_fails: None,
+        wait_fails: None,
+        is_full: false,
+        is_elevated: false,
     }
 }
 
@@ -81,8 +100,14 @@ pub(crate) struct World {
     pub(crate) disk_is_stuck: bool,
     /// How many records are read at once.
     pub(crate) at_once: Option<usize>,
+    /// What happens while a log is read, once.
+    pub(crate) at_read: Option<Box<dyn FnOnce() + Send>>,
     /// Everything that was asked.
     pub(crate) asked: Vec<String>,
+    /// How many connections each session has not taken while it is stuck.
+    pub(crate) untaken: HashMap<SessionName, usize>,
+    /// How many questions to each are open.
+    pub(crate) open: HashMap<SessionName, usize>,
 }
 
 /// The helpers that a test plays. Every clone is the same.
@@ -97,6 +122,16 @@ impl Drop for Open<'_> {
         if let Some(what) = self.1.take() {
             self.0.0.0.lock().unwrap().asked.push(what);
         }
+    }
+}
+
+/// A question to a session, for as long as it is open.
+struct Asked<'a>(&'a Play, SessionName);
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        let mut world = self.0.0.0.lock().unwrap();
+        *world.open.get_mut(&self.1).unwrap() -= 1;
     }
 }
 
@@ -129,6 +164,48 @@ impl Play {
         world.asked.iter().filter(|asked| *asked == what).count()
     }
 
+    /// How many questions to this one are open.
+    fn open(&self, one: &str) -> usize {
+        self.change(|world| world.open.get(&name(one)).copied().unwrap_or_default())
+    }
+
+    /// How many connections this one has not taken.
+    fn untaken(&self, one: &str) -> usize {
+        self.change(|world| world.untaken.get(&name(one)).copied().unwrap_or_default())
+    }
+
+    /// A connection to a session, if one comes about.
+    async fn connects(&self, one: SessionName) -> Result<Asked<'_>, IpcError> {
+        let is_full = self.change(|world| {
+            let Some(played) = world.sessions.get(&one) else {
+                return Err(IpcError::NoSession);
+            };
+            let is_full = played.is_full;
+            if played.is_stuck && !is_full {
+                let untaken = world.untaken.entry(one).or_default();
+                if *untaken == ROOM {
+                    return Err(IpcError::NoSession);
+                }
+                *untaken += 1;
+            }
+            *world.open.entry(one).or_default() += 1;
+            Ok(is_full)
+        });
+        let asked = Asked(self, one);
+        match is_full {
+            // Its `Asked` counts nothing then.
+            Err(error) => {
+                std::mem::forget(asked);
+                Err(error)
+            }
+            Ok(true) => {
+                sleep(Duration::from_secs(10)).await;
+                Err(IpcError::Unreached)
+            }
+            Ok(false) => Ok(asked),
+        }
+    }
+
     fn asks(&self, what: String) {
         self.0.0.lock().unwrap().asked.push(what);
     }
@@ -151,13 +228,19 @@ impl Play {
         }
     }
 
-    /// What a session says, once it is not stuck. None without a process.
-    async fn says<T>(&self, one: SessionName, mut says: impl FnMut(&Played) -> T) -> Option<T> {
-        self.until(|world| match world.sessions.get(&one) {
+    /// What a session says, once it is not stuck. Without a process nobody listens, and if
+    /// that goes the connection does.
+    async fn says<T>(
+        &self,
+        one: SessionName,
+        mut says: impl FnMut(&Played) -> T,
+    ) -> Result<(T, Asked<'_>), IpcError> {
+        let asked = self.connects(one).await?;
+        let said = self.until(|world| match world.sessions.get(&one) {
             Some(played) if played.is_stuck => None,
             played => Some(played.map(&mut says)),
-        })
-        .await
+        });
+        Ok((said.await.ok_or(IpcError::Lost)?, asked))
     }
 }
 
@@ -167,11 +250,21 @@ pub(crate) struct PlayedLog(SessionName, usize);
 impl Helpers for Play {
     type Log = PlayedLog;
 
-    async fn list(&self) -> Vec<SessionName> {
+    async fn list(&self, known: &[SessionName]) -> Vec<SessionName> {
         self.asks("list".to_owned());
         assert!(!self.change(|world| world.list_panics), "a made-up fault");
-        self.until(|world| (!world.list_is_stuck).then(|| world.sessions.keys().copied().collect()))
-            .await
+        self.until(|world| (!world.list_is_stuck).then_some(()))
+            .await;
+        let mut names: Vec<_> = self.change(|world| world.sessions.keys().copied().collect());
+        names.retain(|name| !known.contains(name));
+        let mut found = Vec::new();
+        for name in names {
+            // It is tried with a connection that is closed at once.
+            if self.connects(name).await.is_ok() {
+                found.push(name);
+            }
+        }
+        found
     }
 
     async fn check(&self, setup: &RelaySetup) -> Checked {
@@ -206,7 +299,11 @@ impl Helpers for Play {
 
     async fn status(&self, name: SessionName) -> Result<(State, [u8; 6]), IpcError> {
         self.asks(format!("status {}", name.as_str()));
-        let said = self.says(name, |one| (one.state, one.code)).await;
+        let says = |one: &Played| (one.state, one.code, one.is_elevated);
+        let ((state, code, is_elevated), _asked) = self.says(name, says).await?;
+        if is_elevated {
+            return Err(IpcError::Elevated(name.as_str().to_owned()));
+        }
         // It is as it was when it was asked.
         self.until(|world| {
             let is_slow = world
@@ -216,15 +313,19 @@ impl Helpers for Play {
             (!is_slow).then_some(())
         })
         .await;
-        said.ok_or(IpcError::NoSession)
+        Ok((state, code))
     }
 
     async fn wait(&self, name: SessionName) -> Result<(), (ErrorKind, String)> {
         self.asks(format!("wait {}", name.as_str()));
         let gone = || Err((ErrorKind::Lost, String::new()));
-        self.until(|world| match world.sessions.get(&name) {
+        let Ok(_asked) = self.connects(name).await else {
+            return gone();
+        };
+        self.until(|world| match world.sessions.get_mut(&name) {
             None => Some(gone()),
-            Some(one) if one.is_stuck => None,
+            Some(one) if one.is_stuck || one.is_slow_to_say_why => None,
+            Some(one) if one.wait_fails.is_some() => one.wait_fails.take().map(Err),
             Some(one) => match one.state {
                 State::Pending => None,
                 State::Active => Some(Ok(())),
@@ -236,7 +337,7 @@ impl Helpers for Play {
 
     async fn end(&self, name: SessionName) -> Result<(), IpcError> {
         self.asks(format!("end {}", name.as_str()));
-        self.says(name, |_| ()).await.ok_or(IpcError::NoSession)?;
+        let (_, _asked) = self.says(name, |_| ()).await?;
         self.change(|world| match world.sessions.get_mut(&name) {
             Some(one) if one.end_fails.is_some() => Err(one.end_fails.take().unwrap()),
             _ => {
@@ -253,11 +354,16 @@ impl Helpers for Play {
 
     async fn named_log(&self, name: SessionName) -> LogAnswer {
         self.asks(format!("log {}", name.as_str()));
+        self.until(|world| {
+            let one = world.sessions.get(&name);
+            (!one.is_some_and(|one| one.is_slow_to_name)).then_some(())
+        })
+        .await;
         let (records, closed) = match self.says(name, |one| one.has).await {
-            Some(HasLog::Of(records)) => (records, false),
-            Some(HasLog::Closed(records)) => (records, true),
-            Some(HasLog::NotNow) | None => return LogAnswer::NotNow,
-            Some(HasLog::Unknown) => return LogAnswer::None,
+            Ok((HasLog::Of(records), _)) => (records, false),
+            Ok((HasLog::Closed(records), _)) => (records, true),
+            Ok((HasLog::NotNow, _)) | Err(_) => return LogAnswer::NotNow,
+            Ok((HasLog::Unknown, _)) => return LogAnswer::None,
         };
         LogAnswer::Is(NamedLog {
             path: format!("/logs/{}.jsonl", name.as_str()).into(),
@@ -293,6 +399,9 @@ impl Helpers for Play {
         let named = usize::try_from(named.records.get()).unwrap();
         self.asks(format!("read {}", log.0.as_str()));
         self.waits_for_the_disk();
+        if let Some(happens) = self.change(|world| world.at_read.take()) {
+            happens();
+        }
         self.change(|world| {
             let records = &world.logs[&log.0];
             if world.is_another || named < log.1 || records.len() < named {
@@ -312,10 +421,10 @@ impl Helpers for Play {
 
 /// What the model was told, one line each.
 #[derive(Clone, Default)]
-struct Written(Arc<Mutex<Paper>>);
+pub(super) struct Written(Arc<Mutex<Paper>>);
 
 #[derive(Default)]
-struct Paper {
+pub(super) struct Paper {
     lines: Vec<(Instant2, String)>,
     /// Whether the disk has something else to answer first.
     disk_is_busy: bool,
@@ -329,6 +438,19 @@ type Instant2 = Option<Instant>;
 impl Written {
     fn paper(&self) -> MutexGuard<'_, Paper> {
         self.0.lock().unwrap()
+    }
+
+    /// Everything but what the lists say, and how one is again and again.
+    pub(super) fn lines(&self) -> Vec<String> {
+        let paper = self.paper();
+        let mut lines: Vec<String> = Vec::new();
+        for (_, line) in &paper.lines {
+            let is_new = !line.starts_with("is ") || !lines.contains(line);
+            if !line.starts_with("listed") && is_new {
+                lines.push(line.clone());
+            }
+        }
+        lines
     }
 
     fn writes(&self, line: String) {
@@ -424,7 +546,7 @@ fn line(report: &HelperReport) -> String {
 struct Rig {
     play: Play,
     written: Written,
-    orders: mpsc::Sender<HelperOrder>,
+    orders: Arc<Orders>,
     task: JoinHandle<()>,
 }
 
@@ -443,8 +565,8 @@ impl Rig {
     #[allow(clippy::disallowed_methods)] // `Drop` says if it failed.
     fn over(play: Play, elevated: bool) -> Self {
         let written = Written::default();
-        let (orders, taken) = mpsc::channel(HELPER_ORDERS);
-        let task = HelpersTask::new(play.clone(), written.clone(), taken, elevated);
+        let orders = Arc::<Orders>::default();
+        let task = HelpersTask::new(play.clone(), written.clone(), orders.clone(), elevated);
         Self {
             play,
             written,
@@ -454,7 +576,7 @@ impl Rig {
     }
 
     fn orders(&self, order: HelperOrder) {
-        self.orders.try_send(order).unwrap();
+        assert!(self.orders.gives(order).is_none());
     }
 
     fn views(&self, one: &str) {
@@ -474,17 +596,8 @@ impl Rig {
 
     /// Everything that was written but what the lists say, and how it is again and again.
     fn lines(&self) -> Vec<String> {
-        let paper = self.written.paper();
-        let mut lines: Vec<String> = Vec::new();
-        for (_, line) in &paper.lines {
-            let is_new = !line.starts_with("is ") || !lines.contains(line);
-            if !line.starts_with("listed") && is_new {
-                lines.push(line.clone());
-            }
-        }
-        lines
+        self.written.lines()
     }
-
     /// The same after this long.
     async fn after(&self, secs: f64) -> Vec<String> {
         sleep(Duration::from_secs_f64(secs)).await;
@@ -567,9 +680,16 @@ async fn sessions_are_listed_at_once_and_every_two_seconds_as_they_are() {
     rig.play.of("b", |one| one.state = State::Active);
     rig.play.of("a", |one| one.state = State::Ended);
     rig.play.has("c", played(State::Pending));
+    let elevated = Played {
+        is_elevated: true,
+        ..played(State::Active)
+    };
+    rig.play.has("d", elevated);
     rig.after(2.0).await;
-    assert_eq!(rig.listed(), "listed b:Active c:Pending");
+    assert_eq!(rig.listed(), "listed b:Active c:Pending d:Elevated");
     assert_eq!(rig.play.count("list"), 2);
+    assert_eq!(rig.play.count("wait b"), 0, "nobody here waits for it");
+    assert_eq!(rig.play.count("wait a"), 0, "nobody saw it");
 }
 
 /// What it said before is no answer now.
@@ -606,15 +726,261 @@ async fn a_session_that_never_answers_holds_up_nothing_else() {
         lines.contains(&"end stuck Err(NoAnswer)".to_owned()),
         "{lines:?}"
     );
-    // And it is asked ever more rarely: a stopped process takes no connection back.
+    // And it is asked only once: a stopped process takes no connection back.
     sleep(Duration::from_secs(3600)).await;
     let asked = rig.play.count("status stuck");
-    assert!((20..70).contains(&asked), "{asked}");
+    assert_eq!(asked, 1);
+    assert_eq!(rig.play.count("wait stuck"), 0, "it may wait for nothing");
     assert_eq!(rig.listed(), "listed stuck:Silent works:Active");
-    // It is heard of soon after it goes on.
-    rig.play.of("stuck", |one| one.is_stuck = false);
-    rig.after(63.0).await;
-    assert_eq!(rig.listed(), "listed stuck:Active works:Active");
+}
+
+/// On macOS a process with 128 connections that it has not taken is refused to the next
+/// one like one that is gone. Its session would go from the list, and "Disconnect" with
+/// it, although it can go on any time.
+#[tokio::test(start_paused = true)]
+async fn a_process_that_is_only_stopped_is_never_taken_for_one_that_is_gone() {
+    for state in [State::Pending, State::Active] {
+        let rig = Rig::new();
+        rig.play.change(|world| world.starts.push_back(Ok(CODE)));
+        rig.starts(1);
+        rig.after(0.5).await;
+        rig.play.of("anna-3fa9", |one| one.state = state);
+        rig.views("anna-3fa9");
+        rig.after(2.0).await;
+        rig.play.of("anna-3fa9", |one| one.is_stuck = true);
+        let before = rig.lines();
+        // The person looks at it again and again, and has it ended now and then.
+        for turn in 0..300 {
+            rig.orders(HelperOrder::InView(None));
+            rig.after(3.0).await;
+            rig.views("anna-3fa9");
+            if turn % 30 == 0 {
+                rig.orders(HelperOrder::End(name("anna-3fa9")));
+            }
+            rig.after(9.0).await;
+        }
+        let lines = rig.lines();
+        let silent = "is anna-3fa9 Some(Silent) None".to_owned();
+        let not_ended = "end anna-3fa9 Err(NoAnswer)".to_owned();
+        let more: Vec<_> = lines[before.len()..]
+            .iter()
+            .filter(|line| **line != silent)
+            .collect();
+        assert_eq!(more, vec![&not_ended; 10], "{state:?}");
+        assert!(lines.contains(&silent));
+        assert_eq!(rig.listed(), "listed anna-3fa9:Silent");
+        let untaken = rig.play.untaken("anna-3fa9");
+        assert!(untaken <= CONNECTIONS, "{state:?}: {untaken}");
+        assert!(rig.play.open("anna-3fa9") <= CONNECTIONS);
+
+        // It goes on, and what it was asked and told meanwhile reaches it.
+        rig.play.of("anna-3fa9", |one| one.is_stuck = false);
+        let lines = rig.after(0.5).await;
+        assert_eq!(lines.last().unwrap(), "end anna-3fa9 Ok(())", "{lines:?}");
+    }
+}
+
+/// An answer means that it is back, and the end of the connection that nobody is there.
+#[tokio::test(start_paused = true)]
+async fn a_silent_process_is_heard_of_as_soon_as_it_answers_or_is_gone() {
+    for is_back in [true, false] {
+        let rig = Rig::new();
+        rig.play.has("a", played(State::Active));
+        rig.views("a");
+        rig.after(0.5).await;
+        rig.play.of("a", |one| one.is_stuck = true);
+        if !is_back {
+            rig.orders(HelperOrder::End(name("a")));
+        }
+        rig.after(3600.0).await;
+        assert_eq!(rig.listed(), "listed a:Silent");
+        let asked = rig.play.count("status a");
+        if is_back {
+            rig.play.of("a", |one| one.is_stuck = false);
+            rig.after(2.1).await;
+            assert_eq!(rig.listed(), "listed a:Active");
+            assert!(rig.play.count("status a") > asked + 1, "it is asked again");
+        } else {
+            rig.play.is_gone("a");
+            let lines = rig.after(0.1).await;
+            assert_eq!(lines.last().unwrap(), "over a");
+            assert_eq!(rig.play.count("status a"), asked + 1);
+            let not_ended = "end a Err(NoAnswer)";
+            let told = lines.iter().filter(|line| *line == not_ended);
+            assert_eq!(told.count(), 1, "the order is answered once");
+            rig.after(2.1).await;
+            assert_eq!(rig.listed(), "listed");
+        }
+    }
+}
+
+/// Who opens its screen is told at once what is known, and the list waits for it no more.
+#[tokio::test(start_paused = true)]
+async fn that_a_process_is_silent_is_told_to_who_comes_later() {
+    let rig = Rig::new();
+    let stuck = Played {
+        is_stuck: true,
+        ..played(State::Active)
+    };
+    rig.play.has("a", stuck);
+    rig.after(9.9).await;
+    rig.views("a");
+    assert!(rig.after(0.05).await.is_empty(), "it may answer still");
+    let silent = "is a Some(Silent) None";
+    assert_eq!(rig.after(0.2).await, [silent]);
+    rig.orders(HelperOrder::InView(None));
+    rig.after(20.0).await;
+    let times = |line: &str| {
+        let paper = rig.written.paper();
+        let times = paper.lines.iter().filter(|(_, one)| one == line);
+        times.filter_map(|(time, _)| *time).collect::<Vec<_>>()
+    };
+    let before = times(silent).len();
+    rig.views("a");
+    rig.after(0.01).await;
+    assert_eq!(times(silent).len(), before + 1);
+    let lists = times("listed a:Silent").len();
+    rig.orders(HelperOrder::List);
+    rig.after(0.01).await;
+    assert_eq!(times("listed a:Silent").len(), lists + 1);
+}
+
+/// Without a connection nothing waits for the process, so it is asked again, ever more
+/// rarely.
+#[tokio::test(start_paused = true)]
+async fn a_process_whose_places_others_have_taken_is_asked_ever_more_rarely() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.after(1.0).await;
+    rig.play.of("a", |one| one.is_full = true);
+    sleep(Duration::from_secs(3600)).await;
+    let asked = rig.play.count("status a");
+    assert!((20..70).contains(&asked), "{asked}");
+    assert_eq!(rig.listed(), "listed a:Silent");
+    rig.play.of("a", |one| one.is_full = false);
+    rig.after(75.0).await;
+    assert_eq!(rig.listed(), "listed a:Active");
+    // It begins anew after an answer.
+    rig.play.of("a", |one| one.is_full = true);
+    let asked = rig.play.count("status a");
+    rig.after(35.0).await;
+    assert!(rig.play.count("status a") >= asked + 3);
+}
+
+/// What a session said a moment ago is as good as an answer, but not for its screen.
+#[tokio::test(start_paused = true)]
+async fn a_list_takes_the_last_answer_and_a_screen_asks_at_once() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.after(0.5).await;
+    let lists = || {
+        let paper = rig.written.paper();
+        let listed = paper.lines.iter();
+        listed.filter(|(_, line)| line == "listed a:Active").count()
+    };
+    let before = lists();
+    rig.orders(HelperOrder::List);
+    rig.after(0.01).await;
+    assert_eq!(lists(), before + 1);
+    assert_eq!(rig.play.count("status a"), 1);
+    rig.views("a");
+    let lines = rig.after(0.01).await;
+    assert_eq!(rig.play.count("status a"), 2);
+    assert_eq!(lines[0], "is a Some(Active) Some(\"483921\")");
+}
+
+/// The real helpers over a socket that accepts nothing, as one of a stopped process. The
+/// old way had filled its queue after 264 seconds.
+#[tokio::test(start_paused = true)]
+async fn the_app_itself_never_fills_the_queue_of_a_session_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let place = |name: &str| dir.path().join(name);
+    let run = place("run");
+    let helpers = RealHelpers::for_tests(place("none"), &run, &place("key"), &place("audit"));
+    let stopped = Stopped::new(&run);
+    let (written, orders) = (Written::default(), Arc::<Orders>::default());
+    let task = HelpersTask::new(helpers, written.clone(), orders.clone(), false);
+    #[allow(clippy::disallowed_methods)] // The test ends with it.
+    let task = tokio::spawn(task.run());
+    let last = |what: &str| {
+        let paper = written.paper();
+        let mut lines = paper.lines.iter().rev().map(|(_, line)| line.clone());
+        lines.find(|line| line.starts_with(what))
+    };
+    // In connections this is more than ten times as long.
+    for _ in 0..60 {
+        assert!(orders.gives(HelperOrder::InView(None)).is_none());
+        sleep(Duration::from_secs(20)).await;
+        let view = HelperOrder::InView(Some(name("a")));
+        assert!(orders.gives(view).is_none());
+        assert!(orders.gives(HelperOrder::End(name("a"))).is_none());
+        sleep(Duration::from_secs(40)).await;
+        assert!(!task.is_finished());
+        assert_eq!(last("over"), None);
+    }
+    assert_eq!(last("listed").unwrap(), "listed a:Silent");
+    assert_eq!(last("end").unwrap(), "end a Err(NoAnswer)");
+    assert_eq!(last("is a").unwrap(), "is a Some(Silent) None");
+    // One more for the look that found it.
+    let most = CONNECTIONS + 1;
+    let taken = stopped.goes();
+    assert!((1..=most).contains(&taken), "{taken} connections");
+    // The connection that was waited on has ended, and now nobody listens.
+    sleep(Duration::from_secs(30)).await;
+    assert_eq!(last("over").unwrap(), "over a");
+    assert_eq!(last("listed").unwrap(), "listed");
+    task.abort();
+}
+
+/// What listens under the name `a` and takes no connection.
+#[cfg(unix)]
+struct Stopped(std::os::unix::net::UnixListener);
+
+#[cfg(unix)]
+impl Stopped {
+    fn new(run: &std::path::Path) -> Self {
+        let run = reach_client::ipc::LocalSockets::at(run)
+            .runtime_dir()
+            .unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(run.join("a")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        Self(listener)
+    }
+
+    /// Ends like a process that is killed, and gives how many connections waited.
+    fn goes(self) -> usize {
+        let mut count = 0;
+        loop {
+            match self.0.accept() {
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return count,
+                _ => count += 1,
+            }
+        }
+    }
+}
+
+/// A pipe of which there is one instance, and nobody at it. A client has it as soon as it
+/// opens it, and the next finds all of them taken, which Windows tells from a pipe that is
+/// not there.
+#[cfg(windows)]
+struct Stopped(tokio::net::windows::named_pipe::NamedPipeServer);
+
+#[cfg(windows)]
+impl Stopped {
+    fn new(run: &std::path::Path) -> Self {
+        let sockets = reach_client::ipc::LocalSockets::at(run);
+        let pipe = sockets.endpoint_name("a").unwrap();
+        let pipe = format!(r"\\.\pipe\{pipe}");
+        let pipe = tokio::net::windows::named_pipe::ServerOptions::new()
+            .first_pipe_instance(true)
+            .create(pipe);
+        Self(pipe.unwrap())
+    }
+
+    fn goes(self) -> usize {
+        drop(self.0);
+        1
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -748,14 +1114,19 @@ async fn a_start_that_was_given_up_leaves_no_session() {
     assert_eq!(rig.play.count("gave up anna-3fa9"), 1);
     // By another one.
     rig.starts(2);
+    rig.orders(HelperOrder::CancelStart { number: 1 });
     rig.after(0.1).await;
+    assert_eq!(rig.play.count("gave up anna-3fa9"), 1, "that was another");
     rig.starts(3);
     rig.after(0.1).await;
     assert_eq!(rig.play.count("gave up anna-3fa9"), 2);
     // Just when it had succeeded.
     rig.written.paper().wants_no_start = true;
     rig.play.change(|world| world.starts.push_back(Ok(CODE)));
-    assert_eq!(rig.after(0.1).await, ["started 3 anna-3fa9 483921"]);
+    assert_eq!(
+        rig.after(0.1).await,
+        ["started 3 anna-3fa9 483921", "end anna-3fa9 Ok(())"]
+    );
     assert_eq!(rig.play.count("end anna-3fa9"), 1);
 }
 
@@ -820,6 +1191,44 @@ async fn the_entered_pair_is_gone_after_the_answer_the_cancel_and_the_next_check
     let stored = format!("store {OTHER} Some(\"{TOKEN}\")");
     assert_eq!(rig.after(0.1).await.last(), Some(&stored));
     has_nothing_of(&rig, 3).await;
+}
+
+/// An order to drop can take the place of one before it.
+#[tokio::test(start_paused = true)]
+async fn what_was_entered_before_the_dropped_one_goes_as_well() {
+    let rig = Rig::new();
+    checks(&rig, 1, ONE);
+    rig.after(0.1).await;
+    rig.orders(HelperOrder::Drop { number: 2 });
+    rig.after(0.1).await;
+    has_nothing_of(&rig, 1).await;
+    // And what came after it stays.
+    checks(&rig, 3, ONE);
+    rig.after(0.1).await;
+    rig.orders(HelperOrder::Drop { number: 2 });
+    rig.orders(HelperOrder::StoreUnchecked { number: 3 });
+    let stored = format!("store {ONE} Some(\"{TOKEN}\")");
+    assert_eq!(rig.after(0.1).await.last(), Some(&stored));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relay_is_asked_once_at_a_time_and_only_about_what_is_entered() {
+    let rig = Rig::new();
+    checks(&rig, 1, ONE);
+    rig.after(0.1).await;
+    rig.orders(HelperOrder::Again { number: 1 });
+    rig.after(0.1).await;
+    let asked = || rig.play.count(&format!("check {ONE}"));
+    assert_eq!(asked(), 1);
+    let not_asked = Checked::NotAsked(Trouble::NoAnswer);
+    rig.play.change(|world| world.checks.push_back(not_asked));
+    rig.after(0.1).await;
+    rig.orders(HelperOrder::Again { number: 9 });
+    rig.after(0.1).await;
+    assert_eq!(asked(), 1);
+    rig.orders(HelperOrder::Again { number: 1 });
+    rig.after(0.1).await;
+    assert_eq!(asked(), 2);
 }
 
 #[tokio::test(start_paused = true)]
@@ -957,6 +1366,42 @@ async fn records_are_shown_as_far_as_the_process_has_named_them() {
     rig.play.of("a", |one| one.has = HasLog::Of(4));
     assert_eq!(rig.after(5.0).await, stopped);
     assert_eq!(rig.play.count("log a"), asked, "it is read on");
+}
+
+/// Also if there is much of it that was named before.
+#[tokio::test(start_paused = true)]
+async fn a_log_is_read_on_only_while_somebody_sees_it() {
+    let rig = Rig::new();
+    let many = std::iter::once(opened()).chain((0..9).map(|_| command("sh")));
+    at_work(&rig.play, "a", many, 10);
+    let orders = rig.orders.clone();
+    rig.play.change(|world| {
+        world.at_once = Some(1);
+        world.at_read = Some(Box::new(move || {
+            assert!(orders.gives(HelperOrder::InView(None)).is_none());
+            // It is taken before the thread of the disk says that it is done.
+            std::thread::sleep(Duration::from_millis(100));
+        }));
+    });
+    rig.views("a");
+    rig.after(5.0).await;
+    assert_eq!(rig.play.count("read a"), 1);
+    rig.views("a");
+    let lines = rig.after(0.1).await;
+    assert_eq!(lines.last().unwrap(), "records a [9]");
+}
+
+/// Not with the next question of each second.
+#[tokio::test(start_paused = true)]
+async fn an_approval_brings_the_log_at_once() {
+    let rig = Rig::new();
+    at_work(&rig.play, "a", [opened()], 1);
+    rig.play.of("a", |one| one.state = State::Pending);
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.play.of("a", |one| one.state = State::Active);
+    let lines = rig.after(0.05).await;
+    assert_eq!(lines.last().unwrap(), "records a [0]", "{lines:?}");
 }
 
 #[tokio::test(start_paused = true)]
@@ -1167,8 +1612,10 @@ async fn a_closing_record_while_the_session_is_active_stops_the_log() {
     let rig = Rig::new();
     at_work(&rig.play, "a", [opened(), closed("host disconnected")], 2);
     rig.views("a");
-    let lines = rig.after(5.0).await;
     let stops = "log stops a /logs/a.jsonl";
+    let lines = rig.after(0.1).await;
+    assert_eq!(lines.last().unwrap(), stops, "it is asked at once");
+    let lines = rig.after(5.0).await;
     assert_eq!(lines[1..], ["log a One", "records a [0]", stops]);
     // Nor is it the reason of the end.
     rig.play.is_gone("a");
@@ -1303,6 +1750,227 @@ async fn an_end_that_was_ordered_is_answered_as_it_was() {
     rig.play.change(|world| world.notes.insert(name("a"), note));
     rig.orders(HelperOrder::End(name("a")));
     assert_eq!(rig.after(0.4).await.last().unwrap(), other);
+    assert_eq!(rig.play.count("wait a"), 0, "its note says so");
+}
+
+/// The wait for the approval can come to nothing while the session goes on.
+#[tokio::test(start_paused = true)]
+async fn a_wait_that_was_turned_away_or_cut_off_is_no_end() {
+    for (kind, said) in [
+        (ErrorKind::Busy, "the session process is busy"),
+        (ErrorKind::BadRequest, "no such request"),
+        (ErrorKind::Lost, ""),
+    ] {
+        let rig = Rig::new();
+        rig.play.has("a", played(State::Pending));
+        rig.play
+            .of("a", |one| one.wait_fails = Some((kind, said.to_owned())));
+        rig.views("a");
+        let lines = rig.after(1.5).await;
+        let over = lines
+            .iter()
+            .any(|line| line.contains("over") || line.contains("waited"));
+        assert!(!over, "{kind:?}: {lines:?}");
+        assert_eq!(rig.play.count("wait a"), 2, "it is asked again");
+        rig.play.of("a", |one| one.state = State::Active);
+        let lines = rig.after(0.1).await;
+        assert!(lines.contains(&"waited a Approved".to_owned()), "{kind:?}");
+    }
+}
+
+/// Looking for the reason can take ten seconds, and its row is no session any more.
+#[tokio::test(start_paused = true)]
+async fn a_session_leaves_the_list_before_its_reason_is_known() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.views("a");
+    rig.after(1.9).await;
+    assert_eq!(rig.listed(), "listed a:Active");
+    rig.play.of("a", |one| {
+        (one.state, one.is_slow_to_say_why) = (State::Ended, true);
+    });
+    let lines = rig.after(4.1).await;
+    assert!(!lines.contains(&"over a".to_owned()), "{lines:?}");
+    assert_eq!(rig.listed(), "listed");
+    // And no look waits for it.
+    let lists = || rig.written.paper().lines.len();
+    let before = lists();
+    rig.orders(HelperOrder::List);
+    rig.after(0.01).await;
+    assert_eq!(lists(), before + 1);
+}
+
+/// Its log is another's too, and the one before has said all that it will.
+#[tokio::test(start_paused = true)]
+async fn another_session_of_the_name_is_not_asked_for_the_last_records() {
+    let rig = Rig::new();
+    at_work(&rig.play, "a", [opened()], 1);
+    rig.views("a");
+    rig.after(0.5).await;
+    let asked = rig.play.count("log a");
+    at_work(&rig.play, "a", [opened(), command("sh")], 2);
+    rig.play.of("a", |one| one.code = *b"000000");
+    rig.play.of("a", |one| one.is_slow_to_name = true);
+    let lines = rig.after(0.55).await;
+    assert_eq!(lines.last().unwrap(), "over a", "{lines:?}");
+    assert!(
+        rig.play.count("log a") <= asked + 1,
+        "the one of each second"
+    );
+    assert!(!lines.contains(&"records a [1]".to_owned()));
+}
+
+/// Nobody would see them.
+#[tokio::test(start_paused = true)]
+async fn the_last_records_are_asked_for_only_if_they_are_seen() {
+    for was_approved in [true, false] {
+        let rig = Rig::new();
+        at_work(&rig.play, "a", [opened()], 1);
+        if !was_approved {
+            rig.play.of("a", |one| one.state = State::Pending);
+        }
+        rig.views("a");
+        rig.after(0.5).await;
+        if was_approved {
+            rig.orders(HelperOrder::InView(None));
+            rig.after(0.1).await;
+        }
+        let asked = rig.play.count("log a");
+        rig.play.of("a", |one| one.state = State::Ended);
+        let lines = rig.after(3.0).await;
+        assert_eq!(lines.last().unwrap(), "over a", "{lines:?}");
+        assert!(!lines.contains(&"log a None".to_owned()));
+        assert_eq!(rig.play.count("log a"), asked, "{was_approved}");
+    }
+}
+
+/// Once it is closed there is no more of it, also if its last record is missing.
+#[tokio::test(start_paused = true)]
+async fn a_closed_log_is_not_asked_for_again() {
+    for has in [HasLog::Closed(1), HasLog::NotNow] {
+        let rig = Rig::new();
+        at_work(&rig.play, "a", [opened()], 1);
+        rig.views("a");
+        rig.after(0.5).await;
+        rig.play.of("a", |one| one.is_slow_to_say_how = true);
+        rig.after(1.0).await;
+        let asked = rig.play.count("log a");
+        rig.play.of("a", |one| {
+            (one.state, one.is_slow_to_say_how) = (State::Ended, false);
+            one.has = has;
+        });
+        rig.after(0.1).await;
+        rig.play.of("a", |one| one.state = State::Ended);
+        let lines = rig.after(1.0).await;
+        assert!(lines.contains(&"over a".to_owned()), "{lines:?}");
+        assert!(rig.play.count("log a") <= asked + 2, "{}", asked);
+    }
+}
+
+/// It had no place for the question, which is no word about the end.
+#[tokio::test(start_paused = true)]
+async fn that_a_process_is_busy_is_no_reason_of_an_end() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.play.of("a", |one| {
+        one.state = State::Ended;
+        one.wait_fails = Some((ErrorKind::Busy, "the session process is busy".into()));
+    });
+    let lines = rig.after(1.5).await;
+    assert_eq!(lines.last().unwrap(), "over a", "{lines:?}");
+}
+
+/// The reason is known, and only the last records are waited for.
+#[tokio::test(start_paused = true)]
+async fn a_reason_that_is_known_is_told_within_a_second() {
+    let rig = Rig::new();
+    at_work(&rig.play, "a", [opened()], 1);
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.play.of("a", |one| {
+        (one.state, one.is_slow_to_name) = (State::Ended, true);
+        one.why = (ErrorKind::Lost, "the host ended the session".to_owned());
+    });
+    let lines = rig.after(2.0).await;
+    assert_eq!(lines.last().unwrap(), "over a ByHost None", "{lines:?}");
+}
+
+/// What was asked before the host came is not told while it is there.
+#[tokio::test(start_paused = true)]
+async fn a_look_that_polling_ends_is_not_told() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.after(1.0).await;
+    rig.play.of("a", |one| one.is_stuck = true);
+    rig.after(1.5).await;
+    rig.orders(HelperOrder::Polls(false));
+    rig.after(5.0).await;
+    assert_eq!(rig.listed(), "listed a:Active");
+}
+
+/// An app with administrator rights reads neither note nor log, so it asks the process
+/// before the order, which that would answer alike.
+#[tokio::test(start_paused = true)]
+async fn an_elevated_app_that_ends_a_session_tells_who_was_first() {
+    let over = (ErrorKind::Lost, "the host ended the session".to_owned());
+    for (case, last, ends) in [
+        ("ours", "end a Ok(())", 1),
+        ("the host's", "over a ByHost None", 0),
+    ] {
+        let rig = Rig::over(Play::new(), true);
+        rig.play.has("a", played(State::Active));
+        rig.views("a");
+        rig.after(0.5).await;
+        if case != "ours" {
+            rig.play.of("a", |one| {
+                (one.state, one.why) = (State::Ended, over.clone());
+            });
+        }
+        rig.orders(HelperOrder::End(name("a")));
+        let lines = rig.after(0.1).await;
+        assert_eq!(lines.last().unwrap(), last, "{lines:?}");
+        assert!(!lines.iter().any(|line| line.starts_with("waited")));
+        assert_eq!(rig.play.count("end a"), ends);
+    }
+    // One that does not say is told to end all the same.
+    let rig = Rig::over(Play::new(), true);
+    rig.play.has("a", played(State::Active));
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.play.of("a", |one| one.is_stuck = true);
+    rig.orders(HelperOrder::End(name("a")));
+    rig.after(0.9).await;
+    assert_eq!(rig.play.count("end a"), 0);
+    rig.after(0.2).await;
+    assert_eq!(rig.play.count("end a"), 1);
+    // Who waits for the approval is waiting already.
+    let rig = Rig::over(Play::new(), true);
+    rig.play.has("a", played(State::Pending));
+    rig.play.of("a", |one| one.is_slow_to_say_why = true);
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.play.of("a", |one| one.state = State::Active);
+    rig.after(1.0).await;
+    rig.orders(HelperOrder::End(name("a")));
+    rig.after(0.1).await;
+    assert_eq!(rig.play.count("wait a"), 1);
+    // Nor is one asked first that is known not to answer, or whose end nobody reads.
+    for is_seen in [true, false] {
+        let rig = Rig::over(Play::new(), true);
+        rig.play.has("a", played(State::Active));
+        if is_seen {
+            rig.views("a");
+            rig.after(0.5).await;
+            rig.play.of("a", |one| one.is_stuck = true);
+        }
+        rig.after(12.0).await;
+        rig.orders(HelperOrder::End(name("a")));
+        rig.after(0.1).await;
+        assert_eq!(rig.play.count("end a"), 1, "{is_seen}");
+        assert_eq!(rig.play.count("wait a"), 0, "{is_seen}");
+    }
 }
 
 /// It can be saying something at the moment when another one gets its name.
@@ -1335,4 +2003,7 @@ async fn a_start_ends_what_had_its_name_before() {
     rig.starts(1);
     let lines = rig.after(0.1).await;
     assert_eq!(lines, ["over anna-3fa9", "started 1 anna-3fa9 483921"]);
+    // Nothing of it is left: the new one is asked how it is, and waited for.
+    rig.after(0.5).await;
+    assert_eq!(rig.play.open("anna-3fa9"), 1);
 }

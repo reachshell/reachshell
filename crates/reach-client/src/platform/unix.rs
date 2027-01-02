@@ -179,8 +179,9 @@ impl Place {
         Ok(self.0.join(name).display().to_string())
     }
 
-    /// The names of the sockets something listens on.
-    pub(crate) fn list(&self) -> Result<Vec<String>, IpcError> {
+    /// The names of the sockets something listens on, but for these, which it leaves
+    /// alone.
+    pub(crate) fn list(&self, known: &[String]) -> Result<Vec<String>, IpcError> {
         self.prepare()?;
         let mut names = Vec::new();
         for entry in fs::read_dir(&self.0)? {
@@ -189,6 +190,7 @@ impl Place {
                 continue;
             };
             if validate_name(&name).is_ok()
+                && !known.contains(&name)
                 && entry.file_type()?.is_socket()
                 && knock(&entry.path()).is_ok()
             {

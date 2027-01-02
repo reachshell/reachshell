@@ -159,7 +159,7 @@ Once a relay is stored, "Give help" goes straight to `Prepare`.
 | pending | waiting for approval | yes, leads to `Code` | yes |
 | active | connected | yes, leads to `Work` | yes |
 | ended | the row goes, unless the session is in view | – | – |
-| busy, no answer, an answer that cannot be read | does not answer; asked again at the next round | no | yes |
+| busy, no answer, an answer that cannot be read | does not answer; asked again at the next round, without an answer only once its connection has ended | no | yes |
 | elevated (Windows, an app without these rights) | runs with administrator rights, and that only the app started as administrator can end it | no | no |
 
 A session process has its name before it has a code, so one that is still connecting is listed and "does not answer" for that time; its `EndSession` waits as well. `EndSession` on Start stays on Start, and the row says that the session is being ended. `HelperEnded` is only for the session in view.

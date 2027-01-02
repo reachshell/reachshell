@@ -18,16 +18,16 @@ use reach_client::start::StartError;
 use reach_client::{Checked, Trouble};
 use reach_proto::setup::RelaySetup;
 use reach_text::shown_line;
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
-use tokio::time::{Instant, sleep_until, timeout};
+use tokio::time::{Instant, sleep_until};
 use zeroize::Zeroizing;
 
 use super::name::session_name;
 use super::session::{Invited, Said, Session, ToModel, Voice, Wants, digits};
 use super::{
-    END_ANSWERS_WITHIN, HelperOrder, HelperReport, Helpers, ID_CHARS, ID_CHARS_AGAIN, Listed,
-    SessionName, SessionState, StartFailed,
+    HelperOrder, HelperReport, Helpers, ID_CHARS, ID_CHARS_AGAIN, Listed, Orders, SessionName,
+    SessionState, StartFailed,
 };
 
 /// How often sessions are looked for.
@@ -36,18 +36,10 @@ pub(super) const LIST_EVERY: Duration = Duration::from_secs(2);
 /// one that does not answer.
 const ROUND_WITHIN: Duration = Duration::from_secs(1);
 
-/// Orders that wait for the task, which takes them before anything else and never waits
-/// while it does. A press of a person gives three at most, and so does a report; only
-/// "End and close" gives one for each session, and those leave room for the others. So a
-/// full channel means that nothing takes them, and then each is answered as lost.
-pub(crate) const HELPER_ORDERS: usize = 64;
-/// The places that orders to end a session leave free.
-pub(crate) const NOT_FOR_ENDS: usize = 8;
-
 pub(crate) struct HelpersTask<H: Helpers, M> {
     helpers: Arc<H>,
     model: M,
-    orders: mpsc::Receiver<HelperOrder>,
+    orders: Arc<Orders>,
     /// Whether the app has administrator rights.
     elevated: bool,
 
@@ -106,17 +98,10 @@ enum Done {
     },
     /// This session is over, and the model knows.
     Over(u64),
-    /// A session that nobody waited for was told to end.
-    Ended,
 }
 
 impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
-    pub(crate) fn new(
-        helpers: H,
-        model: M,
-        orders: mpsc::Receiver<HelperOrder>,
-        elevated: bool,
-    ) -> Self {
+    pub(crate) fn new(helpers: H, model: M, orders: Arc<Orders>, elevated: bool) -> Self {
         Self {
             helpers: Arc::new(helpers),
             model,
@@ -135,17 +120,14 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
         }
     }
 
-    /// Ends when nobody can give an order any more.
+    /// Ends with the runtime, or by a panic.
     pub(crate) async fn run(mut self) {
-        let has_said = self.has_said.clone();
+        let (has_said, orders) = (self.has_said.clone(), self.orders.clone());
         loop {
             let (_, round) = self.round;
             tokio::select! {
                 biased;
-                order = self.orders.recv() => match order {
-                    Some(order) => self.takes(order),
-                    None => return,
-                },
+                order = orders.next() => self.takes(order),
                 Some(done) = self.doing.join_next(), if !self.doing.is_empty() => match done {
                     Ok(done) => self.has_done(done),
                     // It was given up.
@@ -167,7 +149,6 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
             HelperOrder::List => self.looks(),
             HelperOrder::Polls(polls) => {
                 self.polls = polls;
-                self.looks_at = Instant::now();
                 if !polls {
                     self.round.1 = None;
                 }
@@ -187,8 +168,9 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
                     None => self.model.not_stored(),
                 }
             }
+            // What was entered before that is given up as well.
             HelperOrder::Drop { number } => {
-                drop(self.entered.take_if(|entered| entered.number == number));
+                drop(self.entered.take_if(|entered| entered.number <= number));
             }
             HelperOrder::Start {
                 number,
@@ -233,9 +215,7 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
                     self.wants_of(name, wants);
                 }
             }
-            HelperOrder::End(name) => {
-                self.wants_of(name, |wants| wants.ends = wants.ends.saturating_add(1));
-            }
+            HelperOrder::End(name) => self.ends(name),
         }
     }
 
@@ -253,12 +233,11 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
             Done::Checked(number, outcome) => self.is_checked(number, outcome),
             Done::Started { number, result } => self.has_started(number, result),
             Done::Over(id) => self.sessions.retain(|one| one.id != id),
-            Done::Ended => {}
         }
     }
 
-    /// Looks for sessions, if the look before has come to its end. If the disk holds that
-    /// up, those that are known are asked all the same.
+    /// Looks for sessions that are not known, if the look before has come to its end. If
+    /// the disk holds that up, those that are known are asked all the same.
     fn looks(&mut self) {
         self.looks_at = Instant::now() + LIST_EVERY;
         if self.is_listing {
@@ -267,8 +246,9 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
         }
         self.is_listing = true;
         let helpers = self.helpers.clone();
+        let known: Vec<_> = self.sessions.iter().map(|one| one.name).collect();
         self.doing
-            .spawn(async move { Done::Listed(helpers.list().await) });
+            .spawn(async move { Done::Listed(helpers.list(&known).await) });
     }
 
     fn asks_all(&mut self) {
@@ -399,19 +379,17 @@ impl<H: Helpers, M: ToModel> HelpersTask<H, M> {
                 return;
             }
         };
-        if is_wanted {
-            self.forgets(name);
-            if self.model.started(number, name, digits(invited.code)) {
-                self.follows(name, Some(invited), Wants::default());
-                return;
-            }
+        self.forgets(name);
+        if is_wanted && self.model.started(number, name, digits(invited.code)) {
+            self.follows(name, Some(invited), Wants::default());
+            return;
         }
         // Nobody has heard of it, and nobody would end it.
-        let helpers = self.helpers.clone();
-        self.doing.spawn(async move {
-            let _ = timeout(END_ANSWERS_WITHIN, helpers.end(name)).await;
-            Done::Ended
-        });
+        self.ends(name);
+    }
+
+    fn ends(&mut self, name: SessionName) {
+        self.wants_of(name, |wants| wants.ends = wants.ends.saturating_add(1));
     }
 
     /// A session of that name is over, since another one has it. What is still heard of it
@@ -505,4 +483,69 @@ pub(crate) enum Lost {
     Report(HelperReport),
     /// What was to be stored is not.
     Store,
+}
+
+#[cfg(test)]
+mod tests {
+    use reach_proto::ids::RelayUrl;
+
+    use super::super::tests::{CODE, Play, Written, name};
+    use super::*;
+
+    fn over(play: &Play, written: &Written) -> HelpersTask<Play, Written> {
+        HelpersTask::new(play.clone(), written.clone(), Arc::default(), false)
+    }
+
+    /// A start can have succeeded, and a relay answered, at the moment when the next one
+    /// takes its place.
+    #[tokio::test(start_paused = true)]
+    async fn what_came_of_the_one_before_is_not_taken_for_this_one() {
+        let (play, written) = (Play::new(), Written::default());
+        let mut task = over(&play, &written);
+        let waits = || tokio::task::spawn(std::future::pending::<()>()).abort_handle();
+        task.starts = Some((2, waits()));
+        // One that had the name. An order to end it would be for that.
+        task.follows(name("a"), None, Wants::default());
+        task.has_started(1, Err(StartFailed::Silent));
+        let invited = Invited {
+            session_id: String::new(),
+            host_key: String::new(),
+            code: CODE,
+        };
+        task.has_started(1, Ok((name("a"), invited)));
+        assert!(matches!(task.starts, Some((2, _))));
+
+        let setup = RelaySetup {
+            relay: RelayUrl::parse("ws://127.0.0.1:1").unwrap(),
+            access_token: None,
+        };
+        task.entered = Some(Entered {
+            number: 2,
+            setup: Arc::new(setup),
+            asks: None,
+        });
+        task.is_checked(1, Checked::Registered);
+        task.is_checked(1, Checked::NotARelay);
+        assert!(task.entered.is_some());
+        assert_eq!(written.lines(), ["over a"]);
+        // Nobody would end the session of the start that nobody waits for.
+        let sessions = task.sessions.iter();
+        let sessions = sessions.map(|one| (one.id, one.wants.borrow().ends));
+        assert_eq!(sessions.collect::<Vec<_>>(), [(2, 1)]);
+    }
+
+    /// On a thread of its own, its task can be telling the model something at that moment.
+    #[tokio::test(start_paused = true)]
+    async fn a_session_whose_name_another_one_gets_has_no_voice_any_more() {
+        let written = Written::default();
+        let mut task = over(&Play::new(), &written);
+        let one = name("a");
+        task.follows(one, None, Wants::default());
+        let voice = task.sessions[0].voice.clone();
+        task.forgets(one);
+        assert!(task.sessions.is_empty());
+        let outcome = crate::helping::Waited::Approved;
+        voice.says(HelperReport::Waited { name: one, outcome });
+        assert_eq!(written.lines(), ["over a"]);
+    }
 }

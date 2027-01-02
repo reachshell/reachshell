@@ -401,9 +401,9 @@ impl Place {
         Ok(format!("{}{name}", self.prefix(&own_sid()?)))
     }
 
-    /// The names of this user's pipes. Another user can create a pipe that is
+    /// The names of this user's pipes, but for these. Another user can create a pipe that is
     /// listed here; connecting to it is refused.
-    pub(crate) fn list(&self) -> Result<Vec<String>, IpcError> {
+    pub(crate) fn list(&self, known: &[String]) -> Result<Vec<String>, IpcError> {
         let prefix = self.prefix(&own_sid()?);
         let mut names = Vec::new();
         for entry in std::fs::read_dir(PIPES)? {
@@ -413,6 +413,7 @@ impl Place {
                 .to_str()
                 .and_then(|pipe| pipe.strip_prefix(&prefix))
                 && validate_name(name).is_ok()
+                && !known.iter().any(|one| one == name)
             {
                 names.push(name.to_owned());
             }
@@ -733,7 +734,7 @@ mod tests {
                 .await;
             assert!(matches!(bound, Err(IpcError::Unlabelled)), "{case}");
             // Nothing is left of it, and the name is free.
-            assert!(place.list().unwrap().is_empty(), "{case}");
+            assert!(place.list(&[]).unwrap().is_empty(), "{case}");
         }
         place.bind("one").await.unwrap();
     }

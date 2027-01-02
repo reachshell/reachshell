@@ -2,9 +2,15 @@
 //! process that never answers holds up nothing else.
 //!
 //! It asks the session process how it is, waits for the approval, reads the log while the
-//! session is in view, and finds out why it ended. Each of these questions is open once at
-//! most, each has a limit, and what blocks on the disk is on a thread for that, of which
-//! there is one at most.
+//! session is in view, ends it when told to, and finds out why it ended.
+//!
+//! - **A question is asked once and then waited for.** Each of the four is open once at
+//!   most, on a connection of its own that is kept until the process answers or is gone. So
+//!   a process that is only stopped has [`CONNECTIONS`] of them at most, however long that
+//!   lasts, and "nobody listens" keeps its meaning. What is late is told as no answer, and
+//!   waited for all the same.
+//! - **Only the disk takes a thread**, one for the log at most, and one for the note at the
+//!   end. A question that is open takes none.
 
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -30,14 +36,20 @@ use crate::view::inputs_of;
 pub(super) const STATUS_EVERY: Duration = Duration::from_secs(1);
 /// How often its log is read on.
 pub(super) const LOG_EVERY: Duration = Duration::from_secs(1);
-/// The longest time until a process that did not answer is asked again. On macOS each
-/// question to a process that is stopped takes one of 128 places until it goes on.
+/// The most connections to one session process that are open: for how it is, for the
+/// approval, for its log and for its end.
+pub(super) const CONNECTIONS: usize = 4;
+/// The longest time until a process is asked again to which there was no connection, since
+/// all its places were taken.
 const ASKED_AGAIN_WITHIN: Duration = Duration::from_secs(60);
-/// How long a question is waited for: as long as it has to be sent, and then to be
-/// answered.
-const ANSWERS_WITHIN: Duration = IPC_REQUEST_TIMEOUT.saturating_mul(2);
+/// How long it can take to say how it is until it is one that does not answer. It is waited
+/// for after that as well.
+const ANSWERS_WITHIN: Duration = IPC_REQUEST_TIMEOUT;
 /// How long a step on the disk is waited for.
 const DISK_WITHIN: Duration = Duration::from_secs(30);
+/// How long an app with administrator rights asks whether a session is over already, before
+/// it ends it.
+const IS_OVER_WITHIN: Duration = Duration::from_secs(1);
 /// How long the screen stays as it is while the reason of an end is looked for.
 const END_IS_TOLD_WITHIN: Duration = Duration::from_secs(1);
 /// How long that is looked for.
@@ -224,12 +236,19 @@ pub(super) struct Session<H: Helpers, M> {
     was_in_view: bool,
     was_approved: bool,
     status: Question,
-    /// How long after the next answer that does not come it is asked again.
+    /// When it is one that does not answer, if it has not said how it is by then. None if
+    /// it is one, or is not asked.
+    silent_at: Option<Instant>,
+    /// How long after there was no connection it is asked again.
     patience: Duration,
     wait: Question,
     /// How often it was told to end, as far as that was answered.
     ends_answered: u64,
     end_is_open: bool,
+    /// Until when that has to be answered.
+    end_by: Option<Instant>,
+    /// Until when it is asked first whether it is over already. None if it is not.
+    ends_at: Option<Instant>,
 
     log: Log<H::Log>,
     reading: Question,
@@ -266,10 +285,13 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
             was_in_view: false,
             was_approved: false,
             status: Question::new(),
+            silent_at: None,
             patience: STATUS_EVERY,
             wait: Question::new(),
             ends_answered: 0,
             end_is_open: false,
+            end_by: None,
+            ends_at: None,
             log: Log::Unknown,
             reading: Question::new(),
             path: shown_line(""),
@@ -289,6 +311,7 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
     async fn until_its_end(&mut self) -> End {
         self.takes_what_is_wanted();
         loop {
+            self.says_what_is_late();
             self.asks();
             let due = self.due();
             tokio::select! {
@@ -314,19 +337,68 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
 
     fn takes_what_is_wanted(&mut self) {
         let wants = *self.wants.borrow_and_update();
+        let now = Instant::now();
+        let is_late = self.status.is_open && self.silent_at.is_none();
         if wants.in_view && !self.is_shown {
-            let now = Instant::now();
             for question in [&mut self.status, &mut self.wait, &mut self.reading] {
                 question.at = now;
+            }
+            self.is_shown = true;
+            if is_late {
+                self.says_its_state(None);
             }
         }
         self.was_in_view |= wants.in_view;
         self.is_shown = wants.in_view;
-        // What it said a moment ago is as good as an answer now, and one that did not
-        // answer is not asked each time.
-        let is_known = !self.status.is_open && !self.status.is_due();
+        if wants.ends > self.ends_answered && self.end_by.is_none() {
+            self.end_by = Some(now + END_ANSWERS_WITHIN);
+            // The process answers the order alike if the other person was first. Then its
+            // note says so, or its log, and such an app reads neither.
+            let is_seen = self.was_in_view && self.state == SessionState::Active;
+            if self.elevated && is_seen && !self.wait.is_open {
+                self.ends_at = Some(now + IS_OVER_WITHIN);
+                self.waits();
+            }
+        }
+        // What it said a moment ago is as good as an answer now, and of one that does not
+        // answer nothing else is known.
+        let is_known = is_late || !self.status.is_open && !self.status.is_due();
         if wants.round > self.said.borrow().round && is_known {
             self.says_how_it_is(Some(self.state));
+        }
+    }
+
+    /// To who sees it.
+    fn says_its_state(&self, code: Option<[u8; 6]>) {
+        if self.is_shown {
+            self.voice.says(HelperReport::State {
+                name: self.name,
+                state: Some(self.state),
+                code: code.map(digits),
+            });
+        }
+    }
+
+    /// Nobody is left waiting for an answer that does not come. The question stays open.
+    fn says_what_is_late(&mut self) {
+        let now = Instant::now();
+        if self.silent_at.take_if(|at| *at <= now).is_some() {
+            self.state = SessionState::Silent;
+            self.says_its_state(None);
+            self.says_how_it_is(Some(self.state));
+        }
+        self.ends_at.take_if(|at| *at <= now);
+        if self.end_by.is_some_and(|by| by <= now) {
+            self.does_not_end(EndFailed::NoAnswer);
+        }
+    }
+
+    /// It was told to end, and did not. Nothing is said if that was said already.
+    fn does_not_end(&mut self, why: EndFailed) {
+        if self.end_by.take().is_some() {
+            self.ends_answered = self.wanted().ends;
+            let (name, result) = (self.name, Err(why));
+            self.voice.says(HelperReport::EndAnswered { name, result });
         }
     }
 
@@ -357,7 +429,7 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
             && matches!(self.log, Log::Unknown | Log::Found(_))
     }
 
-    /// The next time that there is something to ask.
+    /// The next time that there is something to ask, or to say.
     fn due(&self) -> Option<Instant> {
         let waits = self.needs_a_wait() && self.state == SessionState::Pending;
         [
@@ -367,6 +439,9 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
         ]
         .into_iter()
         .filter_map(|(is_needed, question)| question.due().filter(|_| is_needed))
+        .chain(self.silent_at)
+        .chain(self.end_by)
+        .chain(self.ends_at)
         .min()
     }
 
@@ -376,12 +451,12 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
             self.status.is_open = true;
             let (helpers, name) = (self.helpers.clone(), self.name);
             let (sent, after_closing) = (Instant::now(), self.closing.is_some());
+            self.silent_at = Some(sent + ANSWERS_WITHIN);
             self.open.spawn(async move {
-                let result = timeout(ANSWERS_WITHIN, helpers.status(name)).await;
                 Came::Status {
                     sent,
                     after_closing,
-                    result: result.unwrap_or(Err(IpcError::Lost)),
+                    result: helpers.status(name).await,
                 }
             });
         }
@@ -393,17 +468,16 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
         if self.needs_its_log() && self.reading.is_due() {
             self.asks_for_the_log();
         }
-        if self.wanted().ends > self.ends_answered && !self.end_is_open {
+        let is_told_to_end = self.wanted().ends > self.ends_answered;
+        if is_told_to_end && self.ends_at.is_none() && !self.end_is_open {
             self.end_is_open = true;
             let (helpers, name) = (self.helpers.clone(), self.name);
-            self.open.spawn(async move {
-                let result = timeout(END_ANSWERS_WITHIN, helpers.end(name)).await;
-                Came::Ended(result.unwrap_or(Err(IpcError::Lost)))
-            });
+            self.open
+                .spawn(async move { Came::Ended(helpers.end(name).await) });
         }
+        debug_assert!(self.open.len() <= CONNECTIONS, "one for each question");
     }
 
-    /// It has no limit: a person decides.
     fn waits(&mut self) {
         self.wait.is_open = true;
         let (helpers, name) = (self.helpers.clone(), self.name);
@@ -414,10 +488,8 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
     fn asks_for_the_log(&mut self) {
         self.reading.is_open = true;
         let (helpers, name) = (self.helpers.clone(), self.name);
-        self.open.spawn(async move {
-            let named = timeout(ANSWERS_WITHIN, helpers.named_log(name)).await;
-            Came::Named(named.unwrap_or(LogAnswer::NotNow))
-        });
+        self.open
+            .spawn(async move { Came::Named(helpers.named_log(name).await) });
     }
 
     /// Takes what came of a question. Gives the end of the session if it is that.
@@ -429,8 +501,10 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
                 result,
             } => return self.takes_a_status(sent, after_closing, result),
             Came::Wait(result) => {
-                self.wait.is_open = false;
+                (self.wait.is_open, self.ends_at) = (false, None);
                 match result {
+                    // It was asked once more, before its end.
+                    Ok(()) if self.was_approved => {}
                     Ok(()) => {
                         self.was_approved = true;
                         let (name, outcome) = (self.name, Waited::Approved);
@@ -446,15 +520,12 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
             }
             Came::Ended(result) => {
                 self.end_is_open = false;
-                let failed = match result {
+                match result {
                     Ok(()) => return Some(End::ByUs),
                     Err(IpcError::NoSession) => return Some(End::Gone),
-                    Err(IpcError::Protocol) => EndFailed::OtherVersion,
-                    Err(_) => EndFailed::NoAnswer,
-                };
-                self.ends_answered = self.wanted().ends;
-                let (name, result) = (self.name, Err(failed));
-                self.voice.says(HelperReport::EndAnswered { name, result });
+                    Err(IpcError::Protocol) => self.does_not_end(EndFailed::OtherVersion),
+                    Err(_) => self.does_not_end(EndFailed::NoAnswer),
+                }
             }
             Came::Named(answer) => self.takes_a_name(answer),
             Came::Opened(found, named) => self.takes_a_log(found, named),
@@ -481,6 +552,7 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
         result: Result<(State, [u8; 6]), IpcError>,
     ) -> Option<End> {
         self.status.is_open = false;
+        self.silent_at = None;
         let now = Instant::now();
         self.status.at = now.max(sent + STATUS_EVERY);
         let mut told = None;
@@ -499,14 +571,14 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
             }
             Err(IpcError::NoSession) => return Some(End::Gone),
             Err(IpcError::Elevated(_)) => self.state = SessionState::Elevated,
-            Err(_) => {
+            // It has no place for the question, and that may last.
+            Err(IpcError::Unreached) => {
                 self.state = SessionState::Silent;
-                // One that says so at once is only busy.
-                if now - sent >= STATUS_EVERY {
-                    self.status.at = now + self.patience;
-                    self.patience = (self.patience * 2).min(ASKED_AGAIN_WITHIN);
-                }
+                self.status.at = now + self.patience;
+                self.patience = (self.patience * 2).min(ASKED_AGAIN_WITHIN);
             }
+            // It is busy, or its process is gone: then the next question says so.
+            Err(_) => self.state = SessionState::Silent,
         }
         if self.state == SessionState::Active {
             self.was_approved = true;
@@ -515,13 +587,7 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
                 self.stops_the_log();
             }
         }
-        if self.is_shown {
-            self.voice.says(HelperReport::State {
-                name: self.name,
-                state: Some(self.state),
-                code: told.map(digits),
-            });
-        }
+        self.says_its_state(told);
         self.says_how_it_is(Some(self.state));
         None
     }
@@ -692,16 +758,12 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
         }
         // Another one would answer now.
         let has_its_process = !matches!(end, End::Another);
-        let reads = has_its_process
-            && self.is_shown
-            && self.was_approved
-            && !self.elevated
-            && !matches!(self.log, Log::Over);
         if has_its_process {
-            self.hears_the_last(&end, reads, &mut ending).await;
-        }
-        if reads && matches!(self.log, Log::Unknown) {
-            self.has_no_log();
+            let reads = self.is_shown && self.was_approved && !self.elevated;
+            self.hears_the_last(reads, &mut ending).await;
+            if reads && matches!(self.log, Log::Unknown) {
+                self.has_no_log();
+            }
         }
         if let Some(closing) = self.closing.take() {
             if let Record::SessionClosed { reason } = &closing.1 {
@@ -720,15 +782,14 @@ impl<H: Helpers, M: ToModel> Session<H, M> {
     }
 
     /// Takes the answer of who waited for the approval, and the log to its last record.
-    async fn hears_the_last(&mut self, end: &End, reads: bool, ending: &mut Ending) {
+    async fn hears_the_last(&mut self, reads: bool, ending: &mut Ending) {
         let mut asks = if reads { LAST_ASKS } else { 0 };
         loop {
             if !self.reading.is_open && asks > 0 && !matches!(self.log, Log::Over) {
                 asks -= 1;
                 self.asks_for_the_log();
             }
-            let waits = self.wait.is_open && matches!(end, End::Over);
-            if !waits && !(reads && self.reading.is_open) {
+            if !self.wait.is_open && !(reads && self.reading.is_open) {
                 return;
             }
             let mut open = std::mem::take(&mut self.open);

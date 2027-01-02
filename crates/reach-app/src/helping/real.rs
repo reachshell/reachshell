@@ -126,11 +126,13 @@ impl RealHelpers {
         Ok((request, &places.sockets))
     }
 
-    /// The one answer of a session process to a request that has one.
+    /// The one answer of a session process to a request that has one, for which it has all
+    /// the time it takes.
     async fn ask(&self, name: SessionName, request: Request) -> Result<Reply, IpcError> {
         // Without its places there is none that could be asked.
         let places = self.places.as_ref().map_err(|_| IpcError::NoSession)?;
-        let mut replies = places.sockets.request(name.as_str(), request).await?;
+        let replies = places.sockets.request_unlimited(name.as_str(), request);
+        let mut replies = replies.await?;
         poll_fn(|cx| replies.as_mut().poll_next(cx))
             .await
             .unwrap_or(Err(IpcError::Lost))
@@ -145,12 +147,13 @@ impl RealHelpers {
 impl Helpers for RealHelpers {
     type Log = LogFile;
 
-    async fn list(&self) -> Vec<SessionName> {
+    async fn list(&self, known: &[SessionName]) -> Vec<SessionName> {
         let Ok(places) = &self.places else {
             return Vec::new();
         };
         let sockets = places.sockets.clone();
-        let listed = blocking(move || sockets.list_sessions()).await;
+        let known: Vec<_> = known.iter().map(|one| one.as_str().to_owned()).collect();
+        let listed = blocking(move || sockets.list_other_sessions(&known)).await;
         let names = listed.ok().and_then(Result::ok).unwrap_or_default();
         names.iter().filter_map(|n| SessionName::parse(n)).collect()
     }
@@ -307,7 +310,7 @@ mod tests {
     /// Nothing is there, and nothing that could be made out of it.
     async fn has_nothing(helpers: &RealHelpers, no_log: LogAnswer) {
         assert_eq!(helpers.named_log(name()).await, no_log);
-        assert!(helpers.list().await.is_empty());
+        assert!(helpers.list(&[]).await.is_empty());
         let status = helpers.status(name()).await;
         assert!(matches!(status, Err(IpcError::NoSession)), "{status:?}");
         let gone = Err((ErrorKind::Lost, String::new()));

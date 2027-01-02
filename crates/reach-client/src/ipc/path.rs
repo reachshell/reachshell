@@ -121,7 +121,19 @@ impl LocalSockets {
     ///
     /// [`IpcError::UnsafeDirectory`] or [`IpcError::Io`].
     pub fn list_sessions(&self) -> Result<Vec<String>, IpcError> {
-        let mut names = self.place.list()?;
+        self.list_other_sessions(&[])
+    }
+
+    /// As [`list_sessions`](Self::list_sessions), but for those of these names. On Unix
+    /// each of the others is tried with a connection, and a process that takes none has
+    /// room for few: a program that looks again and again leaves out those that it has
+    /// asked already.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`list_sessions`](Self::list_sessions).
+    pub fn list_other_sessions(&self, known: &[String]) -> Result<Vec<String>, IpcError> {
+        let mut names = self.place.list(known)?;
         names.sort_unstable();
         Ok(names)
     }

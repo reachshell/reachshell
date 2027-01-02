@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 
 use super::*;
 use crate::helping::tests::{CODE, Play, played};
+use crate::helping::{HELPER_ORDERS, NOT_FOR_ENDS};
 use crate::model::tests::{
     active, at_approval, at_live, drawn_live, invite_ready, request, secs, start, started,
 };
@@ -301,7 +302,7 @@ fn info(seq: u64) -> HostEvent {
 /// The model of an app without its task, for what a test has to do in between.
 fn alone(app: App) -> (Driver, mpsc::Receiver<Order>, mpsc::Receiver<Effect>) {
     let (to_window, window) = mpsc::channel(8);
-    let (shared, orders, _) = Shared::new(app, Some(setup()), to_window, || {});
+    let (shared, orders) = Shared::new(app, Some(setup()), to_window, || {});
     (Driver(Arc::new(shared)), orders, window)
 }
 
@@ -789,6 +790,7 @@ fn the_setup_text_for_the_window_is_dropped_when_prepare_is_left() {
 async fn an_end_that_the_task_cannot_take_is_told_as_not_answered() {
     let app = App::new(start(), tokio::time::Instant::now().into_std());
     let (driver, _orders, _window) = alone(app);
+    driver.0.for_helpers.closes();
     let name = crate::SessionName::parse("anna").unwrap();
     let listed = vec![crate::Listed {
         name,
@@ -1681,20 +1683,57 @@ async fn a_check_that_the_failed_task_had_is_answered() {
     assert_eq!(play.count(&format!("gave up {NEW_RELAY}")), 1);
 }
 
+/// The task can fail while the order to store waits for it. Without an answer nothing
+/// could be pressed any more but the language, and no host be started.
+#[tokio::test(start_paused = true)]
+async fn a_store_that_the_failed_task_never_took_is_answered() {
+    let now = tokio::time::Instant::now().into_std();
+    let (driver, _orders, mut window) = alone(App::new(start(), now));
+    driver.act(Action::GiveHelp);
+    driver.act(Action::ChangeRelay);
+    driver.act(Action::ContinueRelay {
+        address: NEW_RELAY.to_owned(),
+        token: Zeroizing::new("made-up".to_owned()),
+    });
+    driver.0.report(HelperReport::Checked {
+        number: 1,
+        outcome: Checked::NotAsked(reach_client::Trouble::NoAnswer),
+    });
+    driver.act(Action::StoreAnyway);
+    let frame = driver.frame(0..FRAME_ROWS);
+    assert_ne!(offers(&frame, Control::Back), Some(true), "it is stored");
+    drop(AfterHelpers(driver.0.clone()));
+    let frame = driver.frame(0..FRAME_ROWS);
+    let Screen::HelperRelay(screen) = &frame.screen else {
+        panic!("{:?}", frame.screen);
+    };
+    let is_answered = matches!(screen.state, crate::RelayEntry::NotStored(_));
+    assert!(is_answered, "{:?}", screen.state);
+    assert_eq!(offers(&frame, Control::Back), Some(true));
+    while let Ok(effect) = window.try_recv() {
+        assert!(!matches!(effect, Effect::StoreSetup(_)));
+    }
+    driver.act(Action::LeaveSettings);
+    driver.act(Action::LeaveSettings);
+    let frame = driver.frame(0..FRAME_ROWS);
+    assert_eq!(offers(&frame, Control::GetHelp), Some(true));
+}
+
 /// Of many sessions at once the last are told at once that nobody takes the order, and
 /// there is room for what else a person does.
 #[test]
 fn orders_to_end_leave_room_for_the_others() {
     let app = App::new(start(), Instant::now());
     let (to_window, _window) = mpsc::channel(8);
-    let (shared, _orders, mut for_helpers) = Shared::new(app, None, to_window, || {});
+    let (shared, _orders) = Shared::new(app, None, to_window, || {});
     let one = crate::SessionName::parse("anna").unwrap();
     let all = HELPER_ORDERS + 3;
     let ends = (0..all).map(|_| shared.tell_the_helpers(HelperOrder::End(one)));
     let lost = ends.filter(Option::is_some).count();
     assert_eq!(lost, 3 + NOT_FOR_ENDS);
     assert!(shared.tell_the_helpers(HelperOrder::List).is_none());
-    assert!(for_helpers.try_recv().is_ok());
+    let waiting = shared.for_helpers.closes();
+    assert_eq!(waiting.len(), HELPER_ORDERS - NOT_FOR_ENDS + 1);
 }
 
 /// The person can press "Cancel" just when it has succeeded.
@@ -1702,7 +1741,7 @@ fn orders_to_end_leave_room_for_the_others() {
 fn a_start_that_nobody_waits_for_is_said_to_be_unwanted() {
     let app = App::new(start(), Instant::now());
     let (to_window, _window) = mpsc::channel(8);
-    let (shared, _orders, _for_helpers) = Shared::new(app, None, to_window, || {});
+    let (shared, _orders) = Shared::new(app, None, to_window, || {});
     let name = crate::SessionName::parse("anna").unwrap();
     assert!(!ToModel::started(&Arc::new(shared), 1, name, [1; 6]));
 }

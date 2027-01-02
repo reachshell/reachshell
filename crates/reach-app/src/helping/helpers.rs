@@ -1,5 +1,15 @@
 //! What the helper's task has of the session processes of this user, the relay and the
 //! disk. Tests put another in the place of [`RealHelpers`](super::RealHelpers).
+//!
+//! # Questions to a session process
+//!
+//! [`status`](Helpers::status), [`wait`](Helpers::wait), [`end`](Helpers::end) and
+//! [`named_log`](Helpers::named_log) each take one connection, and hold it until the
+//! process answers or the connection ends. They have no limit: a process that was only
+//! stopped can answer after hours. Without a connection they are over within the limit for
+//! making one. Whoever gives one up and asks again takes one connection more, and a process
+//! that does not take them has room for few: on macOS 128 wait at most, also those that were
+//! closed, and the next is refused like one to a process that is gone.
 
 use std::num::NonZeroU64;
 use std::path::PathBuf;
@@ -18,14 +28,15 @@ use super::SessionName;
 ///
 /// The functions that are not `async` block on the disk, which may stand still: they
 /// are for a thread on which that holds up nothing. What is `async` has the limit that
-/// its doc comment names, or none.
+/// its doc comment names, or none, and takes no thread while it waits for a process.
 pub trait Helpers: Send + Sync + 'static {
     /// A log that was found, and is held open.
     type Log: Send + 'static;
 
-    /// The sessions of this user that have a process. None also if they cannot be
-    /// listed. It can take as long as the disk does.
-    fn list(&self) -> impl Future<Output = Vec<SessionName>> + Send;
+    /// The sessions of this user that have a process, but for those of these names, to
+    /// which it makes no connection. None also if they cannot be listed. It can take as
+    /// long as the disk does.
+    fn list(&self, known: &[SessionName]) -> impl Future<Output = Vec<SessionName>> + Send;
 
     /// Asks the relay of `setup` whether it lets that in. Over within the time limit
     /// of a connection; dropped, it gives up.
@@ -44,9 +55,10 @@ pub trait Helpers: Send + Sync + 'static {
         invite: &Zeroizing<String>,
     ) -> impl Future<Output = Result<[u8; 6], StartError>> + Send;
 
-    /// How a session is, and its verification code in ASCII. Over within the time limits of a
-    /// request. Any error but [`IpcError::NoSession`] and [`IpcError::Elevated`] says
-    /// that there is no answer now, also because the process is busy.
+    /// How a session is, and its verification code in ASCII. Any error but
+    /// [`IpcError::NoSession`] and [`IpcError::Elevated`] says that there is no answer now,
+    /// also because the process is busy: [`IpcError::Unreached`] that there was no
+    /// connection, and [`IpcError::Lost`] that it ended.
     fn status(
         &self,
         name: SessionName,
@@ -54,21 +66,19 @@ pub trait Helpers: Send + Sync + 'static {
 
     /// Waits until the session is approved. Else gives why there is none, in the words of
     /// its process; without words if that is gone. With [`ErrorKind::Busy`] nothing was
-    /// waited for, and it can be asked again. It has no limit: a person decides.
+    /// waited for, and it can be asked again.
     fn wait(
         &self,
         name: SessionName,
     ) -> impl Future<Output = Result<(), (ErrorKind, String)>> + Send;
 
-    /// Ends a session and waits until its process says so. Over within the time limits of
-    /// that request.
+    /// Ends a session and waits until its process says so.
     fn end(&self, name: SessionName) -> impl Future<Output = Result<(), IpcError>> + Send;
 
     /// The note that the last session of this name left. It stays.
     fn read_note(&self, name: SessionName) -> Option<(ErrorKind, String)>;
 
-    /// Which log the session process says is its own. Over within the time limits of a
-    /// request.
+    /// Which log the session process says is its own.
     ///
     /// What it says is a claim: a log is taken by [`Helpers::open_log`] alone.
     fn named_log(&self, name: SessionName) -> impl Future<Output = LogAnswer> + Send;
@@ -151,7 +161,7 @@ pub struct NoHelpers;
 impl Helpers for NoHelpers {
     type Log = std::convert::Infallible;
 
-    async fn list(&self) -> Vec<SessionName> {
+    async fn list(&self, _: &[SessionName]) -> Vec<SessionName> {
         Vec::new()
     }
 

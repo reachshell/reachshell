@@ -6,6 +6,7 @@
 mod helpers;
 mod log;
 mod name;
+mod orders;
 mod real;
 mod seam;
 mod sentence;
@@ -19,6 +20,9 @@ mod which_log;
 pub use helpers::{Helpers, LogAnswer, NamedLog, NoHelpers, Wanted};
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
+pub(crate) use orders::Orders;
+#[cfg(test)]
+pub(crate) use orders::{HELPER_ORDERS, NOT_FOR_ENDS};
 pub use real::{RealHelpers, sentence_runtime_dir};
 pub use seam::{
     EndFailed, HelperOrder, HelperReport, Listed, LogFound, SessionState, StartFailed, Waited, Why,
@@ -29,7 +33,7 @@ pub(crate) use session::ToModel;
 #[cfg(test)]
 pub(crate) use state::LIST_HOLDS_PRESSES;
 pub(crate) use state::{END_ANSWERS_WITHIN, Entered, Helping, Over, Step};
-pub(crate) use task::{HELPER_ORDERS, HelpersTask, Lost, NOT_FOR_ENDS, lost};
+pub(crate) use task::{HelpersTask, Lost, lost};
 
 /// The most of the address field that is kept, in bytes. An address and a token are much
 /// shorter, so what is cut was neither.

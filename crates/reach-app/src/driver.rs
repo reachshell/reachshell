@@ -28,8 +28,8 @@
 //! program to say.
 //!
 //! Beside it runs the helper's task ([`HelpersTask`]), which looks after the sessions of a
-//! helper and gets its orders through a channel of its own. It waits for nothing here but
-//! the model's lock. If it fails, whatever a person waits for is answered as not done, and
+//! helper and gets its orders through a place of their own ([`Orders`]). It waits for
+//! nothing here but the model's lock. If it fails, whatever a person waits for is answered as not done, and
 //! the host's side goes on.
 //!
 //! The order of the locks is gate, model, place. No lock is held while a host is
@@ -50,11 +50,10 @@ use reach_client::Checked;
 use reach_host::{Decision, HostError, HostEvent, HostHandle};
 use reach_proto::setup::RelaySetup;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 
-use crate::helping::{HELPER_ORDERS, HelpersTask, Lost, NOT_FOR_ENDS, ToModel, lost};
+use crate::helping::{HelpersTask, Lost, Orders, ToModel, lost};
 use crate::{
     Action, App, CLOSE_TIMEOUT, Effect, Frame, HelperOrder, HelperReport, Helpers, Presence,
     Report, SessionName,
@@ -95,9 +94,14 @@ impl Driver {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
         let elevated = app.is_elevated();
-        let (shared, orders, for_helpers) = Shared::new(app, setup, to_window, wake);
+        let (shared, orders) = Shared::new(app, setup, to_window, wake);
         let shared = Arc::new(shared);
-        let helpers = HelpersTask::new(helpers, shared.clone(), for_helpers, elevated);
+        let helpers = HelpersTask::new(
+            helpers,
+            shared.clone(),
+            shared.for_helpers.clone(),
+            elevated,
+        );
         let helpers = tokio::spawn(helpers.run());
         tokio::spawn(AfterHelpers(shared.clone()).run(helpers));
         let task = tokio::spawn(Task::new(shared.clone(), orders).run(hosts));
@@ -277,7 +281,7 @@ struct Shared {
     is_empty: Condvar,
     to_window: mpsc::Sender<Effect>,
     orders: mpsc::Sender<Order>,
-    for_helpers: mpsc::Sender<HelperOrder>,
+    for_helpers: Arc<Orders>,
     wake: SyncSender<()>,
 }
 
@@ -287,9 +291,8 @@ impl Shared {
         setup: Option<RelaySetup>,
         to_window: mpsc::Sender<Effect>,
         wake: impl Fn() + Send + 'static,
-    ) -> (Self, mpsc::Receiver<Order>, mpsc::Receiver<HelperOrder>) {
+    ) -> (Self, mpsc::Receiver<Order>) {
         let (orders, taken) = mpsc::channel(ORDERS);
-        let (for_helpers, helpers) = mpsc::channel(HELPER_ORDERS);
         // One wake that waits is as good as many.
         let (waker, wakes) = std::sync::mpsc::sync_channel(1);
         // Without the thread nobody wakes the window. It then draws too rarely for a
@@ -314,10 +317,10 @@ impl Shared {
             is_empty: Condvar::new(),
             to_window,
             orders,
-            for_helpers,
+            for_helpers: Arc::default(),
             wake: waker,
         };
-        (shared, taken, helpers)
+        (shared, taken)
     }
 
     /// The model, and the time. The one place where a time is taken: under the
@@ -430,14 +433,7 @@ impl Shared {
 
     /// The same for the helper's task. Gives what the order comes to if nobody takes it.
     fn tell_the_helpers(&self, order: HelperOrder) -> Option<Lost> {
-        let is_end = matches!(order, HelperOrder::End(_));
-        if is_end && self.for_helpers.capacity() <= NOT_FOR_ENDS {
-            return lost(&order);
-        }
-        match self.for_helpers.try_send(order) {
-            Ok(()) => None,
-            Err(TrySendError::Full(order) | TrySendError::Closed(order)) => lost(&order),
-        }
+        self.for_helpers.gives(order).and_then(|order| lost(&order))
     }
 
     /// Has a host started with this setup. False if none is: there is no setup, or
@@ -673,11 +669,21 @@ impl AfterHelpers {
 }
 
 /// From here on every order is answered as one that reached nobody, and what was ordered
-/// before is now.
+/// before is now. The model knows what it waits for, but not whether what is to be stored
+/// was handed on to the window, which answers it then: it was not if the order waits still.
 impl Drop for AfterHelpers {
     fn drop(&mut self) {
-        self.0
-            .change(|model, now| model.app.helpers_task_has_failed(now));
+        self.0.change(|model, now| {
+            let left = self.0.for_helpers.closes();
+            let mut effects = model.app.helpers_task_has_failed(now);
+            if left
+                .iter()
+                .any(|order| matches!(lost(order), Some(Lost::Store)))
+            {
+                effects.extend(model.app.report(not_stored(), now));
+            }
+            effects
+        });
     }
 }
 
