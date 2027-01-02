@@ -626,6 +626,31 @@ fn adds_a_row(log: &Path) -> bool {
     added
 }
 
+/// Writes a log anew from its second line on, with another command in the place of `text`:
+/// it verifies, begins as it did and has as many records and bytes.
+fn forges(log: &Path, text: &str, other: &str) -> bool {
+    assert_eq!(text.len(), other.len());
+    let dir = tempfile::tempdir().unwrap();
+    let forged = dir.path().join("forged");
+    let mut chain = AuditWriter::create(&forged).unwrap();
+    let was = reach_audit::verify(log).unwrap();
+    for (time, mut record) in was.records {
+        if let Record::CommandStarted { text: command, .. } = &mut record {
+            *command = command.replace(text, other);
+        }
+        chain.append(time, &record).unwrap();
+    }
+    let altered = changes(log, |lines| {
+        let forged = std::fs::read(forged).unwrap();
+        assert_eq!(lines.len(), forged.len());
+        assert_ne!(*lines, forged);
+        *lines = forged;
+    });
+    let is = reach_audit::verify(log).expect("what was forged verifies");
+    assert_eq!(is.last_hash != was.last_hash, altered);
+    altered
+}
+
 /// What the work view shows of commands.
 fn commands(frame: &Frame) -> Vec<String> {
     let rows = foreign(frame).into_iter();
@@ -686,6 +711,10 @@ async fn log_of(process: &SessionProcess) -> PathBuf {
 }
 
 /// A promise about mistakes and late files: a program of the same user can do more.
+///
+/// Windows lets nobody write to a log that its session process has open. There this shows
+/// that it does not, and that the log of each session is found among those with the same
+/// data; what comes of a log that was altered is for Unix alone to show.
 #[tokio::test]
 async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
     /// Longer than it takes until a log is read again.
@@ -695,6 +724,7 @@ async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
     let window = AppWindow::of_a_helper(&relay);
     let logs = window.helper_logs();
     let (mut host_one, mut host_two) = (Rig::at(&relay, None).await, Rig::at(&relay, None).await);
+    let mut host_three = Rig::at(&relay, None).await;
     let (one, code) = host_one.session_process_in(window.dir.path(), "one").await;
     let (two, other_code) = host_two.session_process_in(window.dir.path(), "two").await;
 
@@ -756,5 +786,29 @@ async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
         assert_eq!(commands(&window.driver.frame(0..FRAME_ROWS)), both);
     } else {
         assert_eq!(commands(&frame)[2..], ["echo third", "echo fourth"]);
+    }
+
+    // Only the hash that its process names tells a log that was forged as a whole.
+    let (three, code) = host_three
+        .session_process_in(window.dir.path(), "three")
+        .await;
+    host_three.approve(code).await;
+    three.ask(Request::Wait).await;
+    runs(&three, "echo three").await;
+    let altered = forges(&log_of(&three).await, "echo three", "echo wrong");
+    let frame = views(&window, "three").await;
+    if altered {
+        sleep(A_WHILE).await;
+        let frame = window.driver.frame(0..FRAME_ROWS);
+        assert_eq!(commands(&frame), [""; 0]);
+        let Screen::Work(work) = &frame.screen else {
+            panic!("{:?}", frame.screen);
+        };
+        assert_eq!(work.log, LogShown::NotFound);
+    } else {
+        window
+            .until("the command", |frame| commands(frame) == ["echo three"])
+            .await;
+        assert!(!says(&frame, Text::LogDamaged));
     }
 }
