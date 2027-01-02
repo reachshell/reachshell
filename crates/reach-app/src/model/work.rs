@@ -11,7 +11,7 @@ use reach_audit::Record;
 use reach_client::Ended;
 use reach_text::Shown;
 
-use super::{App, Control, Effect, HostIs, Offer, Shipped, path};
+use super::{App, Control, Effect, HostIs, OfHost, Offer, Shipped, path};
 use crate::Text;
 use crate::helping::{
     EndFailed, HelperOrder, LogFound, NoSentence, Over, SessionName, Why, agent_sentence,
@@ -283,12 +283,12 @@ impl App {
         said.collect()
     }
 
-    /// The end screen of a driver that has failed without a host, where a session of the
-    /// helper is or was known. It denies none, and says that one may still run only if one
+    /// The end screen of a driver that has failed while nothing is held of any host and a
+    /// session of the helper is or was known. It denies none, and says that one may still run only if one
     /// was told to end: for any other there is no sentence. None if nothing is known.
     /// Before [`Helping::lets_go_of_all`](crate::helping::Helping::lets_go_of_all).
     pub(super) fn end_beside_sessions(&self) -> Option<EndedScreen> {
-        if self.host != HostIs::Absent || !self.helping.knows_of_any() {
+        if self.of_host != OfHost::Nothing || !self.helping.knows_of_any() {
             return None;
         }
         let mut whys: Vec<_> = self.helping.who_did_not_end().collect();
@@ -303,13 +303,11 @@ impl App {
         } else {
             Text::EndProgramError
         };
-        // A session that was heard of counts, whatever started its host.
-        let had_host = self.had_host || self.heard.session.is_some();
         Some(EndedScreen {
             reason: other.then_some(Text::SessionOfOtherVersion),
             folder: self.folder_not_opened(),
             no_other_invite: Some(Text::NoOtherInvite),
-            ..EndedScreen::beside_sessions(sentence, had_host)
+            ..EndedScreen::beside_sessions(sentence, self.had_host)
         })
     }
 

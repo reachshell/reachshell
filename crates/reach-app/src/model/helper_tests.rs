@@ -3954,17 +3954,97 @@ fn a_failed_driver_leaves_the_end_of_a_host_whose_session_is_over() {
     }
 }
 
-/// Somebody may have had access by the host before, and has it no more.
+/// What was heard of a host is kept until the next one begins, and the screen is of that,
+/// also if the person helps somebody by then. It is what it was without that.
 #[test]
-fn a_failed_driver_does_not_deny_the_host_before_either() {
+fn a_failed_driver_tells_of_the_host_before_also_beside_a_session_of_the_helper() {
+    let now = Instant::now() + LIST_HOLDS_PRESSES;
+    let back_from_a_host = || {
+        let mut app = at_live(now);
+        app.event(super::tests::started(1), now);
+        app.event(super::tests::spent(SpendReason::SessionEnded), now);
+        app.report(closed(true), now);
+        app.action(Action::BackToStart, now);
+        app
+    };
+    let expected = failed(back_from_a_host(), now);
+    assert_eq!(expected.heading, Text::EndedHeading);
+    assert_eq!(expected.access, Some(Text::NobodyHasAccess));
+    assert_eq!(expected.summary.as_ref().unwrap().commands, 1);
+    let ways: [fn(&mut App, Instant); 3] = [
+        |app, now| drop(app.helper(listed(&["anna"]), now)),
+        |app, now| {
+            app.helper(listed(&["anna"]), now);
+            app.action(Action::ShowSession(named("anna")), now + secs(2));
+            assert_eq!(work(app), named("anna"));
+        },
+        // "The session could not be ended" would be read as said of the host's.
+        |app, now| {
+            app.helper(listed(&["anna"]), now);
+            app.action(Action::EndSession(named("anna")), now + secs(2));
+            assert!(is_ending(app, "anna"));
+        },
+    ];
+    for way in ways {
+        let mut app = back_from_a_host();
+        way(&mut app, now);
+        assert_eq!(format!("{:?}", failed(app, now)), format!("{expected:?}"));
+    }
+    // One that was cancelled is a host too.
+    let cancelled = |has_sessions: bool| {
+        let mut app = at_invite(now);
+        app.action(Action::Cancel, now);
+        app.report(closed(true), now);
+        if has_sessions {
+            app.helper(listed(&["anna"]), now);
+        }
+        failed(app, now)
+    };
+    assert_eq!(cancelled(true).heading, Text::NoSessionHeading);
+    assert_eq!(
+        format!("{:?}", cancelled(true)),
+        format!("{:?}", cancelled(false))
+    );
+}
+
+/// Of a start that failed nothing was heard, and the host before it is forgotten by then.
+/// That one can have let somebody in.
+#[test]
+fn a_failed_driver_denies_no_access_of_a_host_that_is_forgotten() {
     let now = Instant::now();
     let mut app = at_live(now);
     app.event(super::tests::spent(SpendReason::SessionEnded), now);
     app.report(closed(true), now);
+    app.action(Action::BackToStart, now);
+    app.action(Action::GetHelp, now);
+    let error = reach_host::HostError::Randomness;
+    app.report(Report::StartFailed(error), now);
     app.action(Action::BackToStart, now);
     app.helper(listed(&["anna"]), now);
     let ended = failed(app, now);
     assert_eq!(ended.heading, Text::Title);
     assert_eq!(ended.access, Some(Text::NobodyHasAccess));
     assert!(ended.summary.is_none());
+}
+
+/// No host core says anything before a start that fails. If one did, it would be held.
+#[test]
+fn a_failed_driver_forgets_no_word_of_a_host_whose_start_failed() {
+    let now = Instant::now();
+    let says = |has_sessions: bool| {
+        let mut app = at_start(now);
+        app.action(Action::GetHelp, now);
+        let reason = EndReason::HostDisconnected;
+        app.event(HostEvent::SessionEnded { reason }, now);
+        assert!(matches!(app.screen(), Screen::Starting));
+        let error = reach_host::HostError::Randomness;
+        app.report(Report::StartFailed(error), now);
+        app.action(Action::BackToStart, now);
+        if has_sessions {
+            app.helper(listed(&["anna"]), now);
+        }
+        failed(app, now)
+    };
+    assert_eq!(says(true).heading, Text::NoSessionHeading);
+    assert_eq!(format!("{:?}", says(true)), format!("{:?}", says(false)));
 }

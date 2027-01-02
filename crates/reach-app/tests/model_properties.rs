@@ -1421,8 +1421,11 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
     let mut early = false;
     // Whether the helper's side can know of a session, and whether any host was there.
     let (mut helps, mut had_host) = (false, false);
-    // Whether the failure came without a host, beside such a session, and with no end
-    // screen up. Only then the screen may speak of no host at all, from then on.
+    // Whether anything is held of the last host, which is so until the next one begins,
+    // and whether it has said anything. A start that failed without a word leaves nothing.
+    let (mut held, mut has_spoken) = (false, false);
+    // Whether the failure came with nothing held of any host, beside such a session, and
+    // with no end screen up. Only then the screen may speak of no host, from then on.
     let mut of_no_host = false;
     for (input, wait) in inputs {
         now += Duration::from_millis(*wait);
@@ -1480,10 +1483,17 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
         let before = app.screen().clone();
         if matches!(input, Input::DriverFailed) && !of_no_host {
             let has_its_own = matches!(before, Screen::Ended(_) | Screen::Closing);
-            of_no_host = closed && helps && !has_its_own;
+            of_no_host = !held && closed && helps && !has_its_own;
+        }
+        match (input, &before) {
+            (Input::Event(..), _) => (held, has_spoken) = (true, true),
+            (Input::StartFailed, Screen::Starting) => held = has_spoken,
+            _ => {}
         }
         for effect in feed(&mut app, input, now) {
-            had_host |= matches!(effect, Effect::StartHost);
+            if matches!(effect, Effect::StartHost) {
+                (had_host, held, has_spoken) = (true, true, false);
+            }
             match effect {
                 Effect::Decide(Decision::Code(_)) => sent = true,
                 // Another request, which has its own answer.
@@ -1580,16 +1590,18 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             prop_assert_eq!(ended.no_other_invite, line);
             prop_assert_ne!(ended.sentence, Text::NoOtherInvite);
             prop_assert_ne!(ended.reason, Some(Text::NoOtherInvite));
-            // There is no host, and a session of the helper that must not be denied.
+            // Nothing is held of a host, and there is a session of the helper that must not
+            // be denied.
             if ended.heading == Text::Title {
                 prop_assert!(failed && of_no_host, "in the place of the end of a host");
-                prop_assert!(!kept && over && closed && !late);
+                prop_assert!(!kept && !held && over && closed && !late);
                 prop_assert!(matches!(
                     ended.sentence,
                     Text::EndProgramError | Text::SessionNotEnded
                 ));
                 prop_assert!(ended.summary.is_none() && ended.detail.is_empty());
-                let access = if had_host || session {
+                // That nobody had any is true only if no host was ever started.
+                let access = if had_host {
                     Text::NobodyHasAccess
                 } else {
                     Text::NobodyHadAccess

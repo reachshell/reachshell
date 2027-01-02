@@ -405,9 +405,13 @@ impl EndedScreen {
         }
     }
 
-    /// The app has failed without a host, and a session in which this computer helps is or
-    /// was there. The heading speaks of none: whether it goes on is not known, and that
-    /// there was none is not so. `had_host` is whether this run had one, which is closed.
+    /// The app has failed, nothing is held of any host, and a session in which this computer
+    /// helps is or was there. The heading speaks of none: whether it goes on is not known,
+    /// and that there was none is not so.
+    ///
+    /// "Nobody had access" is true only if no host was ever started in this run. With
+    /// `had_host` one was, of which nothing is known any more: a later start, which failed,
+    /// took its place. It can have let somebody in, and is closed: nobody has access.
     pub(crate) fn beside_sessions(sentence: Text, had_host: bool) -> Self {
         Self {
             heading: Text::Title,

@@ -718,6 +718,18 @@ enum HostIs {
     Overdue,
 }
 
+/// What the model holds of the last host of this run, until the next one begins. The end
+/// screen of a failed driver is made of that, whatever the person did since.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OfHost {
+    /// None was started, or its start failed before it said a word.
+    Nothing,
+    /// That it was started, and what was done to it here.
+    Started,
+    /// What it said, too.
+    Heard,
+}
+
 /// The app without its window.
 ///
 /// Every method that takes the time brings what the screen shows of it up to
@@ -729,8 +741,10 @@ pub struct App {
     screen: Screen,
     revision: u64,
     host: HostIs,
-    /// Whether one was started in this run.
+    /// Whether one was started in this run, also if that failed.
     had_host: bool,
+    /// What is held of the last one.
+    of_host: OfHost,
     asked: Option<Asked>,
     /// Whether the system was asked to start the app as administrator, and has not
     /// said that it did not. No host is started then: the lock of the app is given
@@ -817,6 +831,7 @@ impl App {
             revision: 0,
             host: HostIs::Absent,
             had_host: false,
+            of_host: OfHost::Nothing,
             asked: None,
             elevating: false,
             for_start: Vec::new(),
@@ -1080,6 +1095,7 @@ impl App {
     /// host has been told to disconnect.
     pub fn event(&mut self, event: HostEvent, now: Instant) -> Vec<Effect> {
         self.revision = self.revision.saturating_add(1);
+        self.of_host = OfHost::Heard;
         self.refresh(now);
         if says_what_happens(&event) {
             self.watch.happened(self.revision, now);
@@ -1687,6 +1703,7 @@ impl App {
         }
         self.host = HostIs::Running;
         self.had_host = true;
+        self.of_host = OfHost::Started;
         self.notes.clear();
         self.heard = Heard::default();
         self.end_shown_early = false;
@@ -1740,6 +1757,9 @@ impl App {
                         ended.folder = self.folder_not_opened();
                     }
                     self.host = HostIs::Absent;
+                    if self.of_host == OfHost::Started {
+                        self.of_host = OfHost::Nothing;
+                    }
                     self.show(Screen::Ended(ended));
                     Vec::new()
                 }
@@ -1970,8 +1990,10 @@ impl App {
     /// have been done here, and nothing that a lost event could make untrue. Each
     /// says besides why no other invite can be made.
     ///
-    /// Without a host, where a session of the helper is or was known, it denies none. It
-    /// says that one may still run if one was told to end and nobody said that it has.
+    /// Where nothing is held of any host, and a session of the helper is or was known, it
+    /// denies none. It says that one may still run if one was told to end and nobody said
+    /// that it has. Beside what is said of a host there is no word of such a session: it
+    /// would be read as said of the host's.
     pub fn driver_has_failed(&mut self, now: Instant) {
         if self.driver_failed {
             return;
