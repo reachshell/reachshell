@@ -1,4 +1,5 @@
-//! Where the app keeps what a person set: the setup text and the language.
+//! Where the app keeps what a person set: the setup text, the language and the
+//! helper's own name.
 //!
 //! The setup text can hold the relay's access token. So nothing here quotes a
 //! file, every buffer that held one is wiped, and what is said of a problem is one
@@ -27,6 +28,7 @@ pub const MAX_SETTING_FILE_LEN: u64 = 4096;
 const DIRECTORY: &str = "reachshell";
 const RELAY_SETUP: &str = "relay_setup";
 const LANGUAGE: &str = "language";
+const HELPER_NAME_FILE: &str = "helper_name";
 /// The settings file beside the program, for prepared installations.
 const BESIDE_PROGRAM: &str = "reachshell-setup.txt";
 
@@ -298,8 +300,7 @@ impl Store {
         let Some(directory) = &self.directory else {
             return Ok(());
         };
-        let stored = remove(&directory.join(RELAY_SETUP));
-        stored.and(remove_leftovers(directory, RELAY_SETUP))
+        remove_stored(directory, RELAY_SETUP)
     }
 
     /// The language that was stored. None also if the file cannot be used: then the
@@ -318,6 +319,44 @@ impl Store {
     /// It could not be written.
     pub fn set_language(&self, language: Language) -> io::Result<()> {
         self.write(LANGUAGE, language.code())
+    }
+
+    /// The name that the helper gave themselves, as it was stored. None also if the
+    /// file cannot be used: it is no one line of text, a link, or on Unix another
+    /// user's or open to others.
+    ///
+    /// The text is not cleaned: it can hold U+202E or a character that shows as
+    /// nothing. It has to pass `own_label` (`helping/name.rs`) before it is shown or
+    /// sent.
+    #[must_use]
+    pub fn helper_name(&self) -> Option<String> {
+        let file = self.directory.as_ref()?.join(HELPER_NAME_FILE);
+        let opened = platform::open(&file).ok()?;
+        if opened.not_mine_alone().is_some() {
+            return None;
+        }
+        let bytes = bounded(opened.file).ok()?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let name = text.strip_suffix('\n').unwrap_or(text);
+        is_one_line(name).then(|| name.to_owned())
+    }
+
+    /// Keeps this name in place of the one before, or with None removes the one that
+    /// is stored.
+    ///
+    /// # Errors
+    ///
+    /// It could not be written or removed, or it is no one line that
+    /// [`helper_name`](Self::helper_name) would read back.
+    pub fn set_helper_name(&self, name: Option<&str>) -> io::Result<()> {
+        match (name, &self.directory) {
+            (Some(name), _) if is_one_line(name) && (name.len() as u64) < MAX_SETTING_FILE_LEN => {
+                self.write(HELPER_NAME_FILE, name)
+            }
+            (Some(_), _) => Err(io::ErrorKind::InvalidInput.into()),
+            (None, Some(directory)) => remove_stored(directory, HELPER_NAME_FILE),
+            (None, None) => Ok(()),
+        }
     }
 
     /// Writes one line to a new file beside this name, its owner's alone from the
@@ -405,6 +444,17 @@ fn bounded(content: impl Read) -> Result<Zeroizing<Vec<u8>>, Unusable> {
         return Err(Unusable::TooLong);
     }
     Ok(bytes)
+}
+
+/// Whether this is a line with something in it, and nothing but a line.
+fn is_one_line(name: &str) -> bool {
+    !name.is_empty() && !name.contains(char::is_control)
+}
+
+/// Removes what is stored under this name, and then what a crash may have left of it.
+fn remove_stored(directory: &Path, name: &str) -> io::Result<()> {
+    let stored = remove(&directory.join(name));
+    stored.and(remove_leftovers(directory, name))
 }
 
 /// Removes a file, or a link and not what it leads to, if there is one.

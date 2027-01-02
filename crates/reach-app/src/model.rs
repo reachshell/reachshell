@@ -22,7 +22,7 @@ use crate::screen::{
     Relay, Screen, SearchPath, SettingsScreen, SetupScreen, Source, StartScreen,
 };
 use crate::settings::sentence;
-use crate::view::{RowId, View};
+use crate::view::{RowId, Side, View};
 use crate::watch::{Presence, Watch, says_what_happens};
 use crate::{Language, Text};
 
@@ -1806,7 +1806,7 @@ impl App {
             _ => return,
         }
         self.counts_from = Some(now);
-        self.view = Some(View::new(&self.notes, now));
+        self.view = Some(View::new(&self.notes, Side::Host, now));
         self.screen = Screen::Live(LiveScreen {
             label: self.heard.label.clone(),
             since: Duration::ZERO,

@@ -16,6 +16,7 @@ cargo-fuzz = true
 [dependencies]
 data-encoding = "2.11"
 libfuzzer-sys = "0.4"
+reach-app = { path = "../crates/reach-app" }
 reach-audit = { path = "../crates/reach-audit" }
 reach-client = { path = "../crates/reach-client" }
 reach-host = { path = "../crates/reach-host" }

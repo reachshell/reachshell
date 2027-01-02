@@ -6,6 +6,10 @@ use reach_proto::transfer::{Direction, Failure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+/// What the helper's log has in the place of a shell for a command that was sent
+/// without naming one: the host then takes its own, and its log names that.
+pub const DEFAULT_SHELL: &str = "default";
+
 /// One event of a session.
 ///
 /// Hashes are lowercase hex SHA-256; output is standard base64 with padding.
@@ -42,7 +46,7 @@ pub enum Record {
     CommandStarted {
         /// Number the helper gave the command.
         seq: u64,
-        /// Shell that runs it.
+        /// Shell that runs it; in a helper's log [`DEFAULT_SHELL`] if none was named.
         shell: String,
         /// Command text.
         text: String,
@@ -172,5 +176,49 @@ impl OutputDigest {
             BASE64.encode(&self.kept),
             self.truncated,
         )
+    }
+}
+
+/// The bytes of a record's `stdout` or `stderr`, as [`OutputDigest`] kept them.
+/// None if `kept` is no base64, by the decoder that [`compare`](crate::compare())
+/// uses, or is more than [`AUDIT_OUTPUT_CAP`] bytes. What is too long by its letters
+/// is not decoded.
+pub fn kept_output(kept: &str) -> Option<Vec<u8>> {
+    // Only memory would show this check missing, so no test sees it: the one below
+    // gives the same answer.
+    if kept.len() > BASE64.encode_len(AUDIT_OUTPUT_CAP) {
+        return None;
+    }
+    let bytes = BASE64.decode(kept.as_bytes()).ok()?;
+    (bytes.len() <= AUDIT_OUTPUT_CAP).then_some(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kept_output_gives_what_the_digest_kept() {
+        let long = vec![b'x'; AUDIT_OUTPUT_CAP + 1];
+        for bytes in [&b""[..], b"a", b"\xff\x00\n", &long[1..], &long] {
+            let mut digest = OutputDigest::new();
+            digest.update(bytes);
+            let (_, kept, _) = digest.finish();
+            let whole = &bytes[..bytes.len().min(AUDIT_OUTPUT_CAP)];
+            assert!(kept_output(&kept).is_some_and(|bytes| bytes == whole));
+        }
+        for text in ["%%%", "eA", "eA=", "eB==", "eA==\n"] {
+            assert_eq!(kept_output(text), None, "{text}");
+        }
+        // The digest writes padding only at the end. The decoder takes it after any
+        // four letters, and `compare` reads a log with the same one.
+        let apart = "eA==eA==";
+        assert_eq!(kept_output(apart).as_deref(), Some(&b"xx"[..]));
+        assert_eq!(kept_output(apart), BASE64.decode(apart.as_bytes()).ok());
+        // One byte more than is kept has as many letters, and a block more has more.
+        for more in [1, 3] {
+            let text = BASE64.encode(&vec![b'x'; AUDIT_OUTPUT_CAP + more]);
+            assert_eq!(kept_output(&text), None, "{more}");
+        }
     }
 }

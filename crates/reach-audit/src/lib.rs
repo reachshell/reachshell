@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod compare;
+mod follow;
 mod platform;
 mod record;
 mod stamp;
@@ -16,7 +17,8 @@ mod verify;
 mod writer;
 
 pub use compare::{CompareError, Comparison, Difference, Note, check_opening, compare};
-pub use record::{Exit, OutputDigest, Record, Side, TransferResult};
+pub use follow::{FollowError, Follower, Following};
+pub use record::{DEFAULT_SHELL, Exit, OutputDigest, Record, Side, TransferResult, kept_output};
 pub use stamp::utc_stamp;
 #[doc(hidden)]
 pub use verify::verify_reader;

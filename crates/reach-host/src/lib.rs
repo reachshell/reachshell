@@ -53,7 +53,7 @@ pub use platform::{
 pub use policy::{Admission, AdmissionPolicy, InvitePolicy};
 pub use reach_tunnel::Trouble;
 pub use runner::{Chunk, CommandSpec, Leftover, RunError, Runner, is_elevated};
-pub use ssh::server_config;
+pub use ssh::{cleaned_label, server_config};
 
 /// Parsers of what a helper sends, for their fuzz targets.
 #[doc(hidden)]

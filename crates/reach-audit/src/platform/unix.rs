@@ -18,6 +18,17 @@ fn effective_user() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
+/// Fails, saying whose it is, unless `owner` is `user`.
+fn belongs_to(owner: u32, user: u32) -> io::Result<()> {
+    if owner == user {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!(
+            "it belongs to user {owner}, and this program runs as user {user}"
+        )))
+    }
+}
+
 /// Opens a directory of `user` that nobody else can write in, and no link to
 /// one. Others may be able to read it. The error says what is wrong with it.
 ///
@@ -33,12 +44,7 @@ fn open_directory(directory: &Path, user: u32) -> io::Result<OwnedFd> {
     let opened = open(directory, flags, Mode::empty())
         .map_err(|error| reason(directory).unwrap_or_else(|| error.into()))?;
     let found = fstat(&opened)?;
-    if found.st_uid != user {
-        let owner = found.st_uid;
-        return Err(io::Error::other(format!(
-            "it belongs to user {owner}, and this program runs as user {user}"
-        )));
-    }
+    belongs_to(found.st_uid, user)?;
     let mode = Mode::from_raw_mode(found.st_mode);
     // The sticky bit helps nothing: anyone may still make a file there.
     if mode.intersects(Mode::WGRP | Mode::WOTH) {
@@ -115,6 +121,24 @@ fn create_log_with(
         Err(error) if !CANNOT_SYNC.contains(&error) => Err(error.into()),
         _ => Ok(file.into()),
     }
+}
+
+/// Opens a log to read: a regular file of this user's, and no link to one.
+pub(crate) fn open_log(path: &Path) -> io::Result<File> {
+    open_log_of(path, effective_user())
+}
+
+fn open_log_of(path: &Path, user: u32) -> io::Result<File> {
+    // `NONBLOCK`: a pipe with this name would otherwise be waited for. It changes
+    // nothing for a regular file.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(open(path, flags, Mode::empty())?);
+    let found = file.metadata()?;
+    if !found.is_file() {
+        return Err(io::Error::other("it is not a regular file"));
+    }
+    belongs_to(found.uid(), user)?;
+    Ok(file)
 }
 
 /// Fails unless `path` still names the open `file`. Nothing keeps a Unix file
@@ -276,5 +300,44 @@ mod tests {
         let error = create_log(Path::new("Cargo.toml")).expect_err("it is there");
         // Whatever is wrong with that directory, it is there.
         assert_ne!(error.kind(), io::ErrorKind::NotFound, "{error}");
+    }
+
+    /// Whoever can write above the directory of the logs could put any of these in
+    /// the place of one.
+    #[test]
+    fn only_a_regular_file_of_this_user_is_opened_to_be_read() {
+        let (temp, directory) = private();
+        let log = directory.join("log");
+        drop(create_log(&log).unwrap());
+        open_log(&log).unwrap();
+
+        let me = effective_user();
+        let said = open_log_of(&log, me + 1).unwrap_err().to_string();
+        let owner = format!(
+            "it belongs to user {me}, and this program runs as user {}",
+            me + 1
+        );
+        assert_eq!(said, owner);
+
+        let link = temp.path().join("link");
+        symlink(&log, &link).unwrap();
+        let followed = open_log(&link).unwrap_err();
+        assert_eq!(followed.raw_os_error(), Some(Errno::LOOP.raw_os_error()));
+
+        // Nobody writes to this one, and it must not be waited for.
+        let pipe = temp.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (tell, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let said = open_log(&pipe).map(drop).map_err(|error| error.to_string());
+            let _ = tell.send(said);
+        });
+        let patience = std::time::Duration::from_secs(60);
+        let not_regular = Err("it is not a regular file".to_owned());
+        assert_eq!(told.recv_timeout(patience).expect("it waits"), not_regular);
+
+        let said = open_log(&directory).unwrap_err().to_string();
+        assert_eq!(said, "it is not a regular file");
     }
 }

@@ -63,6 +63,10 @@ impl Places {
         self.folder().join("language")
     }
 
+    fn helper_name(&self) -> PathBuf {
+        self.folder().join("helper_name")
+    }
+
     fn beside(&self) -> PathBuf {
         self.program.path().join("reachshell-setup.txt")
     }
@@ -299,7 +303,12 @@ fn what_is_no_file_is_refused() {
 fn a_pipe_in_the_place_of_a_file_is_refused_at_once() {
     let places = Places::new();
     fs::create_dir(places.folder()).unwrap();
-    for pipe in [places.beside(), places.stored(), places.language()] {
+    for pipe in [
+        places.beside(),
+        places.stored(),
+        places.language(),
+        places.helper_name(),
+    ] {
         let mut mkfifo = std::process::Command::new("mkfifo");
         let made = mkfifo.args(["-m", "600"]).arg(pipe).status().unwrap();
         assert!(made.success());
@@ -307,13 +316,14 @@ fn a_pipe_in_the_place_of_a_file_is_refused_at_once() {
     let (tell, told) = std::sync::mpsc::channel();
     let store = places.store();
     std::thread::spawn(move || {
-        let _ = tell.send((store.find(), store.language()));
+        let _ = tell.send((store.find(), store.language(), store.helper_name()));
     });
     let patience = std::time::Duration::from_secs(60);
-    let (found, language) = told.recv_timeout(patience).expect("it waits");
+    let (found, language, helper_name) = told.recv_timeout(patience).expect("it waits");
     let why = Unusable::NotAFile;
     assert!(matches!(found, Found::StoredUnusable { why: found, .. } if found == why));
     assert_eq!(language, None);
+    assert_eq!(helper_name, None);
     fs::remove_file(places.stored()).unwrap();
     assert_eq!(beside_unusable(&places), why);
 }
@@ -602,6 +612,9 @@ fn without_a_configuration_directory_nothing_is_stored() {
     assert_eq!(relay(store.find()).1, Source::BesideProgram);
     assert!(store.store(&text(STORED)).is_err());
     assert!(store.set_language(Language::De).is_err());
+    assert!(store.set_helper_name(Some("Anna")).is_err());
+    assert!(store.set_helper_name(None).is_ok(), "there is none");
+    assert_eq!(store.helper_name(), None);
     assert!(store.forget().is_ok(), "there is none");
     assert_eq!(store.language(), None);
     assert!(matches!(
@@ -637,6 +650,121 @@ fn the_language_file_is_read_strictly() {
         assert_eq!(places.store().language(), Some(language));
     }
     assert_eq!(places.names(), ["language"]);
+}
+
+#[test]
+fn the_helpers_name_is_there_after_a_restart_and_gone_after_it_was_emptied() {
+    let places = Places::new();
+    assert_eq!(places.store().helper_name(), None);
+    places.store().set_helper_name(None).unwrap();
+    assert!(!places.folder().exists(), "nothing to remove makes nothing");
+    places.store().set_language(Language::De).unwrap();
+    for name in ["Anna B.", "Jörg"] {
+        places.store().set_helper_name(Some(name)).unwrap();
+        // Each store is a start of its own.
+        assert_eq!(places.store().helper_name().as_deref(), Some(name));
+        let written = fs::read_to_string(places.helper_name()).unwrap();
+        assert_eq!(written, format!("{name}\n"));
+    }
+    #[cfg(unix)]
+    assert_eq!(mode(&places.helper_name()), 0o600);
+    // As a crash between the two steps of a write leaves one.
+    fs::write(places.folder().join("helper_name.aB3dE9.new"), "Ann").unwrap();
+    places.store().set_helper_name(None).unwrap();
+    assert_eq!(places.store().helper_name(), None);
+    assert_eq!(places.names(), ["language"]);
+    assert_eq!(places.store().language(), Some(Language::De));
+}
+
+#[test]
+fn a_file_that_holds_no_one_line_is_no_helpers_name() {
+    let places = Places::new();
+    fs::create_dir_all(places.folder()).unwrap();
+    let most = usize::try_from(MAX_SETTING_FILE_LEN).unwrap();
+    let longest = "a".repeat(most);
+    let too_long = "a".repeat(most + 1);
+    for (content, expected) in [
+        (&b"Anna\n"[..], Some("Anna")),
+        (b"Anna", Some("Anna")),
+        (longest.as_bytes(), Some(longest.as_str())),
+        (too_long.as_bytes(), None),
+        (b"", None),
+        (b"\n", None),
+        (b"Anna\nBen\n", None),
+        (b"Anna\n\n", None),
+        (b"Anna\r\n", None),
+        (b"An\0na", None),
+        (b"An\x1b[2Jna", None),
+        (b"Anna\xff", None),
+    ] {
+        fs::write(places.helper_name(), content).unwrap();
+        allow(&places.helper_name(), 0o600);
+        let said = String::from_utf8_lossy(&content[..content.len().min(12)]);
+        let found = places.store().helper_name();
+        assert!(found.as_deref() == expected, "{said:?}");
+    }
+}
+
+/// What would not be read back is not written, and the one before stays.
+#[test]
+fn what_is_no_one_line_is_not_stored_as_the_helpers_name() {
+    let places = Places::new();
+    places.store().set_helper_name(Some("Anna")).unwrap();
+    let most = usize::try_from(MAX_SETTING_FILE_LEN).unwrap();
+    for bad in ["", "Anna\nBen", "Anna\r", "An\0na", &"a".repeat(most)] {
+        let refused = places.store().set_helper_name(Some(bad)).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(places.store().helper_name().as_deref(), Some("Anna"));
+    }
+    let longest = "a".repeat(most - 1);
+    places.store().set_helper_name(Some(&longest)).unwrap();
+    assert!(places.store().helper_name() == Some(longest));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helpers_name_that_is_a_link_or_open_to_others_counts_as_none() {
+    let places = Places::new();
+    places.store().set_helper_name(Some("Anna")).unwrap();
+    for open in [0o644, 0o640, 0o620, 0o604, 0o602, 0o610] {
+        allow(&places.helper_name(), open);
+        assert_eq!(places.store().helper_name(), None, "{open:o}");
+    }
+    allow(&places.helper_name(), 0o600);
+    assert_eq!(places.store().helper_name().as_deref(), Some("Anna"));
+    // The same file, by a link.
+    let elsewhere = places.config.path().join("elsewhere");
+    fs::rename(places.helper_name(), &elsewhere).unwrap();
+    assert!(link(&elsewhere, &places.helper_name()));
+    assert_eq!(places.store().helper_name(), None);
+    // It is replaced and not written through, and removed and not what it leads to.
+    places.store().set_helper_name(Some("Ben")).unwrap();
+    assert_eq!(fs::read(&elsewhere).unwrap(), b"Anna\n");
+    assert_eq!(places.store().helper_name().as_deref(), Some("Ben"));
+    fs::remove_file(places.helper_name()).unwrap();
+    assert!(link(&elsewhere, &places.helper_name()));
+    places.store().set_helper_name(None).unwrap();
+    assert!(elsewhere.exists());
+    assert!(fs::symlink_metadata(places.helper_name()).is_err());
+}
+
+#[test]
+fn a_helpers_name_that_cannot_be_stored_is_an_error_and_nothing_else_changes() {
+    // A file where the directory should be.
+    let places = Places::new();
+    fs::write(places.folder(), "as it was").unwrap();
+    assert!(places.store().set_helper_name(Some("Anna")).is_err());
+    assert_eq!(fs::read(places.folder()).unwrap(), b"as it was");
+    assert_eq!(places.store().helper_name(), None);
+    // A directory where the file should be: it cannot be replaced or removed.
+    let places = Places::new();
+    places.store().set_language(Language::De).unwrap();
+    fs::create_dir(places.helper_name()).unwrap();
+    assert!(places.store().set_helper_name(Some("Anna")).is_err());
+    assert!(places.store().set_helper_name(None).is_err());
+    assert_eq!(places.store().helper_name(), None);
+    assert_eq!(places.names(), ["helper_name", "language"]);
+    assert_eq!(places.store().language(), Some(Language::De));
 }
 
 #[test]

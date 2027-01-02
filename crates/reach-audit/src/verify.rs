@@ -63,27 +63,11 @@ pub fn verify_reader(mut reader: impl BufRead) -> Result<Verified, AuditError> {
         if reader.by_ref().take(limit).read_until(b'\n', &mut buffer)? == 0 {
             break;
         }
-        let malformed = || AuditError::Malformed { line: number };
         // No newline: the line is over-long, or the last write was torn.
-        let bytes = buffer.strip_suffix(b"\n").ok_or_else(malformed)?;
-        let line: Line<String, Record> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
-        // One content, one spelling: no spaces, other escapes or key order.
-        if serde_json::to_vec(&line).map_err(|_| malformed())? != bytes {
-            return Err(malformed());
-        }
-        let is_hash = line.prev.len() == 64
-            && line
-                .prev
-                .bytes()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
-        if !is_hash {
-            return Err(malformed());
-        }
-        if line.prev != HEXLOWER.encode(&last_hash) {
-            return Err(AuditError::BrokenChain { line: number });
-        }
-        last_hash = Sha256::digest(bytes).into();
-        records.push((line.time, line.record));
+        let bytes = buffer
+            .strip_suffix(b"\n")
+            .ok_or(AuditError::Malformed { line: number })?;
+        records.push(line(bytes, number, &mut last_hash)?);
     }
     if records.is_empty() {
         return Err(AuditError::Empty);
@@ -94,4 +78,33 @@ pub fn verify_reader(mut reader: impl BufRead) -> Result<Verified, AuditError> {
         last_hash,
         closed,
     })
+}
+
+/// Checks the form of one line, without its newline, and that it goes on from
+/// `last_hash`, which becomes the hash of this line if it does. How long it may be
+/// is for the caller to check, before it keeps the line.
+pub(crate) fn line(
+    bytes: &[u8],
+    number: usize,
+    last_hash: &mut [u8; 32],
+) -> Result<(u64, Record), AuditError> {
+    let malformed = || AuditError::Malformed { line: number };
+    let line: Line<String, Record> = serde_json::from_slice(bytes).map_err(|_| malformed())?;
+    // One content, one spelling: no spaces, other escapes or key order.
+    if serde_json::to_vec(&line).map_err(|_| malformed())? != bytes {
+        return Err(malformed());
+    }
+    let is_hash = line.prev.len() == 64
+        && line
+            .prev
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !is_hash {
+        return Err(malformed());
+    }
+    if line.prev != HEXLOWER.encode(last_hash) {
+        return Err(AuditError::BrokenChain { line: number });
+    }
+    *last_hash = Sha256::digest(bytes).into();
+    Ok((line.time, line.record))
 }

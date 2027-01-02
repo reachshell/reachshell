@@ -307,3 +307,48 @@ fn length(prefix: [u8; PREFIX]) -> Result<usize, IpcError> {
 fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, IpcError> {
     serde_json::from_slice(body).map_err(|_| IpcError::Protocol)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The app and the command-line program ask session processes that another
+    /// version started: to ask how one is and to end it has to work with each.
+    #[test]
+    fn the_bytes_of_status_wait_and_disconnect_are_fixed() {
+        let requests: [(Request, &[u8]); 3] = [
+            (Request::Status, b"\0\0\0\x0f{\"op\":\"status\"}"),
+            (Request::Wait, b"\0\0\0\x0d{\"op\":\"wait\"}"),
+            (Request::Disconnect, b"\0\0\0\x13{\"op\":\"disconnect\"}"),
+        ];
+        for (request, bytes) in requests {
+            assert_eq!(encode(&request).unwrap(), bytes, "{request:?}");
+            assert_eq!(decode(bytes).unwrap(), request);
+        }
+
+        let status = Reply::Status {
+            state: State::Active,
+            code: "123456".to_owned(),
+            host_label: String::new(),
+        };
+        let error = Reply::Error {
+            kind: ErrorKind::NotActive,
+            message: "why".to_owned(),
+        };
+        let replies: [(&[u8], Reply); 4] = [
+            (
+                b"\0\0\0\x40{\"ev\":\"status\",\"state\":\"active\",\"code\":\"123456\",\"host_label\":\"\"}",
+                status,
+            ),
+            (b"\0\0\0\x11{\"ev\":\"approved\"}", Reply::Approved),
+            (
+                b"\0\0\0\x32{\"ev\":\"error\",\"kind\":\"not_active\",\"message\":\"why\"}",
+                error,
+            ),
+            (b"\0\0\0\x0d{\"ev\":\"done\"}", Reply::Done),
+        ];
+        for (bytes, reply) in replies {
+            assert_eq!(decode_reply(bytes).unwrap(), reply);
+        }
+    }
+}

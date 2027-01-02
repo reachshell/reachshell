@@ -9,8 +9,11 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
-# For the ends of commands and transfers, which some events carry.
+# For the ends of commands and transfers, which some events carry, and the records
+# of a helper's log.
 reach-audit = { workspace = true }
+# The helper's side: what a session name may be, and later the sessions themselves.
+reach-client = { workspace = true }
 reach-host = { workspace = true }
 reach-proto = { workspace = true }
 reach-text = { workspace = true }
@@ -31,6 +34,4 @@ windows-sys = { workspace = true, features = ["Win32_Storage_FileSystem"] }
 
 [dev-dependencies]
 proptest = { workspace = true }
-# The real helper, for a request that a real host core lets lapse.
-reach-client = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "test-util"] }

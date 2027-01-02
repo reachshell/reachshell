@@ -20,7 +20,7 @@ use reach_proto::limits::MAX_REFUSAL_LEN;
 use reach_proto::transfer::Direction;
 use sha2::{Digest, Sha256};
 
-use crate::{Exit, Record, Side, TransferResult, Verified};
+use crate::{DEFAULT_SHELL, Exit, Record, Side, TransferResult, Verified};
 
 mod transfer;
 
@@ -500,7 +500,7 @@ impl Comparison {
     fn commands(&mut self, seq: u64, helper: &Command<'_>, host: &Command<'_>) {
         self.unless(helper.text == host.text, Difference::Text { seq });
         // Without a named one the host takes its own.
-        let same = helper.shell == "default" || helper.shell == host.shell;
+        let same = helper.shell == DEFAULT_SHELL || helper.shell == host.shell;
         self.unless(same, Difference::Shell { seq });
         let Some(helper) = helper.end else {
             self.notes.push(Note::CutShort { seq });

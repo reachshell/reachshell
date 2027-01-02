@@ -4,6 +4,8 @@
 
 use std::io;
 
+use crate::start::Withheld;
+
 const QUOTE: u16 = b'"' as u16;
 const BACKSLASH: u16 = b'\\' as u16;
 const SPACE: u16 = b' ' as u16;
@@ -47,18 +49,33 @@ pub(crate) fn command_line(words: &[Vec<u16>]) -> io::Result<Vec<u16>> {
     Ok(line)
 }
 
-/// The environment block of `variables` without the one named `withheld`, in
-/// whatever case that is written.
+/// A path, with the NUL that ends it.
+pub(crate) fn path(mut path: Vec<u16>) -> io::Result<Vec<u16>> {
+    without_nul(&path)?;
+    path.push(0);
+    Ok(path)
+}
+
+/// The environment block of `variables` without what is `withheld`, in whatever
+/// case that is written, and with what is `given`, each in the place of a variable
+/// of the same name.
 pub(crate) fn environment(
     variables: impl IntoIterator<Item = (Vec<u16>, Vec<u16>)>,
-    withheld: &str,
+    withheld: Withheld<'_>,
+    given: impl IntoIterator<Item = (Vec<u16>, Vec<u16>)>,
 ) -> io::Result<Vec<u16>> {
     let upper = |name: &[u16]| String::from_utf16_lossy(name).to_uppercase();
-    let withheld = withheld.to_uppercase();
+    let is_withheld = |name: &[u16]| match withheld {
+        Withheld::Name(withheld) => upper(name) == withheld.to_uppercase(),
+        Withheld::Prefix(prefix) => upper(name).starts_with(&prefix.to_uppercase()),
+    };
+    let given: Vec<_> = given.into_iter().collect();
+    let is_given = |name: &[u16]| given.iter().any(|(given, _)| upper(given) == upper(name));
     let mut kept: Vec<_> = variables
         .into_iter()
-        .filter(|(name, _)| upper(name) != withheld)
+        .filter(|(name, _)| !is_withheld(name) && !is_given(name))
         .collect();
+    kept.extend(given.iter().cloned());
     // The order in which the system keeps them.
     kept.sort_by_cached_key(|(name, _)| upper(name));
     let mut block = Vec::new();
@@ -156,7 +173,7 @@ mod tests {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "platform::command_line::tests::prints_its_arguments",
+                "start::platform::command_line::tests::prints_its_arguments",
                 "--nocapture",
                 "--",
             ])
@@ -176,7 +193,8 @@ mod tests {
     #[test]
     fn a_nul_character_is_refused() {
         assert!(command_line(&[wide("a\0b")]).is_err());
-        assert!(environment([(wide("A"), wide("\0B=c"))], "T").is_err());
+        assert!(environment([(wide("A"), wide("\0B=c"))], Withheld::Name("T"), []).is_err());
+        assert!(path(wide("a\0b")).is_err());
     }
 
     #[test]
@@ -187,9 +205,43 @@ mod tests {
                 (wide("Reachshell_Relay_Token"), wide("secret")),
                 (wide("A"), wide("1")),
             ],
-            "REACHSHELL_RELAY_TOKEN",
+            Withheld::Name("REACHSHELL_RELAY_TOKEN"),
+            [],
         );
         assert_eq!(block.unwrap(), wide("A=1\0b=2\0\0"));
-        assert_eq!(environment([], "T").unwrap(), wide("\0\0"));
+        assert_eq!(
+            environment([], Withheld::Name("T"), []).unwrap(),
+            wide("\0\0")
+        );
+    }
+
+    #[test]
+    fn the_environment_is_passed_on_without_what_begins_with_the_prefix() {
+        let named = |name: &str| (wide(name), wide("1"));
+        let variables = [
+            "REACHSHELL_A",
+            "reachshell_b",
+            "REACHSHELL",
+            "A_REACHSHELL_",
+        ];
+        let block = environment(variables.map(named), Withheld::Prefix("REACHSHELL_"), []);
+        assert_eq!(block.unwrap(), wide("A_REACHSHELL_=1\0REACHSHELL=1\0\0"));
+    }
+
+    /// Two of one name would leave it to the program which of them it takes.
+    #[test]
+    fn what_is_given_arrives_once_whatever_is_withheld() {
+        let pair = |name: &str, value: &str| (wide(name), wide(value));
+        let block = environment(
+            [pair("reachshell_a", "1"), pair("b", "1"), pair("c", "1")],
+            Withheld::Prefix("REACHSHELL_"),
+            [pair("REACHSHELL_A", "2"), pair("B", "2")],
+        );
+        assert_eq!(block.unwrap(), wide("B=2\0c=1\0REACHSHELL_A=2\0\0"));
+    }
+
+    #[test]
+    fn a_path_is_ended_by_nul() {
+        assert_eq!(path(wide("C:\\a b")).unwrap(), wide("C:\\a b\0"));
     }
 }

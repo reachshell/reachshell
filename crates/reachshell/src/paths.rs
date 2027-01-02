@@ -15,12 +15,11 @@ use std::io;
 use std::path::PathBuf;
 
 use reach_client::ipc::{IpcError, LocalSockets};
+use reach_client::places::{usual_audit_dir, usual_device_key, usual_sockets};
 use reach_host::{
     SystemDirectories, config_dir, is_elevated, prepare_chosen_directory, prepare_system_directory,
     state_dir, system_directories,
 };
-
-use crate::platform;
 
 /// The directory of the local sockets (on Windows: tells their pipe names
 /// apart).
@@ -115,7 +114,18 @@ pub(crate) fn sockets() -> Result<LocalSockets, IpcError> {
         Source::Chosen(directory) => LocalSockets::at(&directory),
         Source::System(run) => LocalSockets::at(&prepare_system_directory(&run, "sessions")?),
         // Sockets in a directory that was named have their place for notes.
-        Source::User => platform::keep_notes(LocalSockets::user()?, device_key),
+        // For the usual ones on Windows it is beside the device key, also if that was
+        // named; on Unix the notes are with the sockets and this changes nothing.
+        Source::User => match set(DEVICE_KEY) {
+            Some(key) => {
+                let sockets = usual_sockets(None)?;
+                match key.parent() {
+                    Some(beside) => sockets.notes_in(&beside.join("sessions")),
+                    None => sockets,
+                }
+            }
+            None => usual_sockets(config_dir().as_deref())?,
+        },
     })
 }
 
@@ -126,7 +136,7 @@ pub(crate) fn device_key() -> io::Result<PathBuf> {
         Source::Chosen(path) => Ok(path),
         Source::System(state) => Ok(prepare_system_directory(&state, "keys")?.join("device_key")),
         Source::User => config_dir()
-            .map(|dir| dir.join("reachshell").join("device_key"))
+            .map(|dir| usual_device_key(&dir))
             .ok_or_else(unknown),
     }
 }
@@ -137,7 +147,7 @@ fn audit_at(source: Source) -> io::Result<PathBuf> {
         Source::System(state) => prepare_system_directory(&state, "audit"),
         // `reachshell/audit` in the per-user state directory.
         Source::User => state_dir()
-            .map(|dir| dir.join("reachshell").join("audit"))
+            .map(|dir| usual_audit_dir(&dir))
             .ok_or_else(unknown),
     }
 }

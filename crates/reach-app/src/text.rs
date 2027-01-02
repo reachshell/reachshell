@@ -51,20 +51,30 @@ impl Language {
 }
 
 /// Declares [`Text`] and the list of all of it from one source, so that the list
-/// cannot miss a sentence.
+/// cannot miss a sentence. What stands behind the `@` is in a list of its own too,
+/// which a test compares with the design.
 macro_rules! texts {
-    ($($(#[$doc:meta])* $name:ident,)+) => {
+    (
+        $($(#[$doc:meta])* $name:ident,)+
+        @from_the_design_of_the_helpers_side
+        $($(#[$helper_doc:meta])* $helper_name:ident,)*
+    ) => {
         /// One sentence, label or title of the app. Its words are in `text/en.rs`
         /// and `text/de.rs`; a name in braces there is filled in by
         /// [`fill`](crate::fill).
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
         pub enum Text {
             $($(#[$doc])* $name,)+
+            $($(#[$helper_doc])* $helper_name,)*
         }
 
         impl Text {
             /// Every one there is.
-            pub const ALL: &[Self] = &[$(Self::$name),+];
+            pub const ALL: &[Self] = &[$(Self::$name,)+ $(Self::$helper_name,)*];
+
+            /// Those that the design of the helper's side has in its tables.
+            #[cfg(test)]
+            const FROM_THE_DESIGN: &[Self] = &[$(Self::$helper_name,)*];
         }
     };
 }
@@ -229,6 +239,8 @@ texts! {
 
     // Rows of the live view: commands.
     CommandHead,
+    /// In the work view, of a command that was sent without naming a shell.
+    CommandHeadNoShell,
     LongCommandAhead,
     LongCommandBehind,
     /// `n` is a count of whole seconds.
@@ -393,6 +405,167 @@ texts! {
     CommandLineRemoved,
     /// What the system said is on a row of its own.
     CommandLineNotRemoved,
+
+    // The helper's side: each row of the two tables under "Sentences" in
+    // docs/superpowers/specs/2027-01-01-reachshell-helper-side-of-the-app-design.md
+    // and nothing else. A sentence that those tables do not have belongs above this
+    // line.
+    @from_the_design_of_the_helpers_side
+
+    // Giving help: the card on Start.
+    /// The heading of the card and its button.
+    GiveHelp,
+    GiveHelpAbout,
+    /// Why the button is disabled.
+    GiveHelpElevated,
+    NoRelayYet,
+
+    // The list of running sessions on Start.
+    SessionsHeading,
+    SessionWaits,
+    SessionConnected,
+    SessionSilent,
+    SessionElevated,
+    SessionBeingEnded,
+    ShowSession,
+    MoreSessions,
+
+    // The helper's relay.
+    YourRelay,
+    YourRelayAbout,
+    RelayAddress,
+    AccessToken,
+    AccessTokenFrom,
+    AccessTokenStored,
+    HaveSetupText,
+
+    // What is wrong with what was entered there.
+    RelayNotAnAddress,
+    RelayNeedsToken,
+    NotAnAccessToken,
+    /// Names the button [`HaveSetupText`](Self::HaveSetupText).
+    RelayIsASetupText,
+    RelayIsAnInvite,
+
+    // The check of the relay, and storing it.
+    CheckingRelay,
+    CheckTokenRefused,
+    /// This and the next two are for a helper, whom nobody is helping. A host person
+    /// reads [`TroubleNotARelay`](Self::TroubleNotARelay),
+    /// [`TroubleCertificateNotTrusted`](Self::TroubleCertificateNotTrusted) and
+    /// [`TroubleNoAnswer`](Self::TroubleNoAnswer).
+    CheckNotARelay,
+    CheckCertificateNotTrusted,
+    CheckNoAnswer,
+    NothingStored,
+    TryAgain,
+    StoreAnyway,
+    StoreAnywayAbout,
+    /// What the system said is on a row of its own.
+    RelayNotStored,
+
+    // Preparing a session.
+    PrepareHeading,
+    RelayWasChecked,
+    RelayNotChecked,
+    PrepareSendSetup,
+    CopySetupText,
+    CopySetupTextAbout,
+    PreparePasteInvite,
+    InviteFieldHint,
+    WhoYouHelp,
+    /// The name stands beside it.
+    SessionWillBeCalled,
+    YourName,
+    /// The label stands beside it.
+    OtherPersonSees,
+    Connect,
+    ChangeRelay,
+    /// macOS only.
+    MoveToApplications,
+
+    // What is wrong with a pasted invite.
+    InviteNotOne,
+    InviteASetupText,
+    InviteDamaged,
+    InviteNewer,
+    InviteTooLong,
+    InviteBadRelay,
+
+    // Connecting to the host.
+    ConnectingToHost,
+    ConnectCancelled,
+    /// The reason is on a row of its own.
+    ConnectFailed,
+    ConnectOtherVersion,
+    ConnectNoReason,
+    /// Names the field [`WhoYouHelp`](Self::WhoYouHelp).
+    ConnectNameInUse,
+
+    // The verification code.
+    TellCode,
+    TellCodeHow,
+    CodeTimeLeft,
+    HideCode,
+    ShowCode,
+
+    // The work view: its bar and the sentence for the agent.
+    /// `name` is a checked session name.
+    ConnectedSession,
+    GiveAgentSentence,
+    CopySentence,
+    AgentRunsHere,
+    NoAgentSentence,
+    /// What the helper's agent is told. `name` is a checked session name, `program` a
+    /// checked path.
+    ForAgent,
+    /// Follows [`ForAgent`](Self::ForAgent) on macOS and Linux. `directory` is a checked
+    /// path.
+    ForAgentRuntimeDir,
+
+    // The work view: its rows and its log.
+    NothingDoneYet,
+    OutputWhenEnded,
+    ErrorOutput,
+    FileToOtherComputer,
+    FileFromOtherComputer,
+    FileTransferred,
+    AgentAskedInfo,
+    ReadingLog,
+    LogNotFound,
+    LogNotClear,
+    LogDamaged,
+    LogIsOverview,
+    RestOfCommandNotShown,
+    CommandsNotShown,
+    LogLacksOutput,
+
+    // Ending a session.
+    /// Of the session in view; [`SessionBeingEnded`](Self::SessionBeingEnded) is its
+    /// state in the list.
+    HelpBeingEnded,
+    SessionNotEnded,
+    SessionOfOtherVersion,
+
+    // Why a session of the helper ended.
+    HelpEndedThere,
+    HelpEndedConnectionLost,
+    HelpEndedHere,
+    HelpEndedLogFailed,
+    /// The reason is on a row of its own.
+    HelpEndedWithReason,
+    HelpEndedUnknown,
+    HelpEndedNoApproval,
+    NewSession,
+    /// On the end screen of a host.
+    BackToStart,
+
+    // The question at closing the window.
+    ClosingHeading,
+    ClosingAbout,
+    ClosingHeadingSeveral,
+    EndAndClose,
+    LetGoOnAndClose,
 }
 
 impl Text {
@@ -447,6 +620,59 @@ mod tests {
         }
     }
 
+    /// The rows of each table under "Sentences" in the design of the helper's side:
+    /// the English and the German.
+    fn tables_of_the_design() -> Vec<Vec<(&'static str, &'static str)>> {
+        const DESIGN: &str = include_str!(
+            "../../../docs/superpowers/specs/2027-01-01-reachshell-helper-side-of-the-app-design.md"
+        );
+        let mut tables = Vec::new();
+        let lines = DESIGN.lines().skip_while(|line| *line != "## Sentences");
+        for line in lines.skip(1).take_while(|line| !line.starts_with("## ")) {
+            if line == "| Where | English | German |" {
+                tables.push(Vec::new());
+            } else if line.starts_with('|') && line != "|---|---|---|" {
+                let cells = line.strip_prefix("| ").and_then(|l| l.strip_suffix(" |"));
+                let cells: Vec<_> = cells.expect("a row").split(" | ").collect();
+                let [_, english, german] = cells[..] else {
+                    panic!("not three cells: {line}");
+                };
+                tables
+                    .last_mut()
+                    .expect("a heading")
+                    .push((english, german));
+            }
+        }
+        tables
+    }
+
+    #[test]
+    fn every_approved_sentence_of_the_helpers_side_is_there_word_for_word() {
+        let tables = tables_of_the_design();
+        let lengths: Vec<_> = tables.iter().map(Vec::len).collect();
+        assert_eq!(lengths, [86, 19], "a table has moved or changed");
+        let rows = tables.concat();
+        let words = |text: &Text| {
+            (
+                text.in_language(Language::En),
+                text.in_language(Language::De),
+            )
+        };
+        for row in &rows {
+            assert!(
+                Text::ALL.iter().any(|text| words(text) == *row),
+                "no sentence has exactly the words of the row {row:?}"
+            );
+        }
+        for text in Text::FROM_THE_DESIGN {
+            let words = words(text);
+            assert!(
+                rows.contains(&words),
+                "{text:?} has the words of no row: {words:?}"
+            );
+        }
+    }
+
     #[test]
     fn german_calls_the_relay_relay() {
         for text in Text::ALL {
@@ -457,7 +683,8 @@ mod tests {
 
     #[test]
     fn few_sentences_are_the_same_in_both() {
-        // The last one is the head of a command: a number and a shell.
+        // The last two are the heads of a command: a number, and a shell if one is
+        // known.
         const SAME: &[&str] = &[
             "Relay",
             "OK",
@@ -466,6 +693,7 @@ mod tests {
             "Version",
             "reachshell",
             "#{n} · {shell}",
+            "#{n}",
         ];
         for text in Text::ALL {
             let english = text.in_language(Language::En);

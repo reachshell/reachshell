@@ -5,10 +5,10 @@ use std::time::Duration;
 use reach_proto::exec::Shell;
 use reach_text::readable_size;
 
-use crate::{Language, Text};
+use crate::{Language, SessionName, Text};
 
 /// What the program itself puts into a sentence. A closed set, and nothing from
-/// outside fits in it: a path, a label, a hash, a verification code or a relay's
+/// outside fits in it but the checked name of a session: a path, a label, a hash, a verification code or a relay's
 /// host and port is shown beside a sentence, never in it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -27,6 +27,8 @@ pub enum Value {
     Size(u64),
     /// The shell of a command: `powershell`.
     Shell(Shell),
+    /// The name of a session, whose characters are checked: `joerg-m-3fa9`.
+    Session(SessionName),
 }
 
 impl Value {
@@ -41,6 +43,7 @@ impl Value {
             }
             Self::Size(bytes) => decimal(readable_size(*bytes), language),
             Self::Shell(shell) => shell.to_string(),
+            Self::Session(name) => name.as_str().to_owned(),
         }
     }
 }
@@ -72,12 +75,21 @@ pub type Filled = (Text, Vec<(&'static str, Value)>);
 #[must_use]
 pub fn fill(filled: &Filled, language: Language) -> String {
     let (text, values) = filled;
+    fill_with(text.in_language(language), |name| {
+        let (_, value) = values.iter().find(|(known, _)| *known == name)?;
+        Some(value.in_language(language))
+    })
+}
+
+/// The same with the words for each name from `words`. What was put in is not looked
+/// at again, so a `{name}` in it stays one.
+pub(crate) fn fill_with(sentence: &str, words: impl Fn(&str) -> Option<String>) -> String {
     let mut out = String::new();
-    let mut rest = text.in_language(language);
+    let mut rest = sentence;
     while let Some((before, name, after)) = next_name(rest) {
         out.push_str(before);
-        match values.iter().find(|(known, _)| *known == name) {
-            Some((_, value)) => out.push_str(&value.in_language(language)),
+        match words(name) {
+            Some(words) => out.push_str(&words),
             None => out.extend(["{", name, "}"]),
         }
         rest = after;
@@ -117,6 +129,11 @@ mod tests {
             (Value::Size(2_202_010), "2.1 MiB", "2,1 MiB"),
             (Value::Size(17), "17 B", "17 B"),
             (Value::Shell(Shell::Powershell), "powershell", "powershell"),
+            (
+                Value::Session(SessionName::parse("joerg-m-3fa9").unwrap()),
+                "joerg-m-3fa9",
+                "joerg-m-3fa9",
+            ),
         ] {
             assert_eq!(value.in_language(Language::En), english, "{value:?}");
             assert_eq!(value.in_language(Language::De), german, "{value:?}");
@@ -134,6 +151,15 @@ mod tests {
         );
         assert_eq!(fill(&filled, Language::En), "ended with code 1 · 0.4 s");
         assert_eq!(fill(&filled, Language::De), "beendet mit Code 1 · 0,4 s");
+    }
+
+    #[test]
+    fn the_bar_of_the_work_view_names_the_session() {
+        let name = SessionName::parse("host-3fa9").unwrap();
+        let filled = (Text::ConnectedSession, vec![("name", Value::Session(name))]);
+        let english = "Connected · session host-3fa9";
+        assert_eq!(fill(&filled, Language::En), english);
+        assert_eq!(fill(&filled, Language::De), "Verbunden · Sitzung host-3fa9");
     }
 
     #[test]

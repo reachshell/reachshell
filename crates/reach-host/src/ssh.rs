@@ -480,14 +480,16 @@ fn now() -> std::time::Instant {
 /// Kept are ASCII graphic characters and, beyond ASCII, what Unicode counts as
 /// a letter or number, except the four Hangul fillers, which are letters that
 /// show as blank. Each run of whitespace becomes one space, none at either end.
-/// Everything else is dropped. At most [`MAX_LABEL_CHARS`] characters remain;
-/// a label with nothing left is [`UNKNOWN_LABEL`].
+/// Everything else is dropped. At most [`MAX_LABEL_CHARS`] characters remain.
+/// None if nothing is left.
+///
+/// Public so that a helper's program can show what the host person will see.
 ///
 /// An allowlist, because a list of the invisible characters of Unicode is never
 /// complete. The price: symbols, emoji and accents written as separate
 /// combining characters are lost. (Vowel signs that Unicode counts as
 /// alphabetic stay.)
-pub(crate) fn sanitise_label(user: &str) -> String {
+pub fn cleaned_label(user: &str) -> Option<String> {
     let shown = |c: &char| {
         c.is_ascii_graphic()
             || (!c.is_ascii()
@@ -501,9 +503,15 @@ pub(crate) fn sanitise_label(user: &str) -> String {
         .collect();
     let cut: String = words.join(" ").chars().take(MAX_LABEL_CHARS).collect();
     match cut.trim_end() {
-        "" => UNKNOWN_LABEL.to_owned(),
-        label => label.to_owned(),
+        "" => None,
+        label => Some(label.to_owned()),
     }
+}
+
+/// What the host person reads of a label: the [cleaned](cleaned_label) one, or
+/// [`UNKNOWN_LABEL`] if nothing is left of it.
+pub(crate) fn sanitise_label(user: &str) -> String {
+    cleaned_label(user).unwrap_or_else(|| UNKNOWN_LABEL.to_owned())
 }
 
 #[cfg(test)]
@@ -519,6 +527,29 @@ mod tests {
             }
         }
         assert_eq!(sanitise_label("Zoë 🙂"), "Zoë");
+    }
+
+    /// The app shows a helper the one, and the host person sees the other.
+    #[test]
+    fn a_cleaned_label_is_what_the_approval_shows() {
+        let long = "a b".repeat(40);
+        for (user, cleaned) in [
+            ("anna@laptop", Some("anna@laptop")),
+            (" Jörg \t\n M. ", Some("Jörg M.")),
+            ("an\u{200b}na\u{202e}\u{1b}[2J", Some("anna[2J")),
+            ("王小明 🙂", Some("王小明")),
+            (&long, Some(long[..64].trim_end())),
+            // Typed, and not for want of a name.
+            (UNKNOWN_LABEL, Some(UNKNOWN_LABEL)),
+            ("", None),
+            (" \u{a0}\n", None),
+            ("🙂", None),
+            ("\u{3164}", None),
+        ] {
+            assert_eq!(cleaned_label(user).as_deref(), cleaned, "{user:?}");
+            let shown = cleaned.unwrap_or(UNKNOWN_LABEL);
+            assert_eq!(sanitise_label(user), shown, "{user:?}");
+        }
     }
 
     #[test]
