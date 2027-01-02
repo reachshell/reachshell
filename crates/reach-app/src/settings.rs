@@ -324,6 +324,10 @@ impl Store {
     /// The name that the helper gave themselves, as it was stored. None also if the
     /// file cannot be used: it is no one line of text, a link, or on Unix another
     /// user's or open to others.
+    ///
+    /// The text is not cleaned: it can hold U+202E or a character that shows as
+    /// nothing. It has to pass `own_label` (`helping/name.rs`) before it is shown or
+    /// sent.
     #[must_use]
     pub fn helper_name(&self) -> Option<String> {
         let file = self.directory.as_ref()?.join(HELPER_NAME_FILE);

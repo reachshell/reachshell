@@ -226,7 +226,7 @@ The invite says which relay is dialled. It can be another than the stored one, a
 
 **Who is helped.** An optional field "Who are you helping?" above the invite names the session, so that a helper with several can tell them apart. A session name has only `a-z`, `0-9` and `-`, at most 32. So the app makes one of what is typed, and shows below the field what the session will be called:
 
-- Capital letters become small ones; `ä`, `ö`, `ü`, `ß` become `ae`, `oe`, `ue`, `ss`; every run of other characters becomes one hyphen, and hyphens at both ends go. What is left is cut to 23 characters.
+- Capital letters become small ones; `ä`, `ö`, `ü`, `ß` become `ae`, `oe`, `ue`, `ss`; every run of other characters becomes one hyphen, and hyphens at both ends go. What is left is cut to 23 characters. Ruled at the review of Task 7, 2027-01-02: a hyphen that the cut leaves at the end goes too, so there is one hyphen before the characters of the ID.
 - Then follow a hyphen and the first 4 characters of the session ID: "Jörg M." with an invite of session `3fa9…` gives `joerg-m-3fa9`. Until the invite is checked, the place of the 4 characters is shown as `…`.
 - If the field is empty or nothing is left of it (a name in another script), the name is `host-3fa9`, as `connect` has it by default.
 
@@ -369,7 +369,7 @@ The bounds for a row (1024 characters), a frame (512 rows), the output of one co
 **Running entries need a bound of their own.** `View` never drops an entry that runs, and its 96 MiB hold only because a host runs at most 8 at once (`MAX_CONCURRENT_COMMANDS`). A log promises nothing of the kind: a forged one can begin commands without end, and in a true one the next can begin before the end of the last is written. So in the work view:
 
 - up to 8 running entries are kept in full;
-- the 9th to the 32nd (`MAX_IPC_CONNECTIONS`, more than a session process can have) are kept with number, shell and the first row of their text, and say that the rest of the text is not shown;
+- the 9th to the 32nd (`MAX_IPC_CONNECTIONS`, more than a session process can have) are kept with number, shell and the first row of their text, and say that the rest of the text is not shown. Ruled at the review of Task 8, 2027-01-02: a transfer among them keeps its whole path and does not get the sentence "The rest of this command is not shown, …", which would be false for a file, while a path that is cut without a word misleads;
 - beyond 32 nothing is kept. One line says how many entries are missing, and that they are in the log. Their ends are ignored, and no number of them is remembered but the count.
 
 A constant assertion holds all of it under the 96 MiB, as the one for the live view does today. That one is not changed.
@@ -407,7 +407,7 @@ On macOS and Linux one more sentence follows, because an agent's environment can
 
 It is the fallback and not the rule, so that the usual command begins with the program's path, which is what agents' lists of permitted commands go by. On Windows the variable would name another pipe, and the user's pipe needs none, so the sentence is left out.
 
-The agent will put the path into a shell, and the name of an unpacked folder can come from whoever made the archive. So a path with a quotation mark of either kind, a backtick, `$`, on Unix a backslash, a line end or anything else that `Shown` would change is not put into a sentence, neither the program's nor the directory's; the app says to move the program instead. The sentence is in the app's language. The effect for it takes a `String`, since `CopyText` is for fixed texts only.
+The agent will put the path into a shell, and the name of an unpacked folder can come from whoever made the archive. So a path with a quotation mark of either kind, a backtick, `$`, on Unix a backslash, a line end or anything else that `Shown` would change is not put into a sentence, neither the program's nor the directory's; the app says to move the program instead. The sentence is in the app's language. The effect for it takes a `String`, since `CopyText` is for fixed texts only. Ruled at the review of Task 7, 2027-01-02: refused on every system are `"`, `'`, the backtick, `$`, `!`, `%` and the typographic quotes U+2018 to U+201B and U+201C to U+201E, because a person may paste into any shell on any system: an interactive bash puts an earlier command in for `!`, `cmd` a variable for `%…%`, and PowerShell ends a quoted text at a typographic quote. On Unix the backslash is refused as well. An empty path or one that is not absolute gives no sentence, since a shell would look for it in `PATH` or from where it is; nor does a Windows path that begins with two backslashes, of which Git Bash makes one.
 
 **Limits, and what the app does:**
 

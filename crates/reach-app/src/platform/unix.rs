@@ -14,10 +14,6 @@ use crate::Unusable;
 /// with any file.
 const ROOT: u32 = 0;
 
-/// What the shells here act on in a quoted text, besides the quotes, the backtick and
-/// `$`. An interactive one puts an earlier command in for `!`.
-pub(crate) const ALSO_ACTED_ON_BY_A_SHELL: &[char] = &['\\', '!'];
-
 /// A regular file that is open to read, with what was found of it. Not of its path,
 /// which can lead to another file by now.
 pub(crate) struct Opened {

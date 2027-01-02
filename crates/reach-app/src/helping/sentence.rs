@@ -1,22 +1,28 @@
 //! What the helper gives their agent, so that it can use the session.
 
-use std::path::Path;
+use std::path::{Path, is_separator};
 
 use reach_text::shown_line;
 
 use super::SessionName;
 use crate::value::fill_with;
-use crate::{Language, Text, platform};
+use crate::{Language, Text};
 
 /// No sentence can be made: a path has a character that does not fit in one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoSentence;
 
-/// What a shell of any system acts on in a quoted text.
-const ACTED_ON: [char; 4] = ['"', '\'', '`', '$'];
+/// What a shell acts on in a quoted text, refused on every system, since each of these
+/// shells is there for more than one. An interactive bash or zsh puts an earlier
+/// command in for `!`, `cmd` a variable for a name between two `%`, and PowerShell
+/// takes the typographic quotes for the plain ones.
+const ACTED_ON: [char; 13] = [
+    '"', '\'', '`', '$', '!', '%', '\u{2018}', '\u{2019}', '\u{201a}', '\u{201b}', '\u{201c}',
+    '\u{201d}', '\u{201e}',
+];
 
 /// What the helper gives their agent: which session there is, with which program to
-/// use it, and that what comes back is data. `program` is the whole path of the
+/// use it, and that what comes back is data. `program` is the path of the
 /// command-line program. `runtime_dir`, where the sockets are, is there on macOS and
 /// Linux only and adds the sentence for an agent that looks elsewhere.
 ///
@@ -48,17 +54,25 @@ pub(crate) fn agent_sentence(
 
 /// Whether a path can stand in a sentence for an agent, which will put it into a
 /// shell. Whoever packed an archive chose the name of the folder in it. So it is
-/// UTF-8, has nothing that a shell acts on in a quoted text, and nothing that a
+/// UTF-8, whole, has nothing that a shell acts on in a quoted text, and nothing that a
 /// screen would show otherwise, such as a line end.
 pub(crate) fn fits_a_sentence(path: &Path) -> bool {
     fitting(path).is_ok()
 }
 
 fn fitting(path: &Path) -> Result<&str, NoSentence> {
-    let acted_on =
-        |c: char| ACTED_ON.contains(&c) || platform::ALSO_ACTED_ON_BY_A_SHELL.contains(&c);
+    // A shell looks for a bare name in `PATH`, and for any other that is not whole
+    // from wherever it is. An empty path is not whole either.
+    if !path.is_absolute() {
+        return Err(NoSentence);
+    }
+    // Where a backslash stands between folders it is no more than itself to the
+    // shells of that system, but for two of them in Git Bash, which makes them one.
+    // Two begin the path of a share, and one a path on this computer.
+    let refused = |c: char| ACTED_ON.contains(&c) || (c == '\\' && !is_separator(c));
     path.to_str()
-        .filter(|path| !path.contains(acted_on) && shown_line(path).as_str() == *path)
+        .filter(|path| !path.contains(refused) && !path.starts_with(r"\\"))
+        .filter(|path| shown_line(path).as_str() == *path)
         .ok_or(NoSentence)
 }
 
@@ -66,8 +80,16 @@ fn fitting(path: &Path) -> Result<&str, NoSentence> {
 mod tests {
     use super::*;
 
-    const PROGRAM: &str = "/Applications/reachshell.app/Contents/MacOS/reachshell";
-    const DIRECTORY: &str = "/run/user/1000/reachshell";
+    const PROGRAM: &str = if cfg!(windows) {
+        r"C:\Programs\reachshell\reachshell.exe"
+    } else {
+        "/Applications/reachshell.app/Contents/MacOS/reachshell"
+    };
+    const DIRECTORY: &str = if cfg!(windows) {
+        r"C:\run\reachshell"
+    } else {
+        "/run/user/1000/reachshell"
+    };
 
     fn name() -> SessionName {
         SessionName::parse("host-3fa9").unwrap()
@@ -121,23 +143,55 @@ mod tests {
         }
     }
 
+    /// A whole path on this system with a folder of this name in it.
+    fn in_folder(name: &str) -> String {
+        if cfg!(windows) {
+            format!(r"C:\{name}\reachshell.exe")
+        } else {
+            format!("/opt/{name}/reachshell")
+        }
+    }
+
+    /// The same on every system: the person may paste into any shell there is for it.
     #[test]
     fn a_path_with_a_character_a_shell_acts_on_gives_no_sentence() {
-        for c in [
-            '"', '\'', '`', '$', '\n', '\r', '\0', '\t', '\u{1b}', '\u{2028}', '\u{202e}',
-            '\u{200b}',
-        ] {
-            gives_no_sentence(Path::new(&format!("/opt/a{c}b/reachshell")));
+        for c in "\"'`$!%‘’‚‛“”„\n\r\0\t\u{1b}\u{2028}\u{202e}\u{200b}".chars() {
+            gives_no_sentence(Path::new(&in_folder(&format!("a{c}b"))));
         }
         #[cfg(unix)]
-        for c in ['\\', '!'] {
-            gives_no_sentence(Path::new(&format!("/opt/a{c}b/reachshell")));
+        gives_no_sentence(Path::new(&in_folder(r"a\b")));
+    }
+
+    /// A shell would look for it in `PATH`, or from wherever it is.
+    #[test]
+    fn a_path_that_is_empty_or_not_whole_gives_no_sentence() {
+        for path in [
+            "",
+            "reachshell",
+            "./reachshell",
+            "../a/reachshell",
+            "a/reachshell",
+        ] {
+            gives_no_sentence(Path::new(path));
         }
-        // PowerShell ends a quoted text at each of these too, and `cmd` puts a
-        // variable in for a name between two of the first.
+        // Without a drive, without a folder, and from the folder of a drive.
         #[cfg(windows)]
-        for c in "%‘’‚‛“”„".chars() {
-            gives_no_sentence(Path::new(&format!(r"C:\a{c}b\reachshell.exe")));
+        for path in [
+            r"\a\reachshell.exe",
+            r"a\reachshell.exe",
+            "C:reachshell.exe",
+        ] {
+            gives_no_sentence(Path::new(path));
+        }
+    }
+
+    /// Git Bash makes one backslash of the two, and so another path.
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_path_that_begins_with_two_backslashes_gives_no_sentence() {
+        for path in [r"\\server\share\reachshell.exe", r"\\?\C:\a\reachshell.exe"] {
+            assert!(Path::new(path).is_absolute(), "{path}");
+            gives_no_sentence(Path::new(path));
         }
     }
 
@@ -158,19 +212,17 @@ mod tests {
 
     #[test]
     fn an_ordinary_path_fits() {
-        for path in [
-            PROGRAM,
-            "/home/jörg/my tools (new) & more; 2/reachshell",
-            "/opt/王小明/reachshell",
-        ] {
-            assert!(fits_a_sentence(Path::new(path)), "{path}");
+        for folder in ["reachshell", "jörg/my tools (new) & more; 2", "王小明"] {
+            let path = in_folder(folder);
+            assert!(fits_a_sentence(Path::new(&path)), "{path}");
         }
     }
 
     /// A folder can be called like a place in the sentence.
     #[test]
     fn what_was_put_in_is_not_filled_in_again() {
-        let odd = Path::new("/opt/{name}{directory}{program}/reachshell");
+        let odd = in_folder("{name}{directory}{program}");
+        let odd = Path::new(&odd);
         let sentence = agent_sentence(Language::En, name(), odd, Some(odd)).unwrap();
         let quoted = format!("\"{}\"", odd.display());
         assert_eq!(sentence.matches(&quoted).count(), 2, "{sentence}");
