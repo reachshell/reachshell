@@ -15,8 +15,8 @@
 
 use std::num::NonZeroU64;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use data_encoding::{BASE64, HEXLOWER};
@@ -51,6 +51,10 @@ const OTHER_REQUESTS: usize = MAX_IPC_CONNECTIONS - 1;
 /// watches that log to ask for it once more.
 pub(crate) const LAST_LOG_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// A client watches the log if it asked for it this short a time before the end. The app
+/// asks once a second for the session in view, and for no other.
+const LOG_WATCHED_WITHIN: Duration = Duration::from_secs(5);
+
 /// The most clients that are waited for after they were told [`BUSY`], or that
 /// their request is none. They keep
 /// no connection place meanwhile, or a few of them that do not leave would keep
@@ -82,11 +86,14 @@ pub(crate) struct Shared {
     pub(crate) last_log: Arc<LastLog>,
 }
 
-/// What a session process says of its log once the session is over, to a client that
-/// asked for it before. Nobody else is told, and for nobody else the process stays.
+/// What a session process says of its log once the session is over, if a client asked for
+/// it before. Otherwise nobody is told, and only for who watches the log the process
+/// stays.
 #[derive(Default)]
 pub(crate) struct LastLog {
-    /// Whether the log was named while the session was active.
+    /// When the log was last named while the session was active.
+    named: Mutex<Option<Instant>>,
+    /// Whether a client watched it when the session ended.
     watched: AtomicBool,
     /// The answer once the log is closed.
     answer: watch::Sender<Option<Reply>>,
@@ -95,6 +102,17 @@ pub(crate) struct LastLog {
 }
 
 impl LastLog {
+    fn named(&self) -> MutexGuard<'_, Option<Instant>> {
+        self.named.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The session has just ended, and its log is not closed yet.
+    pub(crate) fn has_ended(&self) {
+        let named = *self.named();
+        let watched = named.is_some_and(|at| at.elapsed() < LOG_WATCHED_WITHIN);
+        self.watched.store(watched, Ordering::SeqCst);
+    }
+
     /// Nothing more is written to the log.
     pub(crate) fn is_closed(&self, log: (&Path, (u64, [u8; 32]))) {
         let (path, so_far) = log;
@@ -309,11 +327,11 @@ where
                 let reply = match shared.session() {
                     Ok(session) => {
                         let (path, so_far) = session.own_log();
-                        last.watched.store(true, Ordering::SeqCst);
+                        *last.named() = Some(Instant::now());
                         its_log(path, so_far, false)
                     }
                     Err(_) if pending => Reply::NoLogYet,
-                    Err(_) if last.watched.load(Ordering::SeqCst) => {
+                    Err(_) if last.named().is_some() => {
                         // The goodbye can take a while, and the last record comes after
                         // it. The process ends in any case, and this with it.
                         let mut answer = last.answer.subscribe();
@@ -653,13 +671,30 @@ mod tests {
         let since = Instant::now();
         last.is_told().await;
         assert_eq!(since.elapsed(), Duration::ZERO, "nobody watches");
-        last.watched.store(true, Ordering::SeqCst);
+        *last.named() = Some(Instant::now());
+        last.has_ended();
         last.is_told().await;
         assert_eq!(since.elapsed().as_secs(), 3);
         // Also if it was told before anybody waits for that.
         last.told.notify_one();
         last.is_told().await;
         assert_eq!(since.elapsed().as_secs(), 3);
+    }
+
+    /// One that the app left a while ago ends as fast as one it never had in view.
+    #[tokio::test(start_paused = true)]
+    async fn only_who_asked_for_the_log_in_the_last_five_seconds_is_waited_for() {
+        for (before_ms, stays) in [(4_900, 3), (5_000, 0)] {
+            let last = LastLog::default();
+            *last.named() = Some(Instant::now());
+            tokio::time::sleep(Duration::from_millis(before_ms)).await;
+            last.has_ended();
+            // The goodbye can take longer than that, and makes nobody leave.
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            let since = Instant::now();
+            last.is_told().await;
+            assert_eq!(since.elapsed().as_secs(), stays, "{before_ms}");
+        }
     }
 
     #[tokio::test(start_paused = true)]

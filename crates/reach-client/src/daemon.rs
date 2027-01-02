@@ -250,6 +250,7 @@ impl LocalSockets {
             };
             // Before the goodbye, so that whoever asks meanwhile is told why.
             phase.send_replace(ended.clone());
+            last_log.has_ended();
             // Begun before the goodbye, which may take long, and done before the
             // name is given up, so that whoever finds no session finds the note.
             // No test sees the order: the moment between the two is too short.
