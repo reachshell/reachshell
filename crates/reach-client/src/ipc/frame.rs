@@ -351,7 +351,52 @@ fn parse<T: DeserializeOwned>(body: &[u8]) -> Result<T, IpcError> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
+
+    /// What the fuzzer starts from. A seed that is refused takes it nowhere, and a word
+    /// that the dictionary lacks it has to guess.
+    #[test]
+    fn each_seed_of_the_fuzz_target_is_what_its_name_says() {
+        let fuzz = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fuzz");
+        let words = std::fs::read_to_string(fuzz.join("dicts/ipc_frame.dict")).unwrap();
+        // Without what stands around each.
+        let is_of_it = |c: &char| c.is_ascii_alphanumeric() || *c == '_';
+        let words = words.lines().map(|word| word.chars().filter(is_of_it));
+        let words: Vec<String> = words.map(Iterator::collect).collect();
+        let mut seen = Vec::new();
+        for seed in std::fs::read_dir(fuzz.join("seeds/ipc_frame")).unwrap() {
+            let seed = seed.unwrap();
+            let name = seed.file_name().into_string().unwrap();
+            let body = std::fs::read(seed.path()).unwrap();
+            let mut bytes = u32::try_from(body.len()).unwrap().to_be_bytes().to_vec();
+            bytes.extend_from_slice(&body);
+            let again = match name.strip_prefix("r-") {
+                Some(_) => encode(&decode_reply(&bytes).expect(&name)),
+                None => encode(&decode(&bytes).expect(&name)),
+            };
+            let again = again.unwrap();
+            let fields: serde_json::Value = serde_json::from_slice(&again[4..]).unwrap();
+            let (tag, named) = match name.strip_prefix("r-") {
+                Some("busy") => ("kind", "busy"),
+                Some("info-more") => ("ev", "info"),
+                Some(reply) => ("ev", reply),
+                None => ("op", name.split('-').next().unwrap()),
+            };
+            assert_eq!(fields[tag], named.replace('-', "_"), "{name}");
+            for field in fields.as_object().unwrap().keys() {
+                let known = words.contains(field);
+                assert!(known, "{name}: no word for {field}");
+            }
+            seen.push(name);
+        }
+        seen.sort();
+        let all = "disconnect exec exec-shell info log pull push r-approved r-busy r-done \
+                   r-error r-exit r-failed r-info r-info-more r-log r-no-log-yet r-out \
+                   r-status r-transferred status wait";
+        assert_eq!(seen.join(" "), all);
+    }
 
     /// The app and the command-line program ask session processes that another
     /// version started: to ask how one is and to end it has to work with each.
