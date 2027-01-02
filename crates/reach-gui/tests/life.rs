@@ -374,6 +374,28 @@ async fn an_exit_a_signal_and_a_panic_leave_a_session_process_running() {
     }
 }
 
+/// An agent in a sandbox needs the directory of the sockets, which is found when the app
+/// is put together. Windows has none.
+#[tokio::test]
+async fn the_agent_is_told_the_directory_that_the_sessions_of_the_app_are_in() {
+    let world = World::new();
+    let (mut app, session) = with_a_session(&world);
+    app.tell("sentence");
+    let sentence = app.line();
+    let quoted: Vec<_> = sentence.split('"').skip(1).step_by(2).collect();
+    assert!(
+        quoted.contains(&session.program.to_str().unwrap()),
+        "{sentence}"
+    );
+    let sockets = world.at("run").join("reachshell");
+    let is_it = |path: &&str| {
+        PathBuf::from(path)
+            .canonicalize()
+            .is_ok_and(|it| it == sockets)
+    };
+    assert!(quoted.iter().any(is_it), "{sentence}");
+}
+
 /// The system or a driver took the window, and nobody was asked. What the app does after
 /// its window is the same then as after a close, and it is the app's own here.
 #[tokio::test]

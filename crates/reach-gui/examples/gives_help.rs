@@ -4,7 +4,8 @@
 //!
 //! It presses "Connect" with a made-up invite, says whether that was offered and which
 //! screen it leads to, and then does what the test says: `exit`, `panic`, `gone`, as when
-//! the system takes the window, or `close` as often as it is told. An elevated app offers no help, and the runner of our tests on
+//! the system takes the window, or `close` as often as it is told. To `sentence` it says
+//! what the agent is told. An elevated app offers no help, and the runner of our tests on
 //! Windows is elevated: there it has its sessions start one without the app's model.
 #![allow(clippy::expect_used)] // A helper program of a test.
 
@@ -86,6 +87,10 @@ fn main() {
                 let _ = std::thread::spawn(panics).join();
                 println!("still there");
             }
+            "sentence" => match driver.frame(0..0).screen {
+                Screen::Work(screen) => println!("{}", screen.sentence.expect("a sentence")),
+                _ => println!("none"),
+            },
             "gone" => return ends(driver, effects, runtime),
             "close" => {
                 driver.act(Action::CloseWindow);

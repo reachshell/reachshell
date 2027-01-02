@@ -755,32 +755,40 @@ mod tests {
         assert!(found.is_none());
     }
 
-    /// Both are in what the agent is told.
+    /// Both are in what the agent is told. With administrator rights there is no session,
+    /// and no agent to tell. The rights are the test's to say: the runner for Windows has
+    /// them, and no other.
     #[test]
     fn the_app_starts_with_its_program_and_the_place_of_its_sessions() {
         let place = tempfile::tempdir().unwrap();
         let (program, run) = (place.path().join("ours"), place.path().join("run"));
         let store = Store::new(Some(place.path().join("config")), None);
         store.store(&setup().encode()).unwrap();
-        let (mut app, _) = first(
-            &store,
-            &Instance::CannotLock,
-            PathBuf::from("/logs"),
-            CommandLine::NotShipped,
-            None,
-            HelperSide {
+        let wants_to_help = |elevated| {
+            let side = HelperSide {
                 program: Shipped::At(program.clone()),
                 runtime_dir: Some(run.clone()),
-                elevated: false,
-            },
-        );
-        app.action(Action::GiveHelp, Instant::now());
+                elevated,
+            };
+            let (mut app, _) = first(
+                &store,
+                &Instance::CannotLock,
+                PathBuf::from("/logs"),
+                CommandLine::NotShipped,
+                None,
+                side,
+            );
+            app.action(Action::GiveHelp, Instant::now());
+            app
+        };
+        assert!(matches!(wants_to_help(true).screen(), Screen::Start(_)));
+        let mut app = wants_to_help(false);
         goes_to_work(&mut app);
         let Screen::Work(screen) = app.screen() else {
             panic!("{:?}", app.screen());
         };
         let sentence = screen.sentence.as_ref().unwrap();
-        for path in [program, run] {
+        for path in [&program, &run] {
             let quoted = format!("\"{}\"", path.display());
             assert!(sentence.contains(&quoted), "{sentence}");
         }
