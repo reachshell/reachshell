@@ -693,7 +693,8 @@ mod tests {
         let (_dir, path, hashes) = log(&records);
         for (line, hash) in [
             // Another hash there, that of another line, one that is not there, and one that
-            // is behind the reading.
+            // is behind the reading, also with the hash of where that stands.
+            (1, hashes[1].clone()),
             (3, "0".repeat(64)),
             (3, hashes[1].clone()),
             (4, hashes[2].clone()),

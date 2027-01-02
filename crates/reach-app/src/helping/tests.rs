@@ -572,6 +572,18 @@ async fn sessions_are_listed_at_once_and_every_two_seconds_as_they_are() {
     assert_eq!(rig.play.count("list"), 2);
 }
 
+/// What it said before is no answer now.
+#[tokio::test(start_paused = true)]
+async fn a_session_that_stops_answering_is_listed_as_silent_a_second_later() {
+    let rig = Rig::new();
+    rig.play.has("a", played(State::Active));
+    rig.after(1.0).await;
+    assert_eq!(rig.listed(), "listed a:Active");
+    rig.play.of("a", |one| one.is_stuck = true);
+    rig.after(2.1).await;
+    assert_eq!(rig.listed(), "listed a:Silent");
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_session_that_never_answers_holds_up_nothing_else() {
     let rig = Rig::new();
