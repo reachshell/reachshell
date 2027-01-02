@@ -76,6 +76,14 @@ pub async fn start_relay_at(address: &str, token: Option<&str>) -> (String, Abor
         Some(token) => Arc::new(TokenAdmission(AccessToken::parse(token).unwrap())),
         None => Arc::new(OpenAdmission),
     };
+    start_relay_with(address, admission).await
+}
+
+/// [`start_relay_at`] with whoever decides there who may use it.
+pub async fn start_relay_with(
+    address: &str,
+    admission: Arc<dyn Admission>,
+) -> (String, AbortHandle) {
     let limits = RelayLimits {
         pairing_grace: PAIRING_GRACE,
         ..RelayLimits::default()
@@ -226,18 +234,10 @@ impl Rig {
     }
 
     /// A session process under `name`, whose session waits for approval, and its
-    /// verification code.
+    /// verification code. It runs inside the test; a real one is the matter of
+    /// [`HelperComputer`](crate::HelperComputer).
     pub async fn session_process(&self, name: &str) -> (SessionProcess, VerificationCode) {
-        self.session_process_in(self.dir.path(), name).await
-    }
-
-    /// The same with its socket, its key and its log in `dir`, where those of another
-    /// host's helper can be too.
-    pub async fn session_process_in(
-        &self,
-        dir: &Path,
-        name: &str,
-    ) -> (SessionProcess, VerificationCode) {
+        let dir = self.dir.path();
         let place = dir.join("run");
         let args = DaemonArgs {
             name: name.to_owned(),
@@ -345,6 +345,24 @@ impl Rig {
     }
 }
 
+/// All replies of the session process `name` to one request.
+pub(crate) async fn all_replies(
+    sockets: &LocalSockets,
+    name: &str,
+    request: Request,
+) -> Vec<Reply> {
+    let asked = sockets.request(name, request);
+    let mut replies = within("the session process", asked).await.unwrap();
+    within("the replies", async {
+        let mut all = Vec::new();
+        while let Some(reply) = replies.next().await {
+            all.push(reply.unwrap());
+        }
+        all
+    })
+    .await
+}
+
 /// A session process in this process, and the local clients that ask it.
 pub struct SessionProcess {
     pub name: String,
@@ -355,16 +373,7 @@ pub struct SessionProcess {
 impl SessionProcess {
     /// All replies to one request.
     pub async fn ask(&self, request: Request) -> Vec<Reply> {
-        let asked = self.sockets.request(&self.name, request);
-        let mut replies = within("the session process", asked).await.unwrap();
-        within("the replies", async {
-            let mut all = Vec::new();
-            while let Some(reply) = replies.next().await {
-                all.push(reply.unwrap());
-            }
-            all
-        })
-        .await
+        all_replies(&self.sockets, &self.name, request).await
     }
 
     /// Waits until it has ended by itself.

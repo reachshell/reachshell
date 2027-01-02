@@ -11,7 +11,9 @@
 //! - [`content`], [`whole`] and the headers: a transfer made by hand.
 //! - [`find_private_key`]: the host's key, which no test is told, in a text.
 //! - [`Terminal`]: the host person at the real terminal front end.
-//! - [`AppWindow`]: the host person at the app, whose window draws nothing real.
+//! - [`AppWindow`]: the host person or the helper at the app, whose window draws nothing
+//!   real.
+//! - [`HelperComputer`]: the places of a helper, and real session processes there.
 //! - [`Secret`]: something a test knows, in every way it could be written.
 //! - [`logs`], [`process`]: what was logged, and what still runs.
 #![forbid(unsafe_code)]
@@ -22,6 +24,7 @@
     clippy::indexing_slicing
 )]
 
+mod helper;
 mod hostile;
 mod keys;
 pub mod logs;
@@ -34,14 +37,15 @@ mod terminal;
 mod transfer;
 mod window;
 
+pub use helper::{HelperComputer, SessionNumber, reachshell};
 pub use hostile::{Asked, with_hostile_host};
 pub use keys::find_private_key;
 pub use mitm::{Direction, Leg, Mitm, Wire};
 pub use raw_ssh::{AuthReply, RawSession, RawSsh, Said, SshMessage};
 pub use rig::{
     Family, Found, LABEL, Output, PATIENCE, Rig, SessionProcess, beside_files, everything_in, exec,
-    native, only_log, skipped_in_part, start_relay, start_relay_at, start_relay_to_kill, tunnel,
-    within,
+    native, only_log, skipped_in_part, start_relay, start_relay_at, start_relay_to_kill,
+    start_relay_with, tunnel, within,
 };
 pub use secrets::{Secret, read_all, spellings};
 pub use terminal::Terminal;

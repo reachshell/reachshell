@@ -1,9 +1,12 @@
 //! Which processes still run, and a command that starts a small family of
 //! them.
 
+use std::ffi::{OsStr, OsString};
 use std::time::Duration;
 
-use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, System};
+use sysinfo::{
+    Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System, UpdateKind,
+};
 use tokio::time::timeout;
 
 use crate::rig::PATIENCE;
@@ -93,6 +96,38 @@ pub fn alive(pid: u32) -> bool {
             ProcessStatus::Zombie | ProcessStatus::Dead
         )
     })
+}
+
+/// The children of this program that have this variable, as `NAME=value`, each with its
+/// number, its arguments and its variables. Only what the test itself has started is among
+/// them, whatever else runs.
+pub fn children_with(variable: &OsStr) -> Vec<(u32, Vec<OsString>, Vec<OsString>)> {
+    let own = Pid::from_u32(std::process::id());
+    let mut system = System::new().unwrap();
+    let what = ProcessRefreshKind::nothing()
+        .with_cmd(UpdateKind::Always)
+        .with_environ(UpdateKind::Always);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, what);
+    let processes = system.processes().values();
+    processes
+        .filter(|process| process.parent() == Some(own) && process.thread_kind().is_none())
+        .filter(|process| process.environ().iter().any(|one| one == variable))
+        .map(|process| {
+            let (arguments, environment) = (process.cmd().to_vec(), process.environ().to_vec());
+            (process.pid().as_u32(), arguments, environment)
+        })
+        .collect()
+}
+
+/// Sends a signal to the process with this number. One that has ended gets none.
+pub fn signals(pid: u32, signal: Signal) {
+    let pid = Pid::from_u32(pid);
+    let mut system = System::new().unwrap();
+    let what = ProcessRefreshKind::nothing();
+    system.refresh_processes_specifics(ProcessesToUpdate::Some(&[pid]), true, what);
+    if let Some(process) = system.process(pid) {
+        process.kill_with(signal);
+    }
 }
 
 /// Waits until none of them runs any more.

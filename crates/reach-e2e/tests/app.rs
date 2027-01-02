@@ -9,28 +9,31 @@
 
 use std::fs::OpenOptions;
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use data_encoding::HEXLOWER;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use reach_app::{
-    Action, FRAME_ROWS, Frame, InviteState, Language, LogShown, Margin, Presence, RowText, Screen,
-    Text, VIEW_DEADLINE,
+    Action, FRAME_ROWS, Frame, InviteState, Language, LogShown, Margin, Presence, RelayEntry,
+    RowText, Screen, SessionName, Text, VIEW_DEADLINE, WorkScreen,
 };
 use reach_audit::{AuditWriter, Record, Side};
 use reach_client::Exit;
-use reach_client::ipc::frame::{Reply, Request};
+use reach_client::ipc::frame::Request;
 use reach_e2e::{
-    AppWindow, Family, LABEL, Rig, Secret, SessionProcess, SshMessage, exec, logs, native,
-    only_log, process, read_all, spellings, start_relay, start_relay_at, start_relay_to_kill,
-    within, words,
+    AppWindow, Family, Found, HelperComputer, LABEL, Rig, Secret, SshMessage, everything_in, exec,
+    logs, native, only_log, process, read_all, spellings, start_relay, start_relay_at,
+    start_relay_to_kill, start_relay_with, within, words,
 };
+use reach_host::EndReason;
 use reach_proto::code::VerificationCode;
 use reach_proto::invite::Invite;
-use reach_text::shown_name;
+use reach_proto::relay::Role;
+use reach_relay::Admission;
+use reach_text::{shown_line, shown_name};
 use tokio::time::sleep;
 
 const LIMIT: Duration = Duration::from_secs(30);
@@ -659,55 +662,84 @@ fn commands(frame: &Frame) -> Vec<String> {
 }
 
 /// The person opens this session from the list, and waits for its rows or the lack of them.
-async fn views(window: &AppWindow, name: &str) -> Frame {
+async fn views(window: &AppWindow, name: SessionName) -> Frame {
     window.driver.act(Action::LeaveSettings);
-    within("the work view", async {
-        loop {
-            let frame = window.driver.frame(0..FRAME_ROWS);
-            match &frame.screen {
-                // A press right after the list has changed is for nobody.
-                Screen::Start(start) => {
-                    let one = start.sessions.iter().find(|one| one.name.as_str() == name);
-                    if let Some(one) = one {
-                        window.driver.act(Action::ShowSession(one.name));
-                    }
-                }
-                Screen::Work(work) if work.log != LogShown::Looking => {
-                    assert_eq!(work.name.as_str(), name);
-                    return frame;
-                }
-                _ => {}
-            }
-            sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
+    window.shows(name).await;
+    let frame = window.until("the work view", |frame| {
+        matches!(&frame.screen, Screen::Work(work)
+            if work.name == name && work.log != LogShown::Looking)
+    });
+    frame.await
 }
 
-async fn runs(process: &SessionProcess, text: &str) {
-    let command = Request::Exec {
-        shell: None,
-        text: text.to_owned(),
-        timeout_secs: 30,
+/// The agent of the helper runs a command that goes well, and gets what it wrote.
+async fn runs(computer: &HelperComputer, name: SessionName, text: &str) -> String {
+    let args = ["exec", "-s", name.as_str(), "--", text];
+    let output = computer.reachshell(&args).await;
+    let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_eq!(output.status.code(), Some(0), "{said}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn has_end(log: &Path) -> bool {
+    let log = reach_audit::verify(log).expect("the chain holds");
+    matches!(log.records.last(), Some((_, Record::SessionClosed { .. })))
+}
+
+#[tokio::test]
+async fn a_helpers_session_from_the_invite_to_the_disconnect() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
     };
-    let replies = process.ask(command).await;
-    let ended = replies.last();
-    assert!(
-        matches!(
-            ended,
-            Some(Reply::Exit {
-                exit: Exit::Code(0)
-            })
-        ),
-        "{replies:?}"
-    );
-}
-
-async fn log_of(process: &SessionProcess) -> PathBuf {
-    match &process.ask(Request::Log).await[..] {
-        [Reply::Log { path, .. }] => path.into(),
-        other => panic!("{other:?}"),
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("Jörg M.", &host.invite_text).await;
+    assert!(name.as_str().starts_with("joerg-m-"), "{}", name.as_str());
+    let process = computer.session_process(name.as_str());
+    host.approve(code).await;
+    let frame = window.until("the work view", |frame| work(frame).is_some());
+    let frame = frame.await;
+    let sentence = work(&frame).unwrap().sentence.clone().unwrap();
+    for wanted in [name.as_str(), computer.program.to_str().unwrap()] {
+        assert!(sentence.contains(wanted), "{wanted} is not in {sentence}");
     }
+
+    assert_eq!(runs(&computer, name, hello()).await, "hello\n");
+    let frame = window.until("the command and its end", |frame| {
+        says(frame, Text::CommandEnded)
+    });
+    let rows = foreign(&frame.await);
+    for row in [(Margin::Text, hello()), (Margin::Output, "hello")] {
+        let row = (row.0, row.1.to_owned());
+        assert!(rows.contains(&row), "{row:?} is not in {rows:?}");
+    }
+
+    let still_runs = native("sleep 300", "Start-Sleep 300");
+    let args = ["exec", "-s", name.as_str(), "--", still_runs];
+    let agent = computer.reachshell(&args);
+    let person = async {
+        let running = window.until("the running command", |frame| {
+            says(frame, Text::CommandRunning)
+        });
+        running.await;
+        let log = computer.log_of(name.as_str()).await;
+        window.driver.act(Action::Disconnect);
+        log
+    };
+    let (output, log) = tokio::join!(agent, person);
+    assert_ne!(output.status.code(), Some(0), "a command that was stopped");
+
+    let ended = window.help_ended().await;
+    assert_eq!(ended.why.0, Text::HelpEndedHere);
+    let counts = ended.summary.expect("the log was read");
+    assert_eq!((counts.commands, counts.stopped), (2, 1));
+    assert_eq!((counts.files_to_other, counts.files_from_other), (0, 0));
+    process.over().await;
+    assert!(has_end(&log), "the log is not closed");
+    let (_, reason, _) = host.spent().await;
+    assert_eq!(reason, Some(EndReason::HelperDisconnected));
 }
 
 /// A promise about mistakes and late files: a program of the same user can do more.
@@ -717,48 +749,57 @@ async fn log_of(process: &SessionProcess) -> PathBuf {
 /// data; what comes of a log that was altered is for Unix alone to show.
 #[tokio::test]
 async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
-    /// Longer than it takes until a log is read again.
+    /// Longer than it takes until a log is read again. That nothing comes of it is no event.
     const A_WHILE: Duration = Duration::from_millis(2500);
 
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
     let relay = start_relay(None).await;
-    let window = AppWindow::of_a_helper(&relay);
-    let logs = window.helper_logs();
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let logs = computer.logs();
     let (mut host_one, mut host_two) = (Rig::at(&relay, None).await, Rig::at(&relay, None).await);
     let mut host_three = Rig::at(&relay, None).await;
-    let (one, code) = host_one.session_process_in(window.dir.path(), "one").await;
-    let (two, other_code) = host_two.session_process_in(window.dir.path(), "two").await;
+    let (one, code) = window.connects("one", &host_one.invite_text).await;
+    window.driver.act(Action::LeaveSettings);
+    let (two, other_code) = window.connects("two", &host_two.invite_text).await;
+    // Neither is in view when it is approved.
+    window.driver.act(Action::LeaveSettings);
 
     plants(&logs, "00-before", &host_one.invite, code);
     host_one.approve(code).await;
     host_two.approve(other_code).await;
-    for process in [&one, &two] {
-        process.ask(Request::Wait).await;
+    for name in [one, two] {
+        computer.ask(name.as_str(), Request::Wait).await;
     }
-    runs(&one, "echo one").await;
-    runs(&two, "echo two").await;
+    runs(&computer, one, "echo one").await;
+    runs(&computer, two, "echo two").await;
     // Between approval and look, and newer than the real one.
     plants(&logs, "99-between", &host_one.invite, code);
-    let (log_one, log_two) = (log_of(&one).await, log_of(&two).await);
+    let log_one = computer.log_of(one.as_str()).await;
+    let log_two = computer.log_of(two.as_str()).await;
     let is_open = adds_a_row(&log_two);
 
-    views(&window, "one").await;
+    views(&window, one).await;
     window
         .until("its command", |frame| commands(frame) == ["echo one"])
         .await;
     plants(&logs, "99-after", &host_one.invite, code);
-    runs(&one, "echo later").await;
+    runs(&computer, one, "echo later").await;
     let both = ["echo one", "echo later"];
     window
         .until("its next command", |frame| commands(frame) == both)
         .await;
 
     // What its process did not write is not shown, before the look and after it.
-    views(&window, "two").await;
-    window
-        .until("the other's command", |frame| {
-            commands(frame) == ["echo two"]
+    views(&window, two).await;
+    let frame = window
+        .until("a command of the other", |frame| {
+            !commands(frame).is_empty()
         })
         .await;
+    assert_eq!(commands(&frame), ["echo two"]);
     if is_open {
         adds_a_row(&log_two);
     }
@@ -768,13 +809,13 @@ async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
     assert!(!says(&frame, Text::LogDamaged));
 
     // One line is altered in its length, which its process does not notice.
-    runs(&one, "echo third").await;
+    runs(&computer, one, "echo third").await;
     let altered = changes(&log_one, |lines| {
         let text = String::from_utf8(std::mem::take(lines)).unwrap();
         *lines = text.replace("echo third", "echo worse").into_bytes();
     });
-    runs(&one, "echo fourth").await;
-    views(&window, "one").await;
+    runs(&computer, one, "echo fourth").await;
+    views(&window, one).await;
     let frame = window
         .until("the end of the log", |frame| {
             says(frame, Text::LogDamaged) || commands(frame).len() == 4
@@ -789,26 +830,584 @@ async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
     }
 
     // Only the hash that its process names tells a log that was forged as a whole.
-    let (three, code) = host_three
-        .session_process_in(window.dir.path(), "three")
-        .await;
+    window.driver.act(Action::LeaveSettings);
+    let (three, code) = window.connects("three", &host_three.invite_text).await;
+    window.driver.act(Action::LeaveSettings);
     host_three.approve(code).await;
-    three.ask(Request::Wait).await;
-    runs(&three, "echo three").await;
-    let altered = forges(&log_of(&three).await, "echo three", "echo wrong");
-    let frame = views(&window, "three").await;
+    computer.ask(three.as_str(), Request::Wait).await;
+    runs(&computer, three, "echo three").await;
+    let log_three = computer.log_of(three.as_str()).await;
+    let altered = forges(&log_three, "echo three", "echo wrong");
+    let frame = views(&window, three).await;
     if altered {
         sleep(A_WHILE).await;
-        let frame = window.driver.frame(0..FRAME_ROWS);
-        assert_eq!(commands(&frame), [""; 0]);
-        let Screen::Work(work) = &frame.screen else {
-            panic!("{:?}", frame.screen);
-        };
-        assert_eq!(work.log, LogShown::NotFound);
+        shows_no_log(&window.driver.frame(0..FRAME_ROWS));
     } else {
         window
             .until("the command", |frame| commands(frame) == ["echo three"])
             .await;
         assert!(!says(&frame, Text::LogDamaged));
     }
+
+    // An app that has not seen these sessions begin, and a log in the place of the true one.
+    window.gone();
+    let window = AppWindow::of_a_helper(&computer);
+    views(&window, two).await;
+    let frame = window
+        .until("a command of the other", |frame| {
+            !commands(frame).is_empty()
+        })
+        .await;
+    assert_eq!(commands(&frame), ["echo two"]);
+    if is_open {
+        // Of the altered log it shows none of what its process did not name as it is.
+        let frame = views(&window, one).await;
+        let shown = commands(&frame);
+        assert!(
+            shown.iter().all(|text| both.contains(&text.as_str())),
+            "{shown:?}"
+        );
+        plants(&logs, "replaces", &host_three.invite, code);
+        std::fs::rename(logs.join("replaces-helper.jsonl"), &log_three).unwrap();
+        views(&window, three).await;
+        sleep(A_WHILE).await;
+        shows_no_log(&window.driver.frame(0..FRAME_ROWS));
+    }
+    // Each ends as the person wants it to, whatever its log looks like.
+    for name in [one, two, three] {
+        let process = computer.session_process(name.as_str());
+        computer.ask(name.as_str(), Request::Disconnect).await;
+        process.over().await;
+    }
+}
+
+fn shows_no_log(frame: &Frame) {
+    assert_eq!(commands(frame), [""; 0]);
+    let log = work(frame).map(|work| work.log);
+    assert_eq!(log, Some(LogShown::NotFound), "{:?}", frame.screen);
+}
+
+fn work(frame: &Frame) -> Option<&WorkScreen> {
+    match &frame.screen {
+        Screen::Work(work) => Some(work),
+        _ => None,
+    }
+}
+
+/// What a relay was given by helpers, and lets everybody in.
+#[derive(Clone, Default)]
+struct Records(Arc<Mutex<Vec<Option<String>>>>);
+
+impl Admission for Records {
+    fn admit(&self, presented_token: Option<&str>, role: Role) -> bool {
+        if role == Role::Helper {
+            let token = presented_token.map(str::to_owned);
+            self.0.lock().unwrap().push(token);
+        }
+        true
+    }
+}
+
+impl Records {
+    /// What came since the last look.
+    fn take(&self) -> Vec<Option<String>> {
+        std::mem::take(&mut self.0.lock().unwrap())
+    }
+}
+
+/// The token is for whom the helper invites, not for the relay of somebody else.
+#[tokio::test]
+async fn an_invite_without_a_token_gets_none_although_one_is_stored() {
+    const TOKEN: &str = "made-up-stored-access-token";
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let given = Records::default();
+    let (relay, _) = start_relay_with("127.0.0.1:0", Arc::new(given.clone())).await;
+    // The same relay as in the invite, so that it is nothing but the invite that decides.
+    computer.has_relay(&relay, Some(TOKEN));
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    let tokens = given.take();
+    assert!(!tokens.is_empty(), "no helper came to the relay");
+    assert!(tokens.iter().all(Option::is_none), "a token was given away");
+
+    // The relay does hear of one that is in the invite.
+    window.driver.act(Action::Disconnect);
+    window.help_ended().await;
+    let mut host = Rig::at(&relay, Some(TOKEN)).await;
+    window.driver.act(Action::NewSession);
+    let (other, code) = window.connects_from_prepare("two", &host.invite_text).await;
+    host.approve(code).await;
+    let tokens = given.take();
+    let is_it = |token: &Option<String>| token.as_deref() == Some(TOKEN);
+    assert!(
+        !tokens.is_empty() && tokens.iter().all(is_it),
+        "the token of the invite was not given"
+    );
+    assert_ne!(name, other);
+}
+
+/// Enters a relay and a token, and gives what came of the check.
+async fn enters(window: &AppWindow, relay: &str, token: &str) -> Frame {
+    window.driver.act(Action::ContinueRelay {
+        address: relay.to_owned(),
+        token: token.to_owned().into(),
+    });
+    let checked = window.until("the answer of the relay", |frame| match &frame.screen {
+        Screen::HelperRelay(screen) => !matches!(
+            screen.state,
+            RelayEntry::Checking | RelayEntry::Entering { wrong: None }
+        ),
+        Screen::Prepare(_) => true,
+        _ => false,
+    });
+    checked.await
+}
+
+#[tokio::test]
+async fn a_check_with_a_right_and_a_wrong_token_and_then_a_session_over_the_same_relay() {
+    const TOKEN: &str = "made-up-right-access-token";
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(Some(TOKEN)).await;
+    let window = AppWindow::of_a_helper(&computer);
+    window.driver.act(Action::GiveHelp);
+    let frame = enters(&window, &relay, "made-up-wrong-access-token").await;
+    let Screen::HelperRelay(screen) = &frame.screen else {
+        panic!("a relay that refuses is taken");
+    };
+    let refused = RelayEntry::Refused(Text::CheckTokenRefused);
+    assert!(screen.state == refused, "{:?}", screen.state);
+    let stored = computer.store().find().into_setup();
+    assert!(stored.is_none(), "what was refused is stored");
+
+    let frame = enters(&window, &relay, TOKEN).await;
+    let Screen::Prepare(screen) = &frame.screen else {
+        panic!("{:?}", frame.screen);
+    };
+    assert_eq!(screen.checked, Some(true));
+    let stored = computer.store().find().into_setup().expect("a setup text");
+    let token = stored.access_token.as_ref().map(|token| token.expose());
+    assert!(token == Some(TOKEN), "another token is stored");
+
+    let mut host = Rig::at(&relay, Some(TOKEN)).await;
+    let (name, code) = window.connects_from_prepare("one", &host.invite_text).await;
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    assert_eq!(runs(&computer, name, hello()).await, "hello\n");
+}
+
+#[tokio::test]
+async fn the_app_gone_and_started_again_finds_the_session_and_its_log() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    runs(&computer, name, "echo before").await;
+    let process = computer.session_process(name.as_str());
+    window.gone();
+    runs(&computer, name, "echo without").await;
+
+    let window = AppWindow::of_a_helper(&computer);
+    views(&window, name).await;
+    runs(&computer, name, "echo after").await;
+    let all = ["echo before", "echo without", "echo after"];
+    let frame = window.until("every command", |frame| commands(frame) == all);
+    let frame = frame.await;
+    let counts = work(&frame).and_then(|work| work.counts.clone());
+    assert_eq!(counts.map(|counts| counts.commands), Some(3));
+
+    let log = computer.log_of(name.as_str()).await;
+    // This one and the closing record come right before the end, and the end says both.
+    runs(&computer, name, "echo last").await;
+    window.driver.act(Action::Disconnect);
+    let ended = window.help_ended().await;
+    assert_eq!(ended.why.0, Text::HelpEndedHere);
+    let counts = ended.summary.expect("the log was read");
+    assert_eq!((counts.commands, counts.stopped), (4, 0));
+    process.over().await;
+    assert!(has_end(&log), "the log is not closed");
+}
+
+/// What the line under the field promises is what the other person reads.
+#[tokio::test]
+async fn the_name_a_helper_typed_is_what_the_hosts_approval_shows() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let long = "ä\u{301}€🦀 ".repeat(60);
+    let names = [
+        "",
+        "Jörg <b>\"'& \u{202e}evil\u{7}  two\tspaces ",
+        "--name=other",
+        &long,
+    ];
+    window.driver.act(Action::GiveHelp);
+    for typed in names {
+        let (host, invite) = AppWindow::invited(&relay, None).await;
+        window.driver.act(Action::OwnNameIs(typed.to_owned()));
+        let frame = window.driver.frame(0..0);
+        let Screen::Prepare(screen) = &frame.screen else {
+            panic!("{:?}", frame.screen);
+        };
+        let promised = screen.other_sees.clone();
+        let invite = invite.encode().to_string();
+        window.connects_from_prepare("one", &invite).await;
+        let frame = host.until("the request", |frame| {
+            matches!(frame.screen, Screen::Approval(_))
+        });
+        let Screen::Approval(approval) = frame.await.screen else {
+            unreachable!()
+        };
+        // One that was left empty is this computer's own, which no message quotes.
+        assert!(approval.label == promised, "another label for {typed:?}");
+        assert!(!promised.as_str().is_empty());
+        host.driver.act(Action::Deny);
+        let ended = window.help_ended().await;
+        assert_eq!(ended.why.0, Text::HelpEndedNoApproval);
+        assert_eq!(ended.summary, None);
+        window.driver.act(Action::NewSession);
+    }
+}
+
+/// A helper's side of `invariant_7_the_access_token_is_on_no_screen_and_in_no_log`. What is
+/// drawn, and the accessibility tree of that, belong to the test of the same name in
+/// `reach-gui`, where the helper's screens are drawn.
+#[tokio::test]
+async fn invariant_7_the_token_and_the_invite_are_on_no_helper_screen_and_in_no_log() {
+    const TOKEN: &str = "helper-invariant-seven-access-token";
+    const WRONG: &str = "helper-invariant-seven-wrong-token";
+    logs::capture();
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(Some(TOKEN)).await;
+    let window = AppWindow::of_a_helper(&computer);
+    window.driver.act(Action::GiveHelp);
+    window.until_drawn("HelperRelayScreen {").await;
+    enters(&window, &relay, WRONG).await;
+    window.until_drawn("Refused(").await;
+    enters(&window, &relay, TOKEN).await;
+    window.until_drawn("PrepareScreen {").await;
+    let mut host = Rig::at(&relay, Some(TOKEN)).await;
+    let (name, code) = window.connects_from_prepare("one", &host.invite_text).await;
+    let process = computer.session_process(name.as_str());
+    window.until_drawn("CodeScreen {").await;
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    runs(&computer, name, hello()).await;
+    window
+        .until("the end of the command", |frame| {
+            says(frame, Text::CommandEnded)
+        })
+        .await;
+    window.until_drawn("WorkScreen {").await;
+    window.driver.act(Action::CopyAgentSentence);
+    let sentence = window.copied().await;
+    assert!(sentence.contains(name.as_str()), "no sentence for an agent");
+    // By the other person, of which the session process leaves a note.
+    host.handle.disconnect().await;
+    window.help_ended().await;
+    window.until_drawn("HelperEndedScreen {").await;
+    process.over().await;
+
+    let invite = host.invite_text.trim_start_matches("rs1.");
+    let mut of_the_secret = spellings(&host.secret());
+    of_the_secret.push(invite.to_owned());
+    of_the_secret.extend(spellings(invite.as_bytes()));
+    let secrets = [
+        ("the access token", spellings(TOKEN.as_bytes())),
+        ("the token that was refused", spellings(WRONG.as_bytes())),
+        ("the invite", of_the_secret),
+    ]
+    .map(|(name, spellings)| Secret { name, spellings });
+    let lacks = |place: &str, text: &str| {
+        for secret in &secrets {
+            assert!(!secret.found_in(text), "{} is in {place}", secret.name);
+        }
+    };
+
+    let seen = window.seen();
+    for text in &seen {
+        lacks("a frame", text);
+    }
+    lacks("the sentence for the agent", &sentence);
+    for argument in process.arguments.iter().chain(&process.environment) {
+        lacks(
+            "what starts the session process",
+            &argument.to_string_lossy(),
+        );
+    }
+    let mut audit = read_all(&host.host_logs());
+    audit.append(&mut read_all(&computer.logs()));
+    assert_eq!(audit.len(), 2);
+    for log in &audit {
+        assert!(log.contains("hello"), "no command");
+        lacks("an audit log", log);
+    }
+    // The notes of ended sessions, and whatever else lies beside the sockets.
+    for found in everything_in(&computer.run_dir()).values() {
+        if let Found::File(content) = found {
+            lacks(
+                "a file beside the sockets",
+                &String::from_utf8_lossy(content),
+            );
+        }
+    }
+    let lines = logs::lines();
+    let is_ours = |line: &logs::Line| line.is_ours() && line.text.contains("session ended");
+    assert!(lines.iter().any(is_ours), "nothing was captured");
+    for line in &lines {
+        // As in `invariant_7_no_secret_in_any_log`: the request itself, at trace level.
+        let the_request = line.target == "tungstenite::handshake::client"
+            && line.level == "TRACE"
+            && line.text.starts_with("TRACE Request: ");
+        if !the_request {
+            lacks(&format!("a line of {}", line.target), &line.text);
+        }
+    }
+}
+
+/// Everything that a log can say of commands and files, of a real one. What comes from the
+/// host is on a row of foreign text, which is made for a screen.
+#[tokio::test]
+async fn the_work_view_says_of_each_command_and_file_what_came_of_it() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    let agent = async |args: &[&str]| {
+        let mut all = vec![args[0], "-s", name.as_str()];
+        all.extend(&args[1..]);
+        computer.reachshell(&all).await.status.code()
+    };
+    let shows = async |what: &str, wanted: Text| {
+        window.until(what, |frame| says(frame, wanted)).await;
+    };
+
+    // Two at once, of which one is stopped by its time.
+    let sleeps = native("sleep 300", "Start-Sleep 300");
+    let (long, short) = (
+        ["exec", "--timeout", "3", "--", sleeps],
+        ["exec", "--", hello()],
+    );
+    let ended = tokio::join!(agent(&long), agent(&short));
+    assert_eq!(ended, (Some(124), Some(0)));
+    shows("a command out of time", Text::CommandTimedOut).await;
+    if cfg!(unix) {
+        agent(&["exec", "--", "kill -9 $$"]).await;
+        shows("a command that was killed", Text::CommandStopped).await;
+    }
+    let much = native(
+        "head -c 3000000 /dev/zero | tr '\\0' x",
+        "[Console]::Out.Write('x' * 3000000)",
+    );
+    assert_eq!(agent(&["exec", "--", much]).await, Some(0));
+    shows("output that the log lacks", Text::LogLacksOutput).await;
+    let hostile = native(
+        "printf 'a\\377b\\033[31mred\\n'",
+        "$o=[Console]::OpenStandardOutput(); $o.Write([byte[]](97,255,98,27,91,51,49,109,114,101,100,10),0,12)",
+    );
+    assert_eq!(agent(&["exec", "--", hostile]).await, Some(0));
+    let lines = "echo line-one\necho 'zwei \u{1b}[2J ü\u{202e}'";
+    assert_eq!(agent(&["exec", "--", lines]).await, Some(0));
+    let nothing = Request::Exec {
+        shell: None,
+        text: String::new(),
+        timeout_secs: 30,
+    };
+    computer.ask(name.as_str(), nothing).await;
+
+    // Files, one of them empty and one with a name that is not ASCII.
+    let place = |name: &str| host.dir.path().join(name).to_str().unwrap().to_owned();
+    let (empty, full) = (place("empty"), place("full"));
+    let (there, back) = (place("größe ✓"), place("back"));
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&full, "content").unwrap();
+    assert_eq!(agent(&["push", &empty, &there]).await, Some(0));
+    shows("a file", Text::FileTransferred).await;
+    assert_ne!(agent(&["push", &full, &there]).await, Some(0));
+    assert_eq!(agent(&["push", "--force", &full, &there]).await, Some(0));
+    shows("a file in the place of another", Text::FileReplaced).await;
+    assert_eq!(agent(&["pull", &there, &back]).await, Some(0));
+    assert_eq!(agent(&["pull", "--force", &there, &back]).await, Some(0));
+    assert_ne!(agent(&["pull", &place("missing"), &back]).await, Some(0));
+    assert_eq!(agent(&["info"]).await, Some(0));
+    shows("the question for the computer", Text::AgentAskedInfo).await;
+
+    let frame = window.driver.frame(0..FRAME_ROWS);
+    for sentence in [
+        Text::CommandEnded,
+        Text::FileToOtherComputer,
+        Text::FileFromOtherComputer,
+    ] {
+        assert!(says(&frame, sentence), "{sentence:?}");
+    }
+    assert!(!says(&frame, Text::LogDamaged));
+    let rows = foreign(&frame);
+    let texts: Vec<&str> = rows.iter().map(|(_, text)| text.as_str()).collect();
+    for wanted in ["echo line-one", &there, sleeps] {
+        assert!(texts.contains(&wanted), "{wanted:?} has no row");
+    }
+    for text in &texts {
+        assert_eq!(shown_line(text).as_str(), *text, "a row shows it otherwise");
+    }
+    // Nothing is held of an output but its beginning.
+    assert!(frame.total_rows < FRAME_ROWS, "{} rows", frame.total_rows);
+
+    // Of the pushes one did not end well, and of the pulls one.
+    let commands = if cfg!(unix) { 7 } else { 6 };
+    host.handle.disconnect().await;
+    let ended = window.help_ended().await;
+    assert_eq!(ended.why.0, Text::HelpEndedThere);
+    let counts = ended.summary.expect("the log was read");
+    assert_eq!(counts.commands, commands);
+    assert_eq!((counts.files_to_other, counts.files_from_other), (2, 2));
+}
+
+#[tokio::test]
+async fn a_session_that_loses_its_connection_says_so_and_stops_what_ran() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let (relay, relay_task) = start_relay_to_kill(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    let process = computer.session_process(name.as_str());
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    let sleeps = native("sleep 300", "Start-Sleep 300");
+    let args = ["exec", "-s", name.as_str(), "--", sleeps];
+    let agent = computer.reachshell(&args);
+    let cut = async {
+        let running = window.until("the running command", |frame| {
+            says(frame, Text::CommandRunning)
+        });
+        running.await;
+        relay_task.abort();
+    };
+    tokio::join!(agent, cut);
+    let ended = window.help_ended().await;
+    assert_eq!(ended.why.0, Text::HelpEndedConnectionLost);
+    let counts = ended.summary.expect("the log was read");
+    assert_eq!((counts.commands, counts.stopped), (1, 1));
+    process.over().await;
+}
+
+/// A process that does not answer is no ended session, and one that is gone without a word
+/// is not said to have ended well. Windows has no such stop of a whole process.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_process_that_is_stopped_stays_listed_and_one_that_is_killed_ends() {
+    use reach_app::SessionState;
+
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    let process = computer.session_process(name.as_str());
+    host.approve(code).await;
+    window
+        .until("the work view", |frame| work(frame).is_some())
+        .await;
+    runs(&computer, name, "echo one").await;
+    window
+        .until("its command", |frame| commands(frame) == ["echo one"])
+        .await;
+    window.driver.act(Action::LeaveSettings);
+    let state_is = |wanted: SessionState| {
+        move |frame: &Frame| match &frame.screen {
+            Screen::Start(start) => {
+                let mut sessions = start.sessions.iter();
+                sessions.any(|one| one.name == name && one.state == wanted)
+            }
+            _ => false,
+        }
+    };
+    let active = state_is(SessionState::Active);
+    window.until("the session as active", &active).await;
+    process.stop();
+    let silent = state_is(SessionState::Silent);
+    window
+        .until("the session that does not answer", silent)
+        .await;
+    process.goes_on();
+    window.until("the session as active again", &active).await;
+
+    views(&window, name).await;
+    let frame = window.until("its command", |frame| commands(frame) == ["echo one"]);
+    frame.await;
+    let log = computer.log_of(name.as_str()).await;
+    process.kill();
+    let frame = window.until("the end", |frame| {
+        matches!(frame.screen, Screen::HelperEnded(_))
+    });
+    let Screen::HelperEnded(ended) = frame.await.screen else {
+        unreachable!()
+    };
+    assert_eq!(ended.why.0, Text::HelpEndedUnknown);
+    let counts = ended.summary.expect("the log was read");
+    assert_eq!((counts.commands, counts.stopped), (1, 0));
+    process.over().await;
+    assert!(
+        !has_end(&log),
+        "a log of a process that was killed has an end"
+    );
+}
+
+/// Whoever is approved and sent away at once has no work view to look at.
+#[tokio::test]
+async fn a_session_that_ends_right_after_its_approval_ends_with_the_reason() {
+    let Some(computer) = HelperComputer::new() else {
+        return;
+    };
+    let relay = start_relay(None).await;
+    computer.has_relay(&relay, None);
+    let window = AppWindow::of_a_helper(&computer);
+    let mut host = Rig::at(&relay, None).await;
+    let (name, code) = window.connects("one", &host.invite_text).await;
+    let process = computer.session_process(name.as_str());
+    host.approve(code).await;
+    host.handle.disconnect().await;
+    let ended = window.help_ended().await;
+    assert_eq!(ended.why.0, Text::HelpEndedThere);
+    process.over().await;
 }
