@@ -1,7 +1,7 @@
 //! The helper's audit log of one session. Appends run off the async threads.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,8 +13,12 @@ use reach_transfer::blocking;
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct AuditFailed;
 
-/// `None` once the log is closed.
-pub(crate) struct AuditLog(Arc<Mutex<Option<AuditWriter>>>);
+pub(crate) struct AuditLog {
+    /// `None` once the log is closed.
+    writer: Arc<Mutex<Option<AuditWriter>>>,
+    /// Where it was created, as an absolute path.
+    path: PathBuf,
+}
 
 impl AuditLog {
     /// Creates `<dir>/<UTC time>-<first 8 of the session ID>-helper.jsonl`.
@@ -25,12 +29,23 @@ impl AuditLog {
             "{}-{prefix}-helper.jsonl",
             utc_stamp(SystemTime::now())
         ));
+        // For whoever is told: a directory can be named relative to that of this
+        // process.
+        let absolute = std::path::absolute(&path)?;
         let writer = blocking(move || AuditWriter::create(&path)).await??;
-        Ok(Self(Arc::new(Mutex::new(Some(writer)))))
+        Ok(Self {
+            writer: Arc::new(Mutex::new(Some(writer))),
+            path: absolute,
+        })
     }
 
-    /// Returns once the record is on disk. Fails after [`Self::close`].
-    pub(crate) async fn append(&self, record: Record) -> Result<(), AuditFailed> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the hash of the record's line once that is on disk. Fails after
+    /// [`Self::close`].
+    pub(crate) async fn append(&self, record: Record) -> Result<[u8; 32], AuditFailed> {
         self.write(record, false).await
     }
 
@@ -40,8 +55,8 @@ impl AuditLog {
         let _ = self.write(record, true).await;
     }
 
-    async fn write(&self, record: Record, last: bool) -> Result<(), AuditFailed> {
-        let writer = self.0.clone();
+    async fn write(&self, record: Record, last: bool) -> Result<[u8; 32], AuditFailed> {
+        let writer = self.writer.clone();
         blocking(move || {
             // A poisoned lock means a write was interrupted: write nothing
             // after it.
@@ -56,7 +71,7 @@ impl AuditLog {
             if last {
                 *slot = None;
             }
-            written.map(|_| ()).map_err(|_| AuditFailed)
+            written.map_err(|_| AuditFailed)
         })
         .await
         .unwrap_or(Err(AuditFailed))
@@ -65,6 +80,8 @@ impl AuditLog {
 
 #[cfg(test)]
 mod tests {
+    use sha2::{Digest as _, Sha256};
+
     use super::*;
 
     fn record(reason: &str) -> Record {
@@ -87,5 +104,18 @@ mod tests {
         reach_audit::verify(&path).expect("the log verifies");
         let text = std::fs::read_to_string(path).unwrap();
         assert_eq!(text.lines().count(), 2, "{text}");
+    }
+
+    /// Whoever is told the path has another current directory.
+    #[tokio::test]
+    async fn the_path_of_a_log_is_absolute_also_in_a_relative_directory() {
+        let dir = tempfile::tempdir_in(".").unwrap();
+        let relative = Path::new(dir.path().file_name().unwrap());
+        let session = SessionId::from_bytes([7; 16]);
+        let log = AuditLog::create(relative, &session).await.unwrap();
+        let hash = log.append(record("one")).await.unwrap();
+        assert!(log.path().is_absolute(), "{:?}", log.path());
+        let text = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(hash, *Sha256::digest(text.trim_end()));
     }
 }

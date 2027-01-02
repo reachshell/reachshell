@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use reach_proto::exec::Shell;
-use reach_proto::limits::{MAX_IPC_MESSAGE, TRANSFER_HASH_LEN};
+use reach_proto::limits::{MAX_IPC_MESSAGE, MAX_LOG_PATH_LEN, TRANSFER_HASH_LEN};
 use reach_proto::transfer::{Failure, HostInfo};
 use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -58,6 +58,8 @@ pub enum Request {
     },
     /// Ask the host what it is.
     Info,
+    /// Which audit log is that of the session. Nothing is asked of the host.
+    Log,
     /// End the session and the session process.
     Disconnect,
 }
@@ -85,6 +87,7 @@ enum WireRequest {
         force: bool,
     },
     Info {},
+    Log {},
     Disconnect {},
 }
 
@@ -121,6 +124,7 @@ impl From<WireRequest> for Request {
                 force,
             },
             WireRequest::Info {} => Self::Info,
+            WireRequest::Log {} => Self::Log,
             WireRequest::Disconnect {} => Self::Disconnect,
         }
     }
@@ -208,6 +212,20 @@ pub enum Reply {
         /// The host's answer.
         info: HostInfo,
     },
+    /// The audit log of the session, as its process wrote it.
+    Log {
+        /// Where it was created, as an absolute path of 1 to
+        /// [`MAX_LOG_PATH_LEN`] bytes. A reply with anything longer, or with a
+        /// NUL in it, is not read.
+        #[serde(deserialize_with = "log_path")]
+        path: String,
+        /// The SHA-256 of its first line without the line's end, in lowercase
+        /// hex: what the second line has as `prev`.
+        #[serde(deserialize_with = "digest")]
+        first_line: String,
+    },
+    /// The session has no audit log before it is approved.
+    NoLogYet,
     /// There is no result.
     Error {
         /// What a program can act on.
@@ -228,6 +246,21 @@ fn digest<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
     } else {
         Err(D::Error::custom("not a SHA-256 in lowercase hex"))
     }
+}
+
+/// A path that can be opened. Whether it is absolute is for the system that it
+/// is of, and so for whoever opens it.
+fn log_path<'de, D: Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    let path = String::deserialize(from)?;
+    if is_log_path(&path) {
+        Ok(path)
+    } else {
+        Err(D::Error::custom("not the path of an audit log"))
+    }
+}
+
+pub(crate) fn is_log_path(path: &str) -> bool {
+    (1..=MAX_LOG_PATH_LEN).contains(&path.len()) && !path.contains('\0')
 }
 
 impl Reply {
@@ -348,6 +381,28 @@ mod tests {
             (b"\0\0\0\x0d{\"ev\":\"done\"}", Reply::Done),
         ];
         for (bytes, reply) in replies {
+            assert_eq!(decode_reply(bytes).unwrap(), reply);
+        }
+    }
+
+    /// An app asks it of session processes that another version started as well.
+    #[test]
+    fn the_bytes_of_log_and_its_answers_are_fixed() {
+        let request = b"\0\0\0\x0c{\"op\":\"log\"}";
+        assert_eq!(encode(&Request::Log).unwrap(), request);
+        assert_eq!(decode(request).unwrap(), Request::Log);
+
+        let hash = "0123456789abcdef".repeat(4);
+        let named = format!(
+            "\0\0\0\x73{{\"ev\":\"log\",\"path\":\"/logs/a.jsonl\",\"first_line\":\"{hash}\"}}"
+        );
+        let log = Reply::Log {
+            path: "/logs/a.jsonl".to_owned(),
+            first_line: hash,
+        };
+        let none = b"\0\0\0\x13{\"ev\":\"no_log_yet\"}";
+        for (bytes, reply) in [(named.as_bytes(), log), (none, Reply::NoLogYet)] {
+            assert_eq!(encode(&reply).unwrap(), bytes, "{reply:?}");
             assert_eq!(decode_reply(bytes).unwrap(), reply);
         }
     }

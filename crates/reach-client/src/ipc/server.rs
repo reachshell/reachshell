@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, HEXLOWER};
 use reach_proto::limits::{
     IPC_BACKLOG_MESSAGES, IPC_OUTPUT_CHUNK, IPC_STALL_BYTES, IPC_WRITE_TIMEOUT, MAX_COMMAND_LEN,
     MAX_IPC_CONNECTIONS,
@@ -54,6 +54,7 @@ const TURNED_AWAY: usize = MAX_IPC_CONNECTIONS;
 const BUSY: &str =
     "the session process is busy: too many requests are running; try again when one has ended";
 const LOCAL_NOT_ABSOLUTE: &str = "the path on this computer has to be absolute";
+const LOG_PATH_NOT_TOLD: &str = "the path of the audit log is too long or is not Unicode";
 const BAD_REMOTE: &str = "the path on the host has to be 1 to 4096 bytes long, without a NUL";
 
 /// What a connection needs to know of its session process.
@@ -267,6 +268,18 @@ where
                 };
                 send(&mut to, &reply).await
             }
+            Request::Log => {
+                let pending = matches!(*shared.phase.borrow(), Phase::Pending);
+                let reply = match shared.session() {
+                    Ok(session) => {
+                        let (path, first_line) = session.own_log();
+                        its_log(path, &first_line)
+                    }
+                    Err(_) if pending => Reply::NoLogYet,
+                    Err((kind, why)) => failed(kind, &why),
+                };
+                send(&mut to, &reply).await
+            }
             Request::Info => {
                 let reply = match shared.session() {
                     Ok(session) => {
@@ -354,6 +367,18 @@ fn transferable(shared: &Shared, local: &Path, remote: &str) -> Result<Arc<Activ
         return Err((ErrorKind::BadRequest, BAD_REMOTE.to_owned()));
     }
     shared.session()
+}
+
+/// Which log is that of the session. A path that is no text or too long to be told is not
+/// told in another form, which could be the path of another file.
+fn its_log(path: &Path, first_line: &[u8; 32]) -> Reply {
+    match path.to_str().filter(|path| frame::is_log_path(path)) {
+        Some(path) => Reply::Log {
+            path: path.to_owned(),
+            first_line: HEXLOWER.encode(first_line),
+        },
+        None => failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD),
+    }
 }
 
 fn transferred(result: Result<Transferred, TransferError>) -> Reply {
@@ -500,10 +525,41 @@ async fn queue(
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use reach_proto::limits::{IPC_REQUEST_TIMEOUT, IPC_STALL_LIMIT, MAX_COMMAND_LEN};
+    use reach_proto::limits::{
+        IPC_REQUEST_TIMEOUT, IPC_STALL_LIMIT, MAX_COMMAND_LEN, MAX_LOG_PATH_LEN,
+    };
     use tokio::time::sleep;
 
     use super::*;
+
+    #[test]
+    fn a_log_whose_path_cannot_be_told_is_not_named() {
+        let hash = [0xab; 32];
+        let told = Reply::Log {
+            path: "/logs/a".to_owned(),
+            first_line: "ab".repeat(32),
+        };
+        assert_eq!(its_log(Path::new("/logs/a"), &hash), told);
+        let longest = "a".repeat(MAX_LOG_PATH_LEN);
+        assert!(matches!(
+            its_log(Path::new(&longest), &hash),
+            Reply::Log { .. }
+        ));
+        #[cfg(unix)]
+        let no_text = {
+            use std::os::unix::ffi::OsStringExt as _;
+            std::ffi::OsString::from_vec(b"/logs/\xff".to_vec())
+        };
+        #[cfg(windows)]
+        let no_text = {
+            use std::os::windows::ffi::OsStringExt as _;
+            std::ffi::OsString::from_wide(&[0x43, 0x3a, 0x5c, 0xd800])
+        };
+        for path in [no_text, format!("{longest}a").into()] {
+            let refused = failed(ErrorKind::Refused, LOG_PATH_NOT_TOLD);
+            assert_eq!(its_log(Path::new(&path), &hash), refused);
+        }
+    }
 
     /// A local client hears that the file is in place, in the words of the
     /// error, with the kind that tells it to look before it tries again.

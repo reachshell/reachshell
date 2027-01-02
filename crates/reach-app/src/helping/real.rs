@@ -14,8 +14,8 @@ use reach_client::{Checked, blocking, check_relay};
 use reach_proto::setup::RelaySetup;
 use zeroize::Zeroizing;
 
-use super::helpers::{FoundLog, Helpers, Wanted};
-use super::which_log::{self, LogFile};
+use super::helpers::{Helpers, NamedLog, Wanted};
+use super::which_log::LogFile;
 use super::{SessionName, own_label};
 use crate::platform;
 
@@ -190,17 +190,15 @@ impl Helpers for RealHelpers {
         self.readable()?.sockets.read_note(name.as_str())
     }
 
-    fn log_names(&self, id8: &str) -> io::Result<Vec<OsString>> {
-        // Without them no log is found either.
-        self.readable().map_or(Ok(Vec::new()), |places| {
-            which_log::names(&places.audit_dir, Some(id8))
-        })
+    async fn named_log(&self, name: SessionName) -> Option<NamedLog> {
+        // What is not to be read needs no name.
+        self.readable()?;
+        named_in(self.ask(name, Request::Log).await)
     }
 
-    fn find_log(&self, wanted: &Wanted) -> FoundLog<LogFile> {
-        self.readable().map_or(FoundLog::None, |places| {
-            which_log::find(&places.audit_dir, wanted)
-        })
+    fn open_log(&self, named: &NamedLog, wanted: &Wanted) -> Option<LogFile> {
+        self.readable()?;
+        LogFile::open(named, wanted)
     }
 
     fn read_log(
@@ -251,6 +249,17 @@ fn approval_in(reply: Result<Reply, IpcError>) -> Result<(), (ErrorKind, String)
     }
 }
 
+fn named_in(reply: Result<Reply, IpcError>) -> Option<NamedLog> {
+    match reply {
+        Ok(Reply::Log { path, first_line }) => Some(NamedLog {
+            path: path.into(),
+            first_line,
+        }),
+        // There is none yet, or the process does not know the question or cannot say.
+        Ok(_) | Err(_) => None,
+    }
+}
+
 /// The directory of the local sockets, for the sentence for the agent: in a sandbox it may
 /// have to be allowed. None on Windows, where they are in none, and where it cannot be used.
 #[must_use]
@@ -276,6 +285,7 @@ mod tests {
 
     /// Nothing is there, and nothing that could be made out of it.
     async fn has_nothing(helpers: &RealHelpers) {
+        assert_eq!(helpers.named_log(name()).await, None);
         assert!(helpers.list().await.is_empty());
         let status = helpers.status(name()).await;
         assert!(matches!(status, Err(IpcError::NoSession)), "{status:?}");
@@ -285,14 +295,7 @@ mod tests {
             helpers.end(name()).await,
             Err(IpcError::NoSession)
         ));
-        has_no_files(helpers);
-    }
-
-    fn has_no_files(helpers: &RealHelpers) {
         assert_eq!(helpers.read_note(name()), None);
-        assert!(helpers.log_names("3fa9c1d2").unwrap().is_empty());
-        let wanted = Wanted::Other { code: *b"483921" };
-        assert!(matches!(helpers.find_log(&wanted), FoundLog::None));
     }
 
     async fn why_no_start(helpers: &RealHelpers) -> io::Error {
@@ -400,23 +403,117 @@ mod tests {
             .unwrap()
             .append(7, &opening)
             .unwrap();
+        let mut following = reach_audit::Following::open(&log).unwrap();
+        following.read_more(1 << 20, &mut Vec::new()).unwrap();
+        let named = NamedLog {
+            path: log.clone(),
+            first_line: following.first_line().unwrap(),
+        };
 
         let note = (ErrorKind::Lost, "why".to_owned());
         assert_eq!(helpers.read_note(name()), Some(note));
-        assert_eq!(helpers.log_names("3fa9c1d2").unwrap().len(), 1);
         let wanted = Wanted::Other { code: *b"483921" };
-        let FoundLog::One(mut found) = helpers.find_log(&wanted) else {
-            panic!("it is there");
-        };
+        let mut found = helpers.open_log(&named, &wanted).expect("it is there");
         assert_eq!(helpers.log_path(&found), log);
         let mut out = Vec::new();
         assert!(helpers.read_log(&mut found, &mut out).unwrap());
         assert_eq!(out, [(7, opening)]);
 
         helpers.elevated = true;
-        has_no_files(&helpers);
+        assert_eq!(helpers.read_note(name()), None);
+        assert!(helpers.open_log(&named, &wanted).is_none());
         // The note stays for whoever may read it.
         assert!(sockets.read_note("fw").is_some());
+    }
+
+    /// Something at the socket of the session `fw` that gives these answers, one to each
+    /// connection, and hands on what it was asked.
+    #[cfg(unix)]
+    fn answering(
+        helpers: &RealHelpers,
+        answers: Vec<Vec<u8>>,
+    ) -> std::thread::JoinHandle<Vec<Request>> {
+        use std::io::{Read as _, Write as _};
+        let sockets = &helpers.places.as_ref().unwrap().sockets;
+        let run = platform::runtime_dir_of(sockets).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(run.join("fw")).unwrap();
+        std::thread::spawn(move || {
+            let asked = answers.iter().map(|answer| {
+                let (mut client, _) = listener.accept().unwrap();
+                let mut frame = vec![0; 4];
+                client.read_exact(&mut frame).unwrap();
+                let length = u32::from_be_bytes(frame[..4].try_into().unwrap());
+                frame.resize(4 + usize::try_from(length).unwrap(), 0);
+                client.read_exact(&mut frame[4..]).unwrap();
+                client.write_all(answer).unwrap();
+                reach_client::ipc::frame::decode(&frame).unwrap()
+            });
+            asked.collect()
+        })
+    }
+
+    /// Over the socket: a process of an earlier version answers that it does not know the
+    /// question, and what has no usable path or hash is no answer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_session_process_that_names_its_log_has_one() {
+        use reach_client::ipc::frame::encode;
+        let dir = tempfile::tempdir().unwrap();
+        let helpers = over(dir.path().join("reachshell"), dir.path());
+        let named = NamedLog {
+            path: "/logs/a.jsonl".into(),
+            first_line: "0123456789abcdef".repeat(4),
+        };
+        let log = |path: &str| {
+            encode(&Reply::Log {
+                path: path.to_owned(),
+                first_line: named.first_line.clone(),
+            })
+            .unwrap()
+        };
+        let unknown = Reply::Error {
+            kind: ErrorKind::BadRequest,
+            message: "unknown".to_owned(),
+        };
+        let mut not_unicode = log("/logs/a.jsonl");
+        let at = not_unicode.iter().position(|byte| *byte == b'/').unwrap();
+        not_unicode[at + 1] = 0xff;
+        let answers = vec![
+            log("/logs/a.jsonl"),
+            encode(&Reply::NoLogYet).unwrap(),
+            encode(&unknown).unwrap(),
+            encode(&Reply::Done).unwrap(),
+            log(""),
+            log(&"a".repeat(1 << 16)),
+            not_unicode,
+            Vec::new(),
+        ];
+        let count = answers.len();
+        let process = answering(&helpers, answers);
+        assert_eq!(helpers.named_log(name()).await, Some(named));
+        for answer in 1..count {
+            assert_eq!(helpers.named_log(name()).await, None, "{answer}");
+        }
+        assert_eq!(process.join().unwrap(), vec![Request::Log; count]);
+    }
+
+    /// A program without the rights may stand in for the session process.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_elevated_app_does_not_ask_for_a_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut helpers = over(dir.path().join("reachshell"), dir.path());
+        let status = Reply::Status {
+            state: State::Active,
+            code: "483921".to_owned(),
+            host_label: String::new(),
+        };
+        let answer = reach_client::ipc::frame::encode(&status).unwrap();
+        let process = answering(&helpers, vec![answer]);
+        helpers.elevated = true;
+        assert_eq!(helpers.named_log(name()).await, None);
+        helpers.status(name()).await.unwrap();
+        assert_eq!(process.join().unwrap(), [Request::Status]);
     }
 
     #[test]

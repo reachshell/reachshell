@@ -91,6 +91,10 @@ pub const MAX_SESSION_NAME_LEN: usize = 32;
 /// waits its turn. The last place is for `disconnect` alone.
 pub const MAX_IPC_CONNECTIONS: usize = 32;
 
+/// Longest path of an audit log that a session process tells a local client, in
+/// bytes.
+pub const MAX_LOG_PATH_LEN: usize = 4096;
+
 /// How long a local client has to send its request, and how long it waits for
 /// the answer to a question about the state.
 pub const IPC_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);

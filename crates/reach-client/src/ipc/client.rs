@@ -18,8 +18,8 @@ pub type Replies = Pin<Box<dyn Stream<Item = Result<Reply, IpcError>> + Send>>;
 impl LocalSockets {
     /// Sends `request` to the session process `name`.
     ///
-    /// [`Request::Status`], [`Request::Disconnect`] and [`Request::Info`] are
-    /// answered within a time limit, after which the replies end with
+    /// [`Request::Status`], [`Request::Log`], [`Request::Disconnect`] and
+    /// [`Request::Info`] are answered within a time limit, after which the replies end with
     /// [`IpcError::Lost`]. The others take as long as the approval, the command
     /// or the transfer does: a transfer has a limit for each of its steps in the
     /// session process and none for the whole, so its reply has none here, and
@@ -42,7 +42,7 @@ impl LocalSockets {
         }
         let message = frame::encode(&request)?;
         let limit: Option<Duration> = match request {
-            Request::Status => Some(self.request_timeout),
+            Request::Status | Request::Log => Some(self.request_timeout),
             Request::Disconnect => Some(IPC_DISCONNECT_TIMEOUT),
             Request::Info => Some(IPC_INFO_TIMEOUT),
             Request::Wait | Request::Exec { .. } | Request::Push { .. } | Request::Pull { .. } => {

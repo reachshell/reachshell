@@ -398,6 +398,8 @@ pub struct ActiveSession {
     /// Held weakly by the tasks that wait for a channel to open.
     pub(crate) link: Arc<Link>,
     log: AuditLog,
+    /// The hash of the first line of the log, from when it was written.
+    first_line: [u8; 32],
     /// True once a record could not be written, which ends the session.
     log_failed: watch::Sender<bool>,
     /// The channel opens that wait for the host. A host that never answers must
@@ -584,25 +586,27 @@ impl PendingSession {
         let log = AuditLog::create(audit_dir, &opened.session_id)
             .await
             .map_err(ConnectError::AuditLog)?;
-        log.append(Record::SessionOpened {
-            side: Side::Helper,
-            session_id: opened.session_id.to_string(),
-            host_key: opened.host_key.to_string(),
-            device_key: opened.device_key,
-            helper_label: opened.label,
-            verification_code: code.to_string(),
-            relay: opened.relay,
-            // The host does not tell; its log has it.
-            elevated: None,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
-        })
-        .await
-        .map_err(|_| {
-            ConnectError::AuditLog(std::io::Error::other("its first record was not written"))
-        })?;
+        let first_line = log
+            .append(Record::SessionOpened {
+                side: Side::Helper,
+                session_id: opened.session_id.to_string(),
+                host_key: opened.host_key.to_string(),
+                device_key: opened.device_key,
+                helper_label: opened.label,
+                verification_code: code.to_string(),
+                relay: opened.relay,
+                // The host does not tell; its log has it.
+                elevated: None,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            })
+            .await
+            .map_err(|_| {
+                ConnectError::AuditLog(std::io::Error::other("its first record was not written"))
+            })?;
         Ok(ActiveSession {
             link,
             log,
+            first_line,
             log_failed: watch::Sender::new(false),
             opening: Arc::default(),
             last_seq: Mutex::new(0),
@@ -815,10 +819,17 @@ impl ActiveSession {
 
     /// Writes a record. A failure ends the session: see [`closed`](Self::closed).
     pub(crate) async fn record(&self, record: Record) -> Result<(), ExecError> {
-        self.log.append(record).await.map_err(|_| {
+        self.log.append(record).await.map(drop).map_err(|_| {
             self.log_failed.send_replace(true);
             ExecError::AuditLog
         })
+    }
+
+    /// Where the audit log of the session was created, as an absolute path, and the
+    /// hash of its first line. Both are as the session wrote them: nothing is read from
+    /// the disk, where something else can have taken the log's place.
+    pub(crate) fn own_log(&self) -> (&Path, [u8; 32]) {
+        (self.log.path(), self.first_line)
     }
 
     /// Opens the channel of one command or transfer.

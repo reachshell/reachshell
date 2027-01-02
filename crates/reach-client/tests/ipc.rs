@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, SystemTime};
 
-use data_encoding::BASE64;
+use data_encoding::{BASE64, HEXLOWER};
 use futures_util::StreamExt;
 use proptest::collection::vec;
 use proptest::prelude::*;
@@ -27,12 +27,13 @@ use reach_proto::ids::{HostKeyFingerprint, OneTimeSecret, RelayUrl};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{
     MAX_COMMAND_LEN, MAX_COMMAND_TIMEOUT, MAX_CONCURRENT_COMMANDS, MAX_ENDED_NOTE_LEN,
-    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_TRANSFER_PATH_LEN,
+    MAX_IPC_CONNECTIONS, MAX_IPC_MESSAGE, MAX_LOG_PATH_LEN, MAX_TRANSFER_PATH_LEN,
 };
 use reach_proto::transfer::{Failure, HostInfo};
 use russh::keys::key::safe_rng;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use russh::{MethodKind, MethodSet};
+use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 use tokio::io::DuplexStream;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -396,6 +397,7 @@ fn frames_round_trip() {
         push(Path::new("/a b"), "C:\\b", true),
         pull("b", Path::new("/a"), false),
         Request::Info,
+        Request::Log,
         Request::Disconnect,
     ] {
         assert_eq!(decode(&encode(&request).unwrap()).unwrap(), request);
@@ -477,6 +479,32 @@ fn a_transferred_reply_whose_digest_is_none_is_not_read() {
     ] {
         assert!(matches!(reply(bad), Err(IpcError::Protocol)), "{bad:?}");
     }
+}
+
+/// The path is opened and the hash compared by whoever reads them.
+#[test]
+fn a_log_reply_without_a_usable_path_or_hash_is_not_read() {
+    let good = "0123456789abcdef".repeat(4);
+    let reply = |path: &str, hash: &str| {
+        let json = format!(r#"{{"ev":"log","path":"{path}","first_line":"{hash}"}}"#);
+        decode_reply(&framed(&json))
+    };
+    assert!(reply("/a", &good).is_ok());
+    let longest = "a".repeat(MAX_LOG_PATH_LEN);
+    assert!(reply(&longest, &good).is_ok());
+    for path in ["", "/a\\u0000b", "\\ud800", &format!("{longest}a")] {
+        assert!(matches!(reply(path, &good), Err(IpcError::Protocol)));
+    }
+    for hash in ["", "ab", &good[1..], &good.to_uppercase()] {
+        assert!(matches!(reply("/a", hash), Err(IpcError::Protocol)));
+    }
+    // Bytes that are no UTF-8.
+    let mut frame = framed(&format!(
+        r#"{{"ev":"log","path":"/ab","first_line":"{good}"}}"#
+    ));
+    let at = frame.windows(3).position(|bytes| bytes == b"/ab").unwrap();
+    frame[at + 1] = 0xff;
+    assert!(matches!(decode_reply(&frame), Err(IpcError::Protocol)));
 }
 
 #[test]
@@ -929,7 +957,7 @@ async fn stale_socket_is_replaced() {
 #[cfg(unix)]
 #[tokio::test(start_paused = true)]
 async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
-    use reach_proto::limits::IPC_INFO_TIMEOUT;
+    use reach_proto::limits::{IPC_INFO_TIMEOUT, IPC_REQUEST_TIMEOUT};
 
     use tokio::io::AsyncReadExt as _;
 
@@ -960,6 +988,14 @@ async fn a_question_that_gets_no_reply_has_an_end_and_a_transfer_waits() {
         .expect("the wait for an answer about the host has an end");
     assert!(matches!(reply, Some(Err(IpcError::Lost))), "{reply:?}");
     assert_eq!(since.elapsed().as_secs(), IPC_INFO_TIMEOUT.as_secs());
+
+    let since = tokio::time::Instant::now();
+    let mut replies = sockets.request("one", Request::Log).await.unwrap();
+    let reply = timeout(MAX_COMMAND_TIMEOUT, replies.next())
+        .await
+        .expect("the wait for the name of the log has an end");
+    assert!(matches!(reply, Some(Err(IpcError::Lost))), "{reply:?}");
+    assert_eq!(since.elapsed().as_secs(), IPC_REQUEST_TIMEOUT.as_secs());
 
     let file = dir.path().join("file");
     for request in [push(&file, "there", false), pull("there", &file, false)] {
@@ -1461,6 +1497,81 @@ async fn a_transfer_outlives_the_command_that_asked_for_it() {
     }
     assert_eq!(std::fs::metadata(&target).unwrap().len(), size as u64);
     all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// The one log that a session process has made here, and the SHA-256 of its first line.
+fn its_log(rig: &Rig) -> (PathBuf, String) {
+    let logs: Vec<_> = std::fs::read_dir(rig.dir.path().join("helper"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    let [path] = &logs[..] else {
+        panic!("{logs:?}");
+    };
+    let log = std::fs::read(path).unwrap();
+    let first = log.split(|byte| *byte == b'\n').next().unwrap();
+    (path.clone(), HEXLOWER.encode(&Sha256::digest(first)))
+}
+
+#[tokio::test]
+async fn a_session_process_names_its_own_log_once_there_is_one() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let (code, daemon) = rig.pending("one").await;
+    assert_eq!(all(&sockets, "one", Request::Log).await, [Reply::NoLogYet]);
+    rig.handle.decide(Decision::Code(code)).await;
+    assert_eq!(all(&sockets, "one", Request::Wait).await, [Reply::Approved]);
+    let (path, first_line) = its_log(&rig);
+    assert!(path.is_absolute());
+    let named = [Reply::Log {
+        path: path.to_str().unwrap().to_owned(),
+        first_line,
+    }];
+    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    // It is the first line that counts, whatever was recorded since.
+    run(&sockets, "one", hello()).await;
+    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// What it says of its log is what it wrote, not what stands there now. On Windows nobody
+/// else can write the log.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_log_that_was_altered_or_replaced_is_named_as_it_was_written() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let (path, first_line) = its_log(&rig);
+    let named = [Reply::Log {
+        path: path.to_str().unwrap().to_owned(),
+        first_line: first_line.clone(),
+    }];
+    let log = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, log.replace(LABEL, "anna@lapdog")).unwrap();
+    assert_ne!(its_log(&rig).1, first_line);
+    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(all(&sockets, "one", Request::Log).await, named);
+    all(&sockets, "one", Request::Disconnect).await;
+    ended(daemon).await;
+}
+
+/// On Unix, where a connection can be made before the end and used after it.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_session_that_is_over_names_no_log() {
+    let mut rig = Rig::new().await;
+    let sockets = rig.sockets();
+    let daemon = rig.active("one").await;
+    let late = sockets.connect_raw("one").await.unwrap();
+    // Whoever connects next is accepted after it.
+    all(&sockets, "one", Request::Status).await;
+    all(&sockets, "one", Request::Disconnect).await;
+    let reply = ask(late, &Request::Log).await;
+    assert_eq!(error_kind(&[reply]), ErrorKind::NotActive);
     ended(daemon).await;
 }
 

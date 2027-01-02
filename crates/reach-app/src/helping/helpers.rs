@@ -1,8 +1,6 @@
 //! What the helper's task has of the session processes of this user, the relay and the
 //! disk. Tests put another in the place of [`RealHelpers`](super::RealHelpers).
 
-use std::ffi::OsString;
-use std::io;
 use std::path::PathBuf;
 
 use reach_audit::{FollowError, Record};
@@ -67,18 +65,16 @@ pub trait Helpers: Send + Sync + 'static {
     /// The note that the last session of this name left. It stays.
     fn read_note(&self, name: SessionName) -> Option<(ErrorKind, String)>;
 
-    /// The names of the logs that by their name can be of the session whose ID begins
-    /// with these 8 characters: what is there before a session is approved is not its
-    /// log, and under such a name none is taken later.
+    /// Which log the session process says is its own. None if it names none: there is no
+    /// answer, it cannot say, or it is of a version that does not know the question. Over
+    /// within the time limits of a request.
     ///
-    /// # Errors
-    ///
-    /// They cannot be listed. Then nobody knows which log is new, and none is to be looked
-    /// for.
-    fn log_names(&self, id8: &str) -> io::Result<Vec<OsString>>;
+    /// What it says is a claim: a log is taken by [`Helpers::open_log`] alone.
+    fn named_log(&self, name: SessionName) -> impl Future<Output = Option<NamedLog>> + Send;
 
-    /// Looks once for the log of a session.
-    fn find_log(&self, wanted: &Wanted) -> FoundLog<Self::Log>;
+    /// Opens the log that a session process named, if it is the one that process wrote and
+    /// that of the wanted session. Else there is none, and nothing else is looked for.
+    fn open_log(&self, named: &NamedLog, wanted: &Wanted) -> Option<Self::Log>;
 
     /// Reads on in a log, by 16 MiB at most.
     /// True if its end was reached.
@@ -93,11 +89,11 @@ pub trait Helpers: Send + Sync + 'static {
         out: &mut Vec<(u64, Record)>,
     ) -> Result<bool, FollowError>;
 
-    /// The path that a log was found at.
+    /// The path that a log was opened at.
     fn log_path(&self, log: &Self::Log) -> PathBuf;
 }
 
-/// Which log is looked for: always one of the helper's side.
+/// Of which session a log has to be. It is always one of the helper's side.
 pub enum Wanted {
     /// That of a session that was started in this run.
     OfThisRun {
@@ -108,26 +104,20 @@ pub enum Wanted {
         host_key: String,
         /// The verification code that its process gave.
         code: [u8; 6],
-        /// What [`Helpers::log_names`] gave before the approval was possible.
-        there_before: Vec<OsString>,
     },
     /// That of a session which the app found running, of which it has only the
-    /// verification code. A log that is closed is not of one that runs, and if one with
-    /// this code is, none is taken.
+    /// verification code.
     Other {
         /// The verification code that its process gives.
         code: [u8; 6],
     },
 }
 
-/// What a look for a log came to. Which of several is the right one nothing can tell, so
-/// none of them is taken.
-pub enum FoundLog<L> {
-    /// The only one that fits.
-    One(L),
-    /// None fits, there are more than are looked at, or one that can be the right one cannot
-    /// be read or does not show what it is.
-    None,
-    /// More than one fits.
-    Several,
+/// A log as a session process names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NamedLog {
+    /// Where the process created it.
+    pub path: PathBuf,
+    /// The SHA-256 of its first line, in lowercase hex.
+    pub first_line: String,
 }

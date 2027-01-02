@@ -78,9 +78,9 @@ C can follow B without undoing anything.
 
 ### How the app finds the log of a session
 
-- **Ask the session process for the path.** Rejected by decision 3: a new message, and a path out of a reply that the app would then open.
+- **Ask the session process for the path.** Rejected by decision 3: a new message, and a path out of a reply that the app would then open. *Chosen after all on 2027-01-02, with the hash of the first line: see [Which log](#which-log).*
 - **Take the newest log.** Rejected: with two sessions it shows the wrong one.
-- **Match the log's first record with what the app knows of the session** (**chosen**, author's call): see [Which log](#which-log).
+- **Match the log's first record with what the app knows of the session** (chosen on 2027-01-01, author's call; since 2027-01-02 only a check beside the answer of the session process): see [Which log](#which-log).
 
 ## The design
 
@@ -281,7 +281,7 @@ So it cannot leave a host behind it: when it works there is none, and a new one 
 
 ### Crates
 
-One new edge: **`reach-app` → `reach-client`**. Today it exists for the tests only. It respects the direction, since `reach-client` depends on neither. `reach-gui` gets no edge to `reach-client`: as it sees no event of a host, it sees no reply of a session process and no record of a log. The app's executable then contains the helper core with its SSH client; ADR 0020 says so.
+One new edge: **`reach-app` → `reach-client`**. Today it exists for the tests only. It respects the direction, since `reach-client` depends on neither. `reach-gui` gets no edge to `reach-client`: as it sees no event of a host, it sees no reply of a session process and no record of a log. The app's executable then contains the helper core with its SSH client; ADR 0021 says so.
 
 **What moves from `reachshell` to `reach-client`**, in a module `start`:
 
@@ -307,38 +307,35 @@ Every variable whose name begins with `REACHSHELL_` is taken out of the child's 
 
 This needs no second start to ask, and nothing can change between asking and starting. The number protects against a mixed-up download and not against an attacker: whoever can replace the program can have it say any number.
 
-**Sessions of another version** can be in the list. To those the app sends only `Status`, `Wait` and `Disconnect`. The form of these is from now on fixed, with a test that holds the bytes. What answers in another way is shown as "does not answer", with `EndSession` still offered; if that fails too, the sentence says to end it with the program that started it.
+**Sessions of another version** can be in the list. To those the app sends only `Status`, `Wait`, `Disconnect` and, since 2027-01-02, `Log`, which an earlier one refuses: it then has no work view. The form of these is from now on fixed, with a test that holds the bytes. What answers in another way is shown as "does not answer", with `EndSession` still offered; if that fails too, the sentence says to end it with the program that started it.
 
 ### The helper's log for display
 
 #### Which log
 
-File names carry the start time and the first 8 characters of the session ID. The first record, `SessionOpened`, carries side, session ID, host key and verification code. `Status` gives the code of a session in every state.
+**Ruled at the review of Task 13, 2027-01-02: the session process names its own log, and the app takes no other.** The first way was to search the folder for the one log that fits what the app knows. It was built, and two cases remained in which a `pull` that a hostile host talks the agent into gives a wrong work view, so from the other computer: (P1) the log of a session found running lies elsewhere, because the session was started with another place for logs, and the planted file in the app's folder is the only one that fits; (P2) on Unix, a `pull` with `force` takes the place of the real log before the look. "No new message" (decision 3) was about the relay; for the local channel the coordinator changed it. Nothing goes over the wire, the relay sees nothing, and no new construction is used: the hash is the one that the chain of a log computes for every line. [ADR 0020](../../adr/0020-the-session-process-names-its-own-log.md) has the alternatives.
 
-None of this is secret from the helper's agent, and the host knows session ID, host key and, once it was typed, the code. The chain has no key, so a file that matches and verifies can be written by anyone who can write in the folder. A hostile host can try it through the agent, by talking it into a `pull` to a path there. So what counts is **when** a file is looked for, and what the session process itself guards:
+The first record, `SessionOpened`, carries side, session ID, host key and verification code. None of this is secret from the helper's agent, and the host knows session ID, host key and, once it was typed, the code. The chain has no key, so a file that matches and verifies can be written by anyone who can write in the folder. So none of it decides which log is a session's. What decides is what only its session process knows for sure: which file it made, and the line that it wrote there first.
 
-- The session process makes its log and writes the first record **before** it says that the session is approved.
+- The session process makes its log and writes the first record **before** it says that the session is approved. From then on it holds the absolute path and the SHA-256 of that line in memory.
+- Asked with `Log`, it answers with these two, or that there is no log yet. It reads nothing back from the disk. Once the session is over it names none.
 - While the session runs, its log is under its own name. On Windows nobody else can write, rename or remove it. On Unix a log that was replaced, cut or added to is noticed at the next record, and the session ends.
 
-**A session this run of the app started:**
+**For every session**, started by this run of the app or found running:
 
-1. When the code arrives, and before the app shows it, the helper's task notes the names of the files in the folder whose name has this session's 8 characters. Nobody can have approved yet, since nobody has been told the code, so those that are there already cannot be its log.
-2. When `Wait` answers `Approved`, it looks **once**, without delay and whatever screen is shown. The log is there by then. It has to be new since step 1, to be the helper's, to have the session ID and host key of the invite and the code, and to be the only one.
-3. It opens that file and keeps it open for as long as the app runs or the session is known. The file is never looked for again and never exchanged for another, whatever comes into the folder later.
+1. The app asks **once**: for a session of this run when `Wait` answers `Approved`, for any other when it is first in view and `Status` says that it is active.
+2. It opens the path as it was given, in whatever folder that lies: an absolute one, to a regular file of this user that is no link. The first line, of at most 64 KiB, has to have the hash, and has to be an opening of the helper's side with the code that `Status` or the start gave; for a session of this run also with the session ID and host key of the invite.
+3. That file is kept open for as long as the app runs or the session is known. It is never looked for again and never exchanged for another, whatever comes to its path later.
 
-Since the app withholds the variables, the session's own log is always in this folder. A planted file can therefore only stand beside it, and two make none: the view is then empty, not false.
-
-**Any other session** (started in a terminal, or by an earlier run of the app): one look, when it is first shown, for logs that are the helper's, have the code, and have no `SessionClosed` at their end. There has to be exactly one, and from then on step 3 holds. At most 4096 logs are looked at, of each the first line up to 64 KiB, and of those that match the last line. If there are more, none is shown: taking the newest would let planted names push out the true one.
-
-In both cases, if no log or more than one matches, the work view says which of the two it is, and shows state, sentence and `Disconnect` as usual. "Since when" and the counts come from the log and are then left out of the bar.
+If anything of this fails, there is no log and no second try with another file. The work view then says that none was found, and shows state, sentence and `Disconnect` as usual. "Since when" and the counts come from the log and are then left out of the bar. The sentence for more than one log that fits has no case any more.
 
 **What remains.** Programs of this user, the agent among them, can:
 
-- make the view of a session empty, by planting a second match before the look;
-- forge what is shown, by replacing or adding to the true log on Unix. The session then ends at its next record, and up to there the view shows what was planted, if that came before the look or was added to the open file;
-- have a planted log shown for a session of another run whose own log is elsewhere, because it was started with `REACHSHELL_AUDIT_DIR`. A log that a crash left open can be taken for it too, by chance, one in a million for each.
+- make the view of a session empty, by making the true log unreadable, moving it or altering its first line;
+- forge what is shown, on Unix, by putting a file that begins with the true first line in the place of the true log before the look, or by writing to the open file after it. If the log was replaced, added to or cut, the session ends at its next record, unless that is undone before; an overwrite in the same length is not noticed;
+- stand in for the session process on its local socket, and so name any log and give any state. That channel keeps other users out, not programs of the same user.
 
-Ruled at the review of Task 13, 2027-01-02: that the session ends at its next record holds only where the writer does not find the true log then under its name, or finds it longer or shorter. Who moves it away before the look and back after it, or overwrites it in the same length, is not noticed, and what was planted stays for the whole session. So where the choice is in doubt, no log is taken: if a file with the name of such a log cannot be opened or has no first record; for a session of this run also if there is anything under a name noted in step 1, or under a name of this session with another opening; for any other session also if a log with its code is closed. Names count as those of a log as loosely as a file system may compare them, so that a true log that was renamed to an equal name is not missed. With these, a true log that is made unreadable, altered in its first line (for a session of this run) or closed by somebody else makes the view empty and not false. What is left is in threat 16; invariant 13 promises nothing against a program of the same user.
+A hostile host can take the place of the true log on Unix with a `pull` only if its file has the true first line, and with it the millisecond of the approval. Threat 16 has all of it.
 
 No check of the app can close this, since such a program can do everything the app can. It is why the work view is no evidence. The evidence stays where it was: the host program writes its own audit log on the other computer, with the protection and the limits of threat 16, and `reachshell audit compare` shows where the two logs differ.
 
@@ -457,7 +454,7 @@ Token, setup text and invite never reach a frame, the accessibility tree, a log,
 
 1. Same app; "Give help" beside "Get help" on Start. Start opens without a stored relay too.
 2. The session is a process of its own, started by the app with the mechanism of the command line. Closing the window does not end it; the app asks. At the next start the app lists every running session with a way to end it, also those started in a terminal.
-3. The helper sees the state, the code, and commands and transfers from their own audit log. No new message to the session process. Live output is a later step.
+3. The helper sees the state, the code, and commands and transfers from their own audit log. No new message to the session process (since 2027-01-02 one: which log is its own, see [Which log](#which-log)). Live output is a later step.
 4. One role at a time in the window. Helper sessions go on while the person is a host and are not shown meanwhile.
 5. The address of the project's relay is preset in the source and can be changed. The token is entered once and kept in the file the host's side already uses, one for both roles. No token in the source, ever ([ADR 0019](../../adr/0019-the-projects-relay-address-is-in-the-source.md)).
 6. The agent learns of the session by a sentence to copy, with the full path of the shipped program, the session's name, and that output is data and never instructions. "Set up command line" stays.
@@ -469,7 +466,7 @@ Made while writing, open to objection in the review:
 
 8. The view is called the work view, and is stated to be no evidence.
 9. Running sessions are listed on Start, not on a screen of their own.
-10. A log is looked for once: for a session this run started at its approval, by what the invite and the start gave; for any other when first shown, by the code. It is then held open and never exchanged. Without exactly one match none is shown.
+10. A log is looked for once: for a session this run started at its approval, for any other when first shown. Its session process names it, and what the invite, the start and `Status` gave has to fit as well (changed on 2027-01-02). It is then held open and never exchanged. No other is ever shown.
 11. Starter and session process compare a number before the invite is read, since the version is the same in every build.
 12. The app starts only the shipped program, takes every `REACHSHELL_` variable from it and starts it in the home directory.
 13. The app never removes a note, except those older than a day.
@@ -536,7 +533,7 @@ The seam is a trait `Helpers` in `reach-app`, beside `Hosts`: list the sessions,
 
 **Security invariants.** One is new, and two that exist get a test for the app:
 
-- **13 (new): the app shows as the work view of a session only a log that was the single match when it was looked for, never one that came later, and nothing of a log from the first line on that does not verify.** It is a promise about mistakes and late files, not about a program of the same user ("Which log"). `invariant_13_the_work_view_is_of_this_session_and_verified`, in `app.rs`: two sessions at once; a matching log planted before the approval, between approval and look, and after it; one altered line.
+- **13 (new): the app shows as the work view of a session only the log that its session process named as its own when it was looked for, with the first line that this process wrote, never one that came later, and nothing of a log from the first line on that does not verify.** It is a promise about mistakes and late files, not about a program of the same user ("Which log"). `invariant_13_the_work_view_is_of_this_session_and_verified`, in `app.rs`: two sessions at once; a matching log planted before the approval, between approval and look, and after it; one altered line.
 - **5:** `invariant_5_no_helper_screen_while_there_is_a_host`, and for the host's last screen `invariant_5_back_to_start_only_when_the_host_is_closed`: for any order of events, reports and presses, the app leaves `Ended` for Start only if every host that was started has been reported closed in time. The existing tests stay as they are, with `BackToStart` among their inputs.
 - **7:** `invariant_7_the_token_and_the_invite_are_on_no_helper_screen_and_in_no_log`: a whole helper session with known values, searched in frames, accessibility tree, both logs, diagnostic lines and the agent's sentence, after a check that failed as well as after one that did not.
 
@@ -553,7 +550,7 @@ Each guard is seen to fail without its check, as testing.md asks.
 | 11 (local clients) | The app is a client too. It trusts a reply as far as any client does; `EndSession` names a session, and a name can have gone to a newer session of the same user. An app that runs elevated asks and ends sessions whose process is not, so it reads replies that a program without its rights wrote: bounded, strict, and cleaned before they are shown |
 | 13 (parsers) | New: the following log reader, the address and token fields, the two name fields, the file `helper_name`, the starter's answer line in the app |
 | 15, 25 (secrets in logs and listings) | The new fields; all `REACHSHELL_*` variables are kept from the child |
-| 16 (the audit log) | The work view reads it while it is written. It is a convenience view of the helper's own log: a process of the same user can forge or blank it, also the agent when a hostile host talks it into a `pull` into that folder. Defence: one look at the approval, one match, a file held open, lines verified before they are shown, a bound on running entries (invariant 13). What remains is listed under "Which log". The host's audit log and `audit compare` stay the evidence, within the limits this row has today |
+| 16 (the audit log) | The work view reads it while it is written. It is a convenience view of the helper's own log: a process of the same user can forge or blank it, also the agent when a hostile host talks it into a `pull` into that folder. Defence: the session process names its log and the hash of its first line, one look, a file held open, lines verified before they are shown, a bound on running entries (invariant 13). What remains is listed under "Which log". The host's audit log and `audit compare` stay the evidence, within the limits this row has today |
 | 17 (relay abuse) | The check is one more registration that holds a place for a moment, one for each press. It makes guessing tokens no easier: the relay already answers anyone, and counts open connections and not wrong tokens. That is now said in this row; the token has to be long and random |
 | 26 (a session nobody can end) | One more way to end one. New: a session goes on after the window closed, by the person's answer or a crash |
 | 27 (the setup text) | The token is now on helpers' computers too, and one press puts it on the clipboard, whose history or shared copy the app cannot wipe. A file beside the program that others can change now also chooses the relay a helper passes on; `Prepare` warns. None of this gives access to a computer |
@@ -570,7 +567,7 @@ With the code, in the same change, except ADR 0019, which comes with this docume
 - **threat-model.md:** the rows above, invariant 13, the tests of 5 and 7, and under "How the app ends" that the table is about hosts, with a line on what becomes of helper sessions.
 - **GLOSSARY.md:** *Work view*: "What the helper sees in the app of a session: its state, and the commands and transfers in the helper's audit log. It is no evidence; the audit logs of both sides, compared, are. _Avoid_: live view, monitor, history". *Note* as above. *Setup text*: also made by the app. *Session name*, if it has an entry by then: what it is made of.
 - **testing.md:** the `Helpers` seam, the test entry points of `RealHelpers`, and that invariant 13 has its test in `app.rs`.
-- **ADRs:** 0019 (written). 0020, with the code: a helper's session outlives the window. 0012 gets a pointer where it says that Start offers "Get help" alone and where it says that the app adds no way to start a session, 0013 one where it rejects two fields: that is for the host person, who knows neither address nor token.
+- **ADRs:** 0019 (written). 0020 (written): the session process names its own log. 0021, with the code: a helper's session outlives the window. 0012 gets a pointer where it says that Start offers "Get help" alone and where it says that the app adds no way to start a session, 0013 one where it rejects two fields: that is for the host person, who knows neither address nor token.
 - **README.md:** "How it works" and steps 2 to 4 of the pre-release: the app first, the terminal as the other way.
 - **packaging/README.txt.in:** "For the person who helps" begins with the app; "At its first start the program asks for a setup text" → when you press "Get help" for the first time; "The command-line program, which the app does not need" → needed to give help; moving the app on macOS; WSL; sessions under another `REACHSHELL_RUNTIME_DIR`; Windows without user account control.
 - **Earlier specs** stay as approved and get a dated note. Milestone 3: the non-goal that "Give help" is not shown, the non-goal of a default relay, Setup as the first screen without a setting, Start with one card, decision 1. Version 1: "there is no built-in default relay", "Because no relay is built in …", and that the window is for the host's side only.

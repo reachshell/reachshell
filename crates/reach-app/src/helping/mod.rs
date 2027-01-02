@@ -19,7 +19,7 @@ mod sentence;
 mod state;
 mod which_log;
 
-pub use helpers::{FoundLog, Helpers, Wanted};
+pub use helpers::{Helpers, NamedLog, Wanted};
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
 pub use real::{RealHelpers, sentence_runtime_dir};
@@ -51,8 +51,6 @@ const ID_CHARS: usize = 4;
 /// How many do if a session of the shorter name runs.
 const ID_CHARS_AGAIN: usize = 8;
 
-/// The most logs that are looked at for that of one session. With more there is none.
-const LOGS_LOOKED_AT: usize = 4096;
 /// How much of a log is read for its first line, in bytes. What a session process writes
 /// there is much shorter.
 const FIRST_LINE_READ: usize = 64 * 1024;
