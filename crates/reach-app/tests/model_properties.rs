@@ -1419,9 +1419,11 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
     // Whether the watch over the window put up the end screen, before the host
     // core said why.
     let mut early = false;
-    // Whether the helper's side can know of a session, and whether the failure came
-    // without a host.
-    let (mut helps, mut alone) = (false, false);
+    // Whether the helper's side can know of a session, and whether any host was there.
+    let (mut helps, mut had_host) = (false, false);
+    // Whether the failure came without a host, beside such a session, and with no end
+    // screen up. Only then the screen may speak of no host at all, from then on.
+    let mut of_no_host = false;
     for (input, wait) in inputs {
         now += Duration::from_millis(*wait);
         helps |= match input {
@@ -1463,7 +1465,6 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             (Input::DriverFailed, _) => {
                 // It has told the host to disconnect, if there is one.
                 let gone = closed || never_was;
-                alone = gone;
                 lost = !(gone || over || end_said);
                 (failed, told, over, closed) = (true, true, over || gone, gone);
                 late &= !never_was;
@@ -1477,7 +1478,12 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             _ => {}
         }
         let before = app.screen().clone();
+        if matches!(input, Input::DriverFailed) && !of_no_host {
+            let has_its_own = matches!(before, Screen::Ended(_) | Screen::Closing);
+            of_no_host = closed && helps && !has_its_own;
+        }
         for effect in feed(&mut app, input, now) {
+            had_host |= matches!(effect, Effect::StartHost);
             match effect {
                 Effect::Decide(Decision::Code(_)) => sent = true,
                 // Another request, which has its own answer.
@@ -1576,15 +1582,19 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
             prop_assert_ne!(ended.reason, Some(Text::NoOtherInvite));
             // There is no host, and a session of the helper that must not be denied.
             if ended.heading == Text::Title {
-                prop_assert!(failed && alone && helps);
+                prop_assert!(failed && of_no_host, "in the place of the end of a host");
+                prop_assert!(!kept && over && closed && !late);
                 prop_assert!(matches!(
                     ended.sentence,
                     Text::EndProgramError | Text::SessionNotEnded
                 ));
                 prop_assert!(ended.summary.is_none() && ended.detail.is_empty());
-                if session {
-                    prop_assert_eq!(ended.access, Some(Text::NobodyHasAccess));
-                }
+                let access = if had_host || session {
+                    Text::NobodyHasAccess
+                } else {
+                    Text::NobodyHadAccess
+                };
+                prop_assert_eq!(ended.access, Some(access));
                 continue;
             }
             if matches!(input, Input::DriverFailed)

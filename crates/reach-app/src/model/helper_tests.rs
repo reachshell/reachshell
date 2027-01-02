@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use reach_audit::{Exit, Record, TransferResult};
 use reach_client::{Checked, Ended};
-use reach_host::SpendReason;
+use reach_host::{EndReason, SpendReason};
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, IPC_REQUEST_TIMEOUT, MAX_COMMAND_LEN};
@@ -3912,6 +3912,46 @@ fn a_failed_driver_says_of_a_host_what_it_did() {
         app
     };
     assert_eq!(says(ended(true)), says(ended(false)));
+}
+
+/// Its end screen is up, and keeps why it ended and what there was.
+#[test]
+fn a_failed_driver_leaves_the_end_of_a_host_whose_session_is_over() {
+    let now = Instant::now();
+    for has_sessions in [false, true] {
+        let mut app = if has_sessions {
+            with_sessions(&["anna"], now)
+        } else {
+            at_start(now)
+        };
+        app.action(Action::GetHelp, now);
+        for event in [
+            super::tests::invite_ready(),
+            super::tests::request("dana"),
+            super::tests::active(),
+            super::tests::started(1),
+            HostEvent::SessionEnded {
+                reason: EndReason::HelperDisconnected,
+            },
+            super::tests::spent(SpendReason::SessionEnded),
+        ] {
+            app.event(event, now);
+        }
+        app.report(closed(true), now);
+        let Screen::Ended(mut before) = app.screen().clone() else {
+            panic!("{:?}", app.screen());
+        };
+        assert_eq!(before.heading, Text::EndedHeading);
+        assert_eq!(before.sentence, Text::EndHelperEnded);
+        assert_eq!(before.access, Some(Text::NobodyHasAccess));
+        assert_eq!(before.summary.as_ref().unwrap().commands, 1);
+        before.no_other_invite = Some(Text::NoOtherInvite);
+        assert_eq!(
+            format!("{:?}", failed(app, now)),
+            format!("{before:?}"),
+            "sessions of the helper: {has_sessions}"
+        );
+    }
 }
 
 /// Somebody may have had access by the host before, and has it no more.
