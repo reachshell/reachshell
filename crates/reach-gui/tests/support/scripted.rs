@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Beside, Checked, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events,
-    Found, HelperOrder, HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report,
+    Action, App, Beside, Checked, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, EndFailed,
+    Events, Found, HelperOrder, HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report,
     SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped, Source, Start, Text,
     Unusable, Waited, relay_of,
 };
@@ -228,12 +228,24 @@ fn a_session_of_the_helper(language: Language) -> Vec<(&'static str, App)> {
     };
     let mut hidden = code();
     hidden.action(Action::HideCode(true), now);
+    let at_work = || waited(Waited::Approved);
+    let does = |action| {
+        let mut app = at_work();
+        app.action(action, now);
+        app
+    };
+    let mut not_ended = does(Action::Disconnect);
+    let result = Err(EndFailed::NoAnswer);
+    not_ended.helper(HelperReport::EndAnswered { name, result }, now);
     vec![
         ("Connecting", connecting().0),
         ("Code", code()),
         ("Code, hidden", hidden),
-        ("Work", waited(Waited::Approved)),
+        ("Work", at_work()),
         ("A helper's session is over", waited(Waited::NotApproved)),
+        ("A session being ended", does(Action::Disconnect)),
+        ("A session that did not end", not_ended),
+        ("The question at closing", does(Action::CloseWindow)),
     ]
 }
 

@@ -390,9 +390,36 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Work" => {
             let name = Value::Session(SessionName::parse(SESSION).unwrap());
             let title = F(Text::ConnectedSession, vec![("name", name)]);
-            vec![title, S(Text::Disconnect), S(Text::Back)]
+            let mut says = vec![title];
+            says.extend(
+                [
+                    Text::CopySentence,
+                    Text::Disconnect,
+                    Text::ShowLogFolder,
+                    Text::Back,
+                ]
+                .map(S),
+            );
+            says
         }
-        "A helper's session is over" => vec![S(Text::HelpEndedNoApproval), S(Text::Close)],
+        "A helper's session is over" => [
+            Text::HelpEndedNoApproval,
+            Text::ShowLogFolder,
+            Text::NewSession,
+            Text::Close,
+        ]
+        .map(S)
+        .into(),
+        "A session being ended" => vec![S(Text::HelpBeingEnded)],
+        "A session that did not end" => vec![S(Text::SessionNotEnded), S(Text::Back)],
+        "The question at closing" => [
+            Text::ClosingHeading,
+            Text::EndAndClose,
+            Text::LetGoOnAndClose,
+            Text::Back,
+        ]
+        .map(S)
+        .into(),
         "Settings" | "Settings, the disk is asked" => settings(usual_relay(), true),
         "Settings, the disk is late" => late(settings(usual_relay(), true)),
         "Settings, beside" => {

@@ -42,6 +42,8 @@ impl ForWindow {
             ),
             Effect::CopyText(_) => matches!(screen, Screen::Settings(_)),
             Effect::CopySetupText(_) => matches!(screen, Screen::Prepare(_)),
+            // It is for one session. On the clipboard it would stand for another.
+            Effect::CopySentence(_) => matches!(screen, Screen::Work(_)),
             Effect::RaiseWindow => matches!(screen, Screen::Approval(_) | Screen::Work(_)),
             Effect::FillToken(_) => matches!(screen, Screen::HelperRelay(_)),
             _ => true,

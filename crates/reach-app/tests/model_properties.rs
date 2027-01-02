@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, Checked, CommandLine, Control, Effect, Elevation, HelperOrder, HelperReport,
-    InviteState, Language, Listed, Margin, Offer, PROJECT_RELAY, Presence, Relay, Removed, Report,
-    Row, RowText, Screen, SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped,
-    Shown, ShowsFolder, Source, Start, StartFailed, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View,
-    Waited, relay_of, work_view_keeps,
+    Action, App, Checked, CommandLine, Control, Effect, Elevation, EndFailed, Ended, HelperOrder,
+    HelperReport, InviteState, Language, Listed, LogFound, Margin, Offer, PROJECT_RELAY, Presence,
+    Relay, Removed, Report, Row, RowText, Screen, SearchPath, SessionName, SessionState, SetUp,
+    SetupAtStart, Shipped, Shown, ShowsFolder, Source, Start, StartFailed, Text, VIEW_DEADLINE,
+    VIEW_KEPT_BYTES, View, Waited, Why, relay_of, work_view_keeps,
 };
 use reach_audit::{Exit, MAX_LINE_LEN, OutputDigest, Record, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -169,6 +169,13 @@ enum Input {
     /// None for one that is gone.
     State(usize, Option<SessionState>),
     HelperNameStored(bool),
+    Log(usize, LogFound),
+    /// Of [`records`], from this one on, and how many.
+    Records(usize, usize, usize),
+    LogStops(usize),
+    EndAnswered(usize, Result<(), EndFailed>),
+    /// None without a reason.
+    Over(usize, Option<Ended>),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -221,6 +228,10 @@ enum Act {
     /// With an invite, or with a text that is none.
     Connect(bool),
     HideCode(bool),
+    CopyAgentSentence,
+    NewSession,
+    EndAndClose,
+    LetGoOnAndClose,
 }
 
 /// What a person enters as the address of their relay.
@@ -292,6 +303,10 @@ impl Act {
                 invite: "rs1.AAAA".to_owned().into(),
             },
             Self::HideCode(hide) => Action::HideCode(hide),
+            Self::CopyAgentSentence => Action::CopyAgentSentence,
+            Self::NewSession => Action::NewSession,
+            Self::EndAndClose => Action::EndAndClose,
+            Self::LetGoOnAndClose => Action::LetGoOnAndClose,
         }
     }
 
@@ -336,6 +351,10 @@ impl Act {
             Self::Connect(_) => Control::Connect,
             Self::HideCode(true) => Control::HideCode,
             Self::HideCode(false) => Control::ShowCode,
+            Self::CopyAgentSentence => Control::CopyAgentSentence,
+            Self::NewSession => Control::NewSession,
+            Self::EndAndClose => Control::EndAndClose,
+            Self::LetGoOnAndClose => Control::LetGoOnAndClose,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -391,6 +410,10 @@ fn act() -> impl Strategy<Value = Act> {
         1 => prop::sample::select(&TYPED[..]).prop_map(Act::OwnNameIs),
         4 => any::<bool>().prop_map(Act::Connect),
         2 => any::<bool>().prop_map(Act::HideCode),
+        1 => Just(Act::CopyAgentSentence),
+        1 => Just(Act::NewSession),
+        1 => Just(Act::EndAndClose),
+        1 => Just(Act::LetGoOnAndClose),
     ]
 }
 
@@ -429,6 +452,59 @@ fn of_a_session() -> impl Strategy<Value = Input> {
             .prop_map(|(which, outcome)| Input::Waited(which, outcome)),
         1 => (0..SESSIONS, prop::sample::select(state))
             .prop_map(|(which, state)| Input::State(which, state)),
+        1 => (0..SESSIONS, prop::sample::select(vec![
+            LogFound::One,
+            LogFound::One,
+            LogFound::None,
+            LogFound::Several,
+        ]))
+            .prop_map(|(which, found)| Input::Log(which, found)),
+        2 => (0..SESSIONS, 0..RECORDS, 1..RECORDS)
+            .prop_map(|(which, from, n)| Input::Records(which, from, n)),
+        1 => (0..SESSIONS).prop_map(Input::LogStops),
+        1 => (0..SESSIONS, prop::sample::select(vec![
+            Ok(()),
+            Err(EndFailed::NoAnswer),
+            Err(EndFailed::OtherVersion),
+        ]))
+            .prop_map(|(which, result)| Input::EndAnswered(which, result)),
+        1 => (0..SESSIONS, prop::sample::select(vec![
+            None,
+            Some(Ended::ByHost),
+            Some(Ended::ConnectionLost),
+            Some(Ended::Here),
+            Some(Ended::LogNotWritten),
+            Some(Ended::NotApproved),
+            Some(Ended::Unknown),
+        ]))
+            .prop_map(|(which, known)| Input::Over(which, known)),
+    ]
+}
+
+/// How many [`records`] there are.
+const RECORDS: usize = 8;
+
+/// A log with everything in it, also what none has there.
+fn records() -> [Record; RECORDS] {
+    [
+        Record::SessionOpened {
+            side: reach_audit::Side::Helper,
+            session_id: String::new(),
+            host_key: String::new(),
+            device_key: String::new(),
+            helper_label: String::new(),
+            verification_code: String::new(),
+            relay: String::new(),
+            elevated: None,
+            version: String::new(),
+        },
+        Made::Command(1, "x", 1).record(),
+        Made::CommandEnd(1, 1, 1).record(),
+        Made::Transfer(2, "x", 1).record(),
+        Made::TransferEnd(2).record(),
+        Made::Info.record(),
+        Made::Closed.record(),
+        Made::Transfer(3, "x", MAX_TRANSFER_PATH_LEN + 1).record(),
     ]
 }
 
@@ -513,6 +589,71 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
         }
         inputs
     })
+}
+
+/// The same, where most begin with sessions of the helper's, some of them behind a host,
+/// and much is heard of them.
+fn inputs_with_helper() -> impl Strategy<Value = Vec<(Input, u64)>> {
+    let at_code = || {
+        vec![
+            (Input::SetupStored(true), 0),
+            (Input::Act(Act::GiveHelp), 0),
+            (Input::Act(Act::Connect(true)), 0),
+            (Input::Started(1, Some(0)), 0),
+        ]
+    };
+    let behind_a_host = |at_work: bool| {
+        let mut inputs = at_code();
+        if at_work {
+            inputs.push((Input::Waited(0, Waited::Approved), 0));
+            inputs.push((Input::Log(0, LogFound::One), 0));
+        }
+        inputs.push((Input::Act(Act::LeaveSettings), 0));
+        inputs.push((Input::Act(Act::GetHelp), 0));
+        inputs
+    };
+    let begin = prop_oneof![
+        2 => Just(behind_a_host(false)),
+        3 => Just(behind_a_host(true)),
+        1 => Just(at_code()),
+        1 => Just(Vec::new()),
+    ];
+    let of_helper = prop_oneof![3 => of_a_session(), 1 => listed()];
+    let more = prop::collection::vec((of_helper, prop_oneof![Just(0u64), 1u64..60_000]), 0..12);
+    (begin, more, inputs()).prop_map(|(mut all, more, rest)| {
+        // What a host does and what is heard of the sessions, in turn.
+        let mut more = more.into_iter();
+        for input in rest {
+            all.push(input);
+            all.extend(more.next());
+        }
+        all.extend(more);
+        all
+    })
+}
+
+/// Of the helper's side, and not Start, which is of both.
+fn is_the_helpers(screen: &Screen) -> bool {
+    match screen {
+        Screen::HelperRelay(_)
+        | Screen::Prepare(_)
+        | Screen::Connecting(_)
+        | Screen::Code(_)
+        | Screen::Work(_)
+        | Screen::SessionEnding(_)
+        | Screen::HelperEnded(_)
+        | Screen::LeaveRunning(_) => true,
+        Screen::Setup(_)
+        | Screen::Settings(_)
+        | Screen::Start(_)
+        | Screen::Starting
+        | Screen::Invite(_)
+        | Screen::Approval(_)
+        | Screen::Live(_)
+        | Screen::Closing
+        | Screen::Ended(_)
+        | Screen::AlreadyOpen => false,
+    }
 }
 
 fn ended_by(reason: EndReason) -> Input {
@@ -1044,6 +1185,33 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
             app.helper(HelperReport::State { name, state, code }, now)
         }
         Input::HelperNameStored(fine) => app.report(Report::HelperNameStored(said(*fine)), now),
+        &Input::Log(which, found) => {
+            let name = session(which);
+            app.helper(HelperReport::Log { name, found }, now)
+        }
+        &Input::Records(which, from, n) => {
+            let some = records().into_iter().enumerate().skip(from).take(n);
+            let report = HelperReport::Records {
+                name: session(which),
+                records: some.map(|(at, record)| (at as u64, record)).collect(),
+                now_ms: 5,
+                caught_up: n % 2 == 0,
+            };
+            app.helper(report, now)
+        }
+        &Input::LogStops(which) => {
+            let (name, path) = (session(which), Shown::new());
+            app.helper(HelperReport::LogStops { name, path }, now)
+        }
+        &Input::EndAnswered(which, result) => {
+            let name = session(which);
+            app.helper(HelperReport::EndAnswered { name, result }, now)
+        }
+        &Input::Over(which, known) => {
+            let why = known.map(|known| Why { known, line: None });
+            let name = session(which);
+            app.helper(HelperReport::Over { name, why }, now)
+        }
     }
 }
 
@@ -1585,6 +1753,31 @@ proptest! {
             if !open && matches!(app.screen(), Screen::Start(_)) {
                 prop_assert!(polls, "nobody looks for sessions");
             }
+        }
+    }
+
+    /// One role at a time: nothing of the helper's stands in front of a host. Whether
+    /// there is one is judged by what went in and came out.
+    #[test]
+    fn invariant_5_no_helper_screen_while_there_is_a_host(
+        inputs in inputs_with_helper(),
+        elevated in any::<bool>(),
+    ) {
+        let mut now = Instant::now();
+        let mut app = app(now, elevated);
+        let mut host = false;
+        for (input, wait) in &inputs {
+            now += Duration::from_millis(*wait);
+            host &= !matches!(
+                (input, app.screen()),
+                (Input::HostClosed(true), _)
+                    | (Input::StartFailed, Screen::Starting | Screen::Start(_) | Screen::Closing)
+            );
+            for effect in feed(&mut app, input, now) {
+                // A host that is told to end is there until it is closed.
+                host |= matches!(effect, Effect::StartHost | Effect::Disconnect);
+            }
+            prop_assert!(!(host && is_the_helpers(app.screen())), "{:?}", app.screen());
         }
     }
 

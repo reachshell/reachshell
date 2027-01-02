@@ -105,6 +105,10 @@ fn a_click_on_each_control_gives_its_action() {
         Control::CopySetupText => Action::CopySetupText,
         Control::HideCode => Action::HideCode(true),
         Control::ShowCode => Action::HideCode(false),
+        Control::CopyAgentSentence => Action::CopyAgentSentence,
+        Control::NewSession => Action::NewSession,
+        Control::EndAndClose => Action::EndAndClose,
+        Control::LetGoOnAndClose => Action::LetGoOnAndClose,
         // Of a field with nothing in it.
         Control::Connect => Action::Connect {
             invite: String::new().into(),

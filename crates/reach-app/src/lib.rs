@@ -23,7 +23,8 @@ mod watch;
 pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use helping::{
-    HelperOrder, HelperReport, Listed, NoSentence, SessionName, SessionState, StartFailed, Waited,
+    EndFailed, HelperOrder, HelperReport, Listed, LogFound, NoSentence, SessionName, SessionState,
+    StartFailed, Waited, Why,
 };
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,
@@ -32,15 +33,17 @@ pub use model::{
 pub use platform::folder_of;
 /// What came of asking a relay, as [`HelperReport::Checked`] has it.
 pub use reach_client::Checked;
+/// Why a helper's session ended, as [`Why`] has it.
+pub use reach_client::Ended;
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
     ApprovalScreen, CameFrom, CodeScreen, CommandLine, ConnectingScreen, EndedScreen, GiveHelp,
-    HelperEndedScreen, HelperRelayScreen, InviteScreen, InviteState, LiveScreen, Note,
-    PrepareScreen, Problem, Relay, RelayAtStart, RelayEntry, Screen, SearchPath, SessionRow,
-    SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen, Summary, WorkScreen, relay_of,
-    title,
+    HelperEndedScreen, HelperRelayScreen, InviteScreen, InviteState, LeaveRunningScreen,
+    LiveScreen, LogShown, Note, PrepareScreen, Problem, Relay, RelayAtStart, RelayEntry, Screen,
+    SearchPath, SessionEndingScreen, SessionRow, SettingsFile, SettingsScreen, SetupScreen, Source,
+    StartScreen, Summary, WorkCounts, WorkScreen, relay_of, title,
 };
 pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};

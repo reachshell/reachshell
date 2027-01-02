@@ -8,6 +8,7 @@
 
 mod helper_relay;
 mod prepare;
+mod work;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,7 +22,10 @@ use reach_text::{Shown, shown_label, shown_line, shown_name};
 use zeroize::Zeroizing;
 
 use crate::ended::{Did, Heard, Session};
-use crate::helping::{HelperOrder, HelperReport, Helping, SessionName, SessionState, own_label};
+use crate::helping::{
+    END_ANSWERS_WITHIN, EndFailed, HelperOrder, HelperReport, Helping, SessionName, SessionState,
+    own_label,
+};
 use crate::screen::{
     ApprovalScreen, CommandLine, EndedScreen, GiveHelp, InviteScreen, InviteState, LiveScreen,
     Note, Problem, Relay, RelayAtStart, Screen, SearchPath, SettingsScreen, SetupScreen, Source,
@@ -226,6 +230,15 @@ pub enum Control {
     HideCode,
     /// Shows it again.
     ShowCode,
+    /// Copies the sentence that the helper gives their agent.
+    CopyAgentSentence,
+    /// Gets ready for another session, from the end of one.
+    NewSession,
+    /// Ends the sessions that the question at closing names, and closes the window when
+    /// they have ended.
+    EndAndClose,
+    /// Closes it and leaves them running.
+    LetGoOnAndClose,
 }
 
 /// A control, and whether it can be used now.
@@ -374,6 +387,14 @@ pub enum Action {
     },
     /// "Hide code", or "Show code" if it is false.
     HideCode(bool),
+    /// "Copy sentence".
+    CopyAgentSentence,
+    /// "New session".
+    NewSession,
+    /// "End and close".
+    EndAndClose,
+    /// "Let go on and close".
+    LetGoOnAndClose,
 }
 
 impl Action {
@@ -419,6 +440,10 @@ impl Action {
             Self::Connect { .. } => Control::Connect,
             Self::HideCode(true) => Control::HideCode,
             Self::HideCode(false) => Control::ShowCode,
+            Self::CopyAgentSentence => Control::CopyAgentSentence,
+            Self::NewSession => Control::NewSession,
+            Self::EndAndClose => Control::EndAndClose,
+            Self::LetGoOnAndClose => Control::LetGoOnAndClose,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
@@ -488,6 +513,10 @@ impl std::fmt::Debug for Action {
             Self::OwnNameIs(_) => "OwnNameIs(<redacted>)",
             Self::Connect { .. } => "Connect(<redacted>)",
             Self::HideCode(hide) => return write!(f, "HideCode({hide})"),
+            Self::CopyAgentSentence => "CopyAgentSentence",
+            Self::NewSession => "NewSession",
+            Self::EndAndClose => "EndAndClose",
+            Self::LetGoOnAndClose => "LetGoOnAndClose",
         })
     }
 }
@@ -556,6 +585,8 @@ pub enum Effect {
     WantSetupText,
     /// Put the setup text on the clipboard. It has the access token of the relay.
     CopySetupText(Zeroizing<String>),
+    /// Put the sentence for the agent on the clipboard. It has no secret.
+    CopySentence(String),
     /// Remember what the helper calls themselves, or forget it. Answered with
     /// [`Report::HelperNameStored`], for which nothing waits.
     StoreHelperName(Option<String>),
@@ -806,11 +837,24 @@ impl App {
         &self.screen
     }
 
-    /// The rows below the bar of the live view; there while that is the screen.
+    /// The rows below the bar of the live view or of the work view; there while that is
+    /// the screen, and of a session of the helper once its log was found.
     #[must_use]
     pub fn view(&self) -> Option<&View> {
-        let live = matches!(self.screen, Screen::Live(_));
-        self.view.as_ref().filter(|_| live)
+        match &self.screen {
+            Screen::Live(_) => self.view.as_ref(),
+            Screen::Work(work) => self.helping.log_of(work.name)?.view(),
+            _ => None,
+        }
+    }
+
+    /// The same, for what a person does to it.
+    fn view_on_screen(&mut self) -> Option<&mut View> {
+        match &self.screen {
+            Screen::Live(_) => self.view.as_mut(),
+            Screen::Work(work) => self.helping.log_mut(work.name)?.view_mut(),
+            _ => None,
+        }
     }
 
     #[cfg(test)]
@@ -967,11 +1011,22 @@ impl App {
             Screen::Prepare(_) => offers.extend(self.offers_to_prepare(can_change, can_start)),
             Screen::Connecting(_) => offers.push(offer(Control::Cancel, true)),
             Screen::Code(_) => offers.extend(self.offers_at_the_code(can_change)),
-            Screen::Work(_) => offers.extend([
-                offer(Control::Disconnect, can_change),
+            Screen::Work(work) => offers.extend(self.offers_at_work(work, can_change, log_folder)),
+            Screen::SessionEnding(ending) => {
+                if ending.may_go_back {
+                    offers.push(offer(Control::Back, can_change));
+                }
+            }
+            Screen::HelperEnded(_) => offers.extend([
+                log_folder,
+                offer(Control::NewSession, can_change),
+                offer(Control::Close, true),
+            ]),
+            Screen::LeaveRunning(_) => offers.extend([
+                offer(Control::EndAndClose, can_change),
+                offer(Control::LetGoOnAndClose, true),
                 offer(Control::Back, can_change),
             ]),
-            Screen::HelperEnded(_) => offers.push(offer(Control::Close, true)),
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
                 if matches!(invite.state, InviteState::Ready { .. }) {
@@ -1185,7 +1240,7 @@ impl App {
             let mut effects = app.act(action, now);
             effects.extend(app.drops_what_was_left_behind());
             effects.extend(app.follows_the_screen());
-            effects.extend(app.looks_for_sessions_again());
+            effects.extend(app.looks_for_sessions_again(now));
             effects
         })
     }
@@ -1223,11 +1278,7 @@ impl App {
             Action::ShowSession(_) | Action::EndSession(_) if self.helping.holds_presses(now) => {
                 Vec::new()
             }
-            Action::EndSession(name) => {
-                self.helping.ends(name);
-                self.show_sessions();
-                Vec::new()
-            }
+            Action::EndSession(name) => self.ends_on_start(name, now),
             Action::ShowSession(name) => {
                 self.show_session(name, now);
                 Vec::new()
@@ -1246,7 +1297,10 @@ impl App {
                 self.hides_the_code(is_hidden);
                 Vec::new()
             }
-            Action::GiveHelp => {
+            Action::CopyAgentSentence => self.copies_the_sentence(),
+            Action::EndAndClose => self.ends_and_closes(now),
+            Action::LetGoOnAndClose => self.closes(),
+            Action::GiveHelp | Action::NewSession => {
                 self.give_help();
                 Vec::new()
             }
@@ -1315,9 +1369,11 @@ impl App {
             }
             Action::Allow => self.allow(),
             Action::Deny => self.deny(),
-            // Without a host there is none to disconnect.
-            Action::Disconnect if self.leaves_and_ends() => Vec::new(),
-            Action::Disconnect => self.disconnect(Did::Disconnected),
+            // A helper's session is in view only where there is no host.
+            Action::Disconnect => match self.ends_the_one_in_view(now) {
+                Some(effects) => effects,
+                None => self.disconnect(Did::Disconnected),
+            },
             Action::Scrolled { at_end: false, top } => self.scrolled_up(top),
             Action::Scrolled { at_end: true, top } => self.scrolled_to_end(top),
             Action::FollowEnd => self.follow_end(),
@@ -1334,6 +1390,7 @@ impl App {
                 }
                 self.language = language;
                 self.raise();
+                self.refreshes_work(now);
                 vec![Effect::StoreLanguage(language)]
             }
             Action::PasteSetup(text) => self.take_setup(&text, now),
@@ -1537,9 +1594,35 @@ impl App {
                     app.is_started(number, result, now);
                     Vec::new()
                 }
-                HelperReport::Waited { name, outcome } => app.is_decided(name, outcome),
-                HelperReport::State { name, state, code } => app.is_so(name, state, code),
+                HelperReport::Waited { name, outcome } => app.is_decided(name, outcome, now),
+                HelperReport::State { name, state, code } => app.is_so(name, state, code, now),
+                HelperReport::Log { name, found } => {
+                    app.log_is(name, found, now);
+                    Vec::new()
+                }
+                HelperReport::Records {
+                    name,
+                    records,
+                    now_ms,
+                    caught_up,
+                } => {
+                    app.log_says(name, &records, now_ms, caught_up, now);
+                    Vec::new()
+                }
+                HelperReport::LogStops { name, path } => {
+                    app.log_stops(name, path, now);
+                    Vec::new()
+                }
+                HelperReport::EndAnswered { name, result } => {
+                    app.end_is_answered(name, result, now);
+                    Vec::new()
+                }
+                HelperReport::Over { name, why } => {
+                    app.is_over(name, why, now);
+                    Vec::new()
+                }
             };
+            effects.extend(app.closes_once_all_are_over());
             effects.extend(app.follows_the_screen());
             effects
         })
@@ -1578,13 +1661,14 @@ impl App {
     /// Has the helper's task go on once both are so, whichever came last: the host is
     /// gone, and the screen is Start. Until then nothing of it may take the place of
     /// what is said of the host.
-    fn looks_for_sessions_again(&mut self) -> Vec<Effect> {
+    fn looks_for_sessions_again(&mut self, now: Instant) -> Vec<Effect> {
         let on_start = matches!(self.screen, Screen::Start(_));
         if self.polls || self.host != HostIs::Absent || !on_start {
             return Vec::new();
         }
         self.polls = true;
         self.show_sessions();
+        self.says_what_was_kept(now);
         vec![
             Effect::Helper(HelperOrder::Polls(true)),
             Effect::Helper(HelperOrder::List),
@@ -1635,7 +1719,7 @@ impl App {
             effects.extend(app.drops_what_was_left_behind());
             effects.extend(app.follows_the_screen());
             effects.extend(app.stores_what_waits(now));
-            effects.extend(app.looks_for_sessions_again());
+            effects.extend(app.looks_for_sessions_again(now));
             effects
         })
     }
@@ -1855,14 +1939,17 @@ impl App {
         let problems = match elevation {
             // It goes on counting as asked: until the window is closed no host may
             // be started beside the other app.
-            Elevation::Started => return self.close(),
+            // Sessions of a helper go on without a word: that one lists them.
+            Elevation::Started => return self.closes(),
             // They know that they did.
             Elevation::Refused => Vec::new(),
             Elevation::Failed(said) => vec![failed(Text::RestartFailed, &said)],
         };
         self.elevating = false;
         if !matches!(self.screen, Screen::Start(_)) {
-            self.for_start.clone_from(&problems);
+            for problem in &problems {
+                self.keep_for_start(problem.clone());
+            }
         }
         self.says(problems);
         Vec::new()
@@ -1885,10 +1972,8 @@ impl App {
         self.driver_failed = true;
         // Nothing is stored any more that the helper's task might still have checked.
         self.helping.relay.entered = None;
-        // Nor does anybody hear what comes of a start.
-        self.helping.session.starts = None;
-        self.helping.session.in_view = None;
-        self.helping.session.forgets_the_code();
+        // Nor does anybody hear what comes of a start or of a session.
+        self.helping.lets_go_of_all();
         self.raise();
         // Of a host that is closed all events came.
         self.heard.cut_off = self.host != HostIs::Absent && !self.heard.has_ended();
@@ -2071,6 +2156,17 @@ impl App {
                 self.raise();
                 return;
             }
+            // It has no place for that, and Start is the next one that has.
+            Screen::Work(_) => {
+                if let Some(Note { sentence, rows }) = note {
+                    self.keep_for_start(Problem {
+                        of: None,
+                        sentence,
+                        rows,
+                    });
+                }
+                return;
+            }
             _ => return,
         };
         if note.is_some() || place.is_some() {
@@ -2080,7 +2176,7 @@ impl App {
     }
 
     fn scrolled_up(&mut self, top: Option<RowId>) -> Vec<Effect> {
-        if let Some(view) = &mut self.view {
+        if let Some(view) = self.view_on_screen() {
             view.stand_still(top);
             self.raise();
         }
@@ -2088,7 +2184,7 @@ impl App {
     }
 
     fn scrolled_to_end(&mut self, top: Option<RowId>) -> Vec<Effect> {
-        let view = self.view.as_mut();
+        let view = self.view_on_screen();
         if view.is_some_and(|view| view.scrolled_to_end(top)) {
             self.raise();
         }
@@ -2096,7 +2192,7 @@ impl App {
     }
 
     fn follow_end(&mut self) -> Vec<Effect> {
-        if self.view.as_mut().is_some_and(View::follow_end) {
+        if self.view_on_screen().is_some_and(View::follow_end) {
             self.raise();
         }
         Vec::new()
@@ -2182,6 +2278,14 @@ impl App {
                     set(left, APPROVAL_TIMEOUT.saturating_sub(passed));
                 }
             }
+            // Also if the order went out before, or the session was not found meanwhile.
+            Screen::SessionEnding(ending)
+                if ending.failed.is_none() && passed >= END_ANSWERS_WITHIN =>
+            {
+                ending.failed = Some(EndFailed::NoAnswer);
+                ending.may_go_back = true;
+                changed = true;
+            }
             _ => {}
         }
         let copied_since = self.copied_at.map(|at| now.saturating_duration_since(at));
@@ -2194,6 +2298,8 @@ impl App {
         if changed {
             self.raise();
         }
+        self.waits_no_longer_for_an_end(now);
+        self.refreshes_work(now);
     }
 
     /// The invite screen, which the first word of a host that is starting
@@ -2370,12 +2476,27 @@ impl App {
         vec![Effect::Decide(Decision::Deny)]
     }
 
-    /// Closing the window ends the host first, and the program once it is closed.
+    /// Closing the window asks about sessions of the helper that go on without it. With a
+    /// host it asks nothing.
     fn close(&mut self) -> Vec<Effect> {
+        match self.asks_before_closing() {
+            Some(effects) => effects,
+            None => self.closes(),
+        }
+    }
+
+    /// What a helper has begun and nobody is there for any more.
+    fn gives_up_what_is_begun(&mut self) -> Vec<Effect> {
+        let mut effects = self.cancels_the_check();
+        effects.extend(self.cancels_the_start());
+        effects
+    }
+
+    /// Ends the host first, and the program once it is closed.
+    fn closes(&mut self) -> Vec<Effect> {
         let effects = match self.host {
             HostIs::Absent | HostIs::Overdue => {
-                let mut effects = self.cancels_the_check();
-                effects.extend(self.cancels_the_start());
+                let mut effects = self.gives_up_what_is_begun();
                 effects.push(Effect::Exit);
                 return effects;
             }
@@ -2416,6 +2537,8 @@ impl App {
             | Screen::Code(_)
             | Screen::Work(_)
             | Screen::HelperEnded(_)
+            | Screen::SessionEnding(_)
+            | Screen::LeaveRunning(_)
             | Screen::Setup(_)
             | Screen::Settings(_)
             | Screen::AlreadyOpen => return Vec::new(),
@@ -2930,6 +3053,8 @@ pub(crate) mod tests {
             helper_tests::at_code(now),
             helper_tests::at_work(now),
             helper_tests::at_the_helpers_end(now),
+            helper_tests::at_a_session_that_ends(now),
+            helper_tests::at_the_question(now),
             starting(now),
             at_invite(now),
             at_approval(now),
@@ -2950,6 +3075,8 @@ pub(crate) mod tests {
                 | Screen::Code(_)
                 | Screen::Work(_)
                 | Screen::HelperEnded(_)
+                | Screen::SessionEnding(_)
+                | Screen::LeaveRunning(_)
                 | Screen::Starting
                 | Screen::Invite(_)
                 | Screen::Approval(_)

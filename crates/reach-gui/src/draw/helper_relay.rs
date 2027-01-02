@@ -6,7 +6,8 @@
 
 use egui::{Event, Ui};
 use reach_app::{
-    Action, Control, HelperEndedScreen, HelperRelayScreen, PrepareScreen, Text, Value, WorkScreen,
+    Action, Control, HelperEndedScreen, HelperRelayScreen, LeaveRunningScreen, PrepareScreen,
+    SessionEndingScreen, Text, Value, WorkScreen,
 };
 use zeroize::Zeroizing;
 
@@ -156,16 +157,52 @@ pub(super) fn code(ui: &mut Ui, pen: &mut Pen<'_>) {
 }
 
 pub(super) fn work(ui: &mut Ui, screen: &WorkScreen, pen: &mut Pen<'_>) {
-    let left = [Control::Disconnect, Control::Back];
+    let left = [Control::NewActivity, Control::Back];
     pen.page_with_buttons(ui, &left, &[], |ui, pen| {
         let name = Value::Session(screen.name);
         let title = (Text::ConnectedSession, vec![("name", name)]);
         toned(ui, &title, pen.language(), Tone::Heading);
+        for control in [
+            Control::CopyAgentSentence,
+            Control::Disconnect,
+            Control::ShowLogFolder,
+        ] {
+            pen.button(ui, control);
+        }
     });
 }
 
 pub(super) fn ended(ui: &mut Ui, screen: &HelperEndedScreen, pen: &mut Pen<'_>) {
-    pen.page_with_buttons(ui, &[], &[Control::Close], |ui, pen| {
+    let (left, right) = (
+        [Control::ShowLogFolder],
+        [Control::NewSession, Control::Close],
+    );
+    pen.page_with_buttons(ui, &left, &right, |ui, pen| {
         toned(ui, &screen.why, pen.language(), Tone::Heading);
+    });
+}
+
+pub(super) fn session_ending(ui: &mut Ui, screen: &SessionEndingScreen, pen: &mut Pen<'_>) {
+    pen.page_with_buttons(ui, &[Control::Back], &[], |ui, pen| {
+        let title = match screen.failed {
+            None => Text::HelpBeingEnded,
+            Some(_) => Text::SessionNotEnded,
+        };
+        say(ui, title, pen.language(), Tone::Heading);
+    });
+}
+
+pub(super) fn leave_running(ui: &mut Ui, screen: &LeaveRunningScreen, pen: &mut Pen<'_>) {
+    let left = [
+        Control::EndAndClose,
+        Control::LetGoOnAndClose,
+        Control::Back,
+    ];
+    pen.page_with_buttons(ui, &left, &[], |ui, pen| {
+        let title = match screen.names[..] {
+            [] | [_] => Text::ClosingHeading,
+            [..] => Text::ClosingHeadingSeveral,
+        };
+        say(ui, title, pen.language(), Tone::Heading);
     });
 }

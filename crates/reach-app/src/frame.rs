@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::screen::title;
 use crate::{App, Language, NewestOutput, Offer, Row, Screen, Text};
 
-/// How many rows of the live view one [`Frame`] has at most, whatever was asked
+/// How many rows of the live view or the work view one [`Frame`] has at most, whatever was asked
 /// for: they are copied while everything else waits for the model.
 pub const FRAME_ROWS: usize = 512;
 
@@ -25,11 +25,11 @@ pub struct Frame {
     pub title: Text,
     /// What to report as drawn with [`Driver::drawn`](crate::Driver::drawn).
     pub revision: u64,
-    /// Rows of the live view; none on any other screen.
+    /// Rows of the live view or the work view; none on any other screen.
     pub rows: Vec<Row>,
     /// The place of the first of them.
     pub first_row: usize,
-    /// How many rows the live view shows.
+    /// How many rows that view shows.
     pub total_rows: usize,
     /// Whether the window keeps the last row in sight.
     pub follows_end: bool,

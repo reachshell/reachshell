@@ -116,6 +116,10 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         Control::Connect => Text::Connect,
         Control::HideCode => Text::HideCode,
         Control::ShowCode => Text::ShowCode,
+        Control::CopyAgentSentence => Text::CopySentence,
+        Control::NewSession => Text::NewSession,
+        Control::EndAndClose => Text::EndAndClose,
+        Control::LetGoOnAndClose => Text::LetGoOnAndClose,
     };
     vec![text.in_language(frame.language)]
 }

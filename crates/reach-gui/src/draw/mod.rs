@@ -86,6 +86,8 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
         Screen::Code(_) => helper_relay::code(ui, &mut pen),
         Screen::Work(screen) => helper_relay::work(ui, screen, &mut pen),
         Screen::HelperEnded(screen) => helper_relay::ended(ui, screen, &mut pen),
+        Screen::SessionEnding(screen) => helper_relay::session_ending(ui, screen, &mut pen),
+        Screen::LeaveRunning(screen) => helper_relay::leave_running(ui, screen, &mut pen),
         Screen::Starting => start::starting(ui, &mut pen),
         Screen::Invite(screen) => invite::invite(ui, screen, &mut pen),
         Screen::Approval(screen) => approval::approval(ui, screen, &mut pen),
@@ -364,6 +366,10 @@ impl Pen<'_> {
             Control::Connect => Text::Connect,
             Control::HideCode => Text::HideCode,
             Control::ShowCode => Text::ShowCode,
+            Control::CopyAgentSentence => Text::CopySentence,
+            Control::NewSession => Text::NewSession,
+            Control::EndAndClose => Text::EndAndClose,
+            Control::LetGoOnAndClose => Text::LetGoOnAndClose,
             Control::CodeBoxes
             | Control::LanguageSwitch
             | Control::SetupField
@@ -579,6 +585,10 @@ fn does(ui: &Ui, screen: &Screen, done: &[Action], control: Control) -> Option<A
         },
         Control::HideCode => Action::HideCode(true),
         Control::ShowCode => Action::HideCode(false),
+        Control::CopyAgentSentence => Action::CopyAgentSentence,
+        Control::NewSession => Action::NewSession,
+        Control::EndAndClose => Action::EndAndClose,
+        Control::LetGoOnAndClose => Action::LetGoOnAndClose,
         Control::CodeBoxes
         | Control::LanguageSwitch
         | Control::SetupField
@@ -646,6 +656,10 @@ fn name(screen: &Screen) -> &'static str {
         Screen::Code(_) => CODE_TO_TELL,
         Screen::Work(_) => "work",
         Screen::HelperEnded(_) => "a helper's session is over",
+        // "Back" comes where there was nothing.
+        Screen::SessionEnding(ending) if ending.may_go_back => "a session may still run",
+        Screen::SessionEnding(_) => "a helper's session is being ended",
+        Screen::LeaveRunning(_) => "the question at closing",
         Screen::Starting => "starting",
         Screen::Invite(_) => "invite",
         Screen::Approval(_) => "approval",

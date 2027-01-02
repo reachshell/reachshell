@@ -3,6 +3,7 @@
 //! and of where the program is: the name of a session, the helper's own name, and the
 //! sentence for the agent.
 
+mod log;
 #[cfg_attr(
     not(test),
     expect(
@@ -12,21 +13,19 @@
 )]
 mod name;
 mod seam;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the screen with the sentence is not there yet")
-)]
 mod sentence;
 mod state;
 
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
-pub use seam::{HelperOrder, HelperReport, Listed, SessionState, StartFailed, Waited};
+pub use seam::{
+    EndFailed, HelperOrder, HelperReport, Listed, LogFound, SessionState, StartFailed, Waited, Why,
+};
 pub use sentence::NoSentence;
-pub(crate) use state::Helping;
+pub(crate) use sentence::agent_sentence;
 #[cfg(test)]
 pub(crate) use state::LIST_HOLDS_PRESSES;
-pub(crate) use state::{Entered, Step};
+pub(crate) use state::{END_ANSWERS_WITHIN, Entered, Helping, Over, Step};
 
 /// The most of the address field that is kept, in bytes. An address and a token are much
 /// shorter, so what is cut was neither.

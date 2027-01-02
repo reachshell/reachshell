@@ -742,15 +742,23 @@ fn the_setup_text_for_the_window_is_dropped_when_prepare_is_left() {
     prepare.action(Action::GiveHelp, now);
     assert!(matches!(prepare.screen(), Screen::Prepare(_)));
     let name = crate::SessionName::parse("anna").unwrap();
-    let work = Screen::Work(crate::WorkScreen { name });
-    for (screen, copies, raises) in [
-        (prepare.screen(), true, false),
-        (&work, false, true),
-        (&Screen::Closing, false, false),
+    let work = Screen::Work(crate::WorkScreen {
+        name,
+        since: None,
+        counts: None,
+        sentence: Err(crate::NoSentence),
+        log: crate::LogShown::Looking,
+    });
+    // The setup text is on the first of them alone, and the sentence on the second.
+    for (screen, copies, raises, tells) in [
+        (prepare.screen(), true, false, false),
+        (&work, false, true, true),
+        (&Screen::Closing, false, false, false),
     ] {
         for (effect, is_sent) in [
             (Effect::CopySetupText("made up".to_owned().into()), copies),
             (Effect::RaiseWindow, raises),
+            (Effect::CopySentence("made up".to_owned()), tells),
         ] {
             let mut kept = super::for_window::ForWindow::default();
             kept.keep(effect);
@@ -760,6 +768,32 @@ fn the_setup_text_for_the_window_is_dropped_when_prepare_is_left() {
             assert_eq!(window.try_recv().is_ok(), is_sent);
         }
     }
+}
+
+/// Nobody carries the order out yet. The person is told at once that it came to nothing,
+/// and not after the time that an answer has.
+#[tokio::test(start_paused = true)]
+async fn an_order_to_end_a_session_that_reaches_nobody_is_answered() {
+    let rig = Rig::new();
+    let name = crate::SessionName::parse("anna").unwrap();
+    let listed = vec![crate::Listed {
+        name,
+        state: crate::SessionState::Active,
+    }];
+    let now = tokio::time::Instant::now().into_std();
+    let effects = lock(&rig.driver.0.model)
+        .app
+        .helper(HelperReport::Listed(listed), now);
+    assert!(effects.is_empty(), "{effects:?}");
+    advance(secs(2)).await;
+    rig.driver.act(Action::ShowSession(name));
+    assert!(matches!(rig.driver.frame(0..0).screen, Screen::Work(_)));
+    rig.driver.act(Action::Disconnect);
+    let Screen::SessionEnding(ending) = rig.driver.frame(0..0).screen else {
+        panic!("it is not being ended");
+    };
+    assert_eq!(ending.failed, Some(EndFailed::NoAnswer));
+    assert!(ending.may_go_back);
 }
 
 #[tokio::test(start_paused = true)]

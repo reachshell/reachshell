@@ -5,7 +5,7 @@
 
 use std::error::Error as _;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reach_audit::{Exit, TransferResult};
 use reach_host::{EndReason, HostError, SpendReason};
@@ -14,7 +14,7 @@ use reach_text::{Shown, shown_line};
 
 use crate::Text;
 use crate::model::path;
-use crate::screen::{EndedScreen, Summary};
+use crate::screen::{EndedScreen, Summary, WorkCounts};
 
 /// What was done here about an open request, or to end the host: by the person,
 /// or by the watch over the window. A code that was sent is not in it: it is the
@@ -278,13 +278,15 @@ pub(crate) fn may_have_left(failure: Failure, size: u64) -> bool {
 #[derive(Default)]
 pub(crate) struct Counts {
     commands: u64,
-    /// Commands that ended by themselves.
+    /// Commands that ended, and those of them that did so by themselves.
+    ended: u64,
     by_themselves: u64,
     sent: u64,
     /// Files whose sending failed when some of it may have left.
     broken_off: u64,
     received: u64,
-    /// The transfers that are running. The host core bounds them.
+    /// The transfers that are running. The host core bounds them, and for a log whoever
+    /// reads it.
     running: Vec<(u64, Direction)>,
 }
 
@@ -294,6 +296,7 @@ impl Counts {
     }
 
     pub(crate) fn command_ended(&mut self, exit: &Exit) {
+        self.ended = self.ended.saturating_add(1);
         if matches!(exit, Exit::Code(_)) {
             self.by_themselves = self.by_themselves.saturating_add(1);
         }
@@ -301,6 +304,23 @@ impl Counts {
 
     pub(crate) fn transfer_began(&mut self, seq: u64, direction: Direction) {
         self.running.push((seq, direction));
+    }
+
+    pub(crate) fn transfers_that_run(&self) -> usize {
+        self.running.len()
+    }
+
+    /// The same for a helper, who sees the files from the other side. A command that runs
+    /// was stopped only if the session is over.
+    pub(crate) fn of_work(&self, lasted: Duration, is_over: bool) -> WorkCounts {
+        let ended = if is_over { self.commands } else { self.ended };
+        WorkCounts {
+            lasted,
+            commands: self.commands,
+            stopped: ended.saturating_sub(self.by_themselves),
+            files_to_other: self.received,
+            files_from_other: self.sent,
+        }
     }
 
     /// The end of a transfer names its number and not its way, and the helper
@@ -2624,6 +2644,8 @@ mod tests {
             Screen::Code(_) => "code",
             Screen::Work(_) => "work",
             Screen::HelperEnded(_) => "helper's end",
+            Screen::SessionEnding(_) => "session ending",
+            Screen::LeaveRunning(_) => "leave running",
             Screen::AlreadyOpen => "already open",
         }
     }

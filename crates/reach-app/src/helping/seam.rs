@@ -1,7 +1,8 @@
 //! What goes between the model and the helper's task, which alone talks to session
 //! processes. Types only.
 
-use reach_client::Checked;
+use reach_audit::Record;
+use reach_client::{Checked, Ended};
 use reach_proto::setup::RelaySetup;
 use reach_text::Shown;
 use zeroize::Zeroizing;
@@ -56,10 +57,40 @@ pub enum Waited {
     EndedHere,
 }
 
+/// What the one look for the log of a session came to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogFound {
+    /// One, which is followed from now on.
+    One,
+    /// None.
+    None,
+    /// More than one fits, so none is taken.
+    Several,
+}
+
+/// Why a session ended.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Why {
+    /// What the line that says so means.
+    pub known: Ended,
+    /// That line if it is none that has a meaning, shown in English below the general
+    /// sentence.
+    pub line: Option<Shown>,
+}
+
+/// Why it is not known that a session ended that was told to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EndFailed {
+    /// Nobody answered in time, or the order found nobody.
+    NoAnswer,
+    /// The answer cannot be read.
+    OtherVersion,
+}
+
 /// What the helper's task found or did. It comes from there alone, by
 /// [`App::helper`](crate::App::helper).
 ///
-/// `Debug` leaves out the verification code.
+/// `Debug` leaves out the verification code, and what is in a log.
 pub enum HelperReport {
     /// Every session there is, in any order.
     Listed(Vec<Listed>),
@@ -97,6 +128,49 @@ pub enum HelperReport {
         /// Its verification code, if it told that.
         code: Option<[u8; 6]>,
     },
+    /// What the look for the log of a session came to. There is one look: another answer
+    /// for the same session changes nothing.
+    Log {
+        /// Of which session.
+        name: SessionName,
+        /// What was found.
+        found: LogFound,
+    },
+    /// The next records of the log that was found, each with its time in Unix
+    /// milliseconds. Every one was verified, from the first line on, and is one that a
+    /// session process writes.
+    Records {
+        /// Of which session.
+        name: SessionName,
+        /// In the order of the log.
+        records: Vec<(u64, Record)>,
+        /// The time now, by the clock that gave the others.
+        now_ms: u64,
+        /// Whether that was all there is so far.
+        caught_up: bool,
+    },
+    /// From here on the log cannot be shown. Nothing more is read of it.
+    LogStops {
+        /// Of which session.
+        name: SessionName,
+        /// Where it is.
+        path: Shown,
+    },
+    /// What came of [`HelperOrder::End`]. Each of those is answered, one that found
+    /// nobody too.
+    EndAnswered {
+        /// Which.
+        name: SessionName,
+        /// Ok if the session has ended.
+        result: Result<(), EndFailed>,
+    },
+    /// A session has ended. Best after the last records of its log.
+    Over {
+        /// Which.
+        name: SessionName,
+        /// None if nothing says why.
+        why: Option<Why>,
+    },
 }
 
 impl std::fmt::Debug for HelperReport {
@@ -123,6 +197,38 @@ impl std::fmt::Debug for HelperReport {
                 .field("name", name)
                 .field("state", state)
                 .field("has_code", &code.is_some())
+                .finish(),
+            Self::Log { name, found } => f
+                .debug_struct("Log")
+                .field("name", name)
+                .field("found", found)
+                .finish(),
+            Self::Records {
+                name,
+                records,
+                now_ms,
+                caught_up,
+            } => f
+                .debug_struct("Records")
+                .field("name", name)
+                .field("records", &records.len())
+                .field("now_ms", now_ms)
+                .field("caught_up", caught_up)
+                .finish(),
+            Self::LogStops { name, path } => f
+                .debug_struct("LogStops")
+                .field("name", name)
+                .field("path", path)
+                .finish(),
+            Self::EndAnswered { name, result } => f
+                .debug_struct("EndAnswered")
+                .field("name", name)
+                .field("result", result)
+                .finish(),
+            Self::Over { name, why } => f
+                .debug_struct("Over")
+                .field("name", name)
+                .field("why", why)
                 .finish(),
         }
     }
@@ -202,4 +308,7 @@ pub enum HelperOrder {
     /// The session that the person looks at now; none if it is another screen. Of that
     /// one the decision is waited for and its state is told.
     InView(Option<SessionName>),
+    /// End this session. Always answered with [`HelperReport::EndAnswered`], also if the
+    /// order reaches nobody.
+    End(SessionName),
 }

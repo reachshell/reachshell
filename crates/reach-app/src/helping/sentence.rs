@@ -28,7 +28,7 @@ const ACTED_ON: [char; 13] = [
 ///
 /// # Errors
 ///
-/// One of the paths does not [fit](fits_a_sentence).
+/// One of the paths does not [fit](fitting).
 pub(crate) fn agent_sentence(
     language: Language,
     name: SessionName,
@@ -52,14 +52,10 @@ pub(crate) fn agent_sentence(
     Ok(sentence)
 }
 
-/// Whether a path can stand in a sentence for an agent, which will put it into a
+/// The path, if it can stand in a sentence for an agent, which will put it into a
 /// shell. Whoever packed an archive chose the name of the folder in it. So it is
 /// UTF-8, whole, has nothing that a shell acts on in a quoted text, and nothing that a
 /// screen would show otherwise, such as a line end.
-pub(crate) fn fits_a_sentence(path: &Path) -> bool {
-    fitting(path).is_ok()
-}
-
 fn fitting(path: &Path) -> Result<&str, NoSentence> {
     // A shell looks for a bare name in `PATH`, and for any other that is not whole
     // from wherever it is. An empty path is not whole either.
@@ -90,6 +86,10 @@ mod tests {
     } else {
         "/run/user/1000/reachshell"
     };
+
+    fn fits_a_sentence(path: &Path) -> bool {
+        fitting(path).is_ok()
+    }
 
     fn name() -> SessionName {
         SessionName::parse("host-3fa9").unwrap()

@@ -100,6 +100,7 @@ impl Window {
                 Effect::CopyInvite(secret) | Effect::CopySetupText(secret) => {
                     ctx.copy_text(secret.to_string());
                 }
+                Effect::CopySentence(text) => ctx.copy_text(text),
                 Effect::CopyPath(path) => ctx.copy_text(path),
                 Effect::CopyText(text) => ctx.copy_text(text.to_owned()),
                 Effect::FillToken(token) => draw::fill_token(ctx, &token),

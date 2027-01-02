@@ -90,6 +90,7 @@ pub(crate) fn commands_for(
             | Effect::FillToken(_)
             | Effect::WantSetupText
             | Effect::CopySetupText(_)
+            | Effect::CopySentence(_)
             | Effect::StoreHelperName(_) => {}
         }
     }

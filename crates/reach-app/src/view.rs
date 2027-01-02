@@ -28,9 +28,9 @@ use crate::ended::may_have_left;
 use crate::screen::Note;
 use crate::{Filled, Text, Value};
 
+use input::WORK_RUNNING_FULL;
 pub use input::work_view_keeps;
-pub(crate) use input::{Side, ViewInput};
-use input::{WORK_RUNNING_FULL, WORK_RUNNING_KEPT};
+pub(crate) use input::{Side, ViewInput, WORK_RUNNING_KEPT, inputs_of};
 
 /// Most bytes of one command's output, both streams together, that are shown:
 /// the first ones. The rest is counted.
@@ -130,6 +130,8 @@ enum Place {
     /// The last row of an entry, that said how long it had been running. Output
     /// goes before it.
     Last(u64),
+    /// That the log stops, and the path below that.
+    Stop(usize),
 }
 
 /// What a row says.
@@ -340,7 +342,7 @@ impl Walk {
     /// Goes on by so many rows and gives the first of them.
     fn step(&mut self, rows: usize) -> Place {
         let first = self.at;
-        if let Place::Note(row) | Place::Entry(_, row) = &mut self.at {
+        if let Place::Note(row) | Place::Entry(_, row) | Place::Stop(row) = &mut self.at {
             *row += rows;
         }
         first
@@ -883,6 +885,11 @@ pub struct View {
     standing: Option<Standing>,
     /// Whether the session has ended.
     over: bool,
+    /// That the log cannot be shown from here on, and where it is. It stands below
+    /// everything else, and nothing comes after it. Never dropped.
+    stop: Option<Body>,
+    /// Whether that is shown.
+    stop_shown: bool,
 }
 
 impl View {
@@ -905,6 +912,8 @@ impl View {
             now,
             standing: None,
             over: false,
+            stop: None,
+            stop_shown: false,
         };
         for note in notes {
             view.note(note);
@@ -915,7 +924,15 @@ impl View {
     /// How many rows are shown now.
     #[must_use]
     pub fn rows(&self) -> usize {
+        self.rows_above_the_stop() + self.shown_stop().map_or(0, |path| 1 + path.rows.len())
+    }
+
+    fn rows_above_the_stop(&self) -> usize {
         self.rows_above_entries() + self.entry_rows
+    }
+
+    fn shown_stop(&self) -> Option<&Body> {
+        self.stop.as_ref().filter(|_| self.stop_shown)
     }
 
     /// The notes that are shown.
@@ -962,6 +979,11 @@ impl View {
                 }
                 entry.walk(self.side, id, self.now, &mut walk);
             }
+        }
+        if let Some(path) = self.shown_stop() {
+            walk.at = Place::Stop(0);
+            walk.program(|| (Text::LogDamaged, Vec::new()));
+            walk.body(path, 0..path.rows.len(), path.text.len());
         }
         walk.rows
     }
@@ -1011,6 +1033,7 @@ impl View {
         };
         let more = |id| self.entries.get(id).is_some_and(Entry::has_more);
         self.notes_shown < self.notes.len()
+            || (self.stop.is_some() && !self.stop_shown)
             || self.entries.range(standing.unseen..).next().is_some()
             || standing.ran.iter().any(more)
     }
@@ -1060,6 +1083,7 @@ impl View {
             return false;
         };
         self.notes_shown = self.notes.len();
+        self.stop_shown = self.stop.is_some();
         let since = self.entries.range(standing.unseen..).map(|(id, _)| *id);
         let ids: Vec<u64> = standing.ran.into_iter().chain(since).collect();
         for id in ids {
@@ -1086,6 +1110,7 @@ impl View {
             // There is no such note: the first row behind them.
             Place::Note(_) => (0, Some(0)),
             Place::Dropped => return (place, said_at),
+            Place::Stop(row) => return (place, (self.rows_above_the_stop() + row).min(end)),
             Place::NotKept => {
                 let row = self.rows_above_entries().saturating_sub(1);
                 return (place, row.min(end));
@@ -1159,6 +1184,23 @@ impl View {
         if self.standing.is_none() {
             self.notes_shown = self.notes.len();
         }
+        self.make_room();
+    }
+
+    /// The log cannot be shown from here on, and it is there, if that is known. Said once:
+    /// what was said first stays.
+    pub(crate) fn stops(&mut self, path: Option<&Shown>) {
+        if self.stop.is_some() {
+            return;
+        }
+        let mut body = Body::default();
+        if let Some(path) = path {
+            body.line(path, Margin::Text);
+        }
+        body.close();
+        self.kept += ENTRY_COST + body.cost();
+        self.stop = Some(body);
+        self.stop_shown = self.standing.is_none();
         self.make_room();
     }
 
@@ -1428,7 +1470,7 @@ impl View {
 mod work_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use proptest::prelude::*;
     use reach_host::{EndReason, SpendReason};
 
@@ -1525,7 +1567,7 @@ mod tests {
     }
 
     /// A row with its margin in front, a sentence of the program with `# `.
-    pub(super) fn draw(row: &Row) -> String {
+    pub(crate) fn draw(row: &Row) -> String {
         let margin = match row.margin {
             Margin::Text => '>',
             Margin::Output => ' ',
@@ -2957,7 +2999,7 @@ mod tests {
     fn is_kept(view: &View, row: &Row) -> bool {
         match row.id.0 {
             Place::Entry(id, _) | Place::Last(id) => view.entries.contains_key(&id),
-            Place::Note(_) | Place::Dropped | Place::NotKept => true,
+            Place::Note(_) | Place::Dropped | Place::NotKept | Place::Stop(_) => true,
         }
     }
 

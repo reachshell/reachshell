@@ -47,7 +47,10 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 
-use crate::{Action, App, CLOSE_TIMEOUT, Effect, Frame, Presence, Report};
+use crate::{
+    Action, App, CLOSE_TIMEOUT, Effect, EndFailed, Frame, HelperOrder, HelperReport, Presence,
+    Report,
+};
 use for_window::ForWindow;
 pub use hosts::{Events, Hosts, RealHosts};
 
@@ -346,13 +349,20 @@ impl Shared {
                         Told::Starting => {}
                         Told::Nobody => further.extend(closed(&mut model.app)),
                     },
-                    // Nobody takes them yet.
+                    // Nobody takes it yet, and a person waits for what comes of it.
+                    Effect::Helper(HelperOrder::End(name)) => {
+                        let result = Err(EndFailed::NoAnswer);
+                        let report = HelperReport::EndAnswered { name, result };
+                        further.extend(model.app.helper(report, now));
+                    }
+                    // Nor these.
                     Effect::Helper(_) | Effect::WantSetupText => {}
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
                     | Effect::CopyText(_)
                     | Effect::FillToken(_)
                     | Effect::CopySetupText(_)
+                    | Effect::CopySentence(_)
                     | Effect::StoreHelperName(_)
                     | Effect::ShowFolder(_)
                     | Effect::RaiseWindow

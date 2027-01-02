@@ -18,10 +18,7 @@ use crate::helping::{
     HelperOrder, MOST_ENTERED, SessionName, SessionState, StartFailed, Waited, name_to_come,
     own_label,
 };
-use crate::screen::{
-    CodeScreen, ConnectingScreen, HelperEndedScreen, PrepareScreen, Problem, Relay, Screen, Source,
-    WorkScreen,
-};
+use crate::screen::{CodeScreen, ConnectingScreen, PrepareScreen, Problem, Relay, Screen, Source};
 use crate::{Filled, Text};
 
 impl App {
@@ -244,13 +241,14 @@ impl App {
     pub(super) fn show_session(&mut self, name: SessionName, now: Instant) {
         match self.helping.state_of(name) {
             Some(SessionState::Pending) => self.show_code(name, now),
-            Some(SessionState::Active) => self.show(Screen::Work(WorkScreen { name })),
+            Some(SessionState::Active) => self.show_work(name, now),
             // These have no "Show".
             Some(SessionState::Silent | SessionState::Elevated) | None => {}
         }
     }
 
     fn show_code(&mut self, name: SessionName, now: Instant) {
+        self.helping.is_seen(name);
         self.counts_from = self.helping.began(name);
         let digits = self.digits();
         self.show(Screen::Code(CodeScreen {
@@ -285,49 +283,51 @@ impl App {
         self.shows_the_digits();
     }
 
-    /// "Disconnect" from the session in view, if there is one. Like every one it asks
-    /// nothing.
-    pub(super) fn leaves_and_ends(&mut self) -> bool {
-        let Some(name) = self.in_view() else {
-            return false;
-        };
-        self.helping.ends(name);
-        let first = self.first_screen();
-        self.show(first);
-        true
-    }
-
-    /// The session on the screen.
-    fn in_view(&self) -> Option<SessionName> {
+    /// The session on the screen. One that is being ended stays in view, so that it is
+    /// heard of why it ended.
+    pub(super) fn in_view(&self) -> Option<SessionName> {
         match &self.screen {
             Screen::Code(screen) => Some(screen.name),
             Screen::Work(screen) => Some(screen.name),
+            Screen::SessionEnding(screen) if !screen.closes => screen.names.first().copied(),
             _ => None,
         }
     }
 
     /// The approval of the session whose code is shown was decided, or of the one that was
     /// found gone while it was.
-    pub(super) fn is_decided(&mut self, name: SessionName, outcome: Waited) -> Vec<Effect> {
-        if self.helping.session.undecided == Some(name) {
-            match outcome {
+    pub(super) fn is_decided(
+        &mut self,
+        name: SessionName,
+        outcome: Waited,
+        now: Instant,
+    ) -> Vec<Effect> {
+        let why = match outcome {
+            Waited::Approved => None,
+            Waited::NotApproved => Some(Text::HelpEndedNoApproval),
+            Waited::EndedHere => Some(Text::HelpEndedHere),
+        };
+        let over = self.helping.over.as_mut();
+        if let Some(over) = over.filter(|over| over.name == name && over.is_undecided) {
+            match why {
+                Some(why) => self.end_is_explained(why, None),
                 // It was approved and then ended, and why is still not known.
-                Waited::Approved => self.helping.session.undecided = None,
-                Waited::NotApproved => self.helper_ended(Text::HelpEndedNoApproval),
-                Waited::EndedHere => self.helper_ended(Text::HelpEndedHere),
+                None => over.is_undecided = false,
             }
             return Vec::new();
         }
-        if !matches!(&self.screen, Screen::Code(screen) if screen.name == name) {
-            return Vec::new();
-        }
-        match outcome {
-            Waited::Approved => {
-                self.show(Screen::Work(WorkScreen { name }));
+        let is_shown = matches!(&self.screen, Screen::Code(screen) if screen.name == name);
+        // Of one that is being ended only that it is over counts.
+        let is_ending = matches!(self.screen, Screen::SessionEnding(_));
+        match why {
+            None if is_shown => {
+                self.show_work(name, now);
                 return vec![Effect::RaiseWindow];
             }
-            Waited::NotApproved => self.helper_ended(Text::HelpEndedNoApproval),
-            Waited::EndedHere => self.helper_ended(Text::HelpEndedHere),
+            Some(why) if is_shown || is_ending && self.in_view() == Some(name) => {
+                self.helper_ended(name, why, None, now);
+            }
+            _ => {}
         }
         Vec::new()
     }
@@ -338,18 +338,15 @@ impl App {
         name: SessionName,
         state: Option<SessionState>,
         code: Option<[u8; 6]>,
+        now: Instant,
     ) -> Vec<Effect> {
         if self.in_view() != Some(name) {
             return Vec::new();
         }
         match state {
-            None => {
-                let was_undecided = matches!(self.screen, Screen::Code(_));
-                self.helper_ended(Text::HelpEndedUnknown);
-                self.helping.session.undecided = was_undecided.then_some(name);
-            }
+            None => self.helper_ended(name, Text::HelpEndedUnknown, None, now),
             // The one who waits for the decision can hear of it later than this.
-            Some(SessionState::Active) => return self.is_decided(name, Waited::Approved),
+            Some(SessionState::Active) => return self.is_decided(name, Waited::Approved, now),
             Some(SessionState::Pending | SessionState::Silent | SessionState::Elevated) => {
                 if let Some(code) = code
                     && matches!(self.screen, Screen::Code(_))
@@ -362,24 +359,16 @@ impl App {
         Vec::new()
     }
 
-    fn helper_ended(&mut self, why: Text) {
-        self.helping.session.undecided = None;
-        self.show(Screen::HelperEnded(HelperEndedScreen {
-            why: filled(why),
-            line: None,
-        }));
-    }
-
     /// Tells the helper's task which session is in view if that is another one now,
     /// however it came about, and lets go of a code that is not shown any more.
     pub(super) fn follows_the_screen(&mut self) -> Vec<Effect> {
         let name = self.in_view();
+        if !matches!(self.screen, Screen::HelperEnded(_)) {
+            self.helping.over = None;
+        }
         let session = &mut self.helping.session;
         if !matches!(self.screen, Screen::Code(_)) {
             session.forgets_the_code();
-        }
-        if !matches!(self.screen, Screen::HelperEnded(_)) {
-            session.undecided = None;
         }
         if session.in_view == name {
             return Vec::new();
@@ -394,17 +383,26 @@ impl App {
         if self.host == HostIs::Absent && self.in_a_session_of_the_helper() {
             // A restart that failed has kept its own already.
             for problem in problems {
-                if !self.for_start.contains(&problem) {
-                    self.for_start.push(problem);
-                }
+                self.keep_for_start(problem);
             }
+        }
+    }
+
+    /// Has Start say this once.
+    pub(super) fn keep_for_start(&mut self, problem: Problem) {
+        if !self.for_start.contains(&problem) {
+            self.for_start.push(problem);
         }
     }
 
     fn in_a_session_of_the_helper(&self) -> bool {
         matches!(
             self.screen,
-            Screen::Code(_) | Screen::Work(_) | Screen::HelperEnded(_)
+            Screen::Code(_)
+                | Screen::Work(_)
+                | Screen::HelperEnded(_)
+                | Screen::SessionEnding(_)
+                | Screen::LeaveRunning(_)
         )
     }
 }

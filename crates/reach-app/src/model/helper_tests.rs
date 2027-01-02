@@ -4,21 +4,28 @@
 
 use std::time::{Duration, Instant};
 
-use reach_client::Checked;
+use reach_audit::{Exit, Record, TransferResult};
+use reach_client::{Checked, Ended};
 use reach_host::SpendReason;
 use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
+use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, IPC_REQUEST_TIMEOUT, MAX_COMMAND_LEN};
+use reach_proto::transfer::Direction;
 
 use super::tests::{
     at_approval, at_end, at_invite, at_live, at_start, nothing, offer, on_every_screen,
     opens_settings, secs, start,
 };
 use super::*;
-use crate::helping::{LIST_HOLDS_PRESSES, MOST_ENTERED};
+use crate::helping::{END_ANSWERS_WITHIN, LIST_HOLDS_PRESSES, MOST_ENTERED, agent_sentence};
 use crate::screen::{
-    CameFrom, CodeScreen, HelperRelayScreen, PrepareScreen, RelayEntry, relay_of, title,
+    CameFrom, CodeScreen, HelperEndedScreen, HelperRelayScreen, LogShown, PrepareScreen,
+    RelayEntry, SessionEndingScreen, WorkCounts, WorkScreen, relay_of, title,
 };
-use crate::{Listed, PROJECT_RELAY, SessionState, StartFailed, Waited};
+use crate::view::tests::draw;
+use crate::{
+    EndFailed, Listed, LogFound, NoSentence, PROJECT_RELAY, SessionState, StartFailed, Waited, Why,
+};
 
 const STATES: [SessionState; 4] = [
     SessionState::Pending,
@@ -206,13 +213,14 @@ fn a_list_that_arrives_in_another_order_holds_no_press() {
     assert!(is_ending(&app, "s-21"));
 }
 
-/// The order itself comes with the code that ends a session.
 #[test]
 fn ending_a_session_on_start_stays_on_start_and_marks_the_row() {
     let now = Instant::now();
     let mut app = with_sessions(&["anna", "bert"], now);
     let before = app.revision();
-    nothing(&app.action(Action::EndSession(named("anna")), now));
+    let effects = app.action(Action::EndSession(named("anna")), now);
+    assert_eq!(told_to_end(&effects), ["anna"]);
+    assert_eq!(effects.len(), 1, "{effects:?}");
     assert!(app.revision() > before, "the window would not know");
     assert_eq!(names(&app), ["anna", "bert"]);
     assert!(is_ending(&app, "anna") && !is_ending(&app, "bert"));
@@ -1612,7 +1620,13 @@ fn connects(text: &str) -> Action {
 }
 
 fn shipped() -> Shipped {
-    Shipped::At(PathBuf::from("/app/reachshell"))
+    Shipped::At(whole("/app/reachshell"))
+}
+
+/// A path that is whole on the system of the test.
+fn whole(path: &str) -> PathBuf {
+    let drive = if cfg!(windows) { "C:" } else { "" };
+    PathBuf::from(format!("{drive}{path}"))
 }
 
 /// At Prepare, of an app that has its command-line program.
@@ -1695,6 +1709,20 @@ pub(super) fn at_the_helpers_end(now: Instant) -> App {
     let mut app = at_code(now);
     app.helper(waited(MINE, Waited::NotApproved), now);
     helper_ended(&app);
+    app
+}
+
+pub(super) fn at_a_session_that_ends(now: Instant) -> App {
+    let mut app = at_work(now);
+    app.action(Action::Disconnect, now);
+    being_ended(&app);
+    app
+}
+
+pub(super) fn at_the_question(now: Instant) -> App {
+    let mut app = at_work(now);
+    app.action(Action::CloseWindow, now);
+    asked_about(&app);
     app
 }
 
@@ -2295,8 +2323,13 @@ fn refused_and_lost_before_the_approval_read_the_same() {
         app.helper(state(MINE, None, None), now);
         assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
     }
-    let only = [(Control::LanguageSwitch, true), (Control::Close, true)];
-    assert_eq!(controls(&app), only);
+    let only = [
+        Control::LanguageSwitch,
+        Control::ShowLogFolder,
+        Control::NewSession,
+        Control::Close,
+    ];
+    assert_eq!(controls(&app), only.map(|control| (control, true)));
     let effects = app.action(Action::Close, now);
     assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
 }
@@ -2346,7 +2379,7 @@ fn a_late_decision_changes_only_the_unknown_end_of_its_own_session() {
     let mut app = gone(at_work(now));
     nothing(&app.helper(refused(MINE), now));
     assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
-    // After the person has left the screen, for which "Close" is the only way so far.
+    // After the person has left the screen.
     let mut app = gone(at_code(now));
     app.show_prepare();
     nothing(&app.helper(listed(&[]), now));
@@ -2381,12 +2414,17 @@ fn a_restart_with_another_relay_leaves_nothing_of_the_way_back_from_setup() {
 
 /// "Cancel" on the code is a "Disconnect", and like each of them it asks nothing.
 #[test]
-fn disconnect_from_a_session_in_view_marks_it_and_leads_to_start() {
+fn disconnect_from_a_session_in_view_tells_it_to_end_and_marks_its_row() {
     let now = Instant::now();
     for mut app in [at_code(now), at_work(now)] {
         let effects = app.action(Action::Disconnect, now);
-        assert_eq!(in_view(&effects), Some(None));
+        assert_eq!(told_to_end(&effects), [MINE]);
+        // Why it ended is heard of only for the one in view.
+        assert_eq!(in_view(&effects), None);
         app.helper(listed(&[MINE]), now);
+        // To Start before it is answered, over the question at closing.
+        app.action(Action::CloseWindow, now);
+        app.action(Action::LeaveSettings, now);
         assert!(is_ending(&app, MINE));
         // There is no host, and nobody tells one anything.
         assert_eq!(effects.len(), 1, "{effects:?}");
@@ -2494,4 +2532,1170 @@ fn what_the_disk_could_not_do_is_said_on_start_after_a_session() {
     app.report(Report::Elevation(failed), now);
     app.action(Action::LeaveSettings, now);
     assert_eq!(on_start(&app).problems.len(), 1);
+}
+
+fn opened() -> Record {
+    opened_by(reach_audit::Side::Helper)
+}
+
+fn opened_by(side: reach_audit::Side) -> Record {
+    Record::SessionOpened {
+        side,
+        session_id: SESSION_ID.into(),
+        host_key: "key".into(),
+        device_key: "key".into(),
+        helper_label: "Dana".into(),
+        verification_code: "123456".into(),
+        relay: "wss://relay.example".into(),
+        elevated: None,
+        version: "0".into(),
+    }
+}
+
+fn command(seq: u64, text: impl Into<String>) -> Record {
+    Record::CommandStarted {
+        seq,
+        shell: "bash".into(),
+        text: text.into(),
+        text_sha256: String::new(),
+    }
+}
+
+fn command_ended(seq: u64, exit: Exit) -> Record {
+    Record::CommandFinished {
+        seq,
+        exit,
+        stdout_sha256: String::new(),
+        stderr_sha256: String::new(),
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+    }
+}
+
+fn file(seq: u64, direction: Direction) -> Record {
+    Record::TransferStarted {
+        seq,
+        direction,
+        path: "/a".into(),
+        force: false,
+    }
+}
+
+fn file_ended(seq: u64) -> Record {
+    Record::TransferFinished {
+        seq,
+        result: TransferResult::Done,
+        size: 1,
+        sha256: String::new(),
+    }
+}
+
+fn session_closed() -> Record {
+    Record::SessionClosed {
+        reason: "helper disconnected".into(),
+    }
+}
+
+/// What the clock of the log says when a test reads it.
+const NOW_MS: u64 = 1_700_000_000_000;
+
+fn log(name: &str, found: LogFound) -> HelperReport {
+    let name = named(name);
+    HelperReport::Log { name, found }
+}
+
+/// Records, each with how many milliseconds ago it was written.
+fn records(name: &str, all: impl IntoIterator<Item = (u64, Record)>) -> HelperReport {
+    let all = all.into_iter();
+    HelperReport::Records {
+        name: named(name),
+        records: all.map(|(ago, record)| (NOW_MS - ago, record)).collect(),
+        now_ms: NOW_MS,
+        caught_up: true,
+    }
+}
+
+fn log_stops(name: &str) -> HelperReport {
+    HelperReport::LogStops {
+        name: named(name),
+        path: shown_line("/logs/mine.jsonl"),
+    }
+}
+
+fn answered(name: &str, result: Result<(), EndFailed>) -> HelperReport {
+    let name = named(name);
+    HelperReport::EndAnswered { name, result }
+}
+
+fn over(name: &str, why: Option<Why>) -> HelperReport {
+    let name = named(name);
+    HelperReport::Over { name, why }
+}
+
+/// Of a reason that has a sentence.
+fn ended_by(known: Ended) -> Option<Why> {
+    Some(Why { known, line: None })
+}
+
+/// At work with the log of that session, which has these records.
+fn with_log(now: Instant, all: impl IntoIterator<Item = (u64, Record)>) -> App {
+    let mut app = at_work(now);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    nothing(&app.helper(records(MINE, all), now));
+    app
+}
+
+#[track_caller]
+fn work_screen(app: &App) -> &WorkScreen {
+    match app.screen() {
+        Screen::Work(screen) => screen,
+        other => panic!("not Work: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn being_ended(app: &App) -> &SessionEndingScreen {
+    match app.screen() {
+        Screen::SessionEnding(screen) => screen,
+        other => panic!("no session is being ended: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn the_end(app: &App) -> &HelperEndedScreen {
+    match app.screen() {
+        Screen::HelperEnded(screen) => screen,
+        other => panic!("not the end of a helper's session: {other:?}"),
+    }
+}
+
+#[track_caller]
+fn asked_about(app: &App) -> Vec<&str> {
+    match app.screen() {
+        Screen::LeaveRunning(screen) => screen.names.iter().map(SessionName::as_str).collect(),
+        other => panic!("nothing is asked: {other:?}"),
+    }
+}
+
+/// The names of the sessions that are told to end.
+fn told_to_end(effects: &[Effect]) -> Vec<&str> {
+    let orders = helper_orders(effects).into_iter();
+    let ends = orders.filter_map(|order| match order {
+        HelperOrder::End(name) => Some(name.as_str()),
+        _ => None,
+    });
+    ends.collect()
+}
+
+#[track_caller]
+fn exits(effects: &[Effect]) {
+    assert!(matches!(effects, [Effect::Exit]), "{effects:?}");
+}
+
+fn work_rows(app: &App) -> Vec<String> {
+    let view = app.view().expect("a work view");
+    let rows = view.copy_rows(0..usize::MAX);
+    assert_eq!(rows.len(), view.rows());
+    rows.iter().map(draw).collect()
+}
+
+fn said_on_start(app: &App) -> Vec<Text> {
+    let problems = on_start(app).problems.iter();
+    problems.map(|problem| problem.sentence).collect()
+}
+
+#[test]
+fn work_shows_the_sentence_for_this_session_in_the_apps_language() {
+    let now = Instant::now();
+    let directory = || Some(whole("/run/reachshell"));
+    let mut app = at_work(now);
+    app.start.runtime_dir = directory();
+    let Shipped::At(program) = app.start.program.clone() else {
+        panic!("no program");
+    };
+    for language in [Language::De, Language::En] {
+        let drawn = app.revision();
+        app.action(Action::SetLanguage(language), now);
+        assert!(app.revision() > drawn);
+        let expected = agent_sentence(language, named(MINE), &program, directory().as_deref());
+        let expected = expected.unwrap();
+        assert!(expected.contains(MINE) && expected.contains("/run/reachshell"));
+        assert_eq!(work_screen(&app).sentence.as_ref(), Ok(&expected));
+        let effects = app.action(Action::CopyAgentSentence, now);
+        assert!(
+            matches!(&effects[..], [Effect::CopySentence(text)] if *text == expected),
+            "{effects:?}"
+        );
+    }
+    // None can be made, so there is none to copy.
+    for program in [
+        Shipped::At(whole("/a \"b\"/reachshell")),
+        Shipped::Missing,
+        Shipped::Translocated,
+    ] {
+        let mut app = at_work(now);
+        app.start.program = program;
+        app.tick(now);
+        assert_eq!(work_screen(&app).sentence, Err(NoSentence));
+        assert_eq!(offer(&app, Control::CopyAgentSentence), Some(false));
+        nothing(&app.action(Action::CopyAgentSentence, now));
+        assert_eq!(offer(&app, Control::Disconnect), Some(true));
+    }
+}
+
+#[test]
+fn work_has_the_controls_of_the_design() {
+    let now = Instant::now();
+    let mut app = with_log(now, [(0, opened()), (0, command(1, "ls"))]);
+    let with_news = [
+        Control::LanguageSwitch,
+        Control::CopyAgentSentence,
+        Control::Disconnect,
+        Control::ShowLogFolder,
+        Control::NewActivity,
+        Control::Back,
+    ]
+    .map(|control| (control, true));
+    let mut without = with_news.to_vec();
+    without.retain(|(control, _)| *control != Control::NewActivity);
+    assert_eq!(controls(&app), without);
+    let top = None;
+    nothing(&app.action(Action::Scrolled { at_end: false, top }, now));
+    nothing(&app.helper(records(MINE, [(0, command(2, "ls"))]), now));
+    assert_eq!(controls(&app), with_news);
+    assert!(!app.view().unwrap().follows_end());
+    nothing(&app.action(Action::FollowEnd, now));
+    assert!(app.view().unwrap().follows_end());
+    assert_eq!(controls(&app), without);
+    let effects = app.action(Action::ShowLogFolder, now);
+    assert!(matches!(effects[..], [Effect::ShowFolder(_)]));
+    // There is no place for it here, and Start has one.
+    nothing(&app.report(Report::FolderShown(Err("denied".into())), now));
+    app.action(Action::LeaveSettings, now);
+    assert_eq!(said_on_start(&app), [Text::FolderNotShown]);
+}
+
+#[test]
+fn two_sessions_have_two_sentences_and_two_views() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna", "bert"], now);
+    let sentence = |app: &App| work_screen(app).sentence.clone().unwrap();
+    let goes_to = |app: &mut App, name| {
+        app.action(Action::LeaveSettings, now);
+        app.action(Action::ShowSession(named(name)), now);
+        assert_eq!(work(app), named(name));
+    };
+    app.start.program = shipped();
+    goes_to(&mut app, "anna");
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    assert!(app.view().is_none());
+    nothing(&app.helper(log("anna", LogFound::One), now));
+    let of_anna = [(0, opened()), (0, command(1, "of anna"))];
+    nothing(&app.helper(records("anna", of_anna), now));
+    let (first, rows) = (sentence(&app), work_rows(&app));
+    assert!(rows.contains(&"> of anna".to_owned()), "{rows:?}");
+
+    goes_to(&mut app, "bert");
+    assert!(sentence(&app).contains("bert") && !sentence(&app).contains("anna"));
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    assert!(app.view().is_none(), "the rows of another session");
+    // That one goes on behind this one.
+    nothing(&app.helper(records("anna", [(0, command(2, "more"))]), now));
+    assert!(app.view().is_none(), "the rows of another session");
+    nothing(&app.helper(log("bert", LogFound::One), now));
+    nothing(&app.helper(records("bert", [(0, opened())]), now));
+    assert!(work_rows(&app).is_empty());
+
+    goes_to(&mut app, "anna");
+    assert_eq!(sentence(&app), first);
+    let all = work_rows(&app);
+    assert_eq!(all[..rows.len()], rows);
+    assert!(all.contains(&"> more".to_owned()), "{all:?}");
+}
+
+#[test]
+fn without_a_log_work_says_which_of_the_two_it_is_and_keeps_state_and_disconnect() {
+    let now = Instant::now();
+    for (found, shown) in [
+        (LogFound::None, LogShown::NotFound),
+        (LogFound::Several, LogShown::Several),
+    ] {
+        let mut app = at_work(now);
+        assert_eq!(work_screen(&app).log, LogShown::Looking);
+        let drawn = app.revision();
+        nothing(&app.helper(log(MINE, found), now));
+        assert!(app.revision() > drawn, "the window would not know");
+        // There is one look, and what comes of a log later is of none that it found.
+        nothing(&app.helper(log(MINE, LogFound::One), now));
+        let planted = [(0, opened()), (0, command(1, "planted"))];
+        nothing(&app.helper(records(MINE, planted), now));
+        nothing(&app.helper(log_stops(MINE), now));
+        let screen = work_screen(&app);
+        assert_eq!(screen.log, shown);
+        assert_eq!((screen.since, &screen.counts), (None, &None));
+        assert!(app.view().is_none());
+        assert!(screen.sentence.is_ok());
+        assert_eq!(offer(&app, Control::Disconnect), Some(true));
+        assert_eq!(offer(&app, Control::ShowLogFolder), Some(true));
+    }
+}
+
+/// Only what was found at the one look feeds a view, and only that of its session.
+#[test]
+fn records_of_no_log_that_was_found_are_not_shown() {
+    let now = Instant::now();
+    let planted = || records(MINE, [(0, opened()), (0, command(1, "planted"))]);
+    // Before the look has come to anything.
+    let mut app = at_work(now);
+    nothing(&app.helper(planted(), now));
+    nothing(&app.helper(log_stops(MINE), now));
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    assert!(work_rows(&app).is_empty());
+    assert_eq!(work_screen(&app).counts, None);
+    // Of a session that this run has nothing to do with, whatever it is called later.
+    let mut app = with_sessions(&["anna"], now);
+    nothing(&app.helper(log("anna", LogFound::One), now));
+    nothing(&app.helper(records("anna", [(0, opened()), (0, command(1, "x"))]), now));
+    app.action(Action::ShowSession(named("anna")), now);
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    assert!(app.view().is_none());
+    // Another answer does not put another log in the place of the first.
+    let mut app = with_log(now, [(0, opened()), (0, command(1, "true"))]);
+    let rows = work_rows(&app);
+    for found in [LogFound::None, LogFound::Several, LogFound::One] {
+        nothing(&app.helper(log(MINE, found), now));
+        assert_eq!(work_rows(&app), rows);
+        assert_eq!(work_screen(&app).log, LogShown::Shown);
+    }
+}
+
+/// A name is free again after its session.
+#[test]
+fn a_later_session_of_the_same_name_has_nothing_of_the_log_before() {
+    let now = Instant::now();
+    let goes = |app: &mut App| {
+        app.action(Action::ShowSession(named("anna")), now + secs(5));
+    };
+    let mut app = with_sessions(&["anna"], now);
+    goes(&mut app);
+    nothing(&app.helper(log("anna", LogFound::One), now));
+    nothing(&app.helper(
+        records("anna", [(0, opened()), (0, command(1, "old"))]),
+        now,
+    ));
+    assert!(!work_rows(&app).is_empty());
+    app.action(Action::LeaveSettings, now);
+    app.helper(listed(&[]), now);
+    app.helper(listed(&["anna"]), now);
+    goes(&mut app);
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    assert!(app.view().is_none());
+}
+
+/// It can have ended, and its name be taken again, between two looks for sessions.
+#[test]
+fn a_session_started_under_a_name_that_was_there_has_nothing_of_the_log_before() {
+    let now = Instant::now();
+    let mut app = with_log(now, [(0, opened()), (0, command(1, "old"))]);
+    app.action(Action::LeaveSettings, now);
+    app.action(Action::GiveHelp, now);
+    let (mut app, number) = connecting_with(app, now);
+    app.helper(started(number, MINE), now);
+    app.helper(waited(MINE, Waited::Approved), now);
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    assert!(app.view().is_none());
+    let records = records(MINE, [(0, opened()), (0, command(1, "new"))]);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    nothing(&app.helper(records, now));
+    assert_eq!(work_rows(&app)[1], "> new");
+}
+
+/// A look that misses the one on the screen takes nothing from it: what is said of it
+/// itself counts.
+#[test]
+fn the_session_in_view_keeps_its_log_when_a_look_misses_it() {
+    let now = Instant::now();
+    let mut app = with_log(now, [(0, opened()), (0, command(1, "ls"))]);
+    let rows = work_rows(&app);
+    for _ in 0..3 {
+        app.helper(listed(&[]), now);
+        assert_eq!(work_rows(&app), rows);
+        assert_eq!(work_screen(&app).log, LogShown::Shown);
+    }
+    app.action(Action::CloseWindow, now);
+    assert_eq!(asked_about(&app), [MINE]);
+}
+
+#[test]
+fn records_become_rows_and_counts() {
+    let now = Instant::now();
+    let all = [
+        (9000, opened()),
+        (8000, command(1, "ls")),
+        (7000, command_ended(1, Exit::Code(0))),
+        (6000, file(2, Direction::ToHost)),
+        (5000, file_ended(2)),
+        (4000, Record::InfoSent { seq: 3 }),
+        (3000, command(4, "sleep")),
+    ];
+    let mut app = at_work(now);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    assert_eq!(work_screen(&app).log, LogShown::Reading);
+    assert_eq!(work_screen(&app).since, None);
+    let drawn = app.revision();
+    nothing(&app.helper(records(MINE, all), now));
+    assert!(app.revision() > drawn, "the window would not know");
+    assert_eq!(
+        work_rows(&app),
+        [
+            "# #1 · bash",
+            "> ls",
+            "# ended with code 0 · 1.0 s",
+            "# #2 · File to the other computer",
+            "> /a",
+            "# transferred, 1 B",
+            "# Your agent asked what kind of computer the other one is.",
+            "# #4 · bash",
+            "> sleep",
+            "# Output appears when a command has ended.",
+            "# running for 3 s …",
+        ]
+    );
+    let counts = |app: &App| work_screen(app).counts.clone().unwrap();
+    assert_eq!(work_screen(&app).log, LogShown::Shown);
+    assert_eq!(work_screen(&app).since, Some(secs(9)));
+    let expected = WorkCounts {
+        lasted: secs(9),
+        commands: 2,
+        // One that runs is not stopped.
+        stopped: 0,
+        files_to_other: 1,
+        files_from_other: 0,
+    };
+    assert_eq!(counts(&app), expected);
+    // Time passes, and the rest comes.
+    nothing(&app.tick(now + secs(2)));
+    assert_eq!(work_screen(&app).since, Some(secs(11)));
+    assert!(work_rows(&app).contains(&"# running for 5 s …".to_owned()));
+    let rest = [
+        (0, command_ended(4, Exit::TimedOut)),
+        (0, file(5, Direction::FromHost)),
+        (0, file_ended(5)),
+        // Nobody knows of its begin.
+        (0, file_ended(6)),
+    ];
+    nothing(&app.helper(records(MINE, rest), now + secs(2)));
+    let expected = WorkCounts {
+        lasted: secs(11),
+        stopped: 1,
+        files_from_other: 1,
+        ..expected
+    };
+    assert_eq!(counts(&app), expected);
+}
+
+#[test]
+fn a_long_log_says_that_it_is_being_read() {
+    let now = Instant::now();
+    let mut app = at_work(now);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    for (is_all, expected) in [(false, LogShown::Reading), (true, LogShown::Shown)] {
+        let mut some = records(MINE, [(0, opened())]);
+        if is_all {
+            some = records(MINE, [(0, command(1, "ls"))]);
+        }
+        if let HelperReport::Records { caught_up, .. } = &mut some {
+            *caught_up = is_all;
+        }
+        nothing(&app.helper(some, now));
+        assert_eq!(work_screen(&app).log, expected);
+    }
+}
+
+/// The clock can have been set back since, and a forged log can say anything.
+#[test]
+fn a_log_from_the_future_shows_ages_of_zero() {
+    let now = Instant::now();
+    let all = |times: [u64; 3]| HelperReport::Records {
+        name: named(MINE),
+        records: times
+            .into_iter()
+            .zip([opened(), command(1, "ls"), command_ended(1, Exit::Code(0))])
+            .collect(),
+        now_ms: NOW_MS,
+        caught_up: true,
+    };
+    for times in [
+        [NOW_MS + 60_000; 3],
+        [u64::MAX; 3],
+        [NOW_MS, u64::MAX, NOW_MS],
+    ] {
+        let mut app = at_work(now);
+        nothing(&app.helper(log(MINE, LogFound::One), now));
+        nothing(&app.helper(all(times), now));
+        assert_eq!(work_screen(&app).since, Some(Duration::ZERO));
+        let last = work_rows(&app).pop();
+        assert_eq!(last.as_deref(), Some("# ended with code 0 · 0.0 s"));
+    }
+    // Nor does one of long before the computer was started stop anything.
+    let mut app = at_work(now);
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    nothing(&app.helper(all([0, 0, NOW_MS]), now));
+    assert_eq!(work_rows(&app).len(), 3);
+    assert!(work_screen(&app).since.is_some());
+}
+
+const STOPS: &str = "# From here on the log cannot be shown: it is damaged or was changed.";
+
+#[test]
+fn where_the_log_stops_the_rows_before_stay_and_a_sentence_and_the_path_follow() {
+    let now = Instant::now();
+    let mut app = with_log(now, [(1000, opened()), (0, command(1, "ls"))]);
+    let before = work_rows(&app);
+    let drawn = app.revision();
+    nothing(&app.helper(log_stops(MINE), now));
+    assert!(app.revision() > drawn, "the window would not know");
+    let mut expected = before.clone();
+    expected.extend([STOPS.to_owned(), "> /logs/mine.jsonl".to_owned()]);
+    assert_eq!(work_rows(&app), expected);
+    // For good: neither more records, nor another end.
+    nothing(&app.helper(records(MINE, [(0, command(2, "late"))]), now));
+    nothing(&app.helper(log_stops(MINE), now));
+    assert_eq!(work_rows(&app), expected);
+    assert_eq!(work_screen(&app).log, LogShown::Shown);
+    assert_eq!(work_screen(&app).counts.as_ref().unwrap().commands, 1);
+    // The session does not depend on it.
+    assert_eq!(offer(&app, Control::Disconnect), Some(true));
+    nothing(&app.tick(now + secs(1)));
+    assert_eq!(work_screen(&app).since, Some(secs(2)));
+
+    // Whoever reads further up is not moved, and is told that there is more.
+    let mut app = with_log(now, [(0, opened()), (0, command(1, "ls"))]);
+    let top = app.view().unwrap().copy_rows(1..2)[0].id;
+    let up = |top| Action::Scrolled { at_end: false, top };
+    app.action(up(Some(top)), now);
+    nothing(&app.helper(log_stops(MINE), now));
+    assert_eq!(work_rows(&app), before);
+    assert_eq!(app.view().unwrap().top(), Some(1));
+    assert_eq!(offer(&app, Control::NewActivity), Some(true));
+    app.action(Action::FollowEnd, now);
+    assert_eq!(work_rows(&app), expected);
+    // Each of these rows can be the one at the top.
+    for row in [3, 4, 5] {
+        let id = app.view().unwrap().copy_rows(row..row + 1)[0].id;
+        app.action(up(Some(id)), now);
+        assert_eq!(app.view().unwrap().top(), Some(row));
+        assert_eq!(work_rows(&app), expected);
+    }
+}
+
+#[test]
+fn a_record_no_session_process_writes_ends_the_log() {
+    let now = Instant::now();
+    let long = "x".repeat(MAX_COMMAND_LEN + 1);
+    let all = [
+        (0, opened()),
+        (0, command(1, "first")),
+        (0, command(2, long)),
+        (0, command(3, "second")),
+    ];
+    let mut app = with_log(now, all);
+    // Not in the next report either.
+    nothing(&app.helper(records(MINE, [(0, command(4, "third"))]), now));
+    let rows = work_rows(&app);
+    assert_eq!(rows[..2], ["# #1 · bash", "> first"]);
+    assert_eq!(rows[4..], [STOPS]);
+    assert_eq!(work_screen(&app).counts.as_ref().unwrap().commands, 1);
+    // What was said first stays.
+    nothing(&app.helper(log_stops(MINE), now));
+    assert_eq!(work_rows(&app), rows);
+}
+
+/// A log of a session begins with its begin, has that once, and is the helper's.
+#[test]
+fn a_log_that_does_not_begin_as_one_has_no_rows() {
+    let now = Instant::now();
+    for first in [
+        command(1, "planted"),
+        session_closed(),
+        opened_by(reach_audit::Side::Host),
+    ] {
+        let all = [(0, first), (0, opened()), (0, command(2, "planted"))];
+        let app = with_log(now, all);
+        assert_eq!(work_rows(&app), [STOPS]);
+        let screen = work_screen(&app);
+        assert_eq!((screen.since, &screen.counts), (None, &None));
+    }
+    let again = [
+        (5000, opened()),
+        (0, command(1, "ls")),
+        (0, opened()),
+        (0, command(2, "planted")),
+    ];
+    let app = with_log(now, again);
+    let rows = work_rows(&app);
+    assert_eq!((rows.len(), rows[4].as_str()), (5, STOPS));
+    assert_eq!(work_screen(&app).since, Some(secs(5)));
+}
+
+/// A session process writes nothing after it.
+#[test]
+fn nothing_after_the_end_of_the_session_in_the_log_is_shown() {
+    let now = Instant::now();
+    let all = [
+        (9000, opened()),
+        (5000, command(1, "sleep")),
+        (4000, session_closed()),
+        (3000, command(2, "planted")),
+    ];
+    let mut app = with_log(now, all);
+    nothing(&app.helper(records(MINE, [(0, command(3, "planted"))]), now));
+    let rows = ["# #1 · bash", "> sleep", "# stopped"].map(str::to_owned);
+    assert_eq!(work_rows(&app), rows);
+    nothing(&app.tick(now + secs(60)));
+    assert_eq!(work_screen(&app).since, Some(secs(5)));
+    let counts = work_screen(&app).counts.as_ref().unwrap();
+    assert_eq!((counts.commands, counts.stopped), (1, 1));
+    // The task asks the session process, which may say that it goes on.
+    nothing(&app.helper(log_stops(MINE), now));
+    assert_eq!(work_rows(&app)[3..], [STOPS, "> /logs/mine.jsonl"]);
+}
+
+#[test]
+fn a_forged_log_does_not_make_the_model_keep_every_file_that_is_on_its_way() {
+    let now = Instant::now();
+    let begun = (0..1000).map(|seq| (0, file(seq, Direction::ToHost)));
+    let ends = (0..1000).map(|seq| (0, file_ended(seq)));
+    let all: Vec<_> = [(0, opened())]
+        .into_iter()
+        .chain(begun)
+        .chain(ends)
+        .collect();
+    let app = with_log(now, all);
+    // As many as the view has.
+    assert_eq!(
+        work_screen(&app).counts.as_ref().unwrap().files_to_other,
+        32
+    );
+}
+
+#[test]
+fn the_code_is_not_on_work() {
+    let now = Instant::now();
+    let mut app = at_code(now);
+    app.helper(waited(MINE, Waited::Approved), now);
+    let active = Some(SessionState::Active);
+    nothing(&app.helper(state(MINE, active, Some(CODE)), now));
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    nothing(&app.helper(records(MINE, [(0, opened())]), now));
+    assert!(app.helping.session.code.is_none());
+    let code: String = CODE.iter().map(ToString::to_string).collect();
+    let said = format!("{} {:?}", shown(&app), work_rows(&app));
+    for said_so in [code, format!("{CODE:?}"), "123456".to_owned()] {
+        assert!(!said.contains(&said_so), "{said}");
+    }
+}
+
+#[test]
+fn back_leaves_the_session_running_and_start_lists_it() {
+    let now = Instant::now();
+    let mut app = at_work(now);
+    app.helper(listed(&[MINE]), now);
+    let effects = app.action(Action::LeaveSettings, now);
+    assert_eq!(in_view(&effects), Some(None));
+    assert_eq!(effects.len(), 1, "{effects:?}");
+    assert_eq!(names(&app), [MINE]);
+    assert!(!is_ending(&app, MINE));
+    app.action(Action::ShowSession(named(MINE)), now + LIST_HOLDS_PRESSES);
+    assert_eq!(work(&app), named(MINE));
+}
+
+#[test]
+fn disconnect_takes_every_press_and_asks_nothing() {
+    let now = Instant::now();
+    // In the moment in which the screen comes.
+    for mut app in [at_code(now), at_work(now)] {
+        let effects = app.action(Action::Disconnect, now);
+        assert_eq!(told_to_end(&effects), [MINE]);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        let screen = being_ended(&app);
+        assert_eq!(screen.names, [named(MINE)]);
+        assert_eq!((screen.failed, screen.may_go_back), (None, false));
+        assert!(!screen.closes);
+        assert_eq!(controls(&app), [(Control::LanguageSwitch, true)]);
+        assert_eq!(title(app.screen()), Text::Title);
+        nothing(&app.action(Action::Disconnect, now));
+        nothing(&app.action(Action::LeaveSettings, now));
+        // The approval can come at that moment, and brings nothing back.
+        nothing(&app.helper(waited(MINE, Waited::Approved), now));
+        nothing(&app.helper(state(MINE, Some(SessionState::Active), None), now));
+        being_ended(&app);
+        let effects = app.helper(answered(MINE, Ok(())), now);
+        assert_eq!(in_view(&effects), Some(None));
+        assert_eq!(helper_ended(&app), Text::HelpEndedHere);
+        // It is over, so nobody is asked about it.
+        exits(&app.action(Action::CloseWindow, now));
+    }
+}
+
+#[test]
+fn an_end_that_is_not_answered_in_fifty_five_seconds_offers_back_and_says_it_may_still_run() {
+    assert_eq!(END_ANSWERS_WITHIN, secs(55));
+    assert_eq!(
+        END_ANSWERS_WITHIN,
+        IPC_REQUEST_TIMEOUT + IPC_DISCONNECT_TIMEOUT
+    );
+    let now = Instant::now();
+    let over_at = now + END_ANSWERS_WITHIN;
+    let ends = |is_listed: bool| {
+        let mut app = at_work(now);
+        if is_listed {
+            app.helper(listed(&[MINE]), now);
+        }
+        app.action(Action::Disconnect, now);
+        // That it is not found does not end the wait.
+        if !is_listed {
+            app.helper(listed(&[]), now);
+        }
+        app
+    };
+    for is_listed in [true, false] {
+        let mut app = ends(is_listed);
+        nothing(&app.tick(over_at.checked_sub(Duration::from_millis(1)).unwrap()));
+        assert_eq!(being_ended(&app).failed, None);
+        assert_eq!(offer(&app, Control::Back), None);
+        let drawn = app.revision();
+        nothing(&app.tick(over_at));
+        assert!(app.revision() > drawn, "the window would not know");
+        assert_eq!(being_ended(&app).failed, Some(EndFailed::NoAnswer));
+        assert_eq!(offer(&app, Control::Back), Some(true));
+        // It was read there, and is not said once more.
+        app.helper(listed(&[MINE]), over_at);
+        app.action(Action::LeaveSettings, over_at);
+        assert!(said_on_start(&app).is_empty());
+        assert!(!is_ending(&app, MINE));
+        // And it can be tried again.
+        let end = Action::EndSession(named(MINE));
+        let later = over_at + LIST_HOLDS_PRESSES;
+        assert_eq!(told_to_end(&app.action(end, later)), [MINE]);
+    }
+    // One that says so itself, and then an answer that comes after all.
+    let mut app = ends(true);
+    for why in [EndFailed::NoAnswer, EndFailed::OtherVersion] {
+        nothing(&app.helper(answered(MINE, Err(why)), now));
+        assert_eq!(being_ended(&app).failed, Some(why));
+        assert!(being_ended(&app).may_go_back);
+    }
+    app.helper(answered(MINE, Ok(())), now);
+    assert_eq!(helper_ended(&app), Text::HelpEndedHere);
+}
+
+#[test]
+fn every_reason_for_an_end_has_its_sentence() {
+    let now = Instant::now();
+    let line = || Some(shown_line("something else"));
+    let with = |known, line| Some(Why { known, line });
+    for (why, sentence, row) in [
+        (with(Ended::ByHost, None), Text::HelpEndedThere, None),
+        (
+            with(Ended::ConnectionLost, None),
+            Text::HelpEndedConnectionLost,
+            None,
+        ),
+        (with(Ended::Here, None), Text::HelpEndedHere, None),
+        (
+            with(Ended::LogNotWritten, None),
+            Text::HelpEndedLogFailed,
+            None,
+        ),
+        (
+            with(Ended::NotApproved, None),
+            Text::HelpEndedNoApproval,
+            None,
+        ),
+        (
+            with(Ended::Unknown, line()),
+            Text::HelpEndedWithReason,
+            Some("something else"),
+        ),
+        (with(Ended::Unknown, None), Text::HelpEndedUnknown, None),
+        (None, Text::HelpEndedUnknown, None),
+        // The sentence says it, in the language of the app.
+        (with(Ended::ByHost, line()), Text::HelpEndedThere, None),
+    ] {
+        let says = |app: &App| {
+            let end = the_end(app);
+            assert_eq!(end.why, (sentence, Vec::new()));
+            assert_eq!(end.line.as_ref().map(Shown::as_str), row);
+            assert_eq!(end.log_folder, path(&app.start.log_folder));
+        };
+        let mut ending = at_work(now);
+        ending.action(Action::Disconnect, now);
+        for mut app in [at_work(now), ending] {
+            let effects = app.helper(over(MINE, why.clone()), now);
+            assert_eq!(in_view(&effects), Some(None));
+            says(&app);
+        }
+        // That it is gone can be heard of before the reason is.
+        let mut app = at_work(now);
+        app.helper(state(MINE, None, None), now);
+        assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
+        nothing(&app.helper(over("another", with(Ended::Here, None)), now));
+        nothing(&app.helper(over(MINE, None), now));
+        assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
+        nothing(&app.helper(over(MINE, why), now));
+        says(&app);
+        // A reason that is known stays.
+        if sentence != Text::HelpEndedUnknown {
+            nothing(&app.helper(over(MINE, with(Ended::Here, None)), now));
+            nothing(&app.helper(waited(MINE, Waited::NotApproved), now));
+            nothing(&app.helper(answered(MINE, Ok(())), now));
+            says(&app);
+        }
+    }
+    // Of a session that is not in view no screen says it, and it is off the list.
+    let mut app = with_sessions(&["anna", "bert"], now);
+    nothing(&app.helper(over("anna", ended_by(Ended::ByHost)), now));
+    assert_eq!(names(&app), ["bert"]);
+}
+
+#[test]
+fn the_end_has_the_counts_of_the_log_and_a_way_to_another_session() {
+    let now = Instant::now();
+    let all = [
+        (9000, opened()),
+        (8000, command(1, "ls")),
+        (7000, command_ended(1, Exit::Code(0))),
+        (6000, command(2, "sleep")),
+    ];
+    let mut app = with_log(now, all);
+    app.helper(over(MINE, ended_by(Ended::ByHost)), now);
+    let counts = WorkCounts {
+        lasted: secs(9),
+        commands: 2,
+        // What ran was stopped by it.
+        stopped: 1,
+        files_to_other: 0,
+        files_from_other: 0,
+    };
+    assert_eq!(the_end(&app).summary, Some(counts.clone()));
+    assert!(app.view().is_none());
+    nothing(&app.tick(now + secs(60)));
+    assert_eq!(the_end(&app).summary, Some(counts.clone()));
+    // The last of the log can be read after that.
+    let rest = [(3000, command(3, "ls")), (2000, session_closed())];
+    let drawn = app.revision();
+    nothing(&app.helper(records(MINE, rest), now));
+    assert!(app.revision() > drawn, "the window would not know");
+    let counts = WorkCounts {
+        lasted: secs(7),
+        commands: 3,
+        stopped: 2,
+        ..counts
+    };
+    assert_eq!(the_end(&app).summary, Some(counts));
+    let only = [
+        Control::LanguageSwitch,
+        Control::ShowLogFolder,
+        Control::NewSession,
+        Control::Close,
+    ];
+    assert_eq!(controls(&app), only.map(|control| (control, true)));
+    nothing(&app.action(Action::NewSession, now));
+    prepare(&app);
+    // Without a log there is nothing to count.
+    let mut app = at_work(now);
+    app.helper(over(MINE, None), now);
+    assert_eq!(the_end(&app).summary, None);
+}
+
+/// Another session goes on behind the end of this one, and its log is read.
+#[test]
+fn the_end_does_not_count_what_is_in_the_log_of_another_session() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna", "bert"], now);
+    for name in ["anna", "bert"] {
+        app.action(Action::LeaveSettings, now);
+        app.action(Action::ShowSession(named(name)), now);
+        nothing(&app.helper(log(name, LogFound::One), now));
+        nothing(&app.helper(records(name, [(0, opened())]), now));
+    }
+    app.helper(over("bert", None), now);
+    let summary = the_end(&app).summary.clone();
+    assert_eq!(summary.as_ref().unwrap().commands, 0);
+    nothing(&app.helper(records("anna", [(0, command(1, "ls"))]), now));
+    assert_eq!(the_end(&app).summary, summary);
+}
+
+#[test]
+fn closing_asks_only_about_sessions_of_this_run_and_names_them() {
+    let now = Instant::now();
+    // Nobody had any of them in view.
+    exits(&with_sessions(&["anna", "bert"], now).action(Action::CloseWindow, now));
+
+    let mut app = with_sessions(&["anna", "bert"], now);
+    app.action(Action::ShowSession(named("bert")), now);
+    app.action(Action::LeaveSettings, now);
+    let on_start = app;
+    let mut app = at_work(now);
+    app.helper(listed(&["anna", MINE]), now);
+    for (mut app, mine) in [(at_code(now), MINE), (app, MINE), (on_start, "bert")] {
+        let effects = app.action(Action::CloseWindow, now);
+        assert!(told_to_end(&effects).is_empty(), "{effects:?}");
+        assert!(!effects.iter().any(|effect| matches!(effect, Effect::Exit)));
+        assert_eq!(asked_about(&app), [mine]);
+        assert_eq!(title(app.screen()), Text::Title);
+        let only = [
+            Control::LanguageSwitch,
+            Control::EndAndClose,
+            Control::LetGoOnAndClose,
+            Control::Back,
+        ];
+        assert_eq!(controls(&app), only.map(|control| (control, true)));
+        nothing(&app.action(Action::LeaveSettings, now));
+        assert!(matches!(app.screen(), Screen::Start(_)));
+        app.action(Action::CloseWindow, now);
+        // It has ended meanwhile, so there is nothing to ask about.
+        exits(&app.helper(over(mine, None), now));
+    }
+
+    // "Close" asks too, and both are named, by their names.
+    let mut app = with_sessions(&["zoe", "anna", "bert"], now);
+    for name in ["zoe", "anna", "bert"] {
+        app.action(Action::ShowSession(named(name)), now);
+        if name != "bert" {
+            app.action(Action::LeaveSettings, now);
+        }
+    }
+    app.helper(over("bert", ended_by(Ended::Here)), now);
+    helper_ended(&app);
+    nothing(&app.action(Action::Close, now));
+    assert_eq!(asked_about(&app), ["anna", "zoe"]);
+    let drawn = app.revision();
+    nothing(&app.helper(listed(&["zoe", "bert"]), now));
+    assert!(app.revision() > drawn, "the window would not know");
+    assert_eq!(asked_about(&app), ["zoe"]);
+
+    // What was being started is given up, as without the question.
+    let mut app = with_sessions(&["anna"], now);
+    app.start.program = shipped();
+    app.action(Action::ShowSession(named("anna")), now);
+    app.action(Action::LeaveSettings, now);
+    app.action(Action::GiveHelp, now);
+    let (mut app, number) = connecting_with(app, now);
+    gives_up(&app.action(Action::CloseWindow, now), number);
+    assert_eq!(asked_about(&app), ["anna"]);
+}
+
+/// The task can have looked for sessions before this one was there.
+#[test]
+fn a_session_that_has_just_begun_is_asked_about_although_the_last_look_missed_it() {
+    let now = Instant::now();
+    let mut app = at_code(now);
+    app.action(Action::CloseWindow, now);
+    nothing(&app.helper(listed(&[]), now));
+    assert_eq!(asked_about(&app), [MINE]);
+    // Two that miss it are no chance.
+    exits(&app.helper(listed(&[]), now));
+}
+
+/// "anna" and "bert" in view before, and the window closed.
+fn asked_about_two(now: Instant) -> App {
+    let mut app = with_sessions(&["anna", "bert", "carl"], now);
+    for name in ["anna", "bert"] {
+        app.action(Action::ShowSession(named(name)), now);
+        app.action(Action::LeaveSettings, now);
+    }
+    app.action(Action::CloseWindow, now);
+    assert_eq!(asked_about(&app), ["anna", "bert"]);
+    app
+}
+
+#[test]
+fn end_and_close_closes_when_all_have_ended_and_stays_if_one_does_not() {
+    let now = Instant::now();
+    let ends = || {
+        let mut app = asked_about_two(now);
+        let effects = app.action(Action::EndAndClose, now);
+        assert_eq!(told_to_end(&effects), ["anna", "bert"]);
+        assert_eq!(effects.len(), 2, "{effects:?}");
+        assert!(being_ended(&app).closes);
+        assert_eq!(offer(&app, Control::Back), None);
+        app
+    };
+    let mut app = ends();
+    nothing(&app.helper(answered("carl", Ok(())), now));
+    nothing(&app.helper(answered("anna", Ok(())), now));
+    assert_eq!(being_ended(&app).names, [named("bert")]);
+    exits(&app.helper(answered("bert", Ok(())), now));
+
+    // One does not, whichever is heard of first.
+    for order in [["anna", "bert"], ["bert", "anna"]] {
+        let mut app = ends();
+        for name in order {
+            let result = if name == "bert" {
+                Err(EndFailed::OtherVersion)
+            } else {
+                Ok(())
+            };
+            nothing(&app.helper(answered(name, result), now));
+        }
+        let screen = being_ended(&app);
+        assert_eq!(screen.names, [named("bert")]);
+        assert_eq!(screen.failed, Some(EndFailed::OtherVersion));
+        assert_eq!(offer(&app, Control::Back), Some(true));
+        // The next close closes, and so does its end.
+        let mut back = ends();
+        nothing(&back.tick(now + END_ANSWERS_WITHIN));
+        assert_eq!(being_ended(&back).failed, Some(EndFailed::NoAnswer));
+        exits(&back.helper(listed(&["carl"]), now + END_ANSWERS_WITHIN));
+        exits(&app.action(Action::CloseWindow, now));
+    }
+
+    // One that was told to end before is not told again.
+    let mut app = asked_about_two(now);
+    app.action(Action::LeaveSettings, now);
+    let end = Action::EndSession(named("anna"));
+    assert_eq!(told_to_end(&app.action(end, now)), ["anna"]);
+    nothing(&app.action(Action::CloseWindow, now));
+    let effects = app.action(Action::EndAndClose, now);
+    assert_eq!(told_to_end(&effects), ["bert"]);
+}
+
+#[test]
+fn a_second_close_closes_and_lets_them_go_on() {
+    let now = Instant::now();
+    exits(&asked_about_two(now).action(Action::CloseWindow, now));
+    exits(&asked_about_two(now).action(Action::LetGoOnAndClose, now));
+    let mut app = asked_about_two(now);
+    app.action(Action::EndAndClose, now);
+    exits(&app.action(Action::CloseWindow, now));
+    // While one is being ended without the window, the first close asks.
+    let mut app = at_work(now);
+    app.action(Action::Disconnect, now);
+    app.action(Action::CloseWindow, now);
+    assert_eq!(asked_about(&app), [MINE]);
+    exits(&app.action(Action::CloseWindow, now));
+}
+
+#[test]
+fn closing_with_a_host_asks_nothing_as_before() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna"], now);
+    app.action(Action::ShowSession(named("anna")), now);
+    app.action(Action::LeaveSettings, now);
+    app.action(Action::GetHelp, now);
+    let effects = app.action(Action::CloseWindow, now);
+    assert!(matches!(effects[..], [Effect::Disconnect]), "{effects:?}");
+    assert!(matches!(app.screen(), Screen::Closing));
+    exits(&app.report(closed(true), now));
+}
+
+#[test]
+fn restart_as_administrator_asks_nothing_about_sessions() {
+    let now = Instant::now();
+    let mut app = with_sessions(&["anna"], now);
+    app.start.can_elevate = true;
+    app.action(Action::ShowSession(named("anna")), now);
+    app.action(Action::LeaveSettings, now);
+    let effects = app.action(Action::RestartElevated, now);
+    assert!(matches!(effects[..], [Effect::RestartElevated]));
+    exits(&app.report(Report::Elevation(Elevation::Started), now));
+}
+
+#[test]
+fn an_end_on_start_that_fails_says_so_and_frees_the_row() {
+    let now = Instant::now();
+    let end = || Action::EndSession(named("bert"));
+    let ends = || {
+        let mut app = with_sessions(&["anna", "bert"], now);
+        let effects = app.action(end(), now);
+        assert_eq!(told_to_end(&effects), ["bert"]);
+        assert_eq!(effects.len(), 1, "{effects:?}");
+        assert!(is_ending(&app, "bert"));
+        app
+    };
+    let both = [Text::SessionNotEnded, Text::SessionOfOtherVersion];
+    let late = now + END_ANSWERS_WITHIN;
+    for (why, said) in [
+        (Some(EndFailed::NoAnswer), &both[..1]),
+        (Some(EndFailed::OtherVersion), &both[..]),
+        (None, &both[..1]),
+    ] {
+        let mut app = ends();
+        let drawn = app.revision();
+        match why {
+            Some(why) => nothing(&app.helper(answered("bert", Err(why)), late)),
+            None => nothing(&app.tick(late)),
+        }
+        assert!(app.revision() > drawn, "the window would not know");
+        assert_eq!(said_on_start(&app)[..1], both[..1]);
+        if why.is_none() {
+            assert_eq!(said_on_start(&app), said);
+        }
+        assert!(!is_ending(&app, "bert"));
+        // The sentence moved the rows.
+        nothing(&app.action(end(), late));
+        let later = late + LIST_HOLDS_PRESSES;
+        assert_eq!(told_to_end(&app.action(end(), later)), ["bert"]);
+    }
+    // In time, each says what it is, and once.
+    for (why, said) in [
+        (EndFailed::NoAnswer, &both[..1]),
+        (EndFailed::OtherVersion, &both[..]),
+    ] {
+        let mut app = ends();
+        for _ in 0..2 {
+            nothing(&app.helper(answered("bert", Err(why)), now));
+            assert_eq!(said_on_start(&app), said);
+        }
+        nothing(&app.tick(late));
+        assert_eq!(said_on_start(&app), said);
+        assert!(!is_ending(&app, "bert"));
+    }
+    // The person has gone on. Start says it once, also after a host.
+    for goes_on in [Action::OpenSettings, Action::GetHelp] {
+        let mut app = ends();
+        app.action(goes_on, now);
+        let before = shown(&app);
+        nothing(&app.helper(answered("bert", Err(EndFailed::NoAnswer)), now));
+        assert_eq!(shown(&app), before);
+        app.action(Action::Cancel, now);
+        app.report(closed(true), now);
+        app.action(Action::LeaveSettings, now);
+        assert_eq!(said_on_start(&app), both[..1]);
+        app.action(Action::OpenSettings, now);
+        app.action(Action::LeaveSettings, now);
+        assert!(said_on_start(&app).is_empty());
+    }
+    // Behind a host that was cancelled too, whose closing brings the list back.
+    let mut app = ends();
+    app.action(Action::GetHelp, now);
+    app.action(Action::Cancel, now);
+    let before = shown(&app);
+    nothing(&app.helper(answered("bert", Err(EndFailed::NoAnswer)), now));
+    assert_eq!(shown(&app), before);
+    app.report(closed(true), now);
+    assert_eq!(said_on_start(&app), both[..1]);
+    // And one that has ended is off the list.
+    let mut app = ends();
+    nothing(&app.helper(answered("bert", Ok(())), now));
+    assert_eq!(names(&app), ["anna"]);
+}
+
+/// Everything else of a log, which anybody can have written.
+#[test]
+fn no_debug_says_what_is_in_a_log() {
+    let report = records(MINE, [(0, opened()), (0, command(1, "the-secret"))]);
+    let said = format!("{report:?}");
+    assert!(
+        said.contains("Records") && said.contains("records: 2"),
+        "{said}"
+    );
+    assert!(
+        !said.contains("the-secret") && !said.contains("123456"),
+        "{said}"
+    );
 }

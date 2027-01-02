@@ -97,10 +97,17 @@ fn disconnects_and_says(driver: Option<&Driver>, say: impl FnOnce()) {
 /// too long.
 fn ends_by_signal(driver: &Driver) {
     driver.disconnect_now();
-    driver.act(Action::CloseWindow);
+    closes_without_a_question(driver);
     let _ = driver.wait_closed(CLOSE_TIMEOUT);
     std::thread::sleep(WINDOW_CLOSES_WITHIN);
     std::process::exit(ENDED_BY_SIGNAL);
+}
+
+/// A signal asks nothing, and the sessions of a helper go on: that is what a second
+/// close says to the question of the first. While a host is closing it changes nothing.
+fn closes_without_a_question(driver: &Driver) {
+    driver.act(Action::CloseWindow);
+    driver.act(Action::CloseWindow);
 }
 
 fn disconnect() {
@@ -285,12 +292,12 @@ impl Restart {
 mod tests {
     use std::time::Instant;
 
-    use reach_app::{Language, Store};
+    use reach_app::{Effect, Language, Store};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
     use crate::command_line::Places;
-    use crate::draw::scripted::{NeverStarted, scripted_host, setup, started};
+    use crate::draw::scripted::{NeverStarted, every_screen, scripted_host, setup, started};
     use crate::settings::Keep;
 
     /// Longest a test waits for another thread.
@@ -298,6 +305,19 @@ mod tests {
 
     fn no_settings(driver: Driver) -> Settings {
         Settings::new(Store::new(None, None), driver, Places::nowhere()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_signal_asks_nothing_about_the_sessions_of_a_helper() {
+        let screens = every_screen(Language::En).into_iter();
+        let mut at_work = screens.filter(|(name, _)| *name == "Work");
+        let (_, app) = at_work.next().unwrap();
+        let (_script, hosts) = scripted_host();
+        let (to_window, mut effects) = mpsc::channel(16);
+        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        closes_without_a_question(&driver);
+        let effect = tokio::time::timeout(PATIENCE, effects.recv()).await;
+        assert!(matches!(effect, Ok(Some(Effect::Exit))), "{effect:?}");
     }
 
     /// The window is gone by then: what goes on while it waits, nobody sees.

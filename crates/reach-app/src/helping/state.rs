@@ -2,8 +2,10 @@
 
 use std::time::{Duration, Instant};
 
+use reach_proto::limits::{IPC_DISCONNECT_TIMEOUT, IPC_REQUEST_TIMEOUT};
 use zeroize::Zeroizing;
 
+use super::log::SessionLog;
 use super::{Listed, SessionName, SessionState};
 use crate::screen::{CameFrom, SessionRow, StartScreen};
 
@@ -13,6 +15,11 @@ pub(crate) const SESSIONS_SHOWN: usize = 32;
 /// How long a press on the list does nothing after its rows moved: it was meant for the
 /// row that was there before.
 pub(crate) const LIST_HOLDS_PRESSES: Duration = Duration::from_secs(1);
+
+/// How long an order to end a session is waited for: as long as it has to be sent, and
+/// then to be answered.
+pub(crate) const END_ANSWERS_WITHIN: Duration =
+    IPC_REQUEST_TIMEOUT.saturating_add(IPC_DISCONNECT_TIMEOUT);
 
 /// How far something is that was entered at the helper's relay.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -76,9 +83,6 @@ pub(crate) struct OwnSession {
     pub(crate) code: Option<Zeroizing<[u8; 6]>>,
     /// Whether the person has hidden it.
     pub(crate) is_hidden: bool,
-    /// The session whose end is on the screen without a reason, if it was gone before the
-    /// decision was heard of. That can still come, and says why.
-    pub(crate) undecided: Option<SessionName>,
 }
 
 impl OwnSession {
@@ -88,17 +92,41 @@ impl OwnSession {
     }
 }
 
+/// A session that this run of the app started, or had in view. Until it is over the
+/// window is not closed without a word of it.
+struct Own {
+    name: SessionName,
+    /// When its code came, if this run started it.
+    began: Option<Instant>,
+    /// Whether a look for sessions found it.
+    was_listed: bool,
+    /// Whether one did not, before any did.
+    was_missed: bool,
+    log: SessionLog,
+}
+
+/// The session whose end is on the screen.
+pub(crate) struct Over {
+    pub(crate) name: SessionName,
+    /// The last of it can come after the end.
+    pub(crate) log: SessionLog,
+    /// Whether no reason is known. One that comes still counts.
+    pub(crate) is_unknown: bool,
+    /// Whether it was gone before the decision was heard of, which then is the reason.
+    pub(crate) is_undecided: bool,
+}
+
 /// The sessions in which this computer's agents help, and the relay for them.
 #[derive(Default)]
 pub(crate) struct Helping {
     /// By name, each once.
     listed: Vec<Listed>,
-    /// Those of them that were told to end.
-    ending: Vec<SessionName>,
+    /// Those that were told to end, and when. One that is not answered for does not stay.
+    ending: Vec<(SessionName, Instant)>,
     /// When the rows on Start came to stand somewhere else.
     moved_at: Option<Instant>,
-    /// Those that this run of the app started, and when their code came.
-    began: Vec<(SessionName, Instant)>,
+    own: Vec<Own>,
+    pub(crate) over: Option<Over>,
     pub(crate) relay: OwnRelay,
     pub(crate) session: OwnSession,
 }
@@ -108,13 +136,16 @@ impl Helping {
     pub(crate) fn found(&mut self, mut listed: Vec<Listed>) {
         listed.sort_by(|one, next| one.name.as_str().cmp(next.name.as_str()));
         listed.dedup_by_key(|one| one.name);
-        self.ending
-            .retain(|name| listed.iter().any(|one| one.name == *name));
+        let has = |name| listed.iter().any(|one| one.name == name);
+        self.ending.retain(|(name, _)| has(*name));
         // A name is free again after its session, and the next one that has it is not
         // this one. The newest can have begun after this was looked for.
         let in_view = self.session.in_view;
-        self.began.retain(|(name, _)| {
-            in_view == Some(*name) || listed.iter().any(|one| one.name == *name)
+        self.own.retain_mut(|own| {
+            let (is_there, was_missed) = (has(own.name), own.was_missed);
+            own.was_listed |= is_there;
+            own.was_missed |= !is_there;
+            is_there || in_view == Some(own.name) || !(own.was_listed || was_missed)
         });
         self.listed = listed;
     }
@@ -128,15 +159,84 @@ impl Helping {
     /// This one was started here, and its code has just come.
     pub(crate) fn begins(&mut self, name: SessionName, now: Instant) {
         // Of sessions before it that had the name.
-        self.ending.retain(|one| *one != name);
-        self.began.retain(|(one, _)| *one != name);
-        self.began.push((name, now));
+        self.ending.retain(|(one, _)| *one != name);
+        self.own.retain(|own| own.name != name);
+        self.own.push(Own {
+            name,
+            began: Some(now),
+            was_listed: false,
+            was_missed: false,
+            log: SessionLog::default(),
+        });
+    }
+
+    /// This one comes into view.
+    pub(crate) fn is_seen(&mut self, name: SessionName) {
+        if !self.is_of_this_run(name) {
+            self.own.push(Own {
+                name,
+                began: None,
+                // There is no other way to it.
+                was_listed: true,
+                was_missed: false,
+                log: SessionLog::default(),
+            });
+        }
     }
 
     /// When the code of this one came, if this run of the app started it.
     pub(crate) fn began(&self, name: SessionName) -> Option<Instant> {
-        let one = self.began.iter().find(|(one, _)| *one == name);
-        one.map(|(_, at)| *at)
+        self.own.iter().find(|own| own.name == name)?.began
+    }
+
+    /// Whether this run started it or had it in view, and it is not over.
+    pub(crate) fn is_of_this_run(&self, name: SessionName) -> bool {
+        self.own.iter().any(|own| own.name == name)
+    }
+
+    /// All of those, by name.
+    pub(crate) fn of_this_run(&self) -> Vec<SessionName> {
+        let mut names: Vec<_> = self.own.iter().map(|own| own.name).collect();
+        names.sort_by(|one, next| one.as_str().cmp(next.as_str()));
+        names
+    }
+
+    /// The log of a session of this run, or of the one whose end is on the screen.
+    pub(crate) fn log_of(&self, name: SessionName) -> Option<&SessionLog> {
+        let own = self.own.iter().find(|own| own.name == name);
+        let over = || self.over.as_ref().filter(|over| over.name == name);
+        own.map(|own| &own.log)
+            .or_else(|| over().map(|over| &over.log))
+    }
+
+    pub(crate) fn log_mut(&mut self, name: SessionName) -> Option<&mut SessionLog> {
+        let own = self.own.iter_mut().find(|own| own.name == name);
+        let over = self.over.as_mut().filter(|over| over.name == name);
+        own.map(|own| &mut own.log)
+            .or(over.map(|over| &mut over.log))
+    }
+
+    /// Whether its end is on the screen.
+    pub(crate) fn shows_the_end_of(&self, name: SessionName) -> bool {
+        self.over.as_ref().is_some_and(|over| over.name == name)
+    }
+
+    /// This one has ended, and nothing of it stays but what is given.
+    pub(crate) fn is_over(&mut self, name: SessionName) -> SessionLog {
+        self.listed.retain(|one| one.name != name);
+        self.ending.retain(|(one, _)| *one != name);
+        let at = self.own.iter().position(|own| own.name == name);
+        at.map_or_else(SessionLog::default, |at| self.own.swap_remove(at).log)
+    }
+
+    /// Nobody hears of any of them any more.
+    pub(crate) fn lets_go_of_all(&mut self) {
+        self.ending.clear();
+        self.own.clear();
+        self.over = None;
+        self.session.starts = None;
+        self.session.in_view = None;
+        self.session.forgets_the_code();
     }
 
     /// The rows for Start, and how many more there are.
@@ -145,7 +245,7 @@ impl Helping {
         let rows = rows.map(|&Listed { name, state }| SessionRow {
             name,
             state,
-            ending: self.ending.contains(&name),
+            ending: self.ending.iter().any(|(one, _)| *one == name),
         });
         let more = self.listed.len().saturating_sub(SESSIONS_SHOWN);
         (rows.collect(), u64::try_from(more).unwrap_or(u64::MAX))
@@ -171,10 +271,29 @@ impl Helping {
             .is_some_and(|at| now.saturating_duration_since(at) < LIST_HOLDS_PRESSES)
     }
 
-    /// This one was told to end.
-    pub(crate) fn ends(&mut self, name: SessionName) {
-        if !self.ending.contains(&name) {
-            self.ending.push(name);
+    /// This one is told to end. False if it was already and that is not answered yet.
+    pub(crate) fn ends(&mut self, name: SessionName, now: Instant) -> bool {
+        let is_new = !self.ending.iter().any(|(one, _)| *one == name);
+        if is_new {
+            self.ending.push((name, now));
         }
+        is_new
+    }
+
+    /// That was answered, in whichever way. False if nobody waited for it.
+    pub(crate) fn does_not_end(&mut self, name: SessionName) -> bool {
+        let before = self.ending.len();
+        self.ending.retain(|(one, _)| *one != name);
+        self.ending.len() != before
+    }
+
+    /// Those of which nothing was heard in the time for it. They are not waited for any
+    /// more.
+    pub(crate) fn ends_that_are_late(&mut self, now: Instant) -> Vec<SessionName> {
+        let is_late = |at: Instant| now.saturating_duration_since(at) >= END_ANSWERS_WITHIN;
+        let late = self.ending.iter().filter(|(_, at)| is_late(*at));
+        let late: Vec<_> = late.map(|(name, _)| *name).collect();
+        self.ending.retain(|(_, at)| !is_late(*at));
+        late
     }
 }

@@ -105,7 +105,7 @@ pub(crate) enum ViewInput<'a> {
         #[expect(dead_code, reason = "no row says when it was")]
         at: Instant,
     },
-    /// Only from the host core: everything that ran is over.
+    /// Everything that ran is over: the host core said so, or a log has its last record.
     SessionEnded { at: Instant },
 }
 

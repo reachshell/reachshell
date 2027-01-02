@@ -10,7 +10,7 @@ use reach_proto::setup::RelaySetup;
 use reach_text::{Shown, shown_line};
 use zeroize::{Zeroize as _, Zeroizing};
 
-use crate::helping::{SessionName, SessionState};
+use crate::helping::{EndFailed, NoSentence, SessionName, SessionState};
 use crate::model::{Shipped, path};
 use crate::{Filled, Text, Value};
 
@@ -114,6 +114,10 @@ pub enum Screen {
     Work(WorkScreen),
     /// A helper's session is over.
     HelperEnded(HelperEndedScreen),
+    /// Helper's sessions are being ended.
+    SessionEnding(SessionEndingScreen),
+    /// The window is to close while helper's sessions go on.
+    LeaveRunning(LeaveRunningScreen),
     /// The host is being started and has said nothing yet.
     Starting,
     /// The invite, or why there is none yet.
@@ -451,11 +455,73 @@ impl std::fmt::Debug for CodeScreen {
     }
 }
 
-/// A helper's session that is active.
-#[derive(Clone, Debug)]
+/// A helper's session that is active, without the rows of its log, which are in
+/// [`App::view`](crate::App::view). Nothing of the log is evidence:
+/// [`Text::LogIsOverview`] belongs beside the rows.
+#[derive(Clone, PartialEq, Debug)]
 pub struct WorkScreen {
     /// What it is called.
     pub name: SessionName,
+    /// How long it has been active. None without a log, which alone says so.
+    pub since: Option<Duration>,
+    /// What there was so far. None without a log.
+    pub counts: Option<WorkCounts>,
+    /// What the helper gives their agent, in the language of the app.
+    pub sentence: Result<String, NoSentence>,
+    /// What there is of the log.
+    pub log: LogShown,
+}
+
+/// What there was in a helper's session, as their own log says.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct WorkCounts {
+    /// How long it has been active, or was.
+    pub lasted: Duration,
+    /// The commands.
+    pub commands: u64,
+    /// Those of them that did not end by themselves.
+    pub stopped: u64,
+    /// The files that went whole to the other computer.
+    pub files_to_other: u64,
+    /// The files that came whole from it.
+    pub files_from_other: u64,
+}
+
+/// What a helper sees of the log of a session.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LogShown {
+    /// It is being looked for.
+    Looking,
+    /// It was found and is long. What has been read is shown.
+    Reading,
+    /// What is in it is shown.
+    Shown,
+    /// None was found.
+    NotFound,
+    /// More than one fits, so none is shown.
+    Several,
+    /// The app runs with administrator rights and reads none.
+    Elevated,
+}
+
+/// While helper's sessions are being ended.
+#[derive(Clone, Debug)]
+pub struct SessionEndingScreen {
+    /// Those of which it is not known that they have ended.
+    pub names: Vec<SessionName>,
+    /// Whether there is a way out: once an answer was no end, or none came in time.
+    pub may_go_back: bool,
+    /// Why one of them may still run.
+    pub failed: Option<EndFailed>,
+    /// Whether the window closes when all have ended.
+    pub closes: bool,
+}
+
+/// The question at closing the window while sessions of this run go on.
+#[derive(Clone, Debug)]
+pub struct LeaveRunningScreen {
+    /// Which.
+    pub names: Vec<SessionName>,
 }
 
 /// The end of a helper's session, or of the wait for its approval.
@@ -465,6 +531,10 @@ pub struct HelperEndedScreen {
     pub why: Filled,
     /// What was said of that and is no sentence of the program's.
     pub line: Option<Shown>,
+    /// What there was in it. None without a log.
+    pub summary: Option<WorkCounts>,
+    /// Where the audit logs are.
+    pub log_folder: Shown,
 }
 
 /// The time before a helper connects.
@@ -657,6 +727,8 @@ pub fn title(screen: &Screen) -> Text {
         | Screen::Code(_)
         | Screen::Work(_)
         | Screen::HelperEnded(_)
+        | Screen::SessionEnding(_)
+        | Screen::LeaveRunning(_)
         | Screen::Starting
         | Screen::Invite(_)
         | Screen::Closing
