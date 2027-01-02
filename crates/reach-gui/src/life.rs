@@ -292,7 +292,7 @@ impl Restart {
 mod tests {
     use std::time::Instant;
 
-    use reach_app::{Effect, Language, Store};
+    use reach_app::{Effect, Language, NoHelpers, Store};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
@@ -314,7 +314,7 @@ mod tests {
         let (_, app) = at_work.next().unwrap();
         let (_script, hosts) = scripted_host();
         let (to_window, mut effects) = mpsc::channel(16);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         closes_without_a_question(&driver);
         let effect = tokio::time::timeout(PATIENCE, effects.recv()).await;
         assert!(matches!(effect, Ok(Some(Effect::Exit))), "{effect:?}");
@@ -326,7 +326,7 @@ mod tests {
         let (mut script, hosts) = scripted_host();
         let (to_window, _effects) = mpsc::channel(16);
         let app = started(Language::En, false);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
         let ending = Ending::new(driver.clone(), no_settings(driver), PATIENCE * 4);
@@ -349,7 +349,7 @@ mod tests {
         let (mut script, hosts) = scripted_host();
         let (to_window, _effects) = mpsc::channel(16);
         let app = started(Language::En, false);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
         let (tell, mut told) = oneshot::channel();
@@ -374,7 +374,7 @@ mod tests {
         let (to_window, _effects) = mpsc::channel(16);
         let app = started(Language::En, false);
         let hosts = NeverStarted(end);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         assert!(driver.has_host());
         let takes = |ending: &Ending| {
@@ -409,7 +409,7 @@ mod tests {
         let (mut script, hosts) = scripted_host();
         let (to_window, _effects) = mpsc::channel(16);
         let app = started(Language::En, false);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
         let (settings, answers) = slow_settings(driver.clone());
@@ -439,7 +439,7 @@ mod tests {
         let (_ends, end) = oneshot::channel();
         let (to_window, _effects) = mpsc::channel(16);
         let app = started(Language::En, false);
-        let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
+        let driver = Driver::spawn(app, NeverStarted(end), NoHelpers, None, to_window, || {});
         let (settings, _answers) = slow_settings(driver.clone());
         let ending = Ending::new(driver, settings, PATIENCE);
         ending.needs_no_wait();

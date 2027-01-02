@@ -18,8 +18,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    App, CLOSE_TIMEOUT, CommandLine, Driver, Hosts, Language, RealHosts, SetupAtStart, Shipped,
-    Start, Store,
+    App, CLOSE_TIMEOUT, CommandLine, Driver, Helpers, Hosts, Language, RealHelpers, RealHosts,
+    SetupAtStart, Shipped, Start, Store,
 };
 use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
@@ -116,7 +116,8 @@ fn open() -> Over {
     let program = std::env::current_exe().ok();
     let program_dir = program.as_deref().and_then(reach_app::folder_of);
     let store = Store::new(config_dir.clone(), program_dir.map(Path::to_owned));
-    let log_folder = log_folder(reach_host::state_dir());
+    let state_dir = reach_host::state_dir();
+    let log_folder = log_folder(state_dir.clone());
     let system = sys_locale::get_locale();
     let app_dir = program.as_deref().and_then(Path::parent);
     let places = Places::of(app_dir, reach_host::is_elevated());
@@ -139,7 +140,15 @@ fn open() -> Over {
         }
     };
     let hosts = RealHosts::of(&app);
-    let Ok((driver, effects)) = drive(app, hosts, setup, wake) else {
+    // Nobody looks for the command-line program yet, so no session is started.
+    let helpers = RealHelpers::new(
+        None,
+        config_dir.as_deref(),
+        state_dir.as_deref(),
+        None,
+        reach_host::is_elevated(),
+    );
+    let Ok((driver, effects)) = drive(app, hosts, helpers, setup, wake) else {
         return Over::NeverOpened;
     };
     // Before the window: no host can have been started.
@@ -297,11 +306,12 @@ fn log_folder(state_dir: Option<PathBuf>) -> PathBuf {
 fn drive(
     app: App,
     hosts: impl Hosts,
+    helpers: impl Helpers,
     setup: Option<RelaySetup>,
     wake: impl Fn() + Send + Sync + 'static,
 ) -> std::io::Result<(Driver, mpsc::Receiver<reach_app::Effect>)> {
     let (to_window, effects) = mpsc::channel(EFFECTS);
-    let driver = Driver::spawn(app, hosts, setup, to_window, wake);
+    let driver = Driver::spawn(app, hosts, helpers, setup, to_window, wake);
     // No host can have been started: nobody has seen a screen yet.
     life::install(&driver)?;
     Ok((driver, effects))
@@ -315,7 +325,7 @@ pub mod testing {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use reach_app::{App, Driver, Hosts, Removed, SetupAtStart, Source, relay_of};
+    use reach_app::{App, Driver, Hosts, NoHelpers, Removed, SetupAtStart, Source, relay_of};
     use reach_proto::setup::RelaySetup;
 
     /// The driver of the app at this relay, over the hosts that `hosts` gives for
@@ -338,8 +348,8 @@ pub mod testing {
         let start = crate::start(SetupAtStart::Ready(relay), audit_dir);
         let app = App::new(start, Instant::now());
         let hosts = hosts(&app);
-        let (driver, mut effects) =
-            crate::drive(app, hosts, Some(setup), || {}).expect("a way to end cannot be set up");
+        let (driver, mut effects) = crate::drive(app, hosts, NoHelpers, Some(setup), || {})
+            .expect("a way to end cannot be set up");
         // Taken and not carried out, `Exit` included: like a window that hangs.
         std::thread::spawn(move || while effects.blocking_recv().is_some() {});
         driver
@@ -382,7 +392,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use reach_app::{Action, RelayAtStart, Screen, Text};
+    use reach_app::{Action, NoHelpers, RelayAtStart, Screen, Text};
 
     use super::*;
     use crate::draw::scripted::{NeverStarted, Script, scripted_host, setup, started};
@@ -423,7 +433,7 @@ mod tests {
         let (mut script, hosts) = scripted_host();
         let (to_window, effects) = mpsc::channel(EFFECTS);
         let app = started(Language::En, false);
-        let driver = Driver::spawn(app, hosts, Some(setup()), to_window, || {});
+        let driver = Driver::spawn(app, hosts, NoHelpers, Some(setup()), to_window, || {});
         driver.act(Action::GetHelp);
         let host = script.host().await;
         let _until_the_end = before(script);
@@ -507,7 +517,7 @@ mod tests {
                 Language::En => Language::De,
             };
             let app = started(before, false);
-            let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
+            let driver = Driver::spawn(app, NeverStarted(end), NoHelpers, None, to_window, || {});
             let settings = Settings::new(store(), driver.clone(), Places::nowhere()).unwrap();
             let restart = Restart::of_nobody();
             let toolkit = |mut window: Window| {

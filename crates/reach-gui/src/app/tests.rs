@@ -7,7 +7,7 @@ use std::time::Duration;
 use egui::{OutputCommand, ViewportEvent, ViewportId};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable as _;
-use reach_app::{App, CLOSE_TIMEOUT, Elevation, Hosts, InviteState, Screen, Store};
+use reach_app::{App, CLOSE_TIMEOUT, Elevation, Hosts, InviteState, NoHelpers, Screen, Store};
 use tokio::sync::oneshot;
 
 use super::*;
@@ -59,7 +59,7 @@ fn over_all(
 ) -> Window {
     let (to_window, effects) = mpsc::channel(16);
     let setup = Some(scripted::setup());
-    let driver = Driver::spawn(app, hosts, setup, to_window, || {});
+    let driver = Driver::spawn(app, hosts, NoHelpers, setup, to_window, || {});
     let settings = Settings::new(store, driver.clone(), Places::nowhere()).unwrap();
     let ending = Ending::new(driver.clone(), settings.clone(), limit);
     Window::new(

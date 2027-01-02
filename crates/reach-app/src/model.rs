@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 use crate::ended::{Did, Heard, Session};
 use crate::helping::{
     END_ANSWERS_WITHIN, EndFailed, HelperOrder, HelperReport, Helping, SessionName, SessionState,
-    own_label,
+    StartFailed, own_label,
 };
 use crate::screen::{
     ApprovalScreen, CommandLine, EndedScreen, GiveHelp, InviteScreen, InviteState, LiveScreen,
@@ -849,6 +849,11 @@ impl App {
         }
     }
 
+    /// Whether the app has administrator rights.
+    pub(crate) fn is_elevated(&self) -> bool {
+        self.start.elevated
+    }
+
     /// What the window shows.
     #[must_use]
     pub fn screen(&self) -> &Screen {
@@ -1647,6 +1652,33 @@ impl App {
         })
     }
 
+    /// Nobody carries out the helper's orders any more: answers all that were given, as if
+    /// they had reached nobody. Of the sessions that are known nothing more is heard.
+    pub(crate) fn helpers_task_has_failed(&mut self, now: Instant) -> Vec<Effect> {
+        let helping = &self.helping;
+        let listed = helping.listed_as_silent();
+        let entered = helping.relay.entered.as_ref().map(|one| one.number);
+        let checked = entered.map(|number| HelperReport::Checked {
+            number,
+            outcome: reach_client::Checked::NotAsked(Trouble::Other),
+        });
+        let started = helping.session.starts.map(|number| HelperReport::Started {
+            number,
+            result: Err(StartFailed::Silent),
+        });
+        let ends = helping.told_to_end().into_iter();
+        let ends = ends.map(|name| HelperReport::EndAnswered {
+            name,
+            result: Err(EndFailed::NoAnswer),
+        });
+        let mut reports = vec![HelperReport::Listed(listed)];
+        reports.extend(checked.into_iter().chain(started).chain(ends));
+        let effects = reports.into_iter();
+        effects
+            .flat_map(|report| self.helper(report, now))
+            .collect()
+    }
+
     /// Does this, and holds the presses on the list if its rows stand somewhere else
     /// afterwards. On a Start that has just come none was anywhere before.
     fn watching_the_rows(
@@ -1994,14 +2026,27 @@ impl App {
     /// denies none. It says that one may still run if one was told to end and nobody said
     /// that it has. Beside what is said of a host there is no word of such a session: it
     /// would be read as said of the host's.
-    pub fn driver_has_failed(&mut self, now: Instant) {
+    ///
+    /// The helper's task is told to let go of what it has of a relay and of a start.
+    pub fn driver_has_failed(&mut self, now: Instant) -> Vec<Effect> {
         if self.driver_failed {
-            return;
+            return Vec::new();
         }
         self.refresh(now);
         self.driver_failed = true;
         // Nothing is stored any more that the helper's task might still have checked.
-        self.helping.relay.entered = None;
+        let mut effects = self.drops_the_entered();
+        let session = &self.helping.session;
+        let start = session
+            .starts
+            .map(|number| HelperOrder::CancelStart { number });
+        let view = session.in_view.map(|_| HelperOrder::InView(None));
+        effects.extend(start.into_iter().chain(view).map(Effect::Helper));
+        self.ends_with_the_driver(now);
+        effects
+    }
+
+    fn ends_with_the_driver(&mut self, now: Instant) {
         let beside_sessions = self.end_beside_sessions();
         // Nor does anybody hear what comes of a start or of a session.
         self.helping.lets_go_of_all();

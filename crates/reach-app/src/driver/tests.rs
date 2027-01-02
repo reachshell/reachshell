@@ -7,9 +7,10 @@ use std::sync::mpsc as std_mpsc;
 use std::task::Poll;
 use std::thread;
 
+use reach_client::ipc::frame::State;
 use reach_client::{DeviceKey, open};
 use reach_host::{Connector, ConnectorError, Host, HostConfig, HostEvents};
-use reach_proto::ids::{AccessToken, RelayUrl};
+use reach_proto::ids::{AccessToken, HostKeyFingerprint, OneTimeSecret, RelayUrl, SessionId};
 use reach_proto::invite::Invite;
 use reach_proto::limits::{APPROVAL_TIMEOUT, INVITE_TTL};
 use tempfile::TempDir;
@@ -17,14 +18,16 @@ use tokio::io::DuplexStream;
 use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::time::{advance, sleep};
+use zeroize::Zeroizing;
 
 use super::*;
+use crate::helping::tests::{CODE, Play, played};
 use crate::model::tests::{
     active, at_approval, at_live, drawn_live, invite_ready, request, secs, start, started,
 };
 use crate::{
-    Control, EndedScreen, FRAME_ROWS, InviteState, Language, LiveScreen, Screen, Text,
-    VIEW_DEADLINE,
+    Control, EndFailed, EndedScreen, FRAME_ROWS, InviteState, Language, LiveScreen, NoHelpers,
+    Screen, Text, VIEW_DEADLINE,
 };
 
 /// Longest a test waits in real time for another thread.
@@ -175,6 +178,17 @@ impl Rig {
 
     /// `room` is how many effects the window's channel holds.
     fn with(room: usize, how: Starts, wake: impl Fn() + Send + Sync + 'static) -> Self {
+        let app = App::new(start(), tokio::time::Instant::now().into_std());
+        Self::of_app(app, NoHelpers, room, how, wake)
+    }
+
+    fn of_app(
+        app: App,
+        helpers: impl Helpers,
+        room: usize,
+        how: Starts,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let dir = Arc::new(tempfile::tempdir().unwrap());
         let (to_window, window) = mpsc::channel(room);
         let (started, starts) = mpsc::unbounded_channel();
@@ -185,9 +199,8 @@ impl Rig {
             may_start: may,
             starts: how,
         };
-        let app = App::new(start(), tokio::time::Instant::now().into_std());
         Self {
-            driver: Driver::spawn(app, hosts, Some(setup()), to_window, wake),
+            driver: Driver::spawn(app, hosts, helpers, Some(setup()), to_window, wake),
             window,
             started: starts,
             may_start,
@@ -288,7 +301,7 @@ fn info(seq: u64) -> HostEvent {
 /// The model of an app without its task, for what a test has to do in between.
 fn alone(app: App) -> (Driver, mpsc::Receiver<Order>, mpsc::Receiver<Effect>) {
     let (to_window, window) = mpsc::channel(8);
-    let (shared, orders) = Shared::new(app, Some(setup()), to_window, || {});
+    let (shared, orders, _) = Shared::new(app, Some(setup()), to_window, || {});
     (Driver(Arc::new(shared)), orders, window)
 }
 
@@ -770,26 +783,27 @@ fn the_setup_text_for_the_window_is_dropped_when_prepare_is_left() {
     }
 }
 
-/// Nobody carries the order out yet. The person is told at once that it came to nothing,
-/// and not after the time that an answer has.
+/// The helper's task is gone. The person is told at once that it came to nothing, and not
+/// after the time that an answer has.
 #[tokio::test(start_paused = true)]
-async fn an_order_to_end_a_session_that_reaches_nobody_is_answered() {
-    let rig = Rig::new();
+async fn an_end_that_the_task_cannot_take_is_told_as_not_answered() {
+    let app = App::new(start(), tokio::time::Instant::now().into_std());
+    let (driver, _orders, _window) = alone(app);
     let name = crate::SessionName::parse("anna").unwrap();
     let listed = vec![crate::Listed {
         name,
         state: crate::SessionState::Active,
     }];
     let now = tokio::time::Instant::now().into_std();
-    let effects = lock(&rig.driver.0.model)
+    let effects = lock(&driver.0.model)
         .app
         .helper(HelperReport::Listed(listed), now);
     assert!(effects.is_empty(), "{effects:?}");
     advance(secs(2)).await;
-    rig.driver.act(Action::ShowSession(name));
-    assert!(matches!(rig.driver.frame(0..0).screen, Screen::Work(_)));
-    rig.driver.act(Action::Disconnect);
-    let Screen::SessionEnding(ending) = rig.driver.frame(0..0).screen else {
+    driver.act(Action::ShowSession(name));
+    assert!(matches!(driver.frame(0..0).screen, Screen::Work(_)));
+    driver.act(Action::Disconnect);
+    let Screen::SessionEnding(ending) = driver.frame(0..0).screen else {
         panic!("it is not being ended");
     };
     assert_eq!(ending.failed, Some(EndFailed::NoAnswer));
@@ -1407,4 +1421,311 @@ fn debug_of_a_frame_does_not_show_the_invite() {
     let frame = Frame::of(&app, 0..1);
     let secret = invite(&frame).unwrap();
     assert!(!format!("{frame:?}").contains(&secret), "the invite shows");
+}
+
+// The helper's task, behind the real model.
+
+/// The app over sessions that the test plays, for an app that has its program.
+fn helping(play: &Play) -> Rig {
+    let start = crate::Start {
+        program: crate::Shipped::At("/made/up/reachshell".into()),
+        ..start()
+    };
+    let app = App::new(start, tokio::time::Instant::now().into_std());
+    Rig::of_app(app, play.clone(), 8, Starts::Well, || {})
+}
+
+/// What the window has to do now, of what these tests are about.
+fn for_the_window(rig: &mut Rig) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    while let Ok(effect) = rig.window.try_recv() {
+        if !matches!(effect, Effect::LookAtCommandLine) {
+            effects.push(effect);
+        }
+    }
+    effects
+}
+
+fn relay_entry(rig: &Rig) -> crate::RelayEntry {
+    match rig.frame().screen {
+        Screen::HelperRelay(screen) => screen.state,
+        other => panic!("{other:?}"),
+    }
+}
+
+const NEW_RELAY: &str = "ws://127.0.0.1:7";
+
+fn enters_a_relay(rig: &Rig) {
+    rig.driver.act(Action::GiveHelp);
+    rig.driver.act(Action::ChangeRelay);
+    rig.driver.act(Action::ContinueRelay {
+        address: NEW_RELAY.to_owned(),
+        token: Zeroizing::new("made-up".to_owned()),
+    });
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_right_check_stores_the_setup_text_and_a_wrong_one_stores_nothing() {
+    let play = Play::new();
+    let mut rig = helping(&play);
+    enters_a_relay(&rig);
+    assert_eq!(relay_entry(&rig), crate::RelayEntry::Checking);
+    play.change(|world| world.checks.push_back(Checked::Unauthorized));
+    sleep(secs(1)).await;
+    let refused = crate::RelayEntry::Refused(Text::CheckTokenRefused);
+    assert_eq!(relay_entry(&rig), refused);
+    assert!(for_the_window(&mut rig).is_empty());
+
+    play.change(|world| world.checks.push_back(Checked::Registered));
+    rig.driver.act(Action::ContinueRelay {
+        address: NEW_RELAY.to_owned(),
+        token: Zeroizing::new("made-up".to_owned()),
+    });
+    sleep(secs(1)).await;
+    let effects = for_the_window(&mut rig);
+    let [Effect::StoreSetup(text)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    let stored = RelaySetup::decode(text).unwrap();
+    assert_eq!(stored.relay.as_str(), NEW_RELAY);
+    assert_eq!(stored.access_token.unwrap().expose(), "made-up");
+}
+
+/// One thing at a time: what was asked first is answered first.
+#[tokio::test(start_paused = true)]
+async fn a_store_waits_until_the_disk_has_answered_another_order() {
+    let play = Play::new();
+    let mut rig = helping(&play);
+    rig.driver.act(Action::OpenSettings);
+    rig.driver.act(Action::ForgetSetup);
+    // It is late, and the person goes on without the answer.
+    sleep(crate::DISK_ANSWERS_WITHIN + TICK).await;
+    rig.driver.act(Action::LeaveSettings);
+    let effects = for_the_window(&mut rig);
+    assert!(matches!(effects[..], [Effect::ForgetSetup]), "{effects:?}");
+    rig.driver.act(Action::GiveHelp);
+    if matches!(rig.frame().screen, Screen::Prepare(_)) {
+        rig.driver.act(Action::ChangeRelay);
+    }
+    play.change(|world| world.checks.push_back(Checked::Registered));
+    rig.driver.act(Action::ContinueRelay {
+        address: NEW_RELAY.to_owned(),
+        token: Zeroizing::new("made-up".to_owned()),
+    });
+    sleep(secs(2)).await;
+    assert!(for_the_window(&mut rig).is_empty(), "two at a time");
+    rig.driver.report(Report::SetupForgotten {
+        failed: None,
+        setup: crate::SetupAtStart::Missing,
+        beside: Vec::new(),
+    });
+    sleep(secs(1)).await;
+    let effects = for_the_window(&mut rig);
+    assert!(
+        matches!(effects[..], [Effect::StoreSetup(_)]),
+        "{effects:?}"
+    );
+    let setup = RelaySetup {
+        relay: RelayUrl::parse(NEW_RELAY).unwrap(),
+        access_token: None,
+    };
+    let relay = crate::relay_of(&setup, crate::Source::Stored);
+    rig.driver.report(Report::SetupStored(Ok(relay)));
+    assert!(matches!(rig.frame().screen, Screen::Prepare(_)));
+}
+
+#[tokio::test(start_paused = true)]
+async fn copy_setup_text_reaches_the_window_and_the_model_never_had_it() {
+    let mut rig = helping(&Play::new());
+    rig.driver.act(Action::GiveHelp);
+    rig.driver.act(Action::CopySetupText);
+    let effects = for_the_window(&mut rig);
+    let [Effect::CopySetupText(text)] = &effects[..] else {
+        panic!("{effects:?}");
+    };
+    assert_eq!(**text, *setup().encode());
+    assert!(!format!("{:?}", rig.frame().screen).contains(text.as_str()));
+    // There is none to copy once it is forgotten.
+    rig.driver.set_setup(None);
+    rig.driver.act(Action::CopySetupText);
+    assert!(for_the_window(&mut rig).is_empty());
+}
+
+fn made_up_invite() -> Zeroizing<String> {
+    let invite = Invite {
+        relay: setup().relay,
+        access_token: None,
+        session_id: SessionId::from_bytes([0x5a; 16]),
+        host_key: HostKeyFingerprint([2; 32]),
+        secret: OneTimeSecret::from_bytes([0xab; 32]),
+    };
+    invite.encode()
+}
+
+fn connects(rig: &Rig) {
+    rig.driver.act(Action::GiveHelp);
+    rig.driver.act(Action::Connect {
+        invite: made_up_invite(),
+    });
+    let screen = rig.frame().screen;
+    assert!(matches!(screen, Screen::Connecting(_)), "{screen:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_program_that_cannot_be_started_leads_back_to_prepare_with_the_reason() {
+    let play = Play::new();
+    let rig = helping(&play);
+    let why = std::io::Error::other("no such program");
+    let failed = Err(reach_client::start::StartError::Program(why));
+    play.change(|world| world.starts.push_back(failed));
+    connects(&rig);
+    sleep(secs(1)).await;
+    let Screen::Prepare(screen) = rig.frame().screen else {
+        panic!("{:?}", rig.frame().screen);
+    };
+    assert_eq!(screen.above.unwrap().0, Text::ConnectFailed);
+    assert_eq!(screen.reason.unwrap().as_str(), "no such program");
+    // Nothing else is held up.
+    play.has("other", played(State::Active));
+    sleep(secs(3)).await;
+    rig.driver.act(Action::LeaveSettings);
+    let listed = rig
+        .until(
+            "the list",
+            |frame| matches!(&frame.screen, Screen::Start(start) if start.sessions.len() == 1),
+        )
+        .await;
+    assert!(listed.revision > 0);
+}
+
+/// From the invite to the end, as the person sees it.
+#[tokio::test(start_paused = true)]
+async fn a_session_of_a_helper_goes_from_the_code_to_the_work_view_and_its_end() {
+    let play = Play::new();
+    let rig = helping(&play);
+    play.change(|world| world.starts.push_back(Ok(CODE)));
+    connects(&rig);
+    sleep(secs(1)).await;
+    let Screen::Code(screen) = rig.frame().screen else {
+        panic!("{:?}", rig.frame().screen);
+    };
+    assert_eq!(screen.digits, Some([4, 8, 3, 9, 2, 1]));
+    let one = screen.name;
+    play.of(one.as_str(), |one| one.state = State::Active);
+    rig.until("the work view", |frame| {
+        matches!(&frame.screen, Screen::Work(_))
+    })
+    .await;
+    rig.driver.act(Action::Disconnect);
+    sleep(secs(3)).await;
+    let Screen::HelperEnded(screen) = rig.frame().screen else {
+        panic!("{:?}", rig.frame().screen);
+    };
+    assert_eq!(screen.why.0, Text::HelpEndedHere);
+}
+
+/// A person who waits for what comes of an order hears that nothing does, and the host's
+/// side goes on.
+#[tokio::test(start_paused = true)]
+async fn a_helpers_task_that_failed_leaves_nobody_waiting() {
+    // What was ordered before.
+    let play = Play::new();
+    let mut rig = helping(&play);
+    connects(&rig);
+    sleep(secs(1)).await;
+    play.change(|world| world.list_panics = true);
+    sleep(secs(3)).await;
+    let Screen::Prepare(screen) = rig.frame().screen else {
+        panic!("{:?}", rig.frame().screen);
+    };
+    assert_eq!(screen.above.unwrap().0, Text::ConnectNoReason);
+    assert_eq!(play.count("gave up host-5a5a"), 1, "its child goes on");
+    // And after it.
+    rig.driver.act(Action::ChangeRelay);
+    rig.driver.act(Action::ContinueRelay {
+        address: NEW_RELAY.to_owned(),
+        token: Zeroizing::new("made-up".to_owned()),
+    });
+    let not_asked = relay_entry(&rig);
+    assert!(
+        matches!(not_asked, crate::RelayEntry::NotAsked(_)),
+        "{not_asked:?}"
+    );
+    rig.driver.act(Action::StoreAnyway);
+    let not_stored = relay_entry(&rig);
+    assert!(
+        matches!(not_stored, crate::RelayEntry::NotStored(_)),
+        "{not_stored:?}"
+    );
+    assert!(for_the_window(&mut rig).is_empty());
+    rig.driver.act(Action::LeaveSettings);
+    rig.driver.act(Action::LeaveSettings);
+    assert_eq!(offers(&rig.frame(), Control::GetHelp), Some(true));
+    rig.invited().await;
+}
+
+/// The same for a relay that is being asked.
+#[tokio::test(start_paused = true)]
+async fn a_check_that_the_failed_task_had_is_answered() {
+    let play = Play::new();
+    let rig = helping(&play);
+    enters_a_relay(&rig);
+    sleep(secs(1)).await;
+    play.change(|world| world.list_panics = true);
+    sleep(secs(3)).await;
+    let not_asked = relay_entry(&rig);
+    assert!(
+        matches!(not_asked, crate::RelayEntry::NotAsked(_)),
+        "{not_asked:?}"
+    );
+    assert_eq!(play.count(&format!("gave up {NEW_RELAY}")), 1);
+}
+
+/// Of many sessions at once the last are told at once that nobody takes the order, and
+/// there is room for what else a person does.
+#[test]
+fn orders_to_end_leave_room_for_the_others() {
+    let app = App::new(start(), Instant::now());
+    let (to_window, _window) = mpsc::channel(8);
+    let (shared, _orders, mut for_helpers) = Shared::new(app, None, to_window, || {});
+    let one = crate::SessionName::parse("anna").unwrap();
+    let all = HELPER_ORDERS + 3;
+    let ends = (0..all).map(|_| shared.tell_the_helpers(HelperOrder::End(one)));
+    let lost = ends.filter(Option::is_some).count();
+    assert_eq!(lost, 3 + NOT_FOR_ENDS);
+    assert!(shared.tell_the_helpers(HelperOrder::List).is_none());
+    assert!(for_helpers.try_recv().is_ok());
+}
+
+/// The person can press "Cancel" just when it has succeeded.
+#[test]
+fn a_start_that_nobody_waits_for_is_said_to_be_unwanted() {
+    let app = App::new(start(), Instant::now());
+    let (to_window, _window) = mpsc::channel(8);
+    let (shared, _orders, _for_helpers) = Shared::new(app, None, to_window, || {});
+    let name = crate::SessionName::parse("anna").unwrap();
+    assert!(!ToModel::started(&Arc::new(shared), 1, name, [1; 6]));
+}
+
+/// Nothing of it can be stored or seen any more.
+#[tokio::test(start_paused = true)]
+async fn a_failed_driver_has_the_helpers_task_let_go_of_what_was_begun() {
+    for starts in [true, false] {
+        let play = Play::new();
+        let rig = helping(&play);
+        if starts {
+            connects(&rig);
+        } else {
+            enters_a_relay(&rig);
+        }
+        sleep(secs(1)).await;
+        rig.driver.0.task_ended();
+        sleep(secs(1)).await;
+        let given_up = if starts {
+            "gave up host-5a5a".to_owned()
+        } else {
+            format!("gave up {NEW_RELAY}")
+        };
+        assert_eq!(play.count(&given_up), 1, "{given_up}");
+    }
 }

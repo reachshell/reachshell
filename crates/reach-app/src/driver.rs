@@ -27,6 +27,11 @@
 //! it. Whether the program goes on at all after a panic is for the embedding
 //! program to say.
 //!
+//! Beside it runs the helper's task ([`HelpersTask`]), which looks after the sessions of a
+//! helper and gets its orders through a channel of its own. It waits for nothing here but
+//! the model's lock. If it fails, whatever a person waits for is answered as not done, and
+//! the host's side goes on.
+//!
 //! The order of the locks is gate, model, place. No lock is held while a host is
 //! disconnected or the window is woken.
 
@@ -41,15 +46,18 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use reach_client::Checked;
 use reach_host::{Decision, HostError, HostEvent, HostHandle};
 use reach_proto::setup::RelaySetup;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use tokio::time::{Interval, MissedTickBehavior, interval_at, sleep, sleep_until, timeout};
 
+use crate::helping::{HELPER_ORDERS, HelpersTask, Lost, NOT_FOR_ENDS, ToModel, lost};
 use crate::{
-    Action, App, CLOSE_TIMEOUT, Effect, EndFailed, Frame, HelperOrder, HelperReport, Presence,
-    Report,
+    Action, App, CLOSE_TIMEOUT, Effect, Frame, HelperOrder, HelperReport, Helpers, Presence,
+    Report, SessionName,
 };
 use for_window::ForWindow;
 pub use hosts::{Events, Hosts, RealHosts};
@@ -74,16 +82,24 @@ impl Driver {
     /// all that wait before it reports a frame as drawn. `wake` asks the window to
     /// look: for them, and for a new [`frame`](Self::frame). It is called on a
     /// thread of its own, so it may block, and calls it has no time for are one.
+    ///
+    /// `helpers` is asked by a task of its own, the helper's, which shares nothing with
+    /// the host's but the model.
     #[must_use]
-    pub fn spawn<H: Hosts>(
+    pub fn spawn<H: Hosts, P: Helpers>(
         app: App,
         hosts: H,
+        helpers: P,
         setup: Option<RelaySetup>,
         to_window: mpsc::Sender<Effect>,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Self {
-        let (shared, orders) = Shared::new(app, setup, to_window, wake);
+        let elevated = app.is_elevated();
+        let (shared, orders, for_helpers) = Shared::new(app, setup, to_window, wake);
         let shared = Arc::new(shared);
+        let helpers = HelpersTask::new(helpers, shared.clone(), for_helpers, elevated);
+        let helpers = tokio::spawn(helpers.run());
+        tokio::spawn(AfterHelpers(shared.clone()).run(helpers));
         let task = tokio::spawn(Task::new(shared.clone(), orders).run(hosts));
         tokio::spawn(AfterTask(shared.clone()).run(task));
         Self(shared)
@@ -121,6 +137,14 @@ impl Driver {
     /// Takes what came of an effect the window carried out. How a host ended is
     /// nothing the window can know, so such a report is not taken: it would open
     /// the way to a second host beside one that runs.
+    ///
+    /// Nor does it take what the helper's task reports, which is of another type:
+    ///
+    /// ```compile_fail,E0308
+    /// # fn window(driver: &reach_app::Driver) {
+    /// driver.report(reach_app::HelperReport::Listed(Vec::new()));
+    /// # }
+    /// ```
     pub fn report(&self, report: Report) {
         match report {
             Report::StartFailed(_) | Report::HostClosed { .. } => {}
@@ -253,6 +277,7 @@ struct Shared {
     is_empty: Condvar,
     to_window: mpsc::Sender<Effect>,
     orders: mpsc::Sender<Order>,
+    for_helpers: mpsc::Sender<HelperOrder>,
     wake: SyncSender<()>,
 }
 
@@ -262,8 +287,9 @@ impl Shared {
         setup: Option<RelaySetup>,
         to_window: mpsc::Sender<Effect>,
         wake: impl Fn() + Send + 'static,
-    ) -> (Self, mpsc::Receiver<Order>) {
+    ) -> (Self, mpsc::Receiver<Order>, mpsc::Receiver<HelperOrder>) {
         let (orders, taken) = mpsc::channel(ORDERS);
+        let (for_helpers, helpers) = mpsc::channel(HELPER_ORDERS);
         // One wake that waits is as good as many.
         let (waker, wakes) = std::sync::mpsc::sync_channel(1);
         // Without the thread nobody wakes the window. It then draws too rarely for a
@@ -288,9 +314,10 @@ impl Shared {
             is_empty: Condvar::new(),
             to_window,
             orders,
+            for_helpers,
             wake: waker,
         };
-        (shared, taken)
+        (shared, taken, helpers)
     }
 
     /// The model, and the time. The one place where a time is taken: under the
@@ -349,14 +376,21 @@ impl Shared {
                         Told::Starting => {}
                         Told::Nobody => further.extend(closed(&mut model.app)),
                     },
-                    // Nobody takes it yet, and a person waits for what comes of it.
-                    Effect::Helper(HelperOrder::End(name)) => {
-                        let result = Err(EndFailed::NoAnswer);
-                        let report = HelperReport::EndAnswered { name, result };
-                        further.extend(model.app.helper(report, now));
+                    Effect::Helper(order) => match self.tell_the_helpers(order) {
+                        None => {}
+                        Some(Lost::Report(report)) => {
+                            further.extend(model.app.helper(report, now));
+                        }
+                        Some(Lost::Store) => {
+                            further.extend(model.app.report(not_stored(), now));
+                        }
+                    },
+                    Effect::WantSetupText => {
+                        if let Some(setup) = &model.setup {
+                            let text = Effect::CopySetupText(setup.encode());
+                            model.for_window.keep(text);
+                        }
                     }
-                    // Nor these.
-                    Effect::Helper(_) | Effect::WantSetupText => {}
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
                     | Effect::CopyText(_)
@@ -392,6 +426,18 @@ impl Shared {
     /// Gives an order to the task, without waiting. Whether it will be carried out.
     fn order(&self, order: Order) -> bool {
         self.orders.try_send(order).is_ok()
+    }
+
+    /// The same for the helper's task. Gives what the order comes to if nobody takes it.
+    fn tell_the_helpers(&self, order: HelperOrder) -> Option<Lost> {
+        let is_end = matches!(order, HelperOrder::End(_));
+        if is_end && self.for_helpers.capacity() <= NOT_FOR_ENDS {
+            return lost(&order);
+        }
+        match self.for_helpers.try_send(order) {
+            Ok(()) => None,
+            Err(TrySendError::Full(order) | TrySendError::Closed(order)) => lost(&order),
+        }
     }
 
     /// Has a host started with this setup. False if none is: there is no setup, or
@@ -518,10 +564,7 @@ impl Shared {
     /// say so.
     fn task_ended(&self) -> Option<HostHandle> {
         let host = self.disconnect_now();
-        self.change(|model, now| {
-            model.app.driver_has_failed(now);
-            Vec::new()
-        });
+        self.change(|model, now| model.app.driver_has_failed(now));
         host
     }
 
@@ -569,6 +612,72 @@ impl Shared {
                 model.app.tick(now)
             }
         });
+    }
+}
+
+fn not_stored() -> Report {
+    let why = std::io::Error::from(std::io::ErrorKind::BrokenPipe);
+    Report::SetupStored(Err(why.to_string()))
+}
+
+impl ToModel for Arc<Shared> {
+    fn report(&self, report: HelperReport) {
+        self.change(|model, now| model.app.helper(report, now));
+    }
+
+    /// In one change, so that the model waits for the disk before that can answer.
+    fn registered(&self, number: u64, setup: &RelaySetup) -> bool {
+        let mut is_handed_on = false;
+        self.change(|model, now| {
+            let outcome = Checked::Registered;
+            let report = HelperReport::Checked { number, outcome };
+            let mut effects = model.app.helper(report, now);
+            is_handed_on = model.app.waits_for_the_store();
+            if is_handed_on {
+                effects.push(Effect::StoreSetup(setup.encode()));
+            }
+            effects
+        });
+        is_handed_on
+    }
+
+    fn store(&self, setup: &RelaySetup) {
+        self.change(|_, _| vec![Effect::StoreSetup(setup.encode())]);
+    }
+
+    fn not_stored(&self) {
+        self.change(|model, now| model.app.report(not_stored(), now));
+    }
+
+    fn started(&self, number: u64, name: SessionName, code: [u8; 6]) -> bool {
+        let mut is_wanted = false;
+        self.change(|model, now| {
+            is_wanted = model.app.waits_for_the_start(number);
+            let result = Ok((name, code));
+            model
+                .app
+                .helper(HelperReport::Started { number, result }, now)
+        });
+        is_wanted
+    }
+}
+
+/// What comes after the helper's task, which ends only by a panic or with the runtime.
+struct AfterHelpers(Arc<Shared>);
+
+impl AfterHelpers {
+    async fn run(self, task: JoinHandle<()>) {
+        // As for the task of the driver. The rest is done when this is dropped.
+        let _ = task.await;
+    }
+}
+
+/// From here on every order is answered as one that reached nobody, and what was ordered
+/// before is now.
+impl Drop for AfterHelpers {
+    fn drop(&mut self) {
+        self.0
+            .change(|model, now| model.app.helpers_task_has_failed(now));
     }
 }
 

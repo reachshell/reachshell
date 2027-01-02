@@ -7,22 +7,31 @@
     clippy::indexing_slicing
 )]
 
+use std::fs::OpenOptions;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use data_encoding::HEXLOWER;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use reach_app::{
-    Action, Frame, InviteState, Language, Margin, Presence, RowText, Screen, Text, VIEW_DEADLINE,
+    Action, FRAME_ROWS, Frame, InviteState, Language, LogShown, Margin, Presence, RowText, Screen,
+    Text, VIEW_DEADLINE,
 };
-use reach_audit::Record;
+use reach_audit::{AuditWriter, Record, Side};
 use reach_client::Exit;
+use reach_client::ipc::frame::{Reply, Request};
 use reach_e2e::{
-    AppWindow, Family, LABEL, Secret, SshMessage, exec, logs, native, only_log, process, read_all,
-    spellings, start_relay, start_relay_at, start_relay_to_kill, within, words,
+    AppWindow, Family, LABEL, Rig, Secret, SessionProcess, SshMessage, exec, logs, native,
+    only_log, process, read_all, spellings, start_relay, start_relay_at, start_relay_to_kill,
+    within, words,
 };
 use reach_proto::code::VerificationCode;
+use reach_proto::invite::Invite;
 use reach_text::shown_name;
+use tokio::time::sleep;
 
 const LIMIT: Duration = Duration::from_secs(30);
 
@@ -549,5 +558,203 @@ async fn invariant_7_the_access_token_is_on_no_screen_and_in_no_log() {
     for log in &audit {
         assert!(log.contains("hello"), "no command");
         assert!(!token.found_in(log), "{} is in an audit log", token.name);
+    }
+}
+
+/// Writes a log that fits in all that the app knows of this session, and is not the one
+/// its process writes.
+fn plants(dir: &Path, name: &str, invite: &Invite, code: VerificationCode) {
+    reach_audit::prepare_directory(dir).unwrap();
+    let mut log = AuditWriter::create(&dir.join(format!("{name}-helper.jsonl"))).unwrap();
+    let opened = Record::SessionOpened {
+        side: Side::Helper,
+        session_id: invite.session_id.to_string(),
+        host_key: invite.host_key.to_string(),
+        device_key: "made up".to_owned(),
+        helper_label: LABEL.to_owned(),
+        verification_code: code.to_string(),
+        relay: invite.relay.as_str().to_owned(),
+        elevated: None,
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    };
+    for record in [opened, planted()] {
+        log.append(now_ms(), &record).unwrap();
+    }
+}
+
+fn now_ms() -> u64 {
+    let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since.as_millis().try_into().unwrap()
+}
+
+const PLANTED: &str = "echo planted";
+
+fn planted() -> Record {
+    Record::CommandStarted {
+        seq: 9,
+        shell: "sh".to_owned(),
+        text: PLANTED.to_owned(),
+        text_sha256: String::new(),
+    }
+}
+
+/// Changes a log while its session process has it open. Windows lets nobody do that.
+fn changes(log: &Path, change: impl FnOnce(&mut Vec<u8>)) -> bool {
+    let mut lines = std::fs::read(log).unwrap();
+    let opened = OpenOptions::new().write(true).open(log);
+    if cfg!(windows) {
+        assert!(opened.is_err(), "the log is open to others");
+        return false;
+    }
+    change(&mut lines);
+    opened.unwrap().write_all(&lines).unwrap();
+    true
+}
+
+/// Adds a row behind the last one of a log, which verifies with all before it.
+fn adds_a_row(log: &Path) -> bool {
+    let prev = HEXLOWER.encode(&reach_audit::verify(log).unwrap().last_hash);
+    let added = changes(log, |lines| {
+        let (time, record) = (now_ms(), serde_json::to_string(&planted()).unwrap());
+        writeln!(
+            lines,
+            r#"{{"prev":"{prev}","time":{time},"record":{record}}}"#
+        )
+        .unwrap();
+    });
+    reach_audit::verify(log).expect("what was added verifies");
+    added
+}
+
+/// What the work view shows of commands.
+fn commands(frame: &Frame) -> Vec<String> {
+    let rows = foreign(frame).into_iter();
+    let texts = rows.map(|(_, text)| text);
+    texts.filter(|text| text.contains("echo ")).collect()
+}
+
+/// The person opens this session from the list, and waits for its rows or the lack of them.
+async fn views(window: &AppWindow, name: &str) -> Frame {
+    window.driver.act(Action::LeaveSettings);
+    within("the work view", async {
+        loop {
+            let frame = window.driver.frame(0..FRAME_ROWS);
+            match &frame.screen {
+                // A press right after the list has changed is for nobody.
+                Screen::Start(start) => {
+                    let one = start.sessions.iter().find(|one| one.name.as_str() == name);
+                    if let Some(one) = one {
+                        window.driver.act(Action::ShowSession(one.name));
+                    }
+                }
+                Screen::Work(work) if work.log != LogShown::Looking => {
+                    assert_eq!(work.name.as_str(), name);
+                    return frame;
+                }
+                _ => {}
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+}
+
+async fn runs(process: &SessionProcess, text: &str) {
+    let command = Request::Exec {
+        shell: None,
+        text: text.to_owned(),
+        timeout_secs: 30,
+    };
+    let replies = process.ask(command).await;
+    let ended = replies.last();
+    assert!(
+        matches!(
+            ended,
+            Some(Reply::Exit {
+                exit: Exit::Code(0)
+            })
+        ),
+        "{replies:?}"
+    );
+}
+
+async fn log_of(process: &SessionProcess) -> PathBuf {
+    match &process.ask(Request::Log).await[..] {
+        [Reply::Log { path, .. }] => path.into(),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A promise about mistakes and late files: a program of the same user can do more.
+#[tokio::test]
+async fn invariant_13_the_work_view_is_of_this_session_and_verified() {
+    /// Longer than it takes until a log is read again.
+    const A_WHILE: Duration = Duration::from_millis(2500);
+
+    let relay = start_relay(None).await;
+    let window = AppWindow::of_a_helper(&relay);
+    let logs = window.helper_logs();
+    let (mut host_one, mut host_two) = (Rig::at(&relay, None).await, Rig::at(&relay, None).await);
+    let (one, code) = host_one.session_process_in(window.dir.path(), "one").await;
+    let (two, other_code) = host_two.session_process_in(window.dir.path(), "two").await;
+
+    plants(&logs, "00-before", &host_one.invite, code);
+    host_one.approve(code).await;
+    host_two.approve(other_code).await;
+    for process in [&one, &two] {
+        process.ask(Request::Wait).await;
+    }
+    runs(&one, "echo one").await;
+    runs(&two, "echo two").await;
+    // Between approval and look, and newer than the real one.
+    plants(&logs, "99-between", &host_one.invite, code);
+    let (log_one, log_two) = (log_of(&one).await, log_of(&two).await);
+    let is_open = adds_a_row(&log_two);
+
+    views(&window, "one").await;
+    window
+        .until("its command", |frame| commands(frame) == ["echo one"])
+        .await;
+    plants(&logs, "99-after", &host_one.invite, code);
+    runs(&one, "echo later").await;
+    let both = ["echo one", "echo later"];
+    window
+        .until("its next command", |frame| commands(frame) == both)
+        .await;
+
+    // What its process did not write is not shown, before the look and after it.
+    views(&window, "two").await;
+    window
+        .until("the other's command", |frame| {
+            commands(frame) == ["echo two"]
+        })
+        .await;
+    if is_open {
+        adds_a_row(&log_two);
+    }
+    sleep(A_WHILE).await;
+    let frame = window.driver.frame(0..FRAME_ROWS);
+    assert_eq!(commands(&frame), ["echo two"]);
+    assert!(!says(&frame, Text::LogDamaged));
+
+    // One line is altered in its length, which its process does not notice.
+    runs(&one, "echo third").await;
+    let altered = changes(&log_one, |lines| {
+        let text = String::from_utf8(std::mem::take(lines)).unwrap();
+        *lines = text.replace("echo third", "echo worse").into_bytes();
+    });
+    runs(&one, "echo fourth").await;
+    views(&window, "one").await;
+    let frame = window
+        .until("the end of the log", |frame| {
+            says(frame, Text::LogDamaged) || commands(frame).len() == 4
+        })
+        .await;
+    if altered {
+        assert_eq!(commands(&frame), both);
+        sleep(A_WHILE).await;
+        assert_eq!(commands(&window.driver.frame(0..FRAME_ROWS)), both);
+    } else {
+        assert_eq!(commands(&frame)[2..], ["echo third", "echo fourth"]);
     }
 }

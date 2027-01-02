@@ -45,10 +45,6 @@ impl App {
     /// disk to store what was checked. Only then the task may hand it on. If not, the
     /// disk has something else to answer first, and [`HelperOrder::StoreNow`] comes
     /// after that; or nobody wants it any more.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the helper's task is not there yet")
-    )]
     pub(crate) fn waits_for_the_store(&self) -> bool {
         self.helping.relay.asks_now
     }

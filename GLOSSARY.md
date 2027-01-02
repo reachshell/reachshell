@@ -33,7 +33,7 @@ The single-use text code the host creates and hands to the helper; it carries ev
 _Avoid_: token, session code, ID, password, link
 
 **Setup text**:
-The text a helper hands to a host person once, which tells the app which relay to use and carries the relay's access token; it gives nobody access to the host.
+The text a helper makes, in the app or on the command line, and hands to a host person once, which tells the app which relay to use and carries the relay's access token; it gives nobody access to the host.
 _Avoid_: configuration, key, token, activation code
 
 **Device key**:
@@ -77,6 +77,10 @@ _Avoid_: upload, download, copy
 **Live view**:
 What the host person sees during a session: every command, its output, and every transfer, as they happen.
 _Avoid_: monitor, console, terminal
+
+**Work view**:
+What the helper sees in the app of a session: its state, and the commands and transfers in the helper's audit log, as far as the session process has named them. It is no evidence; the audit logs of both sides, compared, are.
+_Avoid_: live view, monitor, history
 
 **Frame watch**:
 What ends a session in the app when its window should be drawing the live view and does not. A window that is minimised or covered owes nothing.

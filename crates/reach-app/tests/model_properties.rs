@@ -456,7 +456,6 @@ fn of_a_session() -> impl Strategy<Value = Input> {
             LogFound::One,
             LogFound::One,
             LogFound::None,
-            LogFound::Several,
         ]))
             .prop_map(|(which, found)| Input::Log(which, found)),
         2 => (0..SESSIONS, 0..RECORDS, 1..RECORDS)

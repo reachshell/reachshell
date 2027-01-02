@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use reach_app::{
-    Action, App, Control, Driver, Effect, EndedScreen, FRAME_ROWS, Frame, Hosts, InviteState,
-    Language, LiveScreen, Presence, RealHosts, RowText, Screen, SetupAtStart, Source, Start, Text,
-    fill, relay_of,
+    Action, App, Control, Driver, Effect, EndedScreen, FRAME_ROWS, Frame, Helpers, Hosts,
+    InviteState, Language, LiveScreen, NoHelpers, Presence, RealHelpers, RealHosts, RowText,
+    Screen, SetupAtStart, Source, Start, Text, fill, relay_of,
 };
 use reach_client::{ActiveSession, DeviceKey, PendingSession, open};
 use reach_host::{Host, HostConfig, HostError, HostEvents, HostHandle};
@@ -86,10 +86,30 @@ impl AppWindow {
         Self::with_hosts(relay, None, |app, _| RealHosts::of(app))
     }
 
+    /// The app of a helper, over session processes whose sockets and logs are in its
+    /// directory ([`Rig::session_process_in`](crate::Rig::session_process_in)). It starts
+    /// none itself.
+    pub fn of_a_helper(relay: &str) -> Self {
+        let hosts = |app: &App, _: &Path| RealHosts::of(app);
+        Self::with(relay, None, hosts, |dir| {
+            let (run, key) = (dir.join("run"), dir.join("device_key"));
+            RealHelpers::for_tests(dir.join("no-program"), &run, &key, &dir.join("helper"))
+        })
+    }
+
     fn with_hosts<H: Hosts>(
         relay: &str,
         token: Option<&str>,
         hosts: impl FnOnce(&App, &Path) -> H,
+    ) -> Self {
+        Self::with(relay, token, hosts, |_| NoHelpers)
+    }
+
+    fn with<H: Hosts, P: Helpers>(
+        relay: &str,
+        token: Option<&str>,
+        hosts: impl FnOnce(&App, &Path) -> H,
+        helpers: impl FnOnce(&Path) -> P,
     ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let setup = RelaySetup {
@@ -118,7 +138,14 @@ impl AppWindow {
         let (to_window, effects) = mpsc::channel(16);
         let (wake, woken) = watch::channel(());
         let wake = move || wake.send_replace(());
-        let driver = Driver::spawn(app, hosts, Some(setup), to_window, wake);
+        let driver = Driver::spawn(
+            app,
+            hosts,
+            helpers(dir.path()),
+            Some(setup),
+            to_window,
+            wake,
+        );
         let (tell, told) = watch::channel(Told::default());
         let window = Self {
             driver,

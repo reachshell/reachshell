@@ -5,21 +5,18 @@
 
 mod helpers;
 mod log;
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the helper's task, which names a session, is not there yet"
-    )
-)]
 mod name;
 mod real;
 mod seam;
 mod sentence;
+mod session;
 mod state;
+mod task;
+#[cfg(test)]
+pub(crate) mod tests;
 mod which_log;
 
-pub use helpers::{Helpers, LogAnswer, NamedLog, Wanted};
+pub use helpers::{Helpers, LogAnswer, NamedLog, NoHelpers, Wanted};
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
 pub use real::{RealHelpers, sentence_runtime_dir};
@@ -28,9 +25,11 @@ pub use seam::{
 };
 pub use sentence::NoSentence;
 pub(crate) use sentence::agent_sentence;
+pub(crate) use session::ToModel;
 #[cfg(test)]
 pub(crate) use state::LIST_HOLDS_PRESSES;
 pub(crate) use state::{END_ANSWERS_WITHIN, Entered, Helping, Over, Step};
+pub(crate) use task::{HELPER_ORDERS, HelpersTask, Lost, NOT_FOR_ENDS, lost};
 
 /// The most of the address field that is kept, in bytes. An address and a token are much
 /// shorter, so what is cut was neither.
@@ -40,13 +39,6 @@ pub(crate) const MOST_ENTERED: usize = 4096;
 /// [`ID_CHARS_AGAIN`] it is as long as a name can be.
 const NAME_STEM_CHARS: usize = 23;
 /// How many characters of the session ID end a session name.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the helper's task, which names a session, is not there yet"
-    )
-)]
 const ID_CHARS: usize = 4;
 /// How many do if a session of the shorter name runs.
 const ID_CHARS_AGAIN: usize = 8;

@@ -228,14 +228,24 @@ impl Rig {
     /// A session process under `name`, whose session waits for approval, and its
     /// verification code.
     pub async fn session_process(&self, name: &str) -> (SessionProcess, VerificationCode) {
-        let place = self.dir.path().join("run");
+        self.session_process_in(self.dir.path(), name).await
+    }
+
+    /// The same with its socket, its key and its log in `dir`, where those of another
+    /// host's helper can be too.
+    pub async fn session_process_in(
+        &self,
+        dir: &Path,
+        name: &str,
+    ) -> (SessionProcess, VerificationCode) {
+        let place = dir.join("run");
         let args = DaemonArgs {
             name: name.to_owned(),
             label: LABEL.to_owned(),
-            audit_dir: self.helper_logs(),
+            audit_dir: dir.join("helper"),
         };
         let invite = Invite::decode(&self.invite_text).unwrap();
-        let key = self.key("device_key");
+        let key = DeviceKey::load_or_create(&dir.join("device_key")).unwrap();
         let stream = self.tunnel().await;
         let (told, hears) = oneshot::channel();
         let serving = LocalSockets::at(&place);

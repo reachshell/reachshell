@@ -64,8 +64,6 @@ pub enum LogFound {
     One,
     /// None.
     None,
-    /// More than one fits, so none is taken.
-    Several,
 }
 
 /// Why a session ended.

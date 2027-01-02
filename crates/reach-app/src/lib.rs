@@ -24,8 +24,8 @@ pub use driver::{Driver, Events, Hosts, RealHosts, TICK};
 pub use frame::{FRAME_ROWS, Frame};
 pub use helping::{
     EndFailed, HelperOrder, HelperReport, Helpers, Listed, LogAnswer, LogFound, NamedLog,
-    NoSentence, RealHelpers, SessionName, SessionState, StartFailed, Waited, Wanted, Why,
-    sentence_runtime_dir,
+    NoHelpers, NoSentence, RealHelpers, SessionName, SessionState, StartFailed, Waited, Wanted,
+    Why, sentence_runtime_dir,
 };
 pub use model::{
     Action, App, CLOSE_TIMEOUT, COPIED_FOR, Control, DISK_ANSWERS_WITHIN, Effect, Elevation,

@@ -99,7 +99,6 @@ impl SessionLog {
     pub(crate) fn shown(&self) -> LogShown {
         match (self.found, &self.open) {
             (None, _) => LogShown::Looking,
-            (Some(LogFound::Several), _) => LogShown::Several,
             (Some(LogFound::One), Some(log)) if log.is_read && !log.caught_up => LogShown::Reading,
             (Some(LogFound::One), Some(_)) => LogShown::Shown,
             (Some(LogFound::None | LogFound::One), _) => LogShown::NotFound,

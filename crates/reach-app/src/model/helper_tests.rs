@@ -2815,30 +2815,25 @@ fn two_sessions_have_two_sentences_and_two_views() {
 }
 
 #[test]
-fn without_a_log_work_says_which_of_the_two_it_is_and_keeps_state_and_disconnect() {
+fn without_a_log_work_says_so_and_keeps_state_and_disconnect() {
     let now = Instant::now();
-    for (found, shown) in [
-        (LogFound::None, LogShown::NotFound),
-        (LogFound::Several, LogShown::Several),
-    ] {
-        let mut app = at_work(now);
-        assert_eq!(work_screen(&app).log, LogShown::Looking);
-        let drawn = app.revision();
-        nothing(&app.helper(log(MINE, found), now));
-        assert!(app.revision() > drawn, "the window would not know");
-        // There is one look, and what comes of a log later is of none that it found.
-        nothing(&app.helper(log(MINE, LogFound::One), now));
-        let planted = [(0, opened()), (0, command(1, "planted"))];
-        nothing(&app.helper(records(MINE, planted), now));
-        nothing(&app.helper(log_stops(MINE), now));
-        let screen = work_screen(&app);
-        assert_eq!(screen.log, shown);
-        assert_eq!((screen.since, &screen.counts), (None, &None));
-        assert!(app.view().is_none());
-        assert!(screen.sentence.is_ok());
-        assert_eq!(offer(&app, Control::Disconnect), Some(true));
-        assert_eq!(offer(&app, Control::ShowLogFolder), Some(true));
-    }
+    let mut app = at_work(now);
+    assert_eq!(work_screen(&app).log, LogShown::Looking);
+    let drawn = app.revision();
+    nothing(&app.helper(log(MINE, LogFound::None), now));
+    assert!(app.revision() > drawn, "the window would not know");
+    // There is one look, and what comes of a log later is of none that it found.
+    nothing(&app.helper(log(MINE, LogFound::One), now));
+    let planted = [(0, opened()), (0, command(1, "planted"))];
+    nothing(&app.helper(records(MINE, planted), now));
+    nothing(&app.helper(log_stops(MINE), now));
+    let screen = work_screen(&app);
+    assert_eq!(screen.log, LogShown::NotFound);
+    assert_eq!((screen.since, &screen.counts), (None, &None));
+    assert!(app.view().is_none());
+    assert!(screen.sentence.is_ok());
+    assert_eq!(offer(&app, Control::Disconnect), Some(true));
+    assert_eq!(offer(&app, Control::ShowLogFolder), Some(true));
 }
 
 /// Only what was found at the one look feeds a view, and only that of its session.
@@ -2864,7 +2859,7 @@ fn records_of_no_log_that_was_found_are_not_shown() {
     // Another answer does not put another log in the place of the first.
     let mut app = with_log(now, [(0, opened()), (0, command(1, "true"))]);
     let rows = work_rows(&app);
-    for found in [LogFound::None, LogFound::Several, LogFound::One] {
+    for found in [LogFound::None, LogFound::One] {
         nothing(&app.helper(log(MINE, found), now));
         assert_eq!(work_rows(&app), rows);
         assert_eq!(work_screen(&app).log, LogShown::Shown);

@@ -31,7 +31,8 @@ pub trait Helpers: Send + Sync + 'static {
     /// of a connection; dropped, it gives up.
     fn check(&self, setup: &RelaySetup) -> impl Future<Output = Checked> + Send;
 
-    /// Starts a session process and hands it the invite. Gives the verification code.
+    /// Starts a session process and hands it the invite. Gives the verification code, in
+    /// ASCII.
     /// Without a `label`, or with one of which nothing is left, the helper is called as
     /// in a terminal. Over within
     /// [`START_PATIENCE`](reach_client::start::START_PATIENCE) and the look at the notes
@@ -43,7 +44,7 @@ pub trait Helpers: Send + Sync + 'static {
         invite: &Zeroizing<String>,
     ) -> impl Future<Output = Result<[u8; 6], StartError>> + Send;
 
-    /// How a session is, and its verification code. Over within the time limits of a
+    /// How a session is, and its verification code in ASCII. Over within the time limits of a
     /// request. Any error but [`IpcError::NoSession`] and [`IpcError::Elevated`] says
     /// that there is no answer now, also because the process is busy.
     fn status(
@@ -141,4 +142,66 @@ pub struct NamedLog {
     pub last_line: String,
     /// Whether the process writes nothing more: the last of them is the last there is.
     pub closed: bool,
+}
+
+/// No sessions, and none that can be started: for a test that is about the host's side.
+#[doc(hidden)]
+pub struct NoHelpers;
+
+impl Helpers for NoHelpers {
+    type Log = std::convert::Infallible;
+
+    async fn list(&self) -> Vec<SessionName> {
+        Vec::new()
+    }
+
+    async fn check(&self, _: &RelaySetup) -> Checked {
+        Checked::NotAsked(reach_client::Trouble::Other)
+    }
+
+    async fn start(
+        &self,
+        _: SessionName,
+        _: Option<&str>,
+        _: &Zeroizing<String>,
+    ) -> Result<[u8; 6], StartError> {
+        Err(StartError::Silent)
+    }
+
+    async fn status(&self, _: SessionName) -> Result<(State, [u8; 6]), IpcError> {
+        Err(IpcError::NoSession)
+    }
+
+    async fn wait(&self, _: SessionName) -> Result<(), (ErrorKind, String)> {
+        Err((ErrorKind::Lost, String::new()))
+    }
+
+    async fn end(&self, _: SessionName) -> Result<(), IpcError> {
+        Err(IpcError::NoSession)
+    }
+
+    fn read_note(&self, _: SessionName) -> Option<(ErrorKind, String)> {
+        None
+    }
+
+    async fn named_log(&self, _: SessionName) -> LogAnswer {
+        LogAnswer::None
+    }
+
+    fn open_log(&self, _: &NamedLog, _: &Wanted) -> Option<Self::Log> {
+        None
+    }
+
+    fn read_log(
+        &self,
+        log: &mut Self::Log,
+        _: &NamedLog,
+        _: &mut Vec<(u64, Record)>,
+    ) -> Result<bool, FollowError> {
+        match *log {}
+    }
+
+    fn log_path(&self, log: &Self::Log) -> PathBuf {
+        match *log {}
+    }
 }

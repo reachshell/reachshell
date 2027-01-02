@@ -200,7 +200,9 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    use reach_app::{Action, App, CommandLine, Control, Found, Frame, RelayAtStart, Screen, Text};
+    use reach_app::{
+        Action, App, CommandLine, Control, Found, Frame, NoHelpers, RelayAtStart, Screen, Text,
+    };
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
@@ -229,7 +231,7 @@ mod tests {
         fn over(app: App, store: Store, places: Places) -> Self {
             let (to_window, effects) = mpsc::channel(16);
             let (ends, end) = oneshot::channel();
-            let driver = Driver::spawn(app, NeverStarted(end), None, to_window, || {});
+            let driver = Driver::spawn(app, NeverStarted(end), NoHelpers, None, to_window, || {});
             Self {
                 settings: Settings::new(store, driver.clone(), places).unwrap(),
                 driver,

@@ -210,6 +210,11 @@ impl App {
         vec![Effect::Helper(HelperOrder::CancelStart { number })]
     }
 
+    /// Whether what comes of this start is waited for.
+    pub(crate) fn waits_for_the_start(&self, number: u64) -> bool {
+        self.helping.session.starts == Some(number)
+    }
+
     /// Takes what came of a start, if it is the one that is waited for.
     pub(super) fn is_started(
         &mut self,

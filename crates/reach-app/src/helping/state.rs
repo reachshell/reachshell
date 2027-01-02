@@ -156,6 +156,20 @@ impl Helping {
         self.listed = listed;
     }
 
+    /// Those that were found last, as if none of them answered.
+    pub(crate) fn listed_as_silent(&self) -> Vec<Listed> {
+        let silent = |one: &Listed| Listed {
+            name: one.name,
+            state: SessionState::Silent,
+        };
+        self.listed.iter().map(silent).collect()
+    }
+
+    /// Those that were told to end, and nobody has said that they have.
+    pub(crate) fn told_to_end(&self) -> Vec<SessionName> {
+        self.ending.iter().map(|(name, _)| *name).collect()
+    }
+
     /// How this one was when it was last looked for.
     pub(crate) fn state_of(&self, name: SessionName) -> Option<SessionState> {
         let one = self.listed.iter().find(|one| one.name == name);

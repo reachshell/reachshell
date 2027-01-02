@@ -9,6 +9,6 @@ The app asks for the text when "Get help" is pressed without a relay, and not at
 
 ## Considered options
 
-- **Two fields, address and token.** Nothing new to parse. Rejected: two things to send and to mix up, and the token is on the screen as a word of its own.
+- **Two fields, address and token.** Nothing new to parse. Rejected: two things to send and to mix up, and the token is on the screen as a word of its own. That is for the host person, who knows neither; a helper, who knows both, has the two fields, and the app makes the setup text from them.
 - **A settings file only.** Fine for a prepared installation, and kept for that in addition: it holds the same setup text. Rejected as the only way: a host person would have to put a file in the right place.
 - **A `wss://token@host` address.** One text, readable. Rejected: the token shows in it, chat programs turn it into a link and fetch it, and a relay address with an `@` is refused for good reason.

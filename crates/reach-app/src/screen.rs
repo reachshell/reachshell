@@ -498,8 +498,6 @@ pub enum LogShown {
     Shown,
     /// None was found.
     NotFound,
-    /// More than one fits, so none is shown.
-    Several,
     /// The app runs with administrator rights and reads none.
     Elevated,
 }
