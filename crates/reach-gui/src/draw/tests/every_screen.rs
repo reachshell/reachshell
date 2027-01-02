@@ -94,6 +94,10 @@ fn a_click_on_each_control_gives_its_action() {
         Control::RemoveCommandLine => Action::RemoveCommandLine,
         Control::ConfirmRemove => Action::ConfirmRemove,
         Control::CopyLine => Action::CopyLine,
+        Control::GiveHelp => Action::GiveHelp,
+        Control::ShowSession(name) => Action::ShowSession(*name),
+        Control::EndSession(name) => Action::EndSession(*name),
+        Control::BackToStart => Action::BackToStart,
         // Of a field with nothing in it.
         Control::Continue => Action::PasteSetup(String::new().into()),
         Control::LanguageSwitch

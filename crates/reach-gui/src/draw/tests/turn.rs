@@ -401,7 +401,7 @@ fn a_press_that_begins_in_the_first_second_starts_nothing() {
     let mut window = Window::quick(invited(Language::En));
     window.happens(invite_ends);
     window.harness.step();
-    for _ in 0..5 {
+    for _ in 0..6 {
         window.frame_with(vec![key(Key::Tab)]);
     }
     assert_eq!(window.focused().as_deref(), Some(new));

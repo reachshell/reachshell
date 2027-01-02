@@ -96,6 +96,11 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
             }
             _ => Text::CopyLine,
         },
+        Control::GiveHelp => Text::GiveHelp,
+        Control::ShowSession(_) => Text::ShowSession,
+        // Like every one.
+        Control::EndSession(_) => Text::Disconnect,
+        Control::BackToStart => Text::BackToStart,
     };
     vec![text.in_language(frame.language)]
 }

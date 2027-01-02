@@ -12,10 +12,10 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, CommandLine, Control, Effect, Elevation, InviteState, Language, Margin, Offer,
-    Presence, Relay, Removed, Report, Row, RowText, Screen, SearchPath, SetUp, SetupAtStart, Shown,
-    ShowsFolder, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
-    work_view_keeps,
+    Action, App, CommandLine, Control, Effect, Elevation, HelperOrder, HelperReport, InviteState,
+    Language, Listed, Margin, Offer, Presence, Relay, Removed, Report, Row, RowText, Screen,
+    SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped, Shown, ShowsFolder,
+    Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of, work_view_keeps,
 };
 use reach_audit::{Exit, MAX_LINE_LEN, OutputDigest, Record, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -155,6 +155,8 @@ enum Input {
     /// What came of the prompt of Windows: the other app, a refusal (None) or a
     /// failure.
     Elevation(Option<bool>),
+    /// What the helper's task found, of the sessions of [`session`].
+    Listed(Vec<(usize, SessionState)>),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -190,6 +192,17 @@ enum Act {
     ConfirmRemove,
     CopyLine,
     RestartElevated,
+    GiveHelp,
+    ShowSession(usize),
+    EndSession(usize),
+    BackToStart,
+}
+
+/// One of three: few, so that a press finds one that is listed.
+const SESSIONS: usize = 3;
+
+fn session(which: usize) -> SessionName {
+    SessionName::parse(&format!("anna-{which}")).unwrap()
 }
 
 impl Act {
@@ -225,6 +238,10 @@ impl Act {
             Self::ConfirmRemove => Action::ConfirmRemove,
             Self::CopyLine => Action::CopyLine,
             Self::RestartElevated => Action::RestartElevated,
+            Self::GiveHelp => Action::GiveHelp,
+            Self::ShowSession(which) => Action::ShowSession(session(which)),
+            Self::EndSession(which) => Action::EndSession(session(which)),
+            Self::BackToStart => Action::BackToStart,
         }
     }
 
@@ -254,6 +271,10 @@ impl Act {
             Self::ConfirmRemove => Control::ConfirmRemove,
             Self::CopyLine => Control::CopyLine,
             Self::RestartElevated => Control::RestartElevated,
+            Self::GiveHelp => Control::GiveHelp,
+            Self::ShowSession(which) => Control::ShowSession(session(*which)),
+            Self::EndSession(which) => Control::EndSession(session(*which)),
+            Self::BackToStart => Control::BackToStart,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -293,7 +314,21 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Act::RemoveCommandLine),
         1 => Just(Act::ConfirmRemove),
         1 => Just(Act::CopyLine),
+        1 => Just(Act::GiveHelp),
+        1 => (0..SESSIONS).prop_map(Act::ShowSession),
+        2 => (0..SESSIONS).prop_map(Act::EndSession),
+        4 => Just(Act::BackToStart),
     ]
+}
+
+fn listed() -> impl Strategy<Value = Input> {
+    let state = prop::sample::select(vec![
+        SessionState::Pending,
+        SessionState::Active,
+        SessionState::Silent,
+        SessionState::Elevated,
+    ]);
+    prop::collection::vec((0..SESSIONS, state), 0..4).prop_map(Input::Listed)
 }
 
 fn presence() -> impl Strategy<Value = Presence> {
@@ -320,6 +355,7 @@ fn input() -> impl Strategy<Value = Input> {
         2 => any::<Option<bool>>().prop_map(Input::CommandLineRemoved),
         1 => any::<Option<bool>>().prop_map(Input::CommandLineIs),
         2 => any::<Option<bool>>().prop_map(Input::Elevation),
+        2 => listed(),
     ]
 }
 
@@ -749,6 +785,7 @@ fn setup() -> RelaySetup {
 fn app(now: Instant, elevated: bool) -> App {
     let relay = Relay {
         host_and_port: Shown::new(),
+        address: Shown::new(),
         has_token: false,
         source: Source::Stored,
     };
@@ -772,6 +809,10 @@ fn app(now: Instant, elevated: bool) -> App {
             },
             version: "0.1.0",
             watch_frames: true,
+            helper_name: None,
+            program: Shipped::Missing,
+            runtime_dir: None,
+            default_label: "me@computer".to_owned(),
         },
         now,
     )
@@ -856,6 +897,13 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
                 None => Elevation::Refused,
             };
             app.report(Report::Elevation(elevation), now)
+        }
+        Input::Listed(found) => {
+            let found = found.iter().map(|(which, state)| Listed {
+                name: session(*which),
+                state: *state,
+            });
+            app.helper(HelperReport::Listed(found.collect()), now)
         }
     }
 }
@@ -1161,6 +1209,17 @@ fn claims_only_what_is_known(inputs: &[(Input, u64)], elevated: bool) -> Result<
                 _ => {}
             }
         }
+        // Back on Start that host is over and done with. What is said from here on is said
+        // as before the first one.
+        if matches!(before, Screen::Ended(_)) && matches!(app.screen(), Screen::Start(_)) {
+            prop_assert!(closed && !failed, "Start before the host was closed");
+            (sent, end_said, never_was) = (false, false, false);
+            (said, cause) = (Said::default(), None);
+            (told, over, late) = (false, false, false);
+            (session, taken_back) = (false, false);
+            (person, window) = (false, false);
+            early = false;
+        }
         if failed {
             prop_assert!(matches!(app.screen(), Screen::Ended(_) | Screen::Closing));
             prop_assert!(!enabled(&app.offers(), Control::NewInvite));
@@ -1354,6 +1413,42 @@ proptest! {
                     prop_assert!(!(runs && live.disconnecting));
                 }
                 other => prop_assert!(!runs, "a host behind {:?}", other),
+            }
+        }
+    }
+
+    /// Judged by what went in and what was ordered, not by what the model thinks of its
+    /// host. Besides, nothing but that press leads from the end to Start, and the
+    /// helper's side looks for sessions only while there is no host.
+    #[test]
+    fn invariant_5_back_to_start_only_when_the_host_is_closed(inputs in inputs(), elevated in any::<bool>()) {
+        let mut now = Instant::now();
+        let mut app = app(now, elevated);
+        // Whether a host was started that nothing has said is closed.
+        let mut open = false;
+        let mut polls = true;
+        for (input, wait) in &inputs {
+            now += Duration::from_millis(*wait);
+            let at_end = matches!(app.screen(), Screen::Ended(_));
+            open &= !matches!(
+                (input, app.screen()),
+                (Input::HostClosed(true), _)
+                    | (Input::StartFailed, Screen::Starting | Screen::Start(_) | Screen::Closing)
+            );
+            for effect in feed(&mut app, input, now) {
+                match effect {
+                    Effect::StartHost => open = true,
+                    Effect::Helper(HelperOrder::Polls(on)) => polls = on,
+                    _ => {}
+                }
+            }
+            if at_end && matches!(app.screen(), Screen::Start(_)) {
+                prop_assert!(matches!(input, Input::Act(Act::BackToStart)), "{:?}", input);
+                prop_assert!(!open, "a host behind Start");
+            }
+            prop_assert!(!(open && polls), "it looks for sessions beside a host");
+            if !open && matches!(app.screen(), Screen::Start(_)) {
+                prop_assert!(polls, "nobody looks for sessions");
             }
         }
     }

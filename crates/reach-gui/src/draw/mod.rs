@@ -260,12 +260,13 @@ impl Pen<'_> {
 
     /// The button of an offered control; nothing for any other.
     fn button(&mut self, ui: &mut Ui, control: Control) {
-        let Some(enabled) = self.offered(control) else {
-            return;
-        };
-        let Some(text) = self.words_of(control) else {
-            return;
-        };
+        self.button_drawn(ui, control);
+    }
+
+    /// The same, and what the toolkit has to say of it.
+    fn button_drawn(&mut self, ui: &mut Ui, control: Control) -> Option<egui::Response> {
+        let enabled = self.offered(control)?;
+        let text = self.words_of(control)?;
         let words = text.in_language(self.language());
         let at = UiBuilder::new().scope_id(Self::id(control));
         let button = ui.scope_builder(at, |ui| look::button(ui, words, control, enabled));
@@ -279,6 +280,7 @@ impl Pen<'_> {
             self.out.extend(does(ui, control));
             self.turn.has_done(ui, control, by);
         }
+        Some(button)
     }
 
     /// What a button says. None for the controls that are no button.
@@ -328,6 +330,10 @@ impl Pen<'_> {
                 }) => Text::Copied,
                 _ => Text::CopyLine,
             },
+            Control::GiveHelp => Text::GiveHelp,
+            Control::ShowSession(_) => Text::ShowSession,
+            Control::EndSession(_) => Text::Disconnect,
+            Control::BackToStart => Text::BackToStart,
             Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
         })
     }
@@ -344,13 +350,14 @@ impl Pen<'_> {
     /// left to right, which is the order the tab key takes.
     fn buttons(&mut self, ui: &mut Ui, left: &[Control], right: &[Control]) {
         ui.horizontal(|ui| {
+            let gap = ui.spacing().item_spacing.x;
             for control in left {
                 self.button(ui, *control);
             }
             let widths = right.iter().map(|control| self.width_of(ui, *control));
-            let taken: f32 = widths.filter(|width| *width > 0.0).map(|w| w + GAP).sum();
+            let taken: f32 = widths.filter(|width| *width > 0.0).map(|w| w + gap).sum();
             // There is none behind the last one.
-            let taken = (taken - GAP).max(0.0);
+            let taken = (taken - gap).max(0.0);
             // Not less than nothing: then they follow the others.
             ui.add_space((ui.available_width() - taken).max(0.0));
             for control in right {
@@ -496,6 +503,10 @@ fn does(ui: &Ui, control: Control) -> Option<Action> {
         Control::RemoveCommandLine => Action::RemoveCommandLine,
         Control::ConfirmRemove => Action::ConfirmRemove,
         Control::CopyLine => Action::CopyLine,
+        Control::GiveHelp => Action::GiveHelp,
+        Control::ShowSession(name) => Action::ShowSession(name),
+        Control::EndSession(name) => Action::EndSession(name),
+        Control::BackToStart => Action::BackToStart,
         Control::PasteFromClipboard => {
             setup::ask_for_the_clipboard(ui);
             return None;

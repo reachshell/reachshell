@@ -75,6 +75,7 @@ pub(crate) fn commands_for(
             Effect::StartHost
             | Effect::Decide(_)
             | Effect::Disconnect
+            | Effect::Helper(_)
             | Effect::CopyInvite(_)
             | Effect::CopyPath(_)
             | Effect::ShowFolder(_)

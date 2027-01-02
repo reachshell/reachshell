@@ -13,7 +13,7 @@
 use std::time::Duration;
 
 use egui::{Event, Id, ImeEvent, Key, PointerButton, Pos2, Ui};
-use reach_app::{Control, Frame, KEYS_AFTER, Screen, Source};
+use reach_app::{Control, Frame, KEYS_AFTER, RelayAtStart, Screen, Source};
 use zeroize::Zeroize as _;
 
 use super::name;
@@ -85,11 +85,13 @@ impl Turn {
             _ => None,
         };
         let relay = match &frame.screen {
-            Screen::Start(start) => {
-                let relay = &start.relay;
-                let how = (relay.has_token, relay.source == Source::Stored);
-                Some(Id::unique((relay.host_and_port.as_str(), how)))
-            }
+            Screen::Start(start) => match &start.relay {
+                RelayAtStart::Ready(relay) => {
+                    let how = (relay.has_token, relay.source == Source::Stored);
+                    Some(Id::unique((relay.host_and_port.as_str(), how)))
+                }
+                RelayAtStart::Missing | RelayAtStart::Problem(_) => None,
+            },
             _ => None,
         };
         let now = ui.input(|input| input.time);
@@ -173,7 +175,7 @@ impl Turn {
         let here_for = began - self.since;
         match control {
             // They take the access away, and wait for nothing.
-            Control::Disconnect | Control::Deny => true,
+            Control::Disconnect | Control::EndSession(_) | Control::Deny => true,
             // The other ways out: not by the double click that brought them, and by
             // any press after it, however fast a person goes on clicking.
             Control::Cancel | Control::Close => !ended.is_some_and(|(_, last)| last.soon),

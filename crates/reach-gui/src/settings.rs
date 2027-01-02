@@ -200,7 +200,7 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
-    use reach_app::{Action, App, CommandLine, Control, Found, Frame, Screen, Text};
+    use reach_app::{Action, App, CommandLine, Control, Found, Frame, RelayAtStart, Screen, Text};
     use tokio::sync::{mpsc, oneshot};
 
     use super::*;
@@ -296,8 +296,13 @@ mod tests {
             .await;
         rig.does(Action::OpenSettings);
         rig.does(Action::ForgetSetup);
-        rig.until("Setup", |screen| matches!(screen, Screen::Setup(_)))
-            .await;
+        rig.until(
+            "Start without a relay",
+            |screen| matches!(screen, Screen::Start(start) if matches!(start.relay, RelayAtStart::Missing)),
+        )
+        .await;
+        rig.does(Action::GetHelp);
+        assert!(!rig.driver.has_host());
         assert!(matches!(store(place.path()).find(), Found::Nothing { .. }));
         assert!(!rig.starts_a_host_if_it_is_let());
     }
@@ -331,10 +336,11 @@ mod tests {
         std::fs::write(program.path().join("reachshell-setup.txt"), &*beside).unwrap();
         rig.does(Action::OpenSettings);
         rig.does(Action::ForgetSetup);
-        rig.until(
-            "Start with the file beside",
-            |screen| matches!(screen, Screen::Start(start) if start.relay.source == Source::BesideProgram),
-        )
+        rig.until("Start with the file beside", |screen| {
+            matches!(screen, Screen::Start(start)
+                if matches!(&start.relay, RelayAtStart::Ready(relay)
+                    if relay.source == Source::BesideProgram))
+        })
         .await;
         rig.does(Action::GetHelp);
         assert!(rig.driver.has_host(), "the driver has no setup");

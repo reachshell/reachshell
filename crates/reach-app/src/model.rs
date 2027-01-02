@@ -17,9 +17,11 @@ use reach_text::{Shown, shown_label, shown_line, shown_name};
 use zeroize::Zeroizing;
 
 use crate::ended::{Did, Heard, Session};
+use crate::helping::{HelperOrder, HelperReport, Helping, SessionName, SessionState, own_label};
 use crate::screen::{
-    ApprovalScreen, CommandLine, EndedScreen, InviteScreen, InviteState, LiveScreen, Note, Problem,
-    Relay, Screen, SearchPath, SettingsScreen, SetupScreen, Source, StartScreen,
+    ApprovalScreen, CommandLine, EndedScreen, GiveHelp, InviteScreen, InviteState, LiveScreen,
+    Note, Problem, Relay, RelayAtStart, Screen, SearchPath, SettingsScreen, SetupScreen, Source,
+    StartScreen,
 };
 use crate::settings::sentence;
 use crate::view::{RowId, Side, View};
@@ -72,6 +74,17 @@ pub enum ShowsFolder {
     Elevated,
 }
 
+/// The command-line program that comes with the app, which every session process is.
+#[derive(Clone, Debug)]
+pub enum Shipped {
+    /// It is here.
+    At(PathBuf),
+    /// It is not beside the app.
+    Missing,
+    /// macOS runs the app from a place that it makes for it and takes away again.
+    Translocated,
+}
+
 /// What the app is started with.
 pub struct Start {
     /// The language of its sentences.
@@ -98,13 +111,21 @@ pub struct Start {
     /// Whether the window can tell a system that does not ask it to draw from a
     /// window that hangs. If not, a session is not ended for want of a frame.
     pub watch_frames: bool,
+    /// What the helper called themselves last, as it was kept.
+    pub helper_name: Option<String>,
+    /// The program that a session is started with.
+    pub program: Shipped,
+    /// Where the sessions of this user are, if the system says so.
+    pub runtime_dir: Option<PathBuf>,
+    /// What the helper is called who never said so.
+    pub default_label: String,
 }
 
 /// A control the window draws. The window draws exactly the offered ones, each
 /// enabled or not as said.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum Control {
-    /// Starts a host, from Start.
+    /// Starts a host, from Start. Without a relay it leads to Setup.
     GetHelp,
     /// Starts another one, from the end screen.
     NewInvite,
@@ -163,6 +184,15 @@ pub enum Control {
     ConfirmRemove,
     /// Copies the line that the person adds to a file of their shell.
     CopyLine,
+    /// The other side: an agent of this person helps somebody else.
+    GiveHelp,
+    /// Shows this session, from Start.
+    ShowSession(SessionName),
+    /// Ends it. Like every "Disconnect" it asks nothing.
+    EndSession(SessionName),
+    /// From the end of a host to Start. It is there on every such screen, and enabled
+    /// once that host is closed.
+    BackToStart,
 }
 
 /// A control, and whether it can be used now.
@@ -262,6 +292,14 @@ pub enum Action {
     ConfirmRemove,
     /// "Copy", of the line.
     CopyLine,
+    /// "Give help".
+    GiveHelp,
+    /// "Show", of this session.
+    ShowSession(SessionName),
+    /// "Disconnect", of this session.
+    EndSession(SessionName),
+    /// "Back to start".
+    BackToStart,
 }
 
 impl Action {
@@ -291,6 +329,10 @@ impl Action {
             Self::RemoveCommandLine => Control::RemoveCommandLine,
             Self::ConfirmRemove => Control::ConfirmRemove,
             Self::CopyLine => Control::CopyLine,
+            Self::GiveHelp => Control::GiveHelp,
+            Self::ShowSession(name) => Control::ShowSession(*name),
+            Self::EndSession(name) => Control::EndSession(*name),
+            Self::BackToStart => Control::BackToStart,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
@@ -334,6 +376,10 @@ impl std::fmt::Debug for Action {
             Self::RemoveCommandLine => "RemoveCommandLine",
             Self::ConfirmRemove => "ConfirmRemove",
             Self::CopyLine => "CopyLine",
+            Self::GiveHelp => "GiveHelp",
+            Self::ShowSession(name) => return write!(f, "ShowSession({})", name.as_str()),
+            Self::EndSession(name) => return write!(f, "EndSession({})", name.as_str()),
+            Self::BackToStart => "BackToStart",
         })
     }
 }
@@ -393,6 +439,8 @@ pub enum Effect {
     },
     /// Put a text of the program's own on the clipboard.
     CopyText(&'static str),
+    /// For the helper's task.
+    Helper(HelperOrder),
     /// Close the window and end the program.
     Exit,
 }
@@ -558,13 +606,17 @@ pub struct App {
     /// The rows of the session that is shown, from its begin.
     view: Option<View>,
     watch: Watch,
+    helping: Helping,
+    /// Whether the helper's task looks for sessions, as it does from its begin on. Not
+    /// beside a host.
+    polls: bool,
 }
 
 impl App {
     /// The app as it is first shown.
     #[must_use]
     pub fn new(start: Start, now: Instant) -> Self {
-        let mut app = Self::with_screen(first_screen(&start), start);
+        let mut app = Self::with_screen(Screen::Start(first_screen(&start)), start);
         app.counts_from = Some(now);
         // The first tick can come after a gap as well.
         app.watch.tick(now);
@@ -587,6 +639,10 @@ impl App {
             search_path: SearchPath::Changed,
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
+            helper_name: None,
+            program: Shipped::Missing,
+            runtime_dir: None,
+            default_label: String::new(),
         };
         Self::with_screen(Screen::AlreadyOpen, start)
     }
@@ -595,6 +651,8 @@ impl App {
         if start.elevated {
             start.command_line = CommandLine::Elevated;
         }
+        // Whoever kept it cleaned nothing.
+        start.helper_name = start.helper_name.and_then(|name| own_label(&name));
         Self {
             language: start.language,
             watch: Watch::new(start.watch_frames),
@@ -614,6 +672,8 @@ impl App {
             heard: Heard::default(),
             end_shown_early: false,
             view: None,
+            helping: Helping::default(),
+            polls: true,
         }
     }
 
@@ -674,15 +734,15 @@ impl App {
         let copy_path = self.path_to_copy().map(|_| offer(Control::CopyPath, true));
         match &self.screen {
             Screen::Closing => {}
-            Screen::Setup(setup) => {
+            Screen::Setup(_) => {
                 offers.extend([
                     offer(Control::SetupField, can_start),
                     offer(Control::PasteFromClipboard, can_start),
                 ]);
-                if setup.replacing {
-                    offers.push(offer(Control::Back, can_look));
-                }
-                offers.push(offer(Control::Continue, can_start));
+                offers.extend([
+                    offer(Control::Back, can_look),
+                    offer(Control::Continue, can_start),
+                ]);
             }
             Screen::Settings(settings) if settings.command_line.is_panel() => {
                 match &settings.command_line {
@@ -735,8 +795,25 @@ impl App {
                 }
                 offers.push(offer(Control::Back, can_look));
             }
-            Screen::Start(_) => {
+            Screen::Start(start) => {
                 offers.push(offer(Control::GetHelp, can_start));
+                if start.give_help == GiveHelp::Offered {
+                    offers.push(offer(Control::GiveHelp, can_change && !self.elevating));
+                }
+                for row in &start.sessions {
+                    let (shows, ends) = match row.state {
+                        SessionState::Pending | SessionState::Active => (true, true),
+                        SessionState::Silent => (false, true),
+                        SessionState::Elevated => (false, false),
+                    };
+                    if shows && !start.elevated {
+                        offers.push(offer(Control::ShowSession(row.name), can_change));
+                    }
+                    if ends {
+                        let enabled = can_change && !row.ending;
+                        offers.push(offer(Control::EndSession(row.name), enabled));
+                    }
+                }
                 if self.start.can_elevate && !self.start.elevated {
                     offers.push(offer(Control::RestartElevated, can_start));
                 }
@@ -775,6 +852,7 @@ impl App {
                     offers.push(offer(Control::Settings, can_look));
                 }
                 offers.extend([
+                    offer(Control::BackToStart, can_change),
                     offer(Control::Close, true),
                     offer(Control::NewInvite, can_start),
                 ]);
@@ -949,7 +1027,13 @@ impl App {
     /// Takes what a person did. Nothing happens if the control it comes from is
     /// not offered or not enabled: whatever the window sends, what it may do is
     /// decided here.
-    pub fn action(&mut self, mut action: Action, now: Instant) -> Vec<Effect> {
+    pub fn action(&mut self, action: Action, now: Instant) -> Vec<Effect> {
+        let mut effects = self.act(action, now);
+        effects.extend(self.looks_for_sessions_again(now));
+        effects
+    }
+
+    fn act(&mut self, mut action: Action, now: Instant) -> Vec<Effect> {
         // Before anything can refuse it: a paste is wiped whether it counts or
         // not. No test can look at memory that was given back.
         let paste = Zeroizing::new(match &mut action {
@@ -967,15 +1051,23 @@ impl App {
             }
         }
         match action {
-            Action::GetHelp | Action::NewInvite => {
-                self.host = HostIs::Running;
-                self.notes.clear();
-                self.heard = Heard::default();
-                self.end_shown_early = false;
-                self.watch.forget();
-                self.show(Screen::Starting);
-                vec![Effect::StartHost]
+            Action::GetHelp | Action::NewInvite => self.get_help(),
+            Action::BackToStart => {
+                self.forget_the_host();
+                let first = self.first_screen();
+                self.show(first);
+                Vec::new()
             }
+            Action::ShowSession(_) | Action::EndSession(_) if self.helping.holds_presses(now) => {
+                Vec::new()
+            }
+            Action::EndSession(name) => {
+                self.helping.ends(name);
+                self.show_sessions(now);
+                Vec::new()
+            }
+            // Their screens are not there yet.
+            Action::GiveHelp | Action::ShowSession(_) => Vec::new(),
             // Of a panel that asks.
             Action::Cancel if matches!(self.screen, Screen::Settings(_)) => {
                 self.show_settings();
@@ -984,7 +1076,8 @@ impl App {
             Action::Cancel => {
                 self.host = HostIs::Ending;
                 self.has_done(Did::Disconnected);
-                self.show(first_screen(&self.start));
+                let first = self.first_screen();
+                self.show(first);
                 vec![Effect::Disconnect]
             }
             Action::CopyInvite => self.copy_invite(now),
@@ -1058,7 +1151,7 @@ impl App {
             Action::LeaveSettings => {
                 let is_within = match &self.screen {
                     Screen::Settings(settings) => settings.command_line.is_panel(),
-                    screen => matches!(screen, Screen::Setup(_)),
+                    screen => matches!(screen, Screen::Setup(setup) if setup.replacing),
                 };
                 if is_within {
                     self.show_settings();
@@ -1069,10 +1162,7 @@ impl App {
                 Vec::new()
             }
             Action::ReplaceSetup => {
-                self.show(Screen::Setup(SetupScreen {
-                    problems: Vec::new(),
-                    replacing: true,
-                }));
+                self.show_setup(true);
                 Vec::new()
             }
             Action::ForgetSetup => {
@@ -1220,8 +1310,88 @@ impl App {
         }
     }
 
+    /// Takes what the helper's task found. While there is a host that changes what is
+    /// known and nothing that is shown.
+    pub fn helper(&mut self, report: HelperReport, now: Instant) -> Vec<Effect> {
+        self.refresh(now);
+        match report {
+            HelperReport::Listed(listed) => self.helping.found(listed),
+        }
+        self.show_sessions(now);
+        Vec::new()
+    }
+
+    /// Brings the list on Start up to date.
+    fn show_sessions(&mut self, now: Instant) {
+        if self.host == HostIs::Absent
+            && let Screen::Start(start) = &mut self.screen
+            && self.helping.show_on(start, now)
+        {
+            self.raise();
+        }
+    }
+
+    /// Has the helper's task go on once both are so, whichever came last: the host is
+    /// gone, and the screen is Start. Until then nothing of it may take the place of
+    /// what is said of the host.
+    fn looks_for_sessions_again(&mut self, now: Instant) -> Vec<Effect> {
+        let on_start = matches!(self.screen, Screen::Start(_));
+        if self.polls || self.host != HostIs::Absent || !on_start {
+            return Vec::new();
+        }
+        self.polls = true;
+        self.show_sessions(now);
+        vec![
+            Effect::Helper(HelperOrder::Polls(true)),
+            Effect::Helper(HelperOrder::List),
+        ]
+    }
+
+    /// Starts a host, or asks for the setup text that it takes.
+    fn get_help(&mut self) -> Vec<Effect> {
+        if !matches!(self.start.setup, SetupAtStart::Ready(_)) {
+            self.show_setup(false);
+            return Vec::new();
+        }
+        self.host = HostIs::Running;
+        self.forget_the_host();
+        self.show(Screen::Starting);
+        let mut effects = vec![Effect::StartHost];
+        if std::mem::take(&mut self.polls) {
+            effects.push(Effect::Helper(HelperOrder::Polls(false)));
+        }
+        effects
+    }
+
+    /// Nothing of the host before is told of the next one, or after it.
+    fn forget_the_host(&mut self) {
+        self.view = None;
+        self.notes.clear();
+        self.heard = Heard::default();
+        self.end_shown_early = false;
+        self.watch.forget();
+    }
+
+    /// Setup, with what is wrong with the file that is there.
+    fn show_setup(&mut self, replacing: bool) {
+        let problems = match &self.start.setup {
+            SetupAtStart::Ready(_) | SetupAtStart::Missing => Vec::new(),
+            SetupAtStart::Problem(problem) => vec![problem.clone()],
+        };
+        self.show(Screen::Setup(SetupScreen {
+            problems,
+            replacing,
+        }));
+    }
+
     /// Takes what came of an effect.
     pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
+        let mut effects = self.take_report(report, now);
+        effects.extend(self.looks_for_sessions_again(now));
+        effects
+    }
+
+    fn take_report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
         self.refresh(now);
         match report {
             Report::StartFailed(error) => match self.screen {
@@ -1538,13 +1708,15 @@ impl App {
         self.raise();
     }
 
-    /// The screen the app starts with, and on Start what was kept for it.
+    /// Start, with what was kept for it.
     fn first_screen(&mut self) -> Screen {
-        let mut screen = first_screen(&self.start);
-        if let Screen::Start(start) = &mut screen {
-            start.problems.append(&mut self.for_start);
-        }
-        screen
+        let (sessions, more) = self.helping.rows();
+        Screen::Start(StartScreen {
+            problems: std::mem::take(&mut self.for_start),
+            sessions,
+            more,
+            ..first_screen(&self.start)
+        })
     }
 
     /// Goes on with what was found after "Forget". If something of the text may still
@@ -1988,24 +2160,24 @@ impl App {
     }
 }
 
-/// Start; or Setup, which has no control that starts a host, as long as there is
-/// no relay to start it with.
-fn first_screen(start: &Start) -> Screen {
-    let problems = match &start.setup {
-        SetupAtStart::Ready(relay) => {
-            return Screen::Start(StartScreen {
-                relay: relay.clone(),
-                elevated: start.elevated,
-                problems: Vec::new(),
-            });
-        }
-        SetupAtStart::Missing => Vec::new(),
-        SetupAtStart::Problem(problem) => vec![problem.clone()],
-    };
-    Screen::Setup(SetupScreen {
-        problems,
-        replacing: false,
-    })
+/// Start, whatever is stored, before anything is known of sessions.
+fn first_screen(start: &Start) -> StartScreen {
+    StartScreen {
+        relay: match &start.setup {
+            SetupAtStart::Ready(relay) => RelayAtStart::Ready(relay.clone()),
+            SetupAtStart::Missing => RelayAtStart::Missing,
+            SetupAtStart::Problem(problem) => RelayAtStart::Problem(problem.clone()),
+        },
+        elevated: start.elevated,
+        give_help: if start.elevated {
+            GiveHelp::Elevated
+        } else {
+            GiveHelp::Offered
+        },
+        sessions: Vec::new(),
+        more: 0,
+        problems: Vec::new(),
+    }
 }
 
 /// What could not be done with the setup text, and what the system said.
@@ -2070,6 +2242,8 @@ mod command_line_tests;
 #[cfg(test)]
 mod elevation_tests;
 #[cfg(test)]
+mod helper_tests;
+#[cfg(test)]
 mod setup_tests;
 
 #[cfg(test)]
@@ -2094,6 +2268,7 @@ pub(crate) mod tests {
             language: Language::En,
             setup: SetupAtStart::Ready(Relay {
                 host_and_port: shown_line("relay.example:443"),
+                address: shown_line("wss://relay.example/path"),
                 has_token: true,
                 source: Source::Stored,
             }),
@@ -2111,6 +2286,10 @@ pub(crate) mod tests {
             search_path: SearchPath::Changed,
             version: "0.1.0",
             watch_frames: true,
+            helper_name: None,
+            program: Shipped::Missing,
+            runtime_dir: None,
+            default_label: "me@computer".to_owned(),
         }
     }
 
@@ -2122,7 +2301,7 @@ pub(crate) mod tests {
         let mut app = at_start(now);
         assert!(matches!(
             app.action(Action::GetHelp, now)[..],
-            [Effect::StartHost]
+            [Effect::StartHost, Effect::Helper(HelperOrder::Polls(false))]
         ));
         app
     }
@@ -2261,9 +2440,12 @@ pub(crate) mod tests {
         app
     }
 
+    /// At Setup, which "Get help" leads to without a relay.
     fn without_setup(now: Instant) -> App {
         let setup = SetupAtStart::Missing;
-        App::new(Start { setup, ..start() }, now)
+        let mut app = App::new(Start { setup, ..start() }, now);
+        nothing(&app.action(Action::GetHelp, now));
+        app
     }
 
     fn at_settings(now: Instant) -> App {
@@ -2507,7 +2689,13 @@ pub(crate) mod tests {
         let mut app = at_start(now);
         assert!(matches!(app.screen(), Screen::Start(start) if !start.elevated));
         let effects = app.action(Action::GetHelp, now);
-        assert!(matches!(effects[..], [Effect::StartHost]), "{effects:?}");
+        assert!(
+            matches!(
+                effects[..],
+                [Effect::StartHost, Effect::Helper(HelperOrder::Polls(false))]
+            ),
+            "{effects:?}"
+        );
         assert!(matches!(app.screen(), Screen::Starting));
         // A second click starts no second host.
         assert!(app.action(Action::GetHelp, now).is_empty());
@@ -2526,6 +2714,8 @@ pub(crate) mod tests {
             (problem, Some(Text::SetupDamaged)),
         ] {
             let mut app = App::new(Start { setup, ..start() }, now);
+            nothing(&app.action(Action::GetHelp, now));
+            assert_eq!(app.host, HostIs::Absent);
             let Screen::Setup(setup) = app.screen() else {
                 panic!("{:?}", app.screen());
             };
@@ -3297,6 +3487,7 @@ pub(crate) mod tests {
                 [
                     (Control::LanguageSwitch, true),
                     (Control::ShowLogFolder, true),
+                    (Control::BackToStart, false),
                     (Control::Close, true),
                     (Control::NewInvite, false),
                 ]

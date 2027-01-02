@@ -108,6 +108,10 @@ impl AppWindow {
             search_path: reach_app::SearchPath::Changed,
             version: env!("CARGO_PKG_VERSION"),
             watch_frames: true,
+            helper_name: None,
+            program: reach_app::Shipped::Missing,
+            runtime_dir: None,
+            default_label: String::new(),
         };
         let app = App::new(start, Instant::now().into_std());
         let hosts = hosts(&app, dir.path());

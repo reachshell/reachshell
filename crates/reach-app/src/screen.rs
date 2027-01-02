@@ -11,6 +11,7 @@ use reach_text::{Shown, shown_line};
 use zeroize::Zeroizing;
 
 use crate::Text;
+use crate::helping::{SessionName, SessionState};
 use crate::model::path;
 
 /// The relay a host would use, as far as a screen may know it: no field can
@@ -19,6 +20,8 @@ use crate::model::path;
 pub struct Relay {
     /// Its host and port.
     pub host_and_port: Shown,
+    /// The whole address, as a helper enters one. It never has the access token.
+    pub address: Shown,
     /// Whether the setup text carries an access token.
     pub has_token: bool,
     /// Where the setup text came from.
@@ -30,6 +33,7 @@ pub struct Relay {
 pub fn relay_of(setup: &RelaySetup, source: Source) -> Relay {
     Relay {
         host_and_port: shown_line(setup.relay.authority()),
+        address: shown_line(setup.relay.as_str()),
         has_token: setup.access_token.is_some(),
         source,
     }
@@ -92,7 +96,7 @@ pub struct Problem {
 /// `Debug` leaves out the invite and the digits that were typed.
 #[derive(Clone, Debug)]
 pub enum Screen {
-    /// There is no usable setup text, and so no relay to start a host with.
+    /// Asks for a setup text, which names the relay to start a host with.
     Setup(SetupScreen),
     /// The settings, which are reached only while there is no host.
     Settings(SettingsScreen),
@@ -121,8 +125,8 @@ pub struct SetupScreen {
     /// Why the setup text that is there, or the one that was pasted last, cannot be
     /// used, or what could not be done with it.
     pub problems: Vec<Problem>,
-    /// Whether another one is in force, which this one is to replace. Then there is
-    /// a way back.
+    /// Whether it was opened from the settings, to put another one in the place of what
+    /// is there. The way back leads to those then, and else to Start.
     pub replacing: bool,
 }
 
@@ -246,13 +250,52 @@ pub enum SearchPath {
 /// Start.
 #[derive(Clone, Debug)]
 pub struct StartScreen {
-    /// The relay a host would use.
-    pub relay: Relay,
+    /// The relay a host or a session would use, or why there is none.
+    pub relay: RelayAtStart,
     /// Whether the app, and so every command, has administrator rights.
     pub elevated: bool,
+    /// Whether this app can give help.
+    pub give_help: GiveHelp,
+    /// The sessions in which the person's agents help, by name. Only some if there are
+    /// very many.
+    pub sessions: Vec<SessionRow>,
+    /// How many more there are.
+    pub more: u64,
     /// What went wrong: with a setup text whose disk answered only when the person had
     /// come here, or with a restart as administrator.
     pub problems: Vec<Problem>,
+}
+
+/// What Start says of the relay.
+#[derive(Clone, Debug)]
+pub enum RelayAtStart {
+    /// This one is used.
+    Ready(Relay),
+    /// None is set up.
+    Missing,
+    /// What names it cannot be used.
+    Problem(Problem),
+}
+
+/// What there is to "Give help".
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GiveHelp {
+    /// The button.
+    Offered,
+    /// Why there is none: a session of an app that runs elevated would run so too, and
+    /// an agent without those rights could not reach it.
+    Elevated,
+}
+
+/// A session on Start.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SessionRow {
+    /// What it is called.
+    pub name: SessionName,
+    /// How it is.
+    pub state: SessionState,
+    /// Whether it was told to end, which is said in the place of the state.
+    pub ending: bool,
 }
 
 /// The time before a helper connects.
@@ -461,6 +504,7 @@ mod tests {
         };
         let relay = relay_of(&setup(Some("a-token-of-a-test")), Source::BesideProgram);
         assert_eq!(relay.host_and_port.as_str(), "relay.example:8443");
+        assert_eq!(relay.address.as_str(), url);
         assert!(relay.has_token);
         assert_eq!(relay.source, Source::BesideProgram);
         assert!(!format!("{relay:?}").contains("a-token"));

@@ -37,8 +37,16 @@ fn app_with(setup: SetupAtStart, now: Instant) -> App {
     App::new(Start { setup, ..start() }, now)
 }
 
+/// At Setup, by way of Start, which "Get help" leads to with this.
+fn at_setup(setup: SetupAtStart, now: Instant) -> App {
+    let mut app = app_with(setup, now);
+    nothing(&app.action(Action::GetHelp, now));
+    assert!(is_setup(&app));
+    app
+}
+
 fn without_one(now: Instant) -> App {
-    app_with(SetupAtStart::Missing, now)
+    at_setup(SetupAtStart::Missing, now)
 }
 
 fn relay_from(source: Source) -> SetupAtStart {
@@ -91,6 +99,35 @@ fn said(problem: &Problem) -> Said<'_> {
     (file, problem.sentence, rows)
 }
 
+/// The relay that Start names.
+#[track_caller]
+fn relay_on_start(app: &App) -> &Relay {
+    match app.screen() {
+        Screen::Start(StartScreen {
+            relay: RelayAtStart::Ready(relay),
+            ..
+        }) => relay,
+        other => panic!("no relay on Start: {other:?}"),
+    }
+}
+
+/// Whether Start says that there is none.
+fn names_no_relay(app: &App) -> bool {
+    matches!(app.screen(), Screen::Start(start) if matches!(start.relay, RelayAtStart::Missing))
+}
+
+/// What Start says of a file that cannot be used.
+#[track_caller]
+fn problem_on_start(app: &App) -> Said<'_> {
+    match app.screen() {
+        Screen::Start(StartScreen {
+            relay: RelayAtStart::Problem(problem),
+            ..
+        }) => said(problem),
+        other => panic!("no problem on Start: {other:?}"),
+    }
+}
+
 fn is_setup(app: &App) -> bool {
     matches!(app.screen(), Screen::Setup(setup) if !setup.replacing)
 }
@@ -139,6 +176,108 @@ fn is_refused(text: &str, sentence: Text) {
     }
 }
 
+/// What there is, each with whether a host can be started with it.
+fn whatever_is_stored() -> [(SetupAtStart, bool); 4] {
+    [
+        (relay_from(Source::Stored), true),
+        (relay_from(Source::BesideProgram), true),
+        (SetupAtStart::Missing, false),
+        (SetupAtStart::Problem(damaged_beside()), false),
+    ]
+}
+
+#[test]
+fn the_app_opens_on_start_whatever_is_stored() {
+    let now = Instant::now();
+    for elevated in [false, true] {
+        for (setup, _) in whatever_is_stored() {
+            let given = format!("{setup:?}");
+            let start = Start {
+                setup,
+                elevated,
+                ..start()
+            };
+            let app = App::new(start, now);
+            let Screen::Start(start) = app.screen() else {
+                panic!("{given}: {:?}", app.screen());
+            };
+            let named = match &start.relay {
+                RelayAtStart::Ready(relay) => format!("Ready({relay:?})"),
+                RelayAtStart::Missing => "Missing".to_owned(),
+                RelayAtStart::Problem(problem) => format!("Problem({problem:?})"),
+            };
+            assert_eq!(named, given);
+            assert_eq!(problems(&app), []);
+            assert_eq!(offer(&app, Control::GetHelp), Some(true));
+            assert_eq!(offer(&app, Control::Settings), Some(true));
+        }
+    }
+}
+
+#[test]
+fn get_help_without_a_relay_leads_to_setup_and_back_leads_to_start() {
+    let now = Instant::now();
+    let mut app = app_with(SetupAtStart::Missing, now);
+    nothing(&app.action(Action::GetHelp, now));
+    assert!(is_setup(&app));
+    assert_eq!(app.host, HostIs::Absent);
+    assert_eq!(problems(&app), []);
+    assert_eq!(offer(&app, Control::Back), Some(true));
+    nothing(&app.action(Action::LeaveSettings, now));
+    assert!(names_no_relay(&app));
+    // From the settings it leads back to those, also without a relay.
+    opens_settings(&mut app, now);
+    nothing(&app.action(Action::ReplaceSetup, now));
+    nothing(&app.action(Action::LeaveSettings, now));
+    settings(&app);
+}
+
+/// The person presses "Get help" again, which keeps the one way to start one.
+#[test]
+fn an_accepted_setup_text_leads_to_start_and_starts_no_host() {
+    let now = Instant::now();
+    for (setup, can_start) in whatever_is_stored() {
+        if can_start {
+            continue;
+        }
+        let mut app = at_setup(setup, now);
+        let effects = app.action(pasted(&text()), now);
+        assert!(matches!(effects[..], [Effect::StoreSetup(_)]));
+        nothing(&app.report(stored(), now));
+        assert_eq!(app.host, HostIs::Absent);
+        assert_eq!(relay_on_start(&app).host_and_port.as_str(), "new.example");
+        let effects = app.action(Action::GetHelp, now);
+        assert!(matches!(effects[..], [Effect::StartHost, ..]));
+    }
+}
+
+#[test]
+fn a_stored_file_that_cannot_be_used_is_named_on_start_and_no_host_starts() {
+    let now = Instant::now();
+    let file = "/config/reachshell/relay_setup";
+    let problem = || Problem {
+        of: Some(SettingsFile::Stored(shown_line(file))),
+        sentence: Text::SettingNotRead,
+        rows: vec![shown_line("permission denied")],
+    };
+    let expected = || (Some(file), Text::SettingNotRead, vec!["permission denied"]);
+    let mut app = app_with(SetupAtStart::Problem(problem()), now);
+    for _ in 0..2 {
+        assert_eq!(problem_on_start(&app), expected());
+        nothing(&app.action(Action::GetHelp, now));
+        // There it is said again, beside what is to be done.
+        assert!(is_setup(&app));
+        assert_eq!(problems(&app), [expected()]);
+        assert_eq!(app.host, HostIs::Absent);
+        nothing(&app.action(Action::LeaveSettings, now));
+    }
+    // There is nothing of the app's to forget.
+    opens_settings(&mut app, now);
+    assert_eq!(offer(&app, Control::ForgetSetup), None);
+    nothing(&app.action(Action::ReplaceSetup, now));
+    assert_eq!(problems(&app), [expected()]);
+}
+
 #[test]
 fn a_pasted_invite_says_it_is_an_invite() {
     is_refused("rs1.AAAA", Text::SetupAnInvite);
@@ -161,7 +300,7 @@ fn an_empty_field_takes_no_reason_away() {
         let mut disk = replacing(now);
         disk.action(pasted(&text()), now);
         disk.report(Report::SetupStored(Err("denied".into())), now);
-        let file = app_with(SetupAtStart::Problem(damaged_beside()), now);
+        let file = at_setup(SetupAtStart::Problem(damaged_beside()), now);
         [invite, disk, file]
     };
     for mut app in reasons() {
@@ -216,20 +355,17 @@ fn a_text_that_counts_is_stored_once_and_then_brings_start() {
         );
         nothing(&app.action(pasted(&text()), now));
         nothing(&app.report(stored(), now));
-        let Screen::Start(start) = app.screen() else {
-            panic!("{:?}", app.screen());
-        };
-        assert_eq!(start.relay.host_and_port.as_str(), "new.example");
-        assert!(start.relay.has_token);
-        assert_eq!(start.relay.source, Source::Stored);
+        let relay = relay_on_start(&app);
+        assert_eq!(relay.host_and_port.as_str(), "new.example");
+        assert!(relay.has_token);
+        assert_eq!(relay.source, Source::Stored);
         assert_eq!(offer(&app, Control::GetHelp), Some(true));
         // Also after the next look at the settings and back.
         app.action(Action::OpenSettings, now);
         let relay = settings(&app).relay.as_ref().unwrap();
         assert_eq!(relay.host_and_port.as_str(), "new.example");
         app.action(Action::LeaveSettings, now);
-        assert!(matches!(app.screen(), Screen::Start(start)
-            if start.relay.host_and_port.as_str() == "new.example"));
+        assert_eq!(relay_on_start(&app).host_and_port.as_str(), "new.example");
     }
 }
 
@@ -402,13 +538,14 @@ fn no_host_starts_with_a_relay_that_start_has_not_named() {
         let SetupAtStart::Ready(relay) = &app.start.setup else {
             panic!("no relay");
         };
-        let Screen::Start(start) = app.screen() else {
-            panic!("{:?}", app.screen());
-        };
-        assert_eq!(start.relay.host_and_port, relay.host_and_port);
-        assert_eq!(start.relay.source, relay.source);
+        let named = relay_on_start(&app);
+        assert_eq!(named.host_and_port, relay.host_and_port);
+        assert_eq!(named.source, relay.source);
         let effects = app.action(Action::GetHelp, now);
-        assert!(matches!(effects[..], [Effect::StartHost]));
+        assert!(matches!(
+            effects[..],
+            [Effect::StartHost, Effect::Helper(HelperOrder::Polls(false))]
+        ));
         refused(&mut app);
     }
 }
@@ -442,49 +579,42 @@ fn a_relay_never_changes_under_a_host() {
 }
 
 #[test]
-fn setup_offers_a_way_back_only_where_there_is_one() {
+fn setup_always_offers_the_way_back_to_where_it_was_opened_from() {
     let now = Instant::now();
     let controls = |app: &App| {
         let offers = app.offers().into_iter();
         offers.map(|one| one.control).collect::<Vec<_>>()
     };
-    let first = [
+    let expected = [
         Control::LanguageSwitch,
         Control::SetupField,
         Control::PasteFromClipboard,
+        Control::Back,
         Control::Continue,
     ];
     let mut app = without_one(now);
-    assert_eq!(controls(&app), first);
+    assert_eq!(controls(&app), expected);
     nothing(&app.action(Action::LeaveSettings, now));
-    assert!(matches!(app.screen(), Screen::Setup(_)));
+    assert!(names_no_relay(&app));
     let mut app = replacing(now);
-    assert_eq!(
-        controls(&app),
-        [
-            Control::LanguageSwitch,
-            Control::SetupField,
-            Control::PasteFromClipboard,
-            Control::Back,
-            Control::Continue,
-        ]
-    );
+    assert_eq!(controls(&app), expected);
     app.action(Action::LeaveSettings, now);
     settings(&app);
 }
 
 #[test]
-fn forget_returns_to_setup() {
+fn forget_ends_on_start_which_says_that_there_is_no_relay() {
     let now = Instant::now();
     let mut app = at_settings(now);
     let effects = app.action(Action::ForgetSetup, now);
     assert!(matches!(effects[..], [Effect::ForgetSetup]), "{effects:?}");
     settings(&app);
     nothing(&app.report(forgotten(SetupAtStart::Missing), now));
-    assert!(is_setup(&app));
+    assert!(names_no_relay(&app));
     assert_eq!(problems(&app), []);
-    assert_eq!(offer(&app, Control::GetHelp), None);
-    // The next one is taken as the first was.
+    // It starts no host, and the next text is taken as the first was.
+    nothing(&app.action(Action::GetHelp, now));
+    assert!(is_setup(&app));
     app.action(pasted(&text()), now);
     app.report(stored(), now);
     assert!(matches!(app.screen(), Screen::Start(_)));
@@ -525,11 +655,9 @@ fn forget_goes_on_with_the_file_beside_and_names_it() {
         beside: vec![open],
     };
     nothing(&app.report(report, now));
-    let Screen::Start(start) = app.screen() else {
-        panic!("{:?}", app.screen());
-    };
-    assert_eq!(start.relay.host_and_port.as_str(), "beside.example");
-    assert_eq!(start.relay.source.text(), Text::FromBesideProgram);
+    let relay = relay_on_start(&app);
+    assert_eq!(relay.host_and_port.as_str(), "beside.example");
+    assert_eq!(relay.source.text(), Text::FromBesideProgram);
     assert_eq!(problems(&app), []);
     app.action(Action::OpenSettings, now);
     assert_eq!(offer(&app, Control::ForgetSetup), None);
@@ -574,8 +702,9 @@ fn forget_names_a_file_beside_that_cannot_be_used() {
     app.action(Action::ForgetSetup, now);
     let setup = SetupAtStart::Problem(damaged_beside());
     nothing(&app.report(forgotten(setup), now));
-    assert!(is_setup(&app));
-    assert_eq!(problems(&app), [(Some(BESIDE), Text::SetupDamaged, vec![])]);
+    let damaged = (Some(BESIDE), Text::SetupDamaged, vec![]);
+    assert_eq!(problem_on_start(&app), damaged);
+    assert_eq!(problems(&app), []);
 }
 
 /// What failed is said, and what is in force is what the disk said and not what was
@@ -591,12 +720,12 @@ fn a_forget_that_fails_says_what_is_so_now() {
         app
     };
     let app = after(SetupAtStart::Missing);
-    assert!(is_setup(&app));
+    assert!(names_no_relay(&app));
     assert_eq!(problems(&app), [failed()]);
     let app = after(SetupAtStart::Problem(damaged_beside()));
-    assert!(is_setup(&app));
     let beside = (Some(BESIDE), Text::SetupDamaged, vec![]);
-    assert_eq!(problems(&app), [failed(), beside]);
+    assert_eq!(problem_on_start(&app), beside);
+    assert_eq!(problems(&app), [failed()]);
     let app = after(relay_from(Source::BesideProgram));
     let relay = settings(&app).relay.as_ref().unwrap();
     assert_eq!(relay.source, Source::BesideProgram);
@@ -667,7 +796,7 @@ fn a_disk_that_is_late_is_said_until_it_answers() {
         app
     };
     let first = || {
-        let mut app = app_with(SetupAtStart::Missing, begin);
+        let mut app = without_one(begin);
         app.action(pasted(&text()), begin);
         app
     };
@@ -762,8 +891,7 @@ fn an_answer_that_comes_late_counts() {
         };
         let mut app = storing();
         nothing(&app.report(stored(), now));
-        assert!(matches!(app.screen(), Screen::Start(start)
-            if start.relay.host_and_port.as_str() == "new.example"));
+        assert_eq!(relay_on_start(&app).host_and_port.as_str(), "new.example");
         assert_eq!(offer(&app, Control::GetHelp), Some(true));
         let mut app = storing();
         nothing(&app.report(Report::SetupStored(Err("denied".into())), now));
@@ -780,7 +908,7 @@ fn an_answer_that_comes_late_counts() {
         };
         let mut app = forgetting();
         nothing(&app.report(forgotten(SetupAtStart::Missing), now));
-        assert!(is_setup(&app));
+        assert!(names_no_relay(&app));
         let mut app = forgetting();
         nothing(&app.report(not_forgotten("denied", relay_from(Source::Stored)), now));
         let expected = (None, Text::SetupNotForgotten, vec!["denied"]);
@@ -826,10 +954,12 @@ fn a_stored_problem_names_file_and_reason_on_rows_of_their_own() {
         file: "/config/reachshell/relay_setup".into(),
         why: crate::Unusable::Io(std::io::ErrorKind::PermissionDenied),
     };
-    let app = app_with(found.at_start().0, now);
     let file = Some("/config/reachshell/relay_setup");
-    let expected = (file, Text::SettingNotRead, vec!["permission denied"]);
-    assert_eq!(problems(&app), [expected]);
+    let expected = || (file, Text::SettingNotRead, vec!["permission denied"]);
+    let app = app_with(found.at_start().0, now);
+    assert_eq!(problem_on_start(&app), expected());
+    let app = at_setup(found.at_start().0, now);
+    assert_eq!(problems(&app), [expected()]);
 }
 
 #[test]

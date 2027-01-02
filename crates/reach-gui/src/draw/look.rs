@@ -177,11 +177,12 @@ pub(super) fn page(ui: &Ui) -> Rect {
 pub(super) fn button(ui: &mut Ui, words: &str, control: Control, enabled: bool) -> Response {
     let fill = match control {
         Control::GetHelp
+        | Control::GiveHelp
         | Control::CopyInvite
         | Control::Allow
         | Control::NewInvite
         | Control::Continue => Some(BLUE),
-        Control::Disconnect => Some(DARK_RED),
+        Control::Disconnect | Control::EndSession(_) => Some(DARK_RED),
         _ => None,
     };
     let height = if control == Control::CopyPath {

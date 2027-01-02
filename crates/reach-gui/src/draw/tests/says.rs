@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
 
 use crate::draw::scripted::{
-    DENIED, LINE, SHIPPED, TARGET, ask, connecting, ended, every_screen, files_stay, invite_ends,
-    invited, live, longest_labels, relay_fails, started, with_digits,
+    DENIED, LINE, SESSION, SHIPPED, TARGET, UNUSABLE_FILE, ask, connecting, ended, every_screen,
+    files_stay, invite_ends, invited, live, longest_labels, relay_fails, started, with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -148,7 +148,8 @@ fn end(first: Vec<Says>, commands: Says, broken_off: bool, no_other: bool) -> Ve
     if no_other {
         says.push(S(Text::NoOtherInvite));
     }
-    says.extend([S(Text::ShowLogFolder), S(Text::Close), S(Text::NewInvite)]);
+    says.extend([S(Text::ShowLogFolder), S(Text::BackToStart)]);
+    says.extend([S(Text::Close), S(Text::NewInvite)]);
     says
 }
 
@@ -236,14 +237,30 @@ fn usual_relay() -> [Says; 3] {
 }
 
 fn start(rights: Text) -> Vec<Says> {
-    let mut says = vec![
-        S(Text::StartHeading),
-        S(Text::GetHelp),
-        S(Text::GetHelpAbout),
-    ];
-    says.extend(usual_relay());
-    says.extend([S(Text::GetHelp), S(rights), S(Text::Settings)]);
+    start_with(usual_relay().into(), rights, vec![])
+}
+
+/// Start with this said of the relay, and this below the cards.
+fn start_with(relay: Vec<Says>, rights: Text, sessions: Vec<Says>) -> Vec<Says> {
+    let mut says = vec![S(Text::StartHeading)];
+    says.extend(relay);
+    says.extend([S(Text::GetHelp), S(Text::GetHelpAbout), S(Text::GetHelp)]);
+    says.push(S(Text::GiveHelp));
+    if rights == Text::RunningAsAdministrator {
+        says.push(S(Text::GiveHelpElevated));
+    } else {
+        says.extend([S(Text::GiveHelpAbout), S(Text::GiveHelp)]);
+    }
+    says.extend(sessions);
+    says.extend([S(rights), S(Text::Settings)]);
     says
+}
+
+/// The same with one session, which is so, and these buttons beside it.
+fn start_with_a_session(rights: Text, state: Text, buttons: &[Text]) -> Vec<Says> {
+    let mut sessions = vec![S(Text::SessionsHeading), Is(SESSION), S(state)];
+    sessions.extend(buttons.iter().map(|button| S(*button)));
+    start_with(usual_relay().into(), rights, sessions)
 }
 
 fn can_restart() -> Vec<Says> {
@@ -252,19 +269,16 @@ fn can_restart() -> Vec<Says> {
     says
 }
 
-fn setup(replaces: bool) -> Vec<Says> {
-    let mut says = vec![
+fn setup() -> Vec<Says> {
+    vec![
         S(Text::SetupHeading),
         S(Text::SetupIntro),
         S(Text::SetupFieldHint),
         S(Text::PasteFromClipboard),
         S(Text::SetupNote),
-    ];
-    if replaces {
-        says.push(S(Text::Back));
-    }
-    says.push(S(Text::Continue));
-    says
+        S(Text::Back),
+        S(Text::Continue),
+    ]
 }
 
 fn settings(relay: [Says; 3], stored: bool) -> Vec<Says> {
@@ -324,9 +338,8 @@ fn is_set_up(copy: Text) -> Vec<Says> {
 /// The table.
 fn has_to_say(name: &str) -> Vec<Says> {
     match name {
-        "Setup" => setup(false),
-        "Setup, replacing" | "Setup, the disk is asked" => setup(true),
-        "Setup, the disk is late" => late(setup(true)),
+        "Setup" | "Setup, replacing" | "Setup, the disk is asked" => setup(),
+        "Setup, the disk is late" => late(setup()),
         "Settings" | "Settings, the disk is asked" => settings(usual_relay(), true),
         "Settings, the disk is late" => late(settings(usual_relay(), true)),
         "Settings, beside" => {
@@ -400,6 +413,43 @@ fn has_to_say(name: &str) -> Vec<Says> {
             says.splice(1..1, [S(Text::RestartFailed), Is(DENIED)]);
             says
         }
+        "Start, no relay" => start_with(vec![S(Text::NoRelayYet)], Text::RunningAsUser, vec![]),
+        "Start, an unusable file" => {
+            let file = vec![
+                Is(UNUSABLE_FILE),
+                S(Text::SettingNotRead),
+                Is("permission denied"),
+            ];
+            start_with(file, Text::RunningAsUser, vec![])
+        }
+        "Start, a session" => start_with_a_session(
+            Text::RunningAsUser,
+            Text::SessionConnected,
+            &[Text::ShowSession, Text::Disconnect],
+        ),
+        "Start, a session that waits" => start_with_a_session(
+            Text::RunningAsUser,
+            Text::SessionWaits,
+            &[Text::ShowSession, Text::Disconnect],
+        ),
+        "Start, a silent session" => start_with_a_session(
+            Text::RunningAsUser,
+            Text::SessionSilent,
+            &[Text::Disconnect],
+        ),
+        "Start, an elevated session" => {
+            start_with_a_session(Text::RunningAsUser, Text::SessionElevated, &[])
+        }
+        "Start, a session being ended" => start_with_a_session(
+            Text::RunningAsUser,
+            Text::SessionBeingEnded,
+            &[Text::ShowSession, Text::Disconnect],
+        ),
+        "Start, elevated, a session" => start_with_a_session(
+            Text::RunningAsAdministrator,
+            Text::SessionConnected,
+            &[Text::Disconnect],
+        ),
         "Start, a problem" => {
             let mut says = start(Text::RunningAsUser);
             says.insert(1, S(Text::StartRunner));
@@ -456,7 +506,7 @@ fn has_to_say(name: &str) -> Vec<Says> {
         "Ended" => end(helper_ended(), one_stopped(), true, false),
         "Ended, elevated" => {
             let mut says = end(helper_ended(), one_stopped(), true, false);
-            let buttons = says.len() - 3;
+            let buttons = says.len() - 4;
             says.splice(buttons..buttons, not_opened());
             says
         }
@@ -465,7 +515,7 @@ fn has_to_say(name: &str) -> Vec<Says> {
             let mut first = helper_ended();
             first.splice(2..2, [Is("/logs"), Is("it is gone")]);
             let mut says = end(first, one_stopped(), true, false);
-            let buttons = says.len() - 3;
+            let buttons = says.len() - 4;
             says.splice(buttons..buttons, no_folder());
             says
         }
@@ -480,6 +530,7 @@ fn has_to_say(name: &str) -> Vec<Says> {
             S(Text::SpentExpired),
             S(Text::NobodyHadAccess),
             S(Text::ShowLogFolder),
+            S(Text::BackToStart),
             S(Text::Close),
             S(Text::NewInvite),
         ],
@@ -489,6 +540,7 @@ fn has_to_say(name: &str) -> Vec<Says> {
             S(Text::NobodyHadAccess),
             S(Text::ShowLogFolder),
             S(Text::Settings),
+            S(Text::BackToStart),
             S(Text::Close),
             S(Text::NewInvite),
         ],

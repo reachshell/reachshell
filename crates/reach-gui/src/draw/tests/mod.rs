@@ -13,6 +13,7 @@ mod says;
 mod setup;
 mod shape;
 mod size;
+mod start;
 mod turn;
 
 use egui::{Event, Key, Modifiers};

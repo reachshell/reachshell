@@ -18,7 +18,8 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    App, CLOSE_TIMEOUT, CommandLine, Driver, Hosts, Language, RealHosts, SetupAtStart, Start, Store,
+    App, CLOSE_TIMEOUT, CommandLine, Driver, Hosts, Language, RealHosts, SetupAtStart, Shipped,
+    Start, Store,
 };
 use reach_proto::setup::RelaySetup;
 use tokio::runtime::Runtime;
@@ -198,6 +199,7 @@ fn first(
         language,
         beside,
         command_line,
+        helper_name: store.helper_name(),
         ..start(setup, log_folder)
     };
     (App::new(start, Instant::now()), found.into_setup())
@@ -272,6 +274,11 @@ fn start(setup: SetupAtStart, log_folder: PathBuf) -> Start {
         search_path: platform::search_path(),
         version: env!("CARGO_PKG_VERSION"),
         watch_frames: true,
+        helper_name: None,
+        // Nobody looks for the two yet.
+        program: Shipped::Missing,
+        runtime_dir: None,
+        default_label: reach_app::default_label(),
     }
 }
 
@@ -375,7 +382,7 @@ pub mod testing {
 
 #[cfg(test)]
 mod tests {
-    use reach_app::{Action, Screen, Text};
+    use reach_app::{Action, RelayAtStart, Screen, Text};
 
     use super::*;
     use crate::draw::scripted::{NeverStarted, Script, scripted_host, setup, started};
@@ -558,7 +565,8 @@ mod tests {
         };
 
         let (app, found) = begins(&store, Instance::CannotLock);
-        assert!(matches!(app.screen(), Screen::Setup(setup) if setup.problems.is_empty()));
+        assert!(matches!(app.screen(), Screen::Start(start)
+            if matches!(start.relay, RelayAtStart::Missing)));
         assert_eq!(app.language(), Language::En);
         assert!(found.is_none());
 

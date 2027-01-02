@@ -345,6 +345,8 @@ impl Shared {
                         Told::Starting => {}
                         Told::Nobody => further.extend(closed(&mut model.app)),
                     },
+                    // Nobody takes it yet.
+                    Effect::Helper(_) => {}
                     Effect::CopyInvite(_)
                     | Effect::CopyPath(_)
                     | Effect::CopyText(_)

@@ -130,8 +130,8 @@ impl Window {
                 }
                 // Among the commands above.
                 Effect::RaiseWindow => {}
-                // The driver's own.
-                Effect::StartHost | Effect::Decide(_) | Effect::Disconnect => {}
+                // The driver's own, and the helper's task's, which never come here.
+                Effect::StartHost | Effect::Decide(_) | Effect::Disconnect | Effect::Helper(_) => {}
             }
         }
     }

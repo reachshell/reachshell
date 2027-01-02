@@ -113,7 +113,13 @@ fn a_refused_prompt_leaves_the_app_as_it_was() {
     assert!(at_start_screen(&app).problems.is_empty());
     assert_eq!(app.offers(), before.offers());
     let effects = app.action(Action::GetHelp, now);
-    assert!(matches!(effects[..], [Effect::StartHost]), "{effects:?}");
+    assert!(
+        matches!(
+            effects[..],
+            [Effect::StartHost, Effect::Helper(HelperOrder::Polls(false))]
+        ),
+        "{effects:?}"
+    );
 }
 
 #[test]

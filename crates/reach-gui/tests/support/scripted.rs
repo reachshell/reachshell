@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Beside, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found, Hosts,
-    KEYS_AFTER, Language, Removed, Report, SearchPath, SetUp, SetupAtStart, Source, Start, Text,
-    Unusable, relay_of,
+    Action, App, Beside, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found,
+    HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report, SearchPath, SessionName,
+    SessionState, SetUp, SetupAtStart, Shipped, Source, Start, Text, Unusable, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -64,10 +64,77 @@ pub(crate) fn not_restarted(language: Language, why: &str) -> App {
     app
 }
 
-/// Without a setup text.
-pub(crate) fn setting_up(language: Language) -> App {
+/// The app at Start without a setup text.
+pub(crate) fn without_a_relay(language: Language) -> App {
     let beside = Beside::Absent;
     with_found(language, &Found::Nothing { beside })
+}
+
+/// The app at Start with a stored file that it cannot read.
+pub(crate) fn with_an_unusable_file(language: Language) -> App {
+    let why = Unusable::Io(std::io::ErrorKind::PermissionDenied);
+    let file = UNUSABLE_FILE.into();
+    with_found(language, &Found::StoredUnusable { file, why })
+}
+
+/// That file.
+pub(crate) const UNUSABLE_FILE: &str = "/config/reachshell/relay_setup";
+
+/// At Setup, which "Get help" leads to there.
+pub(crate) fn setting_up(language: Language) -> App {
+    asked_for_help(without_a_relay(language))
+}
+
+fn asked_for_help(mut app: App) -> App {
+    app.action(Action::GetHelp, Instant::now());
+    app
+}
+
+/// These sessions were found.
+pub(crate) fn finds(app: &mut App, sessions: &[(&str, SessionState)], now: Instant) {
+    let listed = sessions.iter().map(|&(name, state)| Listed {
+        name: SessionName::parse(name).unwrap(),
+        state,
+    });
+    app.helper(HelperReport::Listed(listed.collect()), now);
+}
+
+/// Start with these on its list.
+pub(crate) fn with_sessions(
+    language: Language,
+    elevated: bool,
+    sessions: &[(&str, SessionState)],
+) -> App {
+    let mut app = started(language, elevated);
+    finds(&mut app, sessions, Instant::now());
+    app
+}
+
+/// A session with a name of the length that most have.
+pub(crate) const SESSION: &str = "anna-3fa9";
+
+fn with_a_session_in_each_state(language: Language) -> Vec<(&'static str, App)> {
+    let with = |elevated, state| with_sessions(language, elevated, &[(SESSION, state)]);
+    let mut ending = with(false, SessionState::Active);
+    let name = SessionName::parse(SESSION).unwrap();
+    ending.action(Action::EndSession(name), Instant::now() + KEYS_AFTER);
+    vec![
+        ("Start, a session", with(false, SessionState::Active)),
+        (
+            "Start, a session that waits",
+            with(false, SessionState::Pending),
+        ),
+        ("Start, a silent session", with(false, SessionState::Silent)),
+        (
+            "Start, an elevated session",
+            with(false, SessionState::Elevated),
+        ),
+        ("Start, a session being ended", ending),
+        (
+            "Start, elevated, a session",
+            with(true, SessionState::Active),
+        ),
+    ]
 }
 
 /// The app that found this.
@@ -170,11 +237,13 @@ pub(crate) fn setup_with_each_problem(language: Language, file: &str) -> Vec<App
     };
     for why in whys() {
         let file = file.into();
-        apps.push(with_found(language, &Found::StoredUnusable { file, why }));
+        let found = Found::StoredUnusable { file, why };
+        apps.push(asked_for_help(with_found(language, &found)));
     }
     for why in whys() {
         let beside = Beside::Unusable(why);
-        apps.push(with_found(language, &Found::Nothing { beside }));
+        let found = Found::Nothing { beside };
+        apps.push(asked_for_help(with_found(language, &found)));
     }
     apps
 }
@@ -388,6 +457,10 @@ fn at_start(language: Language, elevated: bool) -> Start {
         search_path: BY_HAND,
         version: "0.1.0",
         watch_frames: true,
+        helper_name: None,
+        program: Shipped::Missing,
+        runtime_dir: None,
+        default_label: "me@computer".to_owned(),
     }
 }
 
@@ -681,6 +754,8 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ),
         ("Start", started(language, false)),
         ("Start, the disk is late", late_at_start),
+        ("Start, no relay", without_a_relay(language)),
+        ("Start, an unusable file", with_an_unusable_file(language)),
         ("Start, elevated", started(language, true)),
         ("Start, can be restarted", can_restart(language)),
         ("Start, being restarted", restarting(language)),
@@ -710,6 +785,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Ended, the relay refused", refused_by_the_relay(language)),
         ("Already open", App::already_open(language)),
     ];
+    screens.extend(with_a_session_in_each_state(language));
     screens.extend(command_line(language));
     screens
 }

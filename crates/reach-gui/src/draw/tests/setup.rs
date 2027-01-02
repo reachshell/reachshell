@@ -2,7 +2,9 @@
 //! settings.
 
 use egui::{Event, ImeEvent, Key, Modifiers, ViewportCommand};
-use reach_app::{Action, App, Control, Language, Problem, Screen, Source, Text, fill};
+use reach_app::{
+    Action, App, Control, Language, Problem, RelayAtStart, Screen, Source, Text, fill,
+};
 use reach_proto::limits::MAX_SETUP_TEXT_LEN;
 use reach_proto::setup::RelaySetup;
 
@@ -395,7 +397,7 @@ fn words_of(problem: &Problem, language: Language) -> Vec<String> {
 
 /// All of this text is in sight, once.
 #[track_caller]
-fn is_whole(window: &Window, words: &str) {
+pub(super) fn is_whole(window: &Window, words: &str) {
     let text = window.text(words);
     let sight = text.clip.intersect(Window::window_rect());
     assert!(sight.contains_rect(text.rect), "{words} is cut off");
@@ -635,8 +637,11 @@ fn get_help_waits_when_the_relay_that_start_names_changes() {
         let Screen::Start(start) = window.screen() else {
             panic!("not Start");
         };
-        assert_eq!(start.relay.host_and_port.as_str(), "relay.example.org");
-        assert!(start.relay.has_token && start.relay.source == Source::Stored);
+        let RelayAtStart::Ready(named) = &start.relay else {
+            panic!("no relay");
+        };
+        assert_eq!(named.host_and_port.as_str(), "relay.example.org");
+        assert!(named.has_token && named.source == Source::Stored);
         let at = window.control(get_help).rect.center();
         let answered = |app: &mut App, now| {
             let setup = setup_for(relay, has_token);
@@ -644,7 +649,10 @@ fn get_help_waits_when_the_relay_that_start_names_changes() {
             let Screen::Start(start) = next.screen() else {
                 panic!("not Start");
             };
-            let setup = reach_app::SetupAtStart::Ready(start.relay.clone());
+            let RelayAtStart::Ready(relay) = start.relay.clone() else {
+                panic!("no relay");
+            };
+            let setup = reach_app::SetupAtStart::Ready(relay);
             let report = reach_app::Report::SetupForgotten {
                 failed: None,
                 setup,
@@ -848,8 +856,11 @@ fn how(app: &App) -> String {
         panic!("not Start");
     };
     let language = app.language();
-    let access = start.relay.access().in_language(language);
-    let source = start.relay.source.text().in_language(language);
+    let RelayAtStart::Ready(relay) = &start.relay else {
+        panic!("no relay");
+    };
+    let access = relay.access().in_language(language);
+    let source = relay.source.text().in_language(language);
     format!("{access} \u{b7} {source}")
 }
 

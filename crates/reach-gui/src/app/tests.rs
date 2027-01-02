@@ -664,7 +664,10 @@ async fn a_pasted_setup_text_is_stored_and_start_names_its_relay() {
     let Screen::Start(start) = first.rig.screen() else {
         panic!("not Start");
     };
-    assert_eq!(start.relay.host_and_port.as_str(), "relay.example.org:8443");
+    let reach_app::RelayAtStart::Ready(relay) = &start.relay else {
+        panic!("no relay");
+    };
+    assert_eq!(relay.host_and_port.as_str(), "relay.example.org:8443");
     let names_it = |node: &egui_kittest::Node<'_>| {
         use egui_kittest::kittest::NodeT as _;
         node.accesskit_node().value().as_deref() == Some("relay.example.org:8443")
