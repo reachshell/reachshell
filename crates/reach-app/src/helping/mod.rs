@@ -19,7 +19,7 @@ mod sentence;
 mod state;
 mod which_log;
 
-pub use helpers::{Helpers, NamedLog, Wanted};
+pub use helpers::{Helpers, LogAnswer, NamedLog, Wanted};
 pub use name::SessionName;
 pub(crate) use name::{name_to_come, own_label};
 pub use real::{RealHelpers, sentence_runtime_dir};
@@ -54,8 +54,7 @@ const ID_CHARS_AGAIN: usize = 8;
 /// How much of a log is read for its first line, in bytes. What a session process writes
 /// there is much shorter.
 const FIRST_LINE_READ: usize = 64 * 1024;
-/// The most that is read of a log at once, in bytes.
-const LOG_READ_AT_ONCE: usize = 16 * 1024 * 1024;
-/// The most that is read of a log to know whether it is that of a session, in bytes. It is
-/// kept in memory until it is known, and a session with a longer log has no work view.
-const LOG_LOOKED_AT: usize = 4 * LOG_READ_AT_ONCE;
+/// The most that is checked of a log in one step, in bytes. To know whether it is that of a
+/// session there is one step: a session whose log is longer when it is first looked at has
+/// no work view.
+const LOG_LOOKED_AT: u64 = 64 * 1024 * 1024;

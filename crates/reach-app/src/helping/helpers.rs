@@ -21,7 +21,7 @@ use super::SessionName;
 /// its doc comment names, or none.
 pub trait Helpers: Send + Sync + 'static {
     /// A log that was found, and is held open.
-    type Log: Send;
+    type Log: Send + 'static;
 
     /// The sessions of this user that have a process. None also if they cannot be
     /// listed. It can take as long as the disk does.
@@ -66,29 +66,30 @@ pub trait Helpers: Send + Sync + 'static {
     /// The note that the last session of this name left. It stays.
     fn read_note(&self, name: SessionName) -> Option<(ErrorKind, String)>;
 
-    /// Which log the session process says is its own. None if it names none: there is no
-    /// answer, it cannot say, or it is of a version that does not know the question. Over
-    /// within the time limits of a request.
+    /// Which log the session process says is its own. Over within the time limits of a
+    /// request.
     ///
     /// What it says is a claim: a log is taken by [`Helpers::open_log`] alone.
-    fn named_log(&self, name: SessionName) -> impl Future<Output = Option<NamedLog>> + Send;
+    fn named_log(&self, name: SessionName) -> impl Future<Output = LogAnswer> + Send;
 
     /// Opens the log that a session process named, if it is the one that process wrote and
     /// that of the wanted session. Else there is none, and nothing else is looked for. To
-    /// know it, it reads and verifies all that was named, by 64 MiB at most: of a longer log
-    /// there is none.
+    /// know it, it reads and verifies all that was named, and keeps none of it. Of a log
+    /// longer than 64 MiB there is none.
     fn open_log(&self, named: &NamedLog, wanted: &Wanted) -> Option<Self::Log>;
 
-    /// Reads on in a log, by 16 MiB at most. True if its end was reached. What was read to
-    /// know the log comes first, also in pieces of no more than that.
+    /// Reads on in a log as far as its process has just named it, and adds no record behind
+    /// that to `out`. A call checks 64 MiB at most, or adds a piece of about 16 MiB at most.
+    /// True if all that was named has been added.
     ///
     /// # Errors
     ///
-    /// As [`Following::read_more`](reach_audit::Following::read_more). The records before
-    /// the error are in `out`.
+    /// If a line does not verify or the log is not as it was named. Nothing was added then,
+    /// and nothing more is read.
     fn read_log(
         &self,
         log: &mut Self::Log,
+        named: &NamedLog,
         out: &mut Vec<(u64, Record)>,
     ) -> Result<bool, FollowError>;
 
@@ -114,6 +115,19 @@ pub enum Wanted {
         /// The verification code that its process gives.
         code: [u8; 6],
     },
+}
+
+/// What a session process says when it is asked for its log.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogAnswer {
+    /// This one.
+    Is(NamedLog),
+    /// Nothing now: it is busy, did not answer in time, is gone, or has no log yet. It can
+    /// be asked again.
+    NotNow,
+    /// None, whenever it is asked: it cannot say, or is of a version that does not know the
+    /// question.
+    None,
 }
 
 /// A log as a session process names it.

@@ -14,7 +14,7 @@ use reach_client::{Checked, blocking, check_relay};
 use reach_proto::setup::RelaySetup;
 use zeroize::Zeroizing;
 
-use super::helpers::{Helpers, NamedLog, Wanted};
+use super::helpers::{Helpers, LogAnswer, NamedLog, Wanted};
 use super::which_log::LogFile;
 use super::{SessionName, own_label};
 use crate::platform;
@@ -190,9 +190,11 @@ impl Helpers for RealHelpers {
         self.readable()?.sockets.read_note(name.as_str())
     }
 
-    async fn named_log(&self, name: SessionName) -> Option<NamedLog> {
+    async fn named_log(&self, name: SessionName) -> LogAnswer {
         // What is not to be read needs no name.
-        self.readable()?;
+        if self.readable().is_none() {
+            return LogAnswer::None;
+        }
         named_in(self.ask(name, Request::Log).await)
     }
 
@@ -204,9 +206,10 @@ impl Helpers for RealHelpers {
     fn read_log(
         &self,
         log: &mut LogFile,
+        named: &NamedLog,
         out: &mut Vec<(u64, Record)>,
     ) -> Result<bool, FollowError> {
-        log.read(out)
+        log.read(named, out)
     }
 
     fn log_path(&self, log: &LogFile) -> PathBuf {
@@ -249,21 +252,32 @@ fn approval_in(reply: Result<Reply, IpcError>) -> Result<(), (ErrorKind, String)
     }
 }
 
-fn named_in(reply: Result<Reply, IpcError>) -> Option<NamedLog> {
+fn named_in(reply: Result<Reply, IpcError>) -> LogAnswer {
     match reply {
         Ok(Reply::Log {
             path,
             records,
             last_line,
             closed,
-        }) => Some(NamedLog {
+        }) => LogAnswer::Is(NamedLog {
             path: path.into(),
             records,
             last_line,
             closed,
         }),
-        // There is none yet, or the process does not know the question or cannot say.
-        Ok(_) | Err(_) => None,
+        Ok(
+            Reply::NoLogYet
+            | Reply::Error {
+                // It is over, or has no place for the question.
+                kind: ErrorKind::Busy | ErrorKind::NotActive | ErrorKind::Lost,
+                ..
+            },
+        )
+        | Err(IpcError::NoSession | IpcError::Unreached | IpcError::Lost | IpcError::Io(_)) => {
+            LogAnswer::NotNow
+        }
+        // It does not know the question, cannot say, or says what is no answer.
+        Ok(_) | Err(_) => LogAnswer::None,
     }
 }
 
@@ -291,8 +305,8 @@ mod tests {
     }
 
     /// Nothing is there, and nothing that could be made out of it.
-    async fn has_nothing(helpers: &RealHelpers) {
-        assert_eq!(helpers.named_log(name()).await, None);
+    async fn has_nothing(helpers: &RealHelpers, no_log: LogAnswer) {
+        assert_eq!(helpers.named_log(name()).await, no_log);
         assert!(helpers.list().await.is_empty());
         let status = helpers.status(name()).await;
         assert!(matches!(status, Err(IpcError::NoSession)), "{status:?}");
@@ -319,7 +333,7 @@ mod tests {
         for (config, state) in [(None, some), (some, None), (None, None)] {
             let program = Some(dir.path().join("reachshell"));
             let helpers = RealHelpers::new(program, config, state, None, false);
-            has_nothing(&helpers).await;
+            has_nothing(&helpers, LogAnswer::None).await;
             assert_eq!(
                 why_no_start(&helpers).await.to_string(),
                 "the system does not say where the home directory is"
@@ -355,7 +369,7 @@ mod tests {
         let helpers = over(dir.path().join("reachshell"), dir.path());
         let why = why_no_start(&helpers).await;
         assert_eq!(why.kind(), io::ErrorKind::NotFound, "{why}");
-        has_nothing(&helpers).await;
+        has_nothing(&helpers, LogAnswer::NotNow).await;
     }
 
     #[test]
@@ -423,7 +437,7 @@ mod tests {
         let mut found = helpers.open_log(&named, &wanted).expect("it is there");
         assert_eq!(helpers.log_path(&found), log);
         let mut out = Vec::new();
-        while !helpers.read_log(&mut found, &mut out).unwrap() {}
+        while !helpers.read_log(&mut found, &named, &mut out).unwrap() {}
         assert_eq!(out, [(7, opening)]);
 
         helpers.elevated = true;
@@ -460,7 +474,8 @@ mod tests {
     }
 
     /// Over the socket: a process of an earlier version answers that it does not know the
-    /// question, and what has no usable path or hash is no answer.
+    /// question, and what has no usable path or hash is no answer. Neither changes by
+    /// asking again, and what only lasts for a moment is told apart from it.
     #[cfg(unix)]
     #[tokio::test]
     async fn only_a_session_process_that_names_its_log_has_one() {
@@ -482,28 +497,34 @@ mod tests {
             })
             .unwrap()
         };
-        let unknown = Reply::Error {
-            kind: ErrorKind::BadRequest,
-            message: "unknown".to_owned(),
+        let error = |kind| {
+            let message = "why".to_owned();
+            encode(&Reply::Error { kind, message }).unwrap()
         };
         let mut not_unicode = log("/logs/a.jsonl");
         let at = not_unicode.iter().position(|byte| *byte == b'/').unwrap();
         not_unicode[at + 1] = 0xff;
-        let answers = vec![
-            log("/logs/a.jsonl"),
-            encode(&Reply::NoLogYet).unwrap(),
-            encode(&unknown).unwrap(),
-            encode(&Reply::Done).unwrap(),
-            log(""),
-            log(&"a".repeat(1 << 16)),
-            not_unicode,
-            Vec::new(),
-        ];
+        let (none, not_now) = (LogAnswer::None, LogAnswer::NotNow);
+        let (answers, said): (Vec<_>, Vec<_>) = [
+            (log("/logs/a.jsonl"), LogAnswer::Is(named.clone())),
+            (encode(&Reply::NoLogYet).unwrap(), not_now.clone()),
+            (error(ErrorKind::Busy), not_now.clone()),
+            (error(ErrorKind::NotActive), not_now.clone()),
+            (error(ErrorKind::Lost), not_now.clone()),
+            (Vec::new(), not_now),
+            (error(ErrorKind::BadRequest), none.clone()),
+            (error(ErrorKind::Refused), none.clone()),
+            (encode(&Reply::Done).unwrap(), none.clone()),
+            (log(""), none.clone()),
+            (log(&"a".repeat(1 << 16)), none.clone()),
+            (not_unicode, none),
+        ]
+        .into_iter()
+        .unzip();
         let count = answers.len();
         let process = answering(&helpers, answers);
-        assert_eq!(helpers.named_log(name()).await, Some(named));
-        for answer in 1..count {
-            assert_eq!(helpers.named_log(name()).await, None, "{answer}");
+        for (answer, said) in said.into_iter().enumerate() {
+            assert_eq!(helpers.named_log(name()).await, said, "{answer}");
         }
         assert_eq!(process.join().unwrap(), vec![Request::Log; count]);
     }
@@ -522,7 +543,7 @@ mod tests {
         let answer = reach_client::ipc::frame::encode(&status).unwrap();
         let process = answering(&helpers, vec![answer]);
         helpers.elevated = true;
-        assert_eq!(helpers.named_log(name()).await, None);
+        assert_eq!(helpers.named_log(name()).await, LogAnswer::None);
         helpers.status(name()).await.unwrap();
         assert_eq!(process.join().unwrap(), [Request::Status]);
     }

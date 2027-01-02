@@ -9,24 +9,23 @@
 //! log is shown before that is known. In any other case there is no log: a work view without
 //! rows misleads nobody.
 //!
+//! It is read on in the same way: the process is asked again each time, and nothing behind
+//! the record that it names is given out, whoever wrote it.
+//!
 //! This is against mistakes and against files that come from elsewhere. A program of the same
 //! user can still have a log of its own shown: threat 16 in the threat model says how.
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
 use reach_audit::{FollowError, Following, Record, Side};
 
 use super::helpers::{NamedLog, Wanted};
-use super::{FIRST_LINE_READ, LOG_LOOKED_AT, LOG_READ_AT_ONCE};
+use super::{FIRST_LINE_READ, LOG_LOOKED_AT};
 
 /// The log of a session, held open: another file that gets its name changes nothing.
 pub struct LogFile {
     path: PathBuf,
     following: Following,
-    /// What was read while it was looked at, as it was read: no piece is of more than
-    /// [`LOG_READ_AT_ONCE`] bytes, but for a line that began in the one before.
-    early: VecDeque<Vec<(u64, Record)>>,
 }
 
 impl LogFile {
@@ -36,48 +35,46 @@ impl LogFile {
         if !named.path.is_absolute() {
             return None;
         }
-        let records = usize::try_from(named.records.get()).ok()?;
         let mut log = Self {
-            following: Following::open_to(&named.path, records).ok()?,
+            following: Following::open(&named.path).ok()?,
             path: named.path.clone(),
-            early: VecDeque::new(),
         };
-        let mut ended = log.look(FIRST_LINE_READ);
-        let (_, first) = log.early.front()?.first()?;
-        if !opens(first, wanted) {
+        let first = log.following.first_record(FIRST_LINE_READ).ok()??;
+        if !opens(&first, wanted) {
             return None;
         }
-        let mut left = LOG_LOOKED_AT.saturating_sub(FIRST_LINE_READ);
-        loop {
-            if let Some(hash) = log.following.hash_there() {
-                return (hash == named.last_line).then_some(log);
-            }
-            // It has less than the process has written, does not verify or is too long.
-            if ended || left == 0 {
-                return None;
-            }
-            let step = left.min(LOG_READ_AT_ONCE);
-            left = left.saturating_sub(step);
-            ended = log.look(step);
-        }
+        // False if it is too long.
+        let is_known = log.check(named).ok()?;
+        is_known.then_some(log)
     }
 
-    /// Reads on by `at_most` bytes and keeps what is there. True if there is no more now, or
-    /// never: an error comes back at the next reading, after the records before it.
-    fn look(&mut self, at_most: usize) -> bool {
-        let mut piece = Vec::new();
-        let read = self.following.read_more(at_most, &mut piece);
-        self.early.push_back(piece);
-        read.unwrap_or(true)
+    /// Whether the file is as it was named. False if more has to be read to know it.
+    fn check(&mut self, named: &NamedLog) -> Result<bool, FollowError> {
+        // More than can be counted are not there.
+        let records = usize::try_from(named.records.get()).unwrap_or(usize::MAX);
+        self.following
+            .check_to(records, &named.last_line, LOG_LOOKED_AT)
     }
 
     /// As [`Helpers::read_log`](super::Helpers::read_log).
-    pub(crate) fn read(&mut self, out: &mut Vec<(u64, Record)>) -> Result<bool, FollowError> {
-        if let Some(mut piece) = self.early.pop_front() {
-            out.append(&mut piece);
+    pub(crate) fn read(
+        &mut self,
+        named: &NamedLog,
+        out: &mut Vec<(u64, Record)>,
+    ) -> Result<bool, FollowError> {
+        // A process has one log, and makes it once.
+        if named.path != self.path {
+            return Err(FollowError::NotAsNamed);
+        }
+        let before = out.len();
+        let is_last = self.following.read_checked(out)?;
+        if !is_last || out.len() > before {
             return Ok(false);
         }
-        self.following.read_more(LOG_READ_AT_ONCE, out)
+        if !self.check(named)? {
+            return Ok(false);
+        }
+        self.following.read_checked(out)
     }
 
     pub(crate) fn path(&self) -> &Path {
@@ -112,7 +109,7 @@ mod tests {
     use std::fs;
     use std::io::Write as _;
 
-    use reach_audit::AuditWriter;
+    use reach_audit::{AuditError, AuditWriter};
     use tempfile::TempDir;
 
     use super::*;
@@ -161,17 +158,29 @@ mod tests {
     /// count from `time`.
     fn log_from(time: u64, path: &Path, records: &[Record]) -> (AuditWriter, NamedLog) {
         let mut writer = AuditWriter::create(path).unwrap();
-        let mut hash = [0; 32];
         for (time, record) in (time..).zip(records) {
-            hash = writer.append(time, record).unwrap();
+            writer.append(time, record).unwrap();
         }
-        let named = NamedLog {
+        let named = now(&writer, path);
+        (writer, named)
+    }
+
+    /// How a session process names its log now.
+    fn now(writer: &AuditWriter, path: &Path) -> NamedLog {
+        let (records, hash) = writer.so_far();
+        NamedLog {
             path: path.to_owned(),
-            records: u64::try_from(records.len()).unwrap().try_into().unwrap(),
+            records: records.try_into().unwrap(),
             last_line: hash.iter().map(|byte| format!("{byte:02x}")).collect(),
             closed: false,
-        };
-        (writer, named)
+        }
+    }
+
+    /// What is read of it with this answer, each record once.
+    fn read(log: &mut LogFile, named: &NamedLog) -> Result<Vec<(u64, Record)>, FollowError> {
+        let mut out = Vec::new();
+        while !log.read(named, &mut out)? {}
+        Ok(out)
     }
 
     fn log(path: &Path, records: &[Record]) -> (AuditWriter, NamedLog) {
@@ -194,8 +203,7 @@ mod tests {
         [of_this_run(), OTHER].map(|wanted| {
             let mut log = LogFile::open(named, &wanted)?;
             assert_eq!(log.path(), named.path);
-            let mut out = Vec::new();
-            while !log.read(&mut out).unwrap() {}
+            let out = read(&mut log, named).unwrap();
             Some(out.into_iter().map(|(_, record)| record).collect())
         })
     }
@@ -211,10 +219,8 @@ mod tests {
         let (_writer, named) = log(&directory.join(NAME), &records);
         assert_eq!(both(&named), shown(&records));
         let mut log = LogFile::open(&named, &OTHER).unwrap();
-        let mut out = Vec::new();
-        while !log.read(&mut out).unwrap() {}
-        assert!(log.read(&mut out).unwrap());
-        assert_eq!(out.len(), 3, "told twice");
+        assert_eq!(read(&mut log, &named).unwrap().len(), 3);
+        assert!(read(&mut log, &named).unwrap().is_empty(), "told twice");
     }
 
     /// It is the path that counts, not what the file is called or which directory it is in;
@@ -340,30 +346,80 @@ mod tests {
 
     /// Between the answer and the look, and after it.
     #[test]
-    fn a_log_that_grows_during_the_look_is_taken_and_read_on() {
+    fn what_is_added_waits_until_the_process_names_it() {
         let (_temp, directory) = logs();
-        let (mut writer, named) = log(&directory.join(NAME), &[ours(), info(1)]);
+        let path = directory.join(NAME);
+        let (mut writer, named) = log(&path, &[ours(), info(1)]);
         writer.append(2, &info(2)).unwrap();
-        assert_eq!(both(&named), shown(&[ours(), info(1), info(2)]));
         let mut found = LogFile::open(&named, &OTHER).unwrap();
         writer.append(3, &info(3)).unwrap();
-        let mut out = Vec::new();
-        while !found.read(&mut out).unwrap() {}
-        assert_eq!(out.len(), 4);
-        assert_eq!(out.last(), Some(&(3, info(3))));
+        let first = read(&mut found, &named).unwrap();
+        assert_eq!(first, [(0, ours()), (1, info(1))]);
+        assert!(read(&mut found, &named).unwrap().is_empty());
+        let named = now(&writer, &path);
+        let rest = read(&mut found, &named).unwrap();
+        assert_eq!(rest, [(2, info(2)), (3, info(3))]);
     }
 
-    /// What no answer can show: what follows the last record that was named. Whoever has
-    /// the whole log can add to a copy of it. Threat 16 says so.
+    /// Whoever has the whole real log can add to a copy of it, or to the file itself on
+    /// Unix. The process did not write that, so it does not name it.
     #[test]
-    fn a_copy_of_the_whole_log_with_lines_added_passes_for_the_real_one() {
+    fn rows_added_behind_the_named_record_are_not_shown_before_or_after_the_look() {
         let (_temp, directory) = logs();
         let (writer, named) = log(&directory.join(NAME), &[ours(), info(1)]);
         drop(writer);
+        // The same log, which goes on with rows of their own.
         let planted = directory.join("planted");
-        log(&planted, &[ours(), info(1), info(7)]);
-        fs::rename(&planted, &named.path).unwrap();
-        assert_eq!(both(&named), shown(&[ours(), info(1), info(7)]));
+        log(&planted, &[ours(), info(1), info(7), info(8)]);
+        let planted = fs::read_to_string(&planted).unwrap();
+        let planted: Vec<_> = planted.split_inclusive('\n').collect();
+        fs::write(&named.path, planted[..3].concat()).unwrap();
+        assert_eq!(both(&named), shown(&[ours(), info(1)]));
+
+        let mut found = LogFile::open(&named, &OTHER).unwrap();
+        assert_eq!(read(&mut found, &named).unwrap().len(), 2);
+        fs::write(&named.path, planted.concat()).unwrap();
+        assert!(read(&mut found, &named).unwrap().is_empty());
+        // The process goes on, in the log that it wrote, which this one is not.
+        let real = directory.join("real");
+        let (_writer, later) = log(&real, &[ours(), info(1), info(2)]);
+        let later = NamedLog {
+            path: named.path.clone(),
+            ..later
+        };
+        assert!(matches!(
+            read(&mut found, &later),
+            Err(FollowError::NotAsNamed)
+        ));
+        assert!(read(&mut found, &named).is_err(), "it is read on");
+    }
+
+    /// Nothing of an honest process looks like this.
+    #[test]
+    fn a_log_that_is_named_with_less_another_hash_or_another_path_is_read_no_more() {
+        let (_temp, directory) = logs();
+        let (_writer, named) = log(&directory.join(NAME), &[ours(), info(1), info(2)]);
+        let (_shorter, less) = log(&directory.join("x"), &[ours(), info(1)]);
+        let others = [
+            NamedLog {
+                path: named.path.clone(),
+                ..less.clone()
+            },
+            NamedLog {
+                last_line: less.last_line.clone(),
+                ..named.clone()
+            },
+            NamedLog {
+                path: less.path.clone(),
+                ..named.clone()
+            },
+        ];
+        for other in others {
+            let mut found = LogFile::open(&named, &OTHER).unwrap();
+            assert_eq!(read(&mut found, &named).unwrap().len(), 3);
+            let refused = read(&mut found, &other);
+            assert!(matches!(refused, Err(FollowError::NotAsNamed)), "{other:?}");
+        }
     }
 
     /// A record whose line is `length` long with its end, as the second of a log.
@@ -380,38 +436,61 @@ mod tests {
         }
     }
 
-    /// Every step reads no more than any other reading, and every one is told apart.
+    /// A log of a session that is found running.
     #[test]
-    fn a_log_longer_than_one_reading_is_bound_in_steps_up_to_the_bound() {
+    fn a_log_longer_than_the_bound_is_not_taken_and_one_of_just_that_length_is() {
         let (_temp, directory) = logs();
         let first = log(&directory.join("x"), &[ours()]).1.path;
         let first = usize::try_from(first.metadata().unwrap().len()).unwrap();
-        // Of lines as long as half a reading, so that the last one ends at the bound.
-        let half = LOG_READ_AT_ONCE / 2;
+        let bound = usize::try_from(LOG_LOOKED_AT).unwrap();
+        // So that the last one ends at the bound.
+        let part = bound / 8;
         for (over, taken) in [(0, true), (1, false)] {
             let mut records = vec![ours()];
-            for _ in 1..LOG_LOOKED_AT / half {
-                records.push(long(half));
+            for _ in 1..bound / part {
+                records.push(long(part));
             }
-            records.push(long(half - first + over));
-            let path = directory.join(format!("{over}"));
-            let (mut writer, named) = log(&path, &records);
-            writer.append(99, &info(9)).unwrap();
+            records.push(long(part - first + over));
+            let (_writer, named) = log(&directory.join(format!("{over}")), &records);
             let found = LogFile::open(&named, &OTHER);
             assert_eq!(found.is_some(), taken, "{over}");
             let Some(mut found) = found else {
                 continue;
             };
+            // None of it was kept: it is read again, in pieces.
             let (mut told, mut ended) = (Vec::new(), false);
             while !ended {
                 let mut out = Vec::new();
-                ended = found.read(&mut out).unwrap();
+                ended = found.read(&named, &mut out).unwrap();
                 assert!(out.len() <= 3, "{}", out.len());
                 told.extend(out.into_iter().map(|(_, record)| record));
             }
-            records.push(info(9));
             assert!(told == records);
         }
+    }
+
+    /// The host decides how long a log gets. Who looked at it in time does not lose it,
+    /// however much came since, also at once.
+    #[test]
+    fn a_log_that_was_looked_at_early_is_read_on_however_long_it_gets() {
+        let (_temp, directory) = logs();
+        let path = directory.join(NAME);
+        let (mut writer, named) = log(&path, &[ours()]);
+        let mut found = LogFile::open(&named, &OTHER).unwrap();
+        let part = usize::try_from(LOG_LOOKED_AT / 8).unwrap();
+        for time in 1..=18 {
+            writer.append(time, &long(part)).unwrap();
+        }
+        let named = now(&writer, &path);
+        assert!(LogFile::open(&named, &OTHER).is_none());
+        let (mut told, mut ended) = (0, false);
+        while !ended {
+            let mut out = Vec::new();
+            ended = found.read(&named, &mut out).unwrap();
+            assert!(out.len() <= 3, "{}", out.len());
+            told += out.len();
+        }
+        assert_eq!(told, 19);
     }
 
     /// A good log, named with its records and the hash of the last by whoever answers for the session.
@@ -559,16 +638,17 @@ mod tests {
     #[test]
     fn a_log_that_is_replaced_after_the_look_stays_the_one_that_is_read() {
         let (_temp, directory) = logs();
-        let (mut writer, named) = log(&directory.join(NAME), &[ours(), info(1)]);
+        let path = directory.join(NAME);
+        let (mut writer, named) = log(&path, &[ours(), info(1)]);
         let mut found = LogFile::open(&named, &of_this_run()).unwrap();
         writer.append(2, &info(2)).unwrap();
+        let named = now(&writer, &path);
         let planted = directory.join("planted");
         log(&planted, &[ours(), info(7), info(8)]);
         let replaced = fs::rename(&planted, &named.path);
         // Windows does not allow it, which is as good.
         assert_eq!(replaced.is_ok(), cfg!(unix));
-        let mut out = Vec::new();
-        while !found.read(&mut out).unwrap() {}
+        let out = read(&mut found, &named).unwrap();
         assert_eq!(out, [(0, ours()), (1, info(1)), (2, info(2))]);
     }
 
@@ -598,9 +678,9 @@ mod tests {
         }
     }
 
-    /// What came before the damage is told, then the error.
+    /// What was named before the damage is told, then the error that says what it is.
     #[test]
-    fn damage_behind_the_last_named_record_shows_when_the_log_is_read() {
+    fn damage_behind_the_last_named_record_shows_once_more_is_named() {
         let (_temp, directory) = logs();
         let (writer, named) = log(&directory.join(NAME), &[ours()]);
         drop(writer);
@@ -610,11 +690,14 @@ mod tests {
             .unwrap();
         file.write_all(b"damaged\n").unwrap();
         let mut log = LogFile::open(&named, &OTHER).unwrap();
-        let mut out = Vec::new();
-        assert!(!log.read(&mut out).unwrap());
-        assert!(log.read(&mut out).is_err());
-        assert_eq!(out, [(0, ours())]);
-        assert!(log.read(&mut out).is_err());
-        assert_eq!(out.len(), 1);
+        assert_eq!(read(&mut log, &named).unwrap(), [(0, ours())]);
+        let more = NamedLog {
+            records: 2.try_into().unwrap(),
+            ..named
+        };
+        let error = read(&mut log, &more).unwrap_err();
+        let malformed = FollowError::Audit(AuditError::Malformed { line: 2 });
+        assert_eq!(error.to_string(), malformed.to_string());
+        assert!(read(&mut log, &more).is_err());
     }
 }
