@@ -306,8 +306,18 @@ impl App {
         }
     }
 
-    /// The approval of the session whose code is shown was decided.
+    /// The approval of the session whose code is shown was decided, or of the one that was
+    /// found gone while it was.
     pub(super) fn is_decided(&mut self, name: SessionName, outcome: Waited) -> Vec<Effect> {
+        if self.helping.session.undecided == Some(name) {
+            match outcome {
+                // It was approved and then ended, and why is still not known.
+                Waited::Approved => self.helping.session.undecided = None,
+                Waited::NotApproved => self.helper_ended(Text::HelpEndedNoApproval),
+                Waited::EndedHere => self.helper_ended(Text::HelpEndedHere),
+            }
+            return Vec::new();
+        }
         if !matches!(&self.screen, Screen::Code(screen) if screen.name == name) {
             return Vec::new();
         }
@@ -333,7 +343,11 @@ impl App {
             return Vec::new();
         }
         match state {
-            None => self.helper_ended(Text::HelpEndedUnknown),
+            None => {
+                let was_undecided = matches!(self.screen, Screen::Code(_));
+                self.helper_ended(Text::HelpEndedUnknown);
+                self.helping.session.undecided = was_undecided.then_some(name);
+            }
             // The one who waits for the decision can hear of it later than this.
             Some(SessionState::Active) => return self.is_decided(name, Waited::Approved),
             Some(SessionState::Pending | SessionState::Silent | SessionState::Elevated) => {
@@ -349,6 +363,7 @@ impl App {
     }
 
     fn helper_ended(&mut self, why: Text) {
+        self.helping.session.undecided = None;
         self.show(Screen::HelperEnded(HelperEndedScreen {
             why: filled(why),
             line: None,
@@ -362,6 +377,9 @@ impl App {
         let session = &mut self.helping.session;
         if !matches!(self.screen, Screen::Code(_)) {
             session.forgets_the_code();
+        }
+        if !matches!(self.screen, Screen::HelperEnded(_)) {
+            session.undecided = None;
         }
         if session.in_view == name {
             return Vec::new();

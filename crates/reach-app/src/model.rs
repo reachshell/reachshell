@@ -1964,7 +1964,8 @@ impl App {
             self.says(Vec::new());
             return;
         }
-        // Nobody goes back from a Setup that is left like this.
+        // Nobody goes back from a Setup that is left like this. `show_setup` clears it too;
+        // if neither did, a host person's setup text would go to the helper's relay.
         self.helping.relay.behind_setup = None;
         if self.problems().is_some() {
             self.screen = self.first_screen();

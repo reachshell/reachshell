@@ -76,6 +76,9 @@ pub(crate) struct OwnSession {
     pub(crate) code: Option<Zeroizing<[u8; 6]>>,
     /// Whether the person has hidden it.
     pub(crate) is_hidden: bool,
+    /// The session whose end is on the screen without a reason, if it was gone before the
+    /// decision was heard of. That can still come, and says why.
+    pub(crate) undecided: Option<SessionName>,
 }
 
 impl OwnSession {

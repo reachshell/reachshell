@@ -2301,6 +2301,84 @@ fn refused_and_lost_before_the_approval_read_the_same() {
     assert!(matches!(effects[..], [Effect::Exit]), "{effects:?}");
 }
 
+/// The session process of a refused session ends at once, so that it is gone can be heard
+/// of before the decision is.
+#[test]
+fn the_end_on_the_code_reads_the_same_whichever_is_heard_of_first() {
+    let now = Instant::now();
+    let gone = || state(MINE, None, None);
+    for (outcome, why) in [
+        (Waited::NotApproved, Text::HelpEndedNoApproval),
+        (Waited::EndedHere, Text::HelpEndedHere),
+        (Waited::Approved, Text::HelpEndedUnknown),
+    ] {
+        let mut app = at_code(now);
+        app.helper(waited(MINE, outcome), now);
+        app.helper(gone(), now);
+        assert_eq!(helper_ended(&app), why);
+        let mut app = at_code(now);
+        app.helper(gone(), now);
+        nothing(&app.helper(waited(MINE, outcome), now));
+        assert_eq!(helper_ended(&app), why);
+        // That was the decision, and a reason that is known stays.
+        for later in [Waited::NotApproved, Waited::EndedHere, Waited::Approved] {
+            nothing(&app.helper(waited(MINE, later), now));
+            assert_eq!(helper_ended(&app), why, "then {later:?}");
+        }
+    }
+}
+
+#[test]
+fn a_late_decision_changes_only_the_unknown_end_of_its_own_session() {
+    let now = Instant::now();
+    let refused = |name| waited(name, Waited::NotApproved);
+    let gone = |mut app: App| {
+        app.helper(state(MINE, None, None), now);
+        app
+    };
+    // Of another session, which takes nothing from the one that is still to come.
+    let mut app = gone(at_code(now));
+    nothing(&app.helper(refused("another"), now));
+    assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
+    nothing(&app.helper(refused(MINE), now));
+    assert_eq!(helper_ended(&app), Text::HelpEndedNoApproval);
+    // Of one that was approved before it ended.
+    let mut app = gone(at_work(now));
+    nothing(&app.helper(refused(MINE), now));
+    assert_eq!(helper_ended(&app), Text::HelpEndedUnknown);
+    // After the person has left the screen, for which "Close" is the only way so far.
+    let mut app = gone(at_code(now));
+    app.show_prepare();
+    nothing(&app.helper(listed(&[]), now));
+    nothing(&app.helper(refused(MINE), now));
+    prepare(&app);
+}
+
+/// Nothing that a person can do shows it today: every other way to Setup clears it too.
+/// If it stayed, a host person's setup text could go to the helper's relay.
+#[test]
+fn a_restart_with_another_relay_leaves_nothing_of_the_way_back_from_setup() {
+    let begin = Instant::now();
+    let now = begin + DISK_ANSWERS_WITHIN;
+    let mut app = with_a_stored_relay(begin);
+    opens_settings(&mut app, begin);
+    app.action(Action::ForgetSetup, begin);
+    app.action(Action::LeaveSettings, now);
+    app.action(Action::LeaveSettings, now);
+    nothing(&app.action(Action::GiveHelp, now));
+    app.change_relay();
+    nothing(&app.action(Action::UseSetupText, now));
+    assert!(app.helping.relay.behind_setup.is_some());
+    let forgotten = Report::SetupForgotten {
+        failed: None,
+        setup: SetupAtStart::Missing,
+        beside: Vec::new(),
+    };
+    nothing(&app.report(forgotten, now));
+    on_start(&app);
+    assert!(app.helping.relay.behind_setup.is_none());
+}
+
 /// "Cancel" on the code is a "Disconnect", and like each of them it asks nothing.
 #[test]
 fn disconnect_from_a_session_in_view_marks_it_and_leads_to_start() {

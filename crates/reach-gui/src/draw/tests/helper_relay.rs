@@ -381,6 +381,27 @@ fn the_button_pastes_into_the_invite_field_also_from_a_name() {
     connects_with(&mut window, &whole);
 }
 
+/// Later than what every button of a new screen waits for, and still too soon to start
+/// something.
+#[test]
+fn connect_waits_for_a_second_on_a_new_screen() {
+    let mut window = Window::quick(at_the_helpers_relay(EN));
+    window.turn_to(preparing(EN));
+    let whole = an_invite().encode();
+    paste(&mut window, &whole);
+    window.pass(0.7);
+    window.actions();
+    let at = window.control(words(Text::Connect)).rect.center();
+    window.tap(at);
+    are(&window.actions(), &[]);
+    assert!(matches!(window.screen(), Screen::Prepare(_)));
+    window.pass(1.0);
+    window.tap(at);
+    // The press that did not count has left the invite where it was.
+    are(&window.actions(), &[Action::Connect { invite: whole }]);
+    assert!(matches!(window.screen(), Screen::Connecting(_)));
+}
+
 /// "Cancel" comes in the place of "Connect".
 #[test]
 fn a_double_click_on_connect_starts_once_and_does_not_cancel() {

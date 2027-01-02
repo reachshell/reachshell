@@ -79,7 +79,9 @@ pub enum HelperReport {
         /// What the session is called, and its verification code, each digit 0 to 9.
         result: Result<(SessionName, [u8; 6]), StartFailed>,
     },
-    /// The approval of the session in view was decided.
+    /// The approval of the session in view was decided. Best before a
+    /// [`State`](Self::State) that says it is gone; after that it still counts as long as
+    /// its end is on the screen.
     Waited {
         /// Which.
         name: SessionName,
