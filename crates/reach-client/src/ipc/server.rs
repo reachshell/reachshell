@@ -697,6 +697,33 @@ mod tests {
         }
     }
 
+    /// The goodbye can take long, and whoever watched before it asks once more. That the
+    /// process does not stay for them is no reason to keep the last records from them.
+    #[tokio::test(start_paused = true)]
+    async fn who_asked_for_the_log_long_ago_has_its_last_answer_and_who_never_did_has_none() {
+        for has_asked in [true, false] {
+            let mut shared = shared();
+            let last = shared.last_log.clone();
+            if has_asked {
+                *last.named() = Some(Instant::now());
+                sleep(2 * LOG_WATCHED_WITHIN).await;
+            }
+            shared.phase = watch::channel(Phase::disconnected()).1;
+            last.has_ended();
+            let (mut client, server) = tokio::io::duplex(1024);
+            let task = tokio::spawn(handle(server, shared, None));
+            let request = frame::encode(&Request::Log).unwrap();
+            client.write_all(&request).await.unwrap();
+            sleep(Duration::from_secs(1)).await;
+            last.is_closed((Path::new("/logs/a"), (3, [0xab; 32])));
+            let reply: Reply = frame::read(&mut client).await.unwrap();
+            let is_last = matches!(reply, Reply::Log { closed: true, .. });
+            assert_eq!(is_last, has_asked, "{reply:?}");
+            drop(client);
+            task.await.unwrap();
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_client_that_sends_nothing_is_dropped() {
         let (mut client, server) = tokio::io::duplex(64);

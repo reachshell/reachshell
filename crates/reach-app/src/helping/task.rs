@@ -542,8 +542,12 @@ mod tests {
         let one = name("a");
         task.follows(one, None, Wants::default());
         let voice = task.sessions[0].voice.clone();
+        let follows = task.sessions[0].task.clone();
         task.forgets(one);
         assert!(task.sessions.is_empty());
+        // Nor does it go on without one, with its connections.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert!(follows.is_finished());
         let outcome = crate::helping::Waited::Approved;
         voice.says(HelperReport::Waited { name: one, outcome });
         assert_eq!(written.lines(), ["over a"]);

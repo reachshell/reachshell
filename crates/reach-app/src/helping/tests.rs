@@ -907,14 +907,29 @@ async fn the_app_itself_never_fills_the_queue_of_a_session_process() {
         let mut lines = paper.lines.iter().rev().map(|(_, line)| line.clone());
         lines.find(|line| line.starts_with(what))
     };
-    // In connections this is more than ten times as long.
-    for _ in 0..60 {
-        assert!(orders.gives(HelperOrder::InView(None)).is_none());
-        sleep(Duration::from_secs(20)).await;
-        let view = HelperOrder::InView(Some(name("a")));
-        assert!(orders.gives(view).is_none());
-        assert!(orders.gives(HelperOrder::End(name("a"))).is_none());
-        sleep(Duration::from_secs(40)).await;
+    let looks = || {
+        let paper = written.paper();
+        let lines = paper.lines.iter();
+        lines.filter(|(_, line)| line.starts_with("listed")).count()
+    };
+    let gives = |order| assert!(orders.gives(order).is_none());
+    let step = Duration::from_millis(100);
+    until(step, || looks() > 0).await;
+    // The old way had made its 128 connections after 132 looks.
+    for look in 0..300 {
+        // Its screen is left and opened again, and "Disconnect" pressed.
+        match look % 30 {
+            0 => gives(HelperOrder::InView(None)),
+            10 => {
+                gives(HelperOrder::InView(Some(name("a"))));
+                gives(HelperOrder::End(name("a")));
+            }
+            _ => {}
+        }
+        let before = looks();
+        tokio::time::advance(Duration::from_secs(2)).await;
+        // A look waits a second for one that may answer still.
+        until(step, || looks() > before).await;
         assert!(!task.is_finished());
         assert_eq!(last("over"), None);
     }
@@ -925,11 +940,28 @@ async fn the_app_itself_never_fills_the_queue_of_a_session_process() {
     let most = CONNECTIONS + 1;
     let taken = stopped.goes();
     assert!((1..=most).contains(&taken), "{taken} connections");
-    // The connection that was waited on has ended, and now nobody listens.
-    sleep(Duration::from_secs(30)).await;
+    // The connection that was waited on has ended, and now nobody listens. The system can
+    // take its time with that: a program that another test is just starting has a copy of
+    // the socket for a moment.
+    until(step, || last("over").is_some()).await;
     assert_eq!(last("over").unwrap(), "over a");
-    assert_eq!(last("listed").unwrap(), "listed");
+    until(step, || last("listed").unwrap() == "listed").await;
     task.abort();
+}
+
+/// Waits in real time for what the system has a part in, and moves the paused clock by
+/// `step` each time that it is not so yet. By itself the clock stands still meanwhile: it
+/// does for as long as a thread of the runtime is at work.
+async fn until(step: Duration, is_so: impl Fn() -> bool) {
+    let since = std::time::Instant::now();
+    while !is_so() {
+        assert!(since.elapsed() < Duration::from_secs(60), "it never is");
+        let before = Instant::now();
+        let waits = || std::thread::sleep(Duration::from_micros(200));
+        reach_client::blocking(waits).await.unwrap();
+        assert_eq!(Instant::now(), before, "the clock went on by itself");
+        tokio::time::advance(step).await;
+    }
 }
 
 /// What listens under the name `a` and takes no connection.
@@ -1956,6 +1988,17 @@ async fn an_elevated_app_that_ends_a_session_tells_who_was_first() {
     rig.orders(HelperOrder::End(name("a")));
     rig.after(0.1).await;
     assert_eq!(rig.play.count("wait a"), 1);
+    // What it said last holds for as long as nobody asks it.
+    let rig = Rig::over(Play::new(), true);
+    rig.play.has("a", played(State::Active));
+    rig.views("a");
+    rig.after(0.5).await;
+    rig.orders(HelperOrder::InView(None));
+    rig.orders(HelperOrder::Polls(false));
+    rig.after(60.0).await;
+    rig.orders(HelperOrder::End(name("a")));
+    rig.after(0.1).await;
+    assert_eq!(rig.play.count("wait a"), 1, "it did answer");
     // Nor is one asked first that is known not to answer, or whose end nobody reads.
     for is_seen in [true, false] {
         let rig = Rig::over(Play::new(), true);

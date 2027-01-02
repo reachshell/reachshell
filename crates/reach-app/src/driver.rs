@@ -29,8 +29,8 @@
 //!
 //! Beside it runs the helper's task ([`HelpersTask`]), which looks after the sessions of a
 //! helper and gets its orders through a place of their own ([`Orders`]). It waits for
-//! nothing here but the model's lock. If it fails, whatever a person waits for is answered as not done, and
-//! the host's side goes on.
+//! nothing here but the model's lock. If it fails, whatever a person waits for is answered
+//! as not done, and the host's side goes on.
 //!
 //! The order of the locks is gate, model, place. No lock is held while a host is
 //! disconnected or the window is woken.
