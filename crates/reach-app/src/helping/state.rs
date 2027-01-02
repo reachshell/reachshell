@@ -3,7 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::{Listed, SessionName};
-use crate::screen::{SessionRow, StartScreen};
+use crate::screen::{CameFrom, SessionRow, StartScreen};
 
 /// The most sessions that Start shows. The others are counted.
 pub(crate) const SESSIONS_SHOWN: usize = 32;
@@ -12,7 +12,47 @@ pub(crate) const SESSIONS_SHOWN: usize = 32;
 /// row that was there before.
 pub(crate) const LIST_HOLDS_PRESSES: Duration = Duration::from_secs(1);
 
-/// The sessions in which this computer's agents help.
+/// How far something is that was entered at the helper's relay.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Step {
+    /// The relay is being asked.
+    Asked,
+    /// It could not be asked, and the person decides what becomes of it.
+    NotAsked,
+    /// It is to be stored, once the disk has nothing else to answer.
+    Waits {
+        /// Whether the relay let it in.
+        checked: bool,
+    },
+}
+
+/// An address and token that were entered. The helper's task has them.
+pub(crate) struct Entered {
+    /// What the task knows them by.
+    pub(crate) number: u64,
+    pub(crate) has_token: bool,
+    pub(crate) step: Step,
+}
+
+/// What the model keeps of the helper's relay, besides the screen.
+#[derive(Default)]
+pub(crate) struct OwnRelay {
+    /// None once it is with the disk.
+    pub(crate) entered: Option<Entered>,
+    pub(crate) last_number: u64,
+    /// Whether the disk has something from there to store, and whether that was checked.
+    pub(crate) storing: Option<bool>,
+    /// Whether the last report of the helper's task had the disk asked to store.
+    pub(crate) asks_now: bool,
+    /// Whether the relay in force was checked. None if it was not entered there in this
+    /// run.
+    pub(crate) checked: Option<bool>,
+    /// What to go back to from a Setup that was opened there: where that screen came
+    /// from, and the address in its field.
+    pub(crate) behind_setup: Option<(CameFrom, String)>,
+}
+
+/// The sessions in which this computer's agents help, and the relay for them.
 #[derive(Default)]
 pub(crate) struct Helping {
     /// By name, each once.
@@ -21,6 +61,7 @@ pub(crate) struct Helping {
     ending: Vec<SessionName>,
     /// When the rows on Start came to stand somewhere else.
     moved_at: Option<Instant>,
+    pub(crate) relay: OwnRelay,
 }
 
 impl Helping {

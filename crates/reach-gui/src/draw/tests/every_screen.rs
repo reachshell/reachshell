@@ -72,7 +72,7 @@ fn a_control_that_is_not_offered_is_not_drawn_and_a_disabled_one_does_nothing() 
 
 #[test]
 fn a_click_on_each_control_gives_its_action() {
-    let action = |control: &Control| match control {
+    let action = |control: &Control, screen: &Screen| match control {
         Control::GetHelp => Action::GetHelp,
         Control::NewInvite => Action::NewInvite,
         Control::Cancel => Action::Cancel,
@@ -98,11 +98,27 @@ fn a_click_on_each_control_gives_its_action() {
         Control::ShowSession(name) => Action::ShowSession(*name),
         Control::EndSession(name) => Action::EndSession(*name),
         Control::BackToStart => Action::BackToStart,
+        Control::UseSetupText => Action::UseSetupText,
+        Control::TryAgain => Action::TryAgain,
+        Control::StoreAnyway => Action::StoreAnyway,
+        Control::ChangeRelay => Action::ChangeRelay,
         // Of a field with nothing in it.
-        Control::Continue => Action::PasteSetup(String::new().into()),
+        Control::Continue => {
+            if let Screen::HelperRelay(relay) = screen {
+                Action::ContinueRelay {
+                    address: relay.address.clone(),
+                    token: String::new().into(),
+                }
+            } else {
+                Action::PasteSetup(String::new().into())
+            }
+        }
         Control::LanguageSwitch
         | Control::CodeBoxes
         | Control::SetupField
+        | Control::RelayAddress
+        | Control::TokenField
+        | Control::PasteToken
         | Control::PasteFromClipboard => panic!("no action"),
     };
     for language in LANGUAGES {
@@ -110,7 +126,12 @@ fn a_click_on_each_control_gives_its_action() {
             for offer in frame.offers.clone() {
                 let gives_none = matches!(
                     offer.control,
-                    Control::CodeBoxes | Control::SetupField | Control::PasteFromClipboard
+                    Control::CodeBoxes
+                        | Control::SetupField
+                        | Control::PasteFromClipboard
+                        | Control::RelayAddress
+                        | Control::TokenField
+                        | Control::PasteToken
                 );
                 if !offer.enabled || gives_none {
                     continue;
@@ -128,7 +149,8 @@ fn a_click_on_each_control_gives_its_action() {
                     let [en, de] = LANGUAGES.map(Action::SetLanguage);
                     are(&actions, &[en, de]);
                 } else {
-                    assert!(actions == [action(&offer.control)], "{name}: {actions:?}");
+                    let expected = action(&offer.control, &frame.screen);
+                    assert!(actions == [expected], "{name}: {actions:?}");
                 }
             }
         }
@@ -280,7 +302,10 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
     for words in names(offer, frame) {
         let mut window = Window::of(frame.clone());
         let control = window.control(words);
-        let is_field = matches!(offer.control, Control::CodeBoxes | Control::SetupField);
+        let is_field = matches!(
+            offer.control,
+            Control::CodeBoxes | Control::SetupField | Control::RelayAddress | Control::TokenField
+        );
         assert!(
             Window::window_rect().contains_rect(control.rect),
             "{name}: {words} at {:?}",
@@ -302,7 +327,10 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
             let seen = painted.rect.intersect(painted.clip);
             let over = seen.is_positive() && seen.shrink(1.0).intersects(control.rect);
             let digit = offer.control == Control::CodeBoxes && painted.text.len() == 1;
-            let own = painted.text == words && offer.control != Control::CodeBoxes || digit;
+            let address = offer.control == Control::RelayAddress
+                && matches!(&frame.screen, Screen::HelperRelay(relay) if painted.text == relay.address);
+            let own =
+                painted.text == words && offer.control != Control::CodeBoxes || digit || address;
             assert!(!over || own, "{name}: a text over {words}");
         }
         let corner = control.rect.shrink(3.0);
@@ -313,7 +341,10 @@ fn is_in_sight(name: &str, frame: &Frame, offer: Offer) {
             actions.retain(|action| *action != Action::ClickInWindow);
             if is_field {
                 assert_eq!(window.focused().is_some(), offer.enabled, "{name}");
-            } else if offer.control == Control::PasteFromClipboard {
+            } else if matches!(
+                offer.control,
+                Control::PasteFromClipboard | Control::PasteToken
+            ) {
                 are(&actions, &[]);
             } else {
                 assert_eq!(actions.len(), usize::from(offer.enabled), "{name}: {words}");

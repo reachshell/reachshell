@@ -117,9 +117,10 @@ fn the_words_of_a_button_are_in_its_middle() {
     for language in LANGUAGES {
         for (name, frame) in every_frame(language) {
             let window = Window::of(frame);
-            let hint = Text::SetupFieldHint.in_language(language);
+            let hints = [Text::SetupFieldHint, Text::RelayAddress, Text::AccessToken];
+            let hints = hints.map(|hint| hint.in_language(language));
             let controls = window.controls().into_iter();
-            for control in controls.filter(|control| control.name != hint) {
+            for control in controls.filter(|control| !hints.contains(&&*control.name)) {
                 let inside = |text: &crate::draw::testing::Painted| {
                     text.text == control.name && control.rect.contains_rect(text.place)
                 };

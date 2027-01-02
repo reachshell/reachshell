@@ -15,6 +15,7 @@ mod closing;
 mod command_line;
 mod ended;
 mod folder;
+mod helper_relay;
 mod invite;
 mod live;
 mod look;
@@ -35,8 +36,8 @@ use std::sync::Arc;
 
 use egui::{Id, Label, PointerButton, Rangef, Rect, Ui, UiBuilder};
 use reach_app::{
-    Action, CommandLine, Control, Filled, Frame, Language, Note, Offer, Screen, SettingsScreen,
-    Shown, Text, fill,
+    Action, CommandLine, Control, Filled, Frame, Language, Note, Offer, RelayEntry, Screen,
+    SettingsScreen, Shown, Text, fill,
 };
 
 use look::{GAP, Tone};
@@ -62,13 +63,19 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
     look::apply(ui);
     let is_setup = matches!(frame.screen, Screen::Setup(_));
     if !is_setup {
-        setup::forget(ui);
+        setup::forget(ui, Control::SetupField);
+    }
+    let is_helper_relay = matches!(frame.screen, Screen::HelperRelay(_));
+    if !is_helper_relay {
+        setup::forget(ui, Control::TokenField);
     }
     let mut pen = Pen { frame, turn, out };
     match &frame.screen {
         Screen::Setup(screen) => setup::setup(ui, screen, &mut pen),
         Screen::Settings(screen) => settings::settings(ui, screen, &mut pen),
         Screen::Start(screen) => start::start(ui, screen, &mut pen),
+        Screen::HelperRelay(screen) => helper_relay::helper_relay(ui, screen, &mut pen),
+        Screen::Prepare(_) => helper_relay::prepare(ui, &mut pen),
         Screen::Starting => start::starting(ui, &mut pen),
         Screen::Invite(screen) => invite::invite(ui, screen, &mut pen),
         Screen::Approval(screen) => approval::approval(ui, screen, &mut pen),
@@ -82,9 +89,9 @@ pub(crate) fn frame(ui: &mut Ui, frame: &Frame, out: &mut Vec<Action>) {
         // this one just gave it to.
         ui.memory_mut(egui::Memory::stop_text_input);
     }
-    if is_setup || matches!(frame.screen, Screen::Approval(_)) {
+    if is_setup || is_helper_relay || matches!(frame.screen, Screen::Approval(_)) {
         // The toolkit keeps the input of a frame until the next one, and that can
-        // be long after the code or the setup text was used.
+        // be long after the code, the setup text or the token was used.
         drop_keys(ui);
     }
 }
@@ -277,7 +284,8 @@ impl Pen<'_> {
             By::Key
         };
         if button.clicked() && self.turn.counts(ui, control, by) {
-            self.out.extend(does(ui, control));
+            let action = does(ui, &self.frame.screen, self.out, control);
+            self.out.extend(action);
             self.turn.has_done(ui, control, by);
         }
         Some(button)
@@ -334,7 +342,16 @@ impl Pen<'_> {
             Control::ShowSession(_) => Text::ShowSession,
             Control::EndSession(_) => Text::Disconnect,
             Control::BackToStart => Text::BackToStart,
-            Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
+            Control::PasteToken => Text::PasteFromClipboard,
+            Control::UseSetupText => Text::HaveSetupText,
+            Control::TryAgain => Text::TryAgain,
+            Control::StoreAnyway => Text::StoreAnyway,
+            Control::ChangeRelay => Text::ChangeRelay,
+            Control::CodeBoxes
+            | Control::LanguageSwitch
+            | Control::SetupField
+            | Control::RelayAddress
+            | Control::TokenField => return None,
         })
     }
 
@@ -478,8 +495,9 @@ impl Pen<'_> {
 }
 
 /// What a press of this button does. None for the controls that are no button, and for
-/// the one of which the model hears only what comes of it.
-fn does(ui: &Ui, control: Control) -> Option<Action> {
+/// those of which the model hears only what comes of them. `done` is what the person did
+/// in this frame before.
+fn does(ui: &Ui, screen: &Screen, done: &[Action], control: Control) -> Option<Action> {
     Some(match control {
         Control::GetHelp => Action::GetHelp,
         Control::NewInvite => Action::NewInvite,
@@ -492,7 +510,13 @@ fn does(ui: &Ui, control: Control) -> Option<Action> {
         Control::NewActivity => Action::FollowEnd,
         Control::Close => Action::Close,
         Control::ShowLogFolder => Action::ShowLogFolder,
-        Control::Continue => Action::PasteSetup(setup::hand_on(ui)),
+        Control::Continue => {
+            if let Screen::HelperRelay(relay) = screen {
+                helper_relay::hand_on(ui, relay, done)
+            } else {
+                Action::PasteSetup(setup::hand_on(ui, Control::SetupField))
+            }
+        }
         Control::RestartElevated => Action::RestartElevated,
         Control::Settings => Action::OpenSettings,
         Control::Back => Action::LeaveSettings,
@@ -511,7 +535,19 @@ fn does(ui: &Ui, control: Control) -> Option<Action> {
             setup::ask_for_the_clipboard(ui);
             return None;
         }
-        Control::CodeBoxes | Control::LanguageSwitch | Control::SetupField => return None,
+        Control::PasteToken => {
+            helper_relay::paste_token(ui);
+            return None;
+        }
+        Control::UseSetupText => Action::UseSetupText,
+        Control::TryAgain => Action::TryAgain,
+        Control::StoreAnyway => Action::StoreAnyway,
+        Control::ChangeRelay => Action::ChangeRelay,
+        Control::CodeBoxes
+        | Control::LanguageSwitch
+        | Control::SetupField
+        | Control::RelayAddress
+        | Control::TokenField => return None,
     })
 }
 
@@ -553,6 +589,17 @@ fn name(screen: &Screen) -> &'static str {
             CommandLine::Failed(_) => "the command line failed",
         },
         Screen::Start(_) => "start",
+        // Other buttons come in the place of "Cancel" when the relay has answered, and
+        // the person cannot have meant those. What they type changes the screen too, and
+        // must not take the focus from the field.
+        Screen::HelperRelay(relay) => match relay.state {
+            RelayEntry::Checking => "the helper's relay is asked",
+            RelayEntry::Entering { .. }
+            | RelayEntry::Refused(_)
+            | RelayEntry::NotAsked(_)
+            | RelayEntry::NotStored(_) => "the helper's relay",
+        },
+        Screen::Prepare(_) => "prepare",
         Screen::Starting => "starting",
         Screen::Invite(_) => "invite",
         Screen::Approval(_) => "approval",

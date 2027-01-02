@@ -285,15 +285,22 @@ fn a_slow_double_click_on_new_invite_does_not_cancel_it_either() {
 #[test]
 fn no_slow_double_click_presses_what_the_next_screen_has_in_its_place() {
     let words = |text: Text| text.in_language(Language::En);
-    let no_buttons = ["EN", "DE", ROWS, boxes(Language::En)];
+    let no_buttons = [
+        "EN",
+        "DE",
+        ROWS,
+        boxes(Language::En),
+        words(Text::SetupFieldHint),
+        words(Text::RelayAddress),
+        words(Text::AccessToken),
+    ];
     // No action comes of this one.
     let paste = words(Text::PasteFromClipboard);
     let buttons = |app: App| {
         let mut controls = Window::quick(app).controls();
         controls.retain(|one| {
             let name = one.name.as_str();
-            let is_button = !no_buttons.contains(&name) && name != words(Text::SetupFieldHint);
-            one.enabled && is_button && name != paste
+            one.enabled && !no_buttons.contains(&name) && name != paste
         });
         controls
     };

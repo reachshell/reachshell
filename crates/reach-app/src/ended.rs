@@ -2618,6 +2618,8 @@ mod tests {
             Screen::Live(_) => "live",
             Screen::Closing => "closing",
             Screen::Ended(_) => "ended",
+            Screen::HelperRelay(_) => "helper's relay",
+            Screen::Prepare(_) => "prepare",
             Screen::AlreadyOpen => "already open",
         }
     }

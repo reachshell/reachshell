@@ -1,5 +1,5 @@
 //! Setup: the field for the setup text, and what the window does so that nothing of
-//! it stays behind.
+//! it stays behind. The field for an access token at the helper's relay is the same.
 //!
 //! The text carries the access token of the relay. So the toolkit, which copies what
 //! its field holds into its history for "undo", its layouts and what a screen reader
@@ -33,6 +33,8 @@ struct Field {
     text: Zeroizing<String>,
     /// A dot for each character of it, which is all that the toolkit gets.
     dots: String,
+    /// Counts the changes: the dots can be as many as before.
+    changes: u64,
 }
 
 impl Default for Field {
@@ -40,6 +42,7 @@ impl Default for Field {
         Self {
             text: Zeroizing::new(String::with_capacity(MOST_BYTES)),
             dots: String::new(),
+            changes: 0,
         }
     }
 }
@@ -52,6 +55,7 @@ impl Field {
     }
 
     fn count(&mut self) {
+        self.changes = self.changes.wrapping_add(1);
         let dot = egui::epaint::text::PASSWORD_REPLACEMENT_CHAR;
         self.dots = std::iter::repeat_n(dot, self.text.chars().count()).collect();
     }
@@ -105,24 +109,25 @@ impl TextBuffer for Field {
 /// The toolkit has it from frame to frame, in what it writes to no disk.
 type Kept = Arc<Mutex<Field>>;
 
-fn place() -> Id {
-    Id::unique("reachshell setup text")
+/// One for each secret field, so that what was typed into one is never in another.
+fn place(of: Control) -> Id {
+    Id::unique(("reachshell secret", of))
 }
 
-fn with_field<T>(ctx: &Context, does: impl FnOnce(&mut Field) -> T) -> T {
-    let kept = ctx.data_mut(|data| data.get_temp_mut_or_default::<Kept>(place()).clone());
+fn with_field<T>(ctx: &Context, of: Control, does: impl FnOnce(&mut Field) -> T) -> T {
+    let kept = ctx.data_mut(|data| data.get_temp_mut_or_default::<Kept>(place(of)).clone());
     let mut field = kept.lock().unwrap_or_else(PoisonError::into_inner);
     does(&mut field)
 }
 
-/// For every other screen: what was not handed on is gone.
-pub(super) fn forget(ui: &Ui) {
-    ui.data_mut(|data| data.remove::<Kept>(place()));
+/// For every screen without this field: what was not handed on is gone.
+pub(super) fn forget(ui: &Ui, of: Control) {
+    ui.data_mut(|data| data.remove::<Kept>(place(of)));
 }
 
 /// What "Continue" hands on.
-pub(super) fn hand_on(ui: &Ui) -> Zeroizing<String> {
-    with_field(ui.ctx(), Field::hand_on)
+pub(super) fn hand_on(ui: &Ui, of: Control) -> Zeroizing<String> {
+    with_field(ui.ctx(), of, Field::hand_on)
 }
 
 /// Has the system's clipboard read, once. It comes with the next frame as if it had
@@ -133,9 +138,9 @@ pub(super) fn ask_for_the_clipboard(ui: &Ui) {
 
 /// Takes what was pasted in this frame, by the keys or the button, before the
 /// toolkit's field can copy it. It counts wherever the focus is: there is nothing
-/// else on this screen to paste into.
-fn take_pasted(ui: &Ui, enabled: bool) {
-    let id = Pen::id(Control::SetupField);
+/// else on the screen to paste into, or that has taken what was meant for it.
+fn take_pasted(ui: &Ui, of: Control, enabled: bool) {
+    let id = Pen::id(of);
     let has_focus = ui.memory(|memory| memory.has_focus(id));
     let mut pasted = None;
     ui.input_mut(|input| {
@@ -160,7 +165,7 @@ fn take_pasted(ui: &Ui, enabled: bool) {
         });
     });
     if let Some(text) = pasted.filter(|_| enabled) {
-        with_field(ui.ctx(), |field| field.paste(&text));
+        with_field(ui.ctx(), of, |field| field.paste(&text));
         // In place of all that the toolkit has of the field: then it composes nothing
         // there any more, and the system is told so too. Behind dots nobody would see
         // that the next letter goes into the middle. A fresh state has its cursor at
@@ -184,9 +189,6 @@ pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
         + BUTTON_HEIGHT
         + spacing
         + Tone::Quiet.height(ui, note, width);
-    if let Some(enabled) = pen.offered(Control::SetupField) {
-        take_pasted(ui, enabled);
-    }
     pen.page_with_bar(
         ui,
         |ui, pen| {
@@ -200,7 +202,7 @@ pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
         0.0,
         |ui, pen| {
             ui.add_space(GAP);
-            field(ui, pen);
+            secret_field(ui, pen, Control::SetupField, Text::SetupFieldHint);
             pen.button(ui, Control::PasteFromClipboard);
             say(ui, Text::SetupNote, language, Tone::Quiet);
         },
@@ -209,12 +211,18 @@ pub(super) fn setup(ui: &mut Ui, screen: &SetupScreen, pen: &mut Pen<'_>) {
     );
 }
 
-fn field(ui: &mut Ui, pen: &Pen<'_>) {
-    let Some(enabled) = pen.offered(Control::SetupField) else {
-        return;
+/// The field of this control, if it is offered, and whether what is in it changed.
+pub(super) fn secret_field(ui: &mut Ui, pen: &Pen<'_>, of: Control, hint: Text) -> bool {
+    let Some(enabled) = pen.offered(of) else {
+        return false;
     };
-    let hint = Text::SetupFieldHint.in_language(pen.language());
-    let id = Pen::id(Control::SetupField);
+    let hint = hint.in_language(pen.language());
     let ctx = ui.ctx().clone();
-    with_field(&ctx, |field| look::text_field(ui, id, field, hint, enabled));
+    let changes = || with_field(&ctx, of, |field| field.changes);
+    let before = changes();
+    take_pasted(ui, of, enabled);
+    with_field(&ctx, of, |field| {
+        look::text_field(ui, Pen::id(of), field, hint, enabled, true);
+    });
+    changes() != before
 }

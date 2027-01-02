@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use reach_app::{Frame, Language, Problem, Screen, Text, Value, fill};
 
 use crate::draw::scripted::{
-    DENIED, LINE, SESSION, SHIPPED, TARGET, UNUSABLE_FILE, ask, connecting, ended, every_screen,
-    files_stay, invite_ends, invited, live, longest_labels, relay_fails, started, with_digits,
+    DENIED, LINE, OWN_RELAY, SESSION, SHIPPED, TARGET, UNUSABLE_FILE, ask, connecting, ended,
+    every_screen, files_stay, invite_ends, invited, live, longest_labels, relay_fails, started,
+    with_digits,
 };
 use crate::draw::testing::{LANGUAGES, Window, frame_of};
 
@@ -335,11 +336,32 @@ fn is_set_up(copy: Text) -> Vec<Says> {
     panel(Text::SetUpCommandLine, says, &[copy, Text::Back])
 }
 
+/// Not the design's table yet: until the screen is drawn it is its title and its
+/// controls.
+fn own_relay(address: &'static str, not_asked: bool) -> Vec<Says> {
+    let mut says = vec![S(Text::YourRelay), Is(address), S(Text::AccessToken)];
+    says.extend([S(Text::PasteFromClipboard), S(Text::HaveSetupText)]);
+    if not_asked {
+        says.extend([S(Text::TryAgain), S(Text::StoreAnyway)]);
+    }
+    says.extend([S(Text::Back), S(Text::Continue)]);
+    says
+}
+
 /// The table.
 fn has_to_say(name: &str) -> Vec<Says> {
     match name {
         "Setup" | "Setup, replacing" | "Setup, the disk is asked" => setup(),
         "Setup, the disk is late" => late(setup()),
+        "Your relay, being asked" | "Your relay, being stored" => {
+            vec![S(Text::YourRelay), S(Text::Cancel)]
+        }
+        "Your relay" => own_relay(reach_app::PROJECT_RELAY, false),
+        "Your relay, not asked" | "Your relay, stored all the same" => own_relay(OWN_RELAY, true),
+        "Your relay, not a token" | "Your relay, refused" | "Your relay, not stored" => {
+            own_relay(OWN_RELAY, false)
+        }
+        "Prepare" => vec![S(Text::PrepareHeading), S(Text::Back)],
         "Settings" | "Settings, the disk is asked" => settings(usual_relay(), true),
         "Settings, the disk is late" => late(settings(usual_relay(), true)),
         "Settings, beside" => {

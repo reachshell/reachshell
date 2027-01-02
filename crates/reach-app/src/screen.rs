@@ -102,6 +102,10 @@ pub enum Screen {
     Settings(SettingsScreen),
     /// "What would you like to do?"
     Start(StartScreen),
+    /// Asks a helper for the address and the access token of their relay.
+    HelperRelay(HelperRelayScreen),
+    /// A helper gets ready for a session.
+    Prepare(PrepareScreen),
     /// The host is being started and has said nothing yet.
     Starting,
     /// The invite, or why there is none yet.
@@ -126,7 +130,8 @@ pub struct SetupScreen {
     /// used, or what could not be done with it.
     pub problems: Vec<Problem>,
     /// Whether it was opened from the settings, to put another one in the place of what
-    /// is there. The way back leads to those then, and else to Start.
+    /// is there. The way back leads to those then, and else to Start or to the helper's
+    /// relay.
     pub replacing: bool,
 }
 
@@ -315,6 +320,60 @@ pub struct SessionRow {
     pub ending: bool,
 }
 
+/// The helper's relay. What is in the token field is not here, nor that there is a
+/// token stored: the window hands it on with
+/// [`Action::ContinueRelay`](crate::Action::ContinueRelay), and the model keeps none.
+#[derive(Clone, Debug)]
+pub struct HelperRelayScreen {
+    /// What is in the address field. While the relay is asked it is the one that is.
+    pub address: String,
+    /// How far it is.
+    pub state: RelayEntry,
+    /// Where the way back leads.
+    pub came_from: CameFrom,
+    /// What is wrong with a stored file, and that the disk is late.
+    pub problems: Vec<Problem>,
+}
+
+/// How far the helper's relay is.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum RelayEntry {
+    /// The person enters it.
+    Entering {
+        /// Why what was entered last is none. Nobody was asked about it.
+        wrong: Option<Text>,
+    },
+    /// The relay is being asked. Also while the disk stores what it let in.
+    Checking,
+    /// Something answered, and it cannot be used for this reason. Nothing was stored.
+    Refused(Text),
+    /// The relay could not be asked, for this reason. Nothing was stored, and it can be
+    /// asked again or stored without a check.
+    NotAsked(Text),
+    /// The disk could not store it. This is what the system said, which belongs below
+    /// [`Text::RelayNotStored`].
+    NotStored(Shown),
+}
+
+/// Where the helper's relay was opened from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CameFrom {
+    /// "Give help" on Start, without a relay.
+    Start,
+    /// "Change relay" on Prepare.
+    Prepare,
+}
+
+/// Prepare, for a helper with a relay.
+#[derive(Clone, Debug)]
+pub struct PrepareScreen {
+    /// Whether the relay was checked before it was stored. None if it was not entered by
+    /// the helper in this run of the app.
+    pub checked: Option<bool>,
+    /// That the disk is late, or what it could not do.
+    pub problems: Vec<Problem>,
+}
+
 /// The time before a helper connects.
 #[derive(Clone, Debug)]
 pub struct InviteScreen {
@@ -498,6 +557,8 @@ pub fn title(screen: &Screen) -> Text {
         Screen::Setup(_)
         | Screen::Settings(_)
         | Screen::Start(_)
+        | Screen::HelperRelay(_)
+        | Screen::Prepare(_)
         | Screen::Starting
         | Screen::Invite(_)
         | Screen::Closing

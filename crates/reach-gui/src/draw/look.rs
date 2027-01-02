@@ -291,8 +291,8 @@ pub(super) fn within_field(width: f32) -> f32 {
 /// How high [`text_field`] is.
 pub(super) const TEXT_FIELD_HEIGHT: f32 = 40.0;
 
-/// A field of one line for a secret, over a text that has only dots. For the toolkit
-/// it is one for a password: it copies nothing out of it and tells an input method not
+/// A field of one line. One for a secret is over a text that has only dots, and for the
+/// toolkit one for a password: it copies nothing out of it and tells an input method not
 /// to learn from it. `hint` stands in it as long as it is empty and is its name.
 pub(super) fn text_field(
     ui: &mut Ui,
@@ -300,6 +300,7 @@ pub(super) fn text_field(
     text: &mut dyn egui::TextBuffer,
     hint: &'static str,
     enabled: bool,
+    secret: bool,
 ) {
     let palette = palette(ui);
     // Of the hint, whatever colour that has itself.
@@ -311,7 +312,7 @@ pub(super) fn text_field(
         .inner_margin(Margin::symmetric(12, 0));
     let field = egui::TextEdit::singleline(text)
         .id(id)
-        .password(true)
+        .password(secret)
         // A person would not expect it to press "Continue", nor to leave the field.
         .return_key(None)
         .hint_text(hint)

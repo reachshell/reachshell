@@ -28,13 +28,16 @@ pub use model::{
     KEYS_AFTER, Offer, Removed, Report, SetUp, SetupAtStart, Shipped, ShowsFolder, Start,
 };
 pub use platform::folder_of;
+/// What came of asking a relay, as [`HelperReport::Checked`] has it.
+pub use reach_client::Checked;
 /// The type and none of its constructors: a window that depends on this crate
 /// can draw such a text and cannot make one.
 pub use reach_text::Shown;
 pub use screen::{
-    ApprovalScreen, CommandLine, EndedScreen, GiveHelp, InviteScreen, InviteState, LiveScreen,
-    Note, Problem, Relay, RelayAtStart, Screen, SearchPath, SessionRow, SettingsFile,
-    SettingsScreen, SetupScreen, Source, StartScreen, Summary, relay_of, title,
+    ApprovalScreen, CameFrom, CommandLine, EndedScreen, GiveHelp, HelperRelayScreen, InviteScreen,
+    InviteState, LiveScreen, Note, PrepareScreen, Problem, Relay, RelayAtStart, RelayEntry, Screen,
+    SearchPath, SessionRow, SettingsFile, SettingsScreen, SetupScreen, Source, StartScreen,
+    Summary, relay_of, title,
 };
 pub use settings::{Beside, Found, MAX_SETTING_FILE_LEN, Store, Unusable};
 pub use text::{Language, Text};

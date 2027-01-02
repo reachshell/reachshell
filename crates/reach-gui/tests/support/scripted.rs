@@ -6,9 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use reach_app::{
-    Action, App, Beside, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events, Found,
-    HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report, SearchPath, SessionName,
-    SessionState, SetUp, SetupAtStart, Shipped, Source, Start, Text, Unusable, relay_of,
+    Action, App, Beside, Checked, CommandLine, DISK_ANSWERS_WITHIN, Effect, Elevation, Events,
+    Found, HelperOrder, HelperReport, Hosts, KEYS_AFTER, Language, Listed, Removed, Report,
+    SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped, Source, Start, Text,
+    Unusable, relay_of,
 };
 use reach_host::{
     Connector, ConnectorError, EndReason, Host, HostConfig, HostError, HostEvent, HostEvents,
@@ -112,6 +113,68 @@ pub(crate) fn with_sessions(
 
 /// A session with a name of the length that most have.
 pub(crate) const SESSION: &str = "anna-3fa9";
+
+/// At the helper's relay, which "Give help" leads to without one.
+pub(crate) fn at_the_helpers_relay(language: Language) -> App {
+    let mut app = without_a_relay(language);
+    app.action(Action::GiveHelp, Instant::now());
+    app
+}
+
+/// "Continue" with [`OWN_RELAY`] and this token.
+pub(crate) fn asks_the_relay(app: &mut App, token: &str, now: Instant) -> Option<u64> {
+    let entered = Action::ContinueRelay {
+        address: OWN_RELAY.to_owned(),
+        token: token.to_owned().into(),
+    };
+    let [Effect::Helper(HelperOrder::Check { number, .. })] = app.action(entered, now)[..] else {
+        return None;
+    };
+    Some(number)
+}
+
+/// What came of that.
+pub(crate) fn the_relay_says(app: &mut App, number: u64, outcome: Checked, now: Instant) {
+    app.helper(HelperReport::Checked { number, outcome }, now);
+}
+
+/// Of nobody's.
+pub(crate) const OWN_RELAY: &str = "wss://own.example";
+
+/// Nothing answered there.
+pub(crate) const NOT_ASKED: Checked = Checked::NotAsked(Trouble::NoConnection);
+
+fn the_helpers_relay(language: Language) -> Vec<(&'static str, App)> {
+    let now = Instant::now();
+    let answered = |outcome| {
+        let mut app = at_the_helpers_relay(language);
+        let number = asks_the_relay(&mut app, TOKEN, now).unwrap();
+        the_relay_says(&mut app, number, outcome, now);
+        app
+    };
+    let not_asked = || answered(NOT_ASKED);
+    let mut wrong = at_the_helpers_relay(language);
+    asks_the_relay(&mut wrong, "two words", now);
+    let mut asked = at_the_helpers_relay(language);
+    asks_the_relay(&mut asked, TOKEN, now);
+    let mut storing = not_asked();
+    storing.action(Action::StoreAnyway, now);
+    let mut not_stored = answered(Checked::Registered);
+    not_stored.report(Report::SetupStored(Err(DENIED.to_owned())), now);
+    let mut prepare = started(language, false);
+    prepare.action(Action::GiveHelp, now);
+    vec![
+        ("Your relay", at_the_helpers_relay(language)),
+        ("Your relay, not a token", wrong),
+        ("Your relay, being asked", asked),
+        ("Your relay, refused", answered(Checked::Unauthorized)),
+        ("Your relay, not asked", not_asked()),
+        ("Your relay, stored all the same", storing),
+        ("Your relay, being stored", answered(Checked::Registered)),
+        ("Your relay, not stored", not_stored),
+        ("Prepare", prepare),
+    ]
+}
 
 fn with_a_session_in_each_state(language: Language) -> Vec<(&'static str, App)> {
     let with = |elevated, state| with_sessions(language, elevated, &[(SESSION, state)]);
@@ -786,6 +849,7 @@ pub(crate) fn every_screen(language: Language) -> Vec<(&'static str, App)> {
         ("Already open", App::already_open(language)),
     ];
     screens.extend(with_a_session_in_each_state(language));
+    screens.extend(the_helpers_relay(language));
     screens.extend(command_line(language));
     screens
 }

@@ -12,10 +12,11 @@ use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use reach_app::{
-    Action, App, CommandLine, Control, Effect, Elevation, HelperOrder, HelperReport, InviteState,
-    Language, Listed, Margin, Offer, Presence, Relay, Removed, Report, Row, RowText, Screen,
-    SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped, Shown, ShowsFolder,
-    Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of, work_view_keeps,
+    Action, App, Checked, CommandLine, Control, Effect, Elevation, HelperOrder, HelperReport,
+    InviteState, Language, Listed, Margin, Offer, PROJECT_RELAY, Presence, Relay, Removed, Report,
+    Row, RowText, Screen, SearchPath, SessionName, SessionState, SetUp, SetupAtStart, Shipped,
+    Shown, ShowsFolder, Source, Start, Text, VIEW_DEADLINE, VIEW_KEPT_BYTES, View, relay_of,
+    work_view_keeps,
 };
 use reach_audit::{Exit, MAX_LINE_LEN, OutputDigest, Record, TransferResult};
 use reach_host::{ConnectorError, Decision, EndReason, HostError, HostEvent, SpendReason, Trouble};
@@ -157,6 +158,8 @@ enum Input {
     Elevation(Option<bool>),
     /// What the helper's task found, of the sessions of [`session`].
     Listed(Vec<(usize, SessionState)>),
+    /// What came of asking the relay under one of the first numbers.
+    Checked(u64, Checked),
 }
 
 /// An action whose `Debug` says what it is, for a failing case to be read.
@@ -196,7 +199,17 @@ enum Act {
     ShowSession(usize),
     EndSession(usize),
     BackToStart,
+    RelayAddressIs(&'static str),
+    /// With a token that can be one, or with none.
+    ContinueRelay(&'static str, bool),
+    UseSetupText,
+    TryAgain,
+    StoreAnyway,
+    ChangeRelay,
 }
+
+/// What a person enters as the address of their relay.
+const ADDRESSES: [&str; 4] = [PROJECT_RELAY, "wss://own.example", "own", "rss1.AAAA"];
 
 /// One of three: few, so that a press finds one that is listed.
 const SESSIONS: usize = 3;
@@ -242,6 +255,15 @@ impl Act {
             Self::ShowSession(which) => Action::ShowSession(session(which)),
             Self::EndSession(which) => Action::EndSession(session(which)),
             Self::BackToStart => Action::BackToStart,
+            Self::RelayAddressIs(address) => Action::RelayAddressIs(address.to_owned()),
+            Self::ContinueRelay(address, token) => Action::ContinueRelay {
+                address: address.to_owned(),
+                token: if token { "a-token" } else { "" }.to_owned().into(),
+            },
+            Self::UseSetupText => Action::UseSetupText,
+            Self::TryAgain => Action::TryAgain,
+            Self::StoreAnyway => Action::StoreAnyway,
+            Self::ChangeRelay => Action::ChangeRelay,
         }
     }
 
@@ -260,7 +282,7 @@ impl Act {
             Self::Close => Control::Close,
             Self::ShowLogFolder => Control::ShowLogFolder,
             Self::SetLanguage(_) => Control::LanguageSwitch,
-            Self::PasteSetup(_) => Control::Continue,
+            Self::PasteSetup(_) | Self::ContinueRelay(..) => Control::Continue,
             Self::OpenSettings => Control::Settings,
             Self::LeaveSettings => Control::Back,
             Self::ReplaceSetup => Control::ReplaceSetup,
@@ -275,6 +297,11 @@ impl Act {
             Self::ShowSession(which) => Control::ShowSession(session(*which)),
             Self::EndSession(which) => Control::EndSession(session(*which)),
             Self::BackToStart => Control::BackToStart,
+            Self::RelayAddressIs(_) => Control::RelayAddress,
+            Self::UseSetupText => Control::UseSetupText,
+            Self::TryAgain => Control::TryAgain,
+            Self::StoreAnyway => Control::StoreAnyway,
+            Self::ChangeRelay => Control::ChangeRelay,
             Self::ClickInWindow | Self::CloseWindow | Self::Scrolled(..) | Self::FollowEnd => {
                 return None;
             }
@@ -314,11 +341,27 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Act::RemoveCommandLine),
         1 => Just(Act::ConfirmRemove),
         1 => Just(Act::CopyLine),
-        1 => Just(Act::GiveHelp),
+        3 => Just(Act::GiveHelp),
         1 => (0..SESSIONS).prop_map(Act::ShowSession),
         2 => (0..SESSIONS).prop_map(Act::EndSession),
         4 => Just(Act::BackToStart),
+        1 => prop::sample::select(&ADDRESSES[..]).prop_map(Act::RelayAddressIs),
+        4 => (prop::sample::select(&ADDRESSES[..]), any::<bool>())
+            .prop_map(|(address, token)| Act::ContinueRelay(address, token)),
+        1 => Just(Act::UseSetupText),
+        2 => Just(Act::TryAgain),
+        3 => Just(Act::StoreAnyway),
+        1 => Just(Act::ChangeRelay),
     ]
+}
+
+fn checked() -> impl Strategy<Value = Input> {
+    let outcome = prop::sample::select(vec![
+        Checked::Registered,
+        Checked::Unauthorized,
+        Checked::NotAsked(Trouble::NoAnswer),
+    ]);
+    (1u64..4, outcome).prop_map(|(number, outcome)| Input::Checked(number, outcome))
 }
 
 fn listed() -> impl Strategy<Value = Input> {
@@ -356,6 +399,7 @@ fn input() -> impl Strategy<Value = Input> {
         1 => any::<Option<bool>>().prop_map(Input::CommandLineIs),
         2 => any::<Option<bool>>().prop_map(Input::Elevation),
         2 => listed(),
+        4 => checked(),
     ]
 }
 
@@ -375,6 +419,13 @@ fn inputs() -> impl Strategy<Value = Vec<(Input, u64)>> {
         1 => Just(vec![]),
         1 => Just(vec![(Input::Act(Act::GetHelp), 0)]),
         1 => Just(vec![(Input::Act(Act::OpenSettings), 0)]),
+        1 => Just(vec![
+            (Input::Act(Act::OpenSettings), 0),
+            (Input::Act(Act::ForgetSetup), 0),
+            (Input::SetupForgotten(true), 0),
+            (Input::Act(Act::GiveHelp), 0),
+            (Input::Act(Act::ContinueRelay("wss://own.example", true)), 0),
+        ]),
         2 => Just(vec![
             (Input::Act(Act::GetHelp), 0),
             (Input::Event(5, 0), 0),
@@ -904,6 +955,9 @@ fn feed(app: &mut App, input: &Input, now: Instant) -> Vec<Effect> {
                 state: *state,
             });
             app.helper(HelperReport::Listed(found.collect()), now)
+        }
+        &Input::Checked(number, outcome) => {
+            app.helper(HelperReport::Checked { number, outcome }, now)
         }
     }
 }
@@ -1463,9 +1517,21 @@ proptest! {
         let mut host = false;
         let mut asked: Option<&str> = None;
         let mut can_start = true;
+        // The relay that is being asked for a helper.
+        let mut checks: Option<u64> = None;
         for (input, wait) in &inputs {
             now += Duration::from_millis(*wait);
             match input {
+                // What the relay let in is stored without another order, if the disk has
+                // nothing to answer.
+                Input::Checked(number, outcome) if checks == Some(*number) => {
+                    checks = None;
+                    if *outcome == Checked::Registered && asked.is_none() {
+                        prop_assert!(!host);
+                        asked = Some("store");
+                    }
+                }
+                Input::DriverFailed => checks = None,
                 Input::HostClosed(true) => host = false,
                 Input::StartFailed if !matches!(
                     app.screen(),
@@ -1504,6 +1570,16 @@ proptest! {
                         prop_assert!(!host && asked.is_none());
                         asked = Some("remove");
                     }
+                    Effect::Helper(
+                        HelperOrder::StoreNow { .. } | HelperOrder::StoreUnchecked { .. },
+                    ) => {
+                        prop_assert!(!host && asked.is_none());
+                        asked = Some("store");
+                    }
+                    Effect::Helper(
+                        HelperOrder::Check { number, .. } | HelperOrder::Again { number },
+                    ) => checks = Some(number),
+                    Effect::Helper(HelperOrder::Drop { .. }) => checks = None,
                     _ => {}
                 }
             }

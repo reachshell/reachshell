@@ -6,6 +6,8 @@
 //! started only by a control of a screen that is shown, and as long as one runs
 //! that was not told to disconnect, the screen has an enabled way out.
 
+mod helper_relay;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -27,6 +29,7 @@ use crate::settings::sentence;
 use crate::view::{RowId, Side, View};
 use crate::watch::{Presence, Watch, says_what_happens};
 use crate::{Language, Text};
+use helper_relay::Open;
 
 /// How long the code boxes take no keys after a request appeared, unless the
 /// person clicks in the window: digits and an Enter meant for another program
@@ -193,6 +196,20 @@ pub enum Control {
     /// From the end of a host to Start. It is there on every such screen, and enabled
     /// once that host is closed.
     BackToStart,
+    /// The field for the address of the helper's relay.
+    RelayAddress,
+    /// The field for its access token, which shows dots.
+    TokenField,
+    /// Fills that one from the clipboard. The window does it by itself.
+    PasteToken,
+    /// Opens Setup for a helper who has a setup text.
+    UseSetupText,
+    /// Asks a relay again that could not be asked.
+    TryAgain,
+    /// Stores it without that. Offered only if nothing answered there.
+    StoreAnyway,
+    /// From Prepare to the helper's relay.
+    ChangeRelay,
 }
 
 /// A control, and whether it can be used now.
@@ -210,9 +227,12 @@ pub struct Offer {
 /// [`Control::CodeBoxes`] gives `Digit`, `EraseDigit` and `PasteCode`,
 /// [`Control::LanguageSwitch`] gives `SetLanguage`, [`Control::NewActivity`]
 /// gives `FollowEnd`, [`Control::Continue`] gives `PasteSetup`, [`Control::Settings`]
-/// gives `OpenSettings` and [`Control::Back`] gives `LeaveSettings`. What is done
-/// in the [field](Control::SetupField), a [paste](Control::PasteFromClipboard)
-/// included, is no action before "Continue". `ClickInWindow`, `CloseWindow`,
+/// gives `OpenSettings` and [`Control::Back`] gives `LeaveSettings`. At the helper's relay
+/// [`Control::Continue`] gives `ContinueRelay`. What is done
+/// in the [field](Control::SetupField) for a setup text or [that](Control::TokenField)
+/// for an access token, a paste by a button ([here](Control::PasteFromClipboard) and
+/// [there](Control::PasteToken)) included, is no action before "Continue", but for
+/// what `RelayAddressIs` says of the second. `ClickInWindow`, `CloseWindow`,
 /// `Scrolled` and `Window` come from the window itself and are never offered; so
 /// does `FollowEnd` too, from the other ways to the end.
 ///
@@ -300,6 +320,27 @@ pub enum Action {
     EndSession(SessionName),
     /// "Back to start".
     BackToStart,
+    /// The address field holds this now. Sent with each change of it, a paste being the
+    /// whole of it, and also, with the address as it is, when what is in the token field
+    /// changed: then what was entered before is no longer what stands there. A setup text
+    /// or an invite is not taken, and wiped.
+    RelayAddressIs(String),
+    /// "Continue" at the helper's relay, with what is in both fields. The token is
+    /// wiped whether it counts or not.
+    ContinueRelay {
+        /// From the address field.
+        address: String,
+        /// From the token field. Empty for none.
+        token: Zeroizing<String>,
+    },
+    /// "I have a setup text".
+    UseSetupText,
+    /// "Try again".
+    TryAgain,
+    /// "Store anyway".
+    StoreAnyway,
+    /// "Change relay".
+    ChangeRelay,
 }
 
 impl Action {
@@ -333,12 +374,27 @@ impl Action {
             Self::ShowSession(name) => Control::ShowSession(*name),
             Self::EndSession(name) => Control::EndSession(*name),
             Self::BackToStart => Control::BackToStart,
+            Self::RelayAddressIs(_) => Control::RelayAddress,
+            Self::ContinueRelay { .. } => Control::Continue,
+            Self::UseSetupText => Control::UseSetupText,
+            Self::TryAgain => Control::TryAgain,
+            Self::StoreAnyway => Control::StoreAnyway,
+            Self::ChangeRelay => Control::ChangeRelay,
             Self::ClickInWindow
             | Self::CloseWindow
             | Self::Scrolled { .. }
             | Self::FollowEnd
             | Self::Window(_) => return None,
         })
+    }
+
+    /// Whether it is meant for this screen. "Continue" is on two, and what one of them
+    /// takes is stored at once.
+    fn belongs_on(&self, screen: &Screen) -> bool {
+        let at_setup = matches!(screen, Screen::Setup(_));
+        let at_relay = matches!(screen, Screen::HelperRelay(_));
+        (at_setup || !matches!(self, Self::PasteSetup(_)))
+            && (at_relay || !matches!(self, Self::ContinueRelay { .. }))
     }
 }
 
@@ -380,6 +436,13 @@ impl std::fmt::Debug for Action {
             Self::ShowSession(name) => return write!(f, "ShowSession({})", name.as_str()),
             Self::EndSession(name) => return write!(f, "EndSession({})", name.as_str()),
             Self::BackToStart => "BackToStart",
+            // It can be a setup text that was pasted there.
+            Self::RelayAddressIs(_) => "RelayAddressIs(<redacted>)",
+            Self::ContinueRelay { .. } => "ContinueRelay(<redacted>)",
+            Self::UseSetupText => "UseSetupText",
+            Self::TryAgain => "TryAgain",
+            Self::StoreAnyway => "StoreAnyway",
+            Self::ChangeRelay => "ChangeRelay",
         })
     }
 }
@@ -819,6 +882,29 @@ impl App {
                 }
                 offers.push(offer(Control::Settings, can_look));
             }
+            Screen::HelperRelay(screen) => match self.open_at_the_relay(screen) {
+                Open::Checking { cancel } => offers.push(offer(Control::Cancel, cancel)),
+                Open::Fields {
+                    entry,
+                    not_asked,
+                    back,
+                } => {
+                    offers.extend([
+                        offer(Control::RelayAddress, entry),
+                        offer(Control::TokenField, entry),
+                        offer(Control::PasteToken, entry),
+                        offer(Control::UseSetupText, entry),
+                    ]);
+                    if not_asked {
+                        offers.extend([
+                            offer(Control::TryAgain, entry),
+                            offer(Control::StoreAnyway, entry),
+                        ]);
+                    }
+                    offers.extend([offer(Control::Back, back), offer(Control::Continue, entry)]);
+                }
+            },
+            Screen::Prepare(_) => offers.push(offer(Control::Back, can_change)),
             Screen::Starting => offers.push(offer(Control::Cancel, true)),
             Screen::Invite(invite) => {
                 if matches!(invite.state, InviteState::Ready { .. }) {
@@ -1030,6 +1116,7 @@ impl App {
     pub fn action(&mut self, action: Action, now: Instant) -> Vec<Effect> {
         self.watching_the_rows(now, |app| {
             let mut effects = app.act(action, now);
+            effects.extend(app.drops_what_was_left_behind());
             effects.extend(app.looks_for_sessions_again());
             effects
         })
@@ -1039,7 +1126,9 @@ impl App {
         // Before anything can refuse it: a paste is wiped whether it counts or
         // not. No test can look at memory that was given back.
         let paste = Zeroizing::new(match &mut action {
-            Action::PasteCode(text) => std::mem::take(text),
+            Action::PasteCode(text)
+            | Action::RelayAddressIs(text)
+            | Action::ContinueRelay { address: text, .. } => std::mem::take(text),
             _ => String::new(),
         });
         self.refresh(now);
@@ -1048,7 +1137,7 @@ impl App {
                 control,
                 enabled: true,
             };
-            if !self.offers().contains(&usable) {
+            if !action.belongs_on(&self.screen) || !self.offers().contains(&usable) {
                 return Vec::new();
             }
         }
@@ -1069,8 +1158,27 @@ impl App {
                 self.show_sessions();
                 Vec::new()
             }
-            // Their screens are not there yet.
-            Action::GiveHelp | Action::ShowSession(_) => Vec::new(),
+            // Its screens are not there yet.
+            Action::ShowSession(_) => Vec::new(),
+            Action::GiveHelp => {
+                self.give_help();
+                Vec::new()
+            }
+            Action::ChangeRelay => {
+                self.change_relay();
+                Vec::new()
+            }
+            Action::UseSetupText => {
+                self.use_setup_text();
+                Vec::new()
+            }
+            Action::RelayAddressIs(_) => self.address_is(&paste),
+            Action::ContinueRelay { token, .. } => self.continue_relay(&paste, &token),
+            Action::TryAgain => self.tries_again(),
+            Action::StoreAnyway => self.store_anyway(now),
+            Action::Cancel if matches!(self.screen, Screen::HelperRelay(_)) => {
+                self.cancels_the_check()
+            }
             // Of a panel that asks.
             Action::Cancel if matches!(self.screen, Screen::Settings(_)) => {
                 self.show_settings();
@@ -1152,6 +1260,14 @@ impl App {
                 vec![Effect::LookAtCommandLine]
             }
             Action::LeaveSettings => {
+                if let Screen::HelperRelay(screen) = &self.screen {
+                    self.leaves_the_relay(screen.came_from);
+                    return Vec::new();
+                }
+                if self.setup_is_for_the_relay() {
+                    self.back_to_the_relay();
+                    return Vec::new();
+                }
                 let is_within = match &self.screen {
                     Screen::Settings(settings) => settings.command_line.is_panel(),
                     screen => matches!(screen, Screen::Setup(setup) if setup.replacing),
@@ -1317,12 +1433,14 @@ impl App {
     /// known and nothing that is shown.
     pub fn helper(&mut self, report: HelperReport, now: Instant) -> Vec<Effect> {
         self.refresh(now);
-        self.watching_the_rows(now, |app| {
-            match report {
-                HelperReport::Listed(listed) => app.helping.found(listed),
+        self.helping.relay.asks_now = false;
+        self.watching_the_rows(now, |app| match report {
+            HelperReport::Listed(listed) => {
+                app.helping.found(listed);
+                app.show_sessions();
+                Vec::new()
             }
-            app.show_sessions();
-            Vec::new()
+            HelperReport::Checked { number, outcome } => app.is_checked(number, outcome, now),
         })
     }
 
@@ -1393,12 +1511,9 @@ impl App {
 
     /// Setup, with what is wrong with the file that is there.
     fn show_setup(&mut self, replacing: bool) {
-        let problems = match &self.start.setup {
-            SetupAtStart::Ready(_) | SetupAtStart::Missing => Vec::new(),
-            SetupAtStart::Problem(problem) => vec![problem.clone()],
-        };
+        self.helping.relay.behind_setup = None;
         self.show(Screen::Setup(SetupScreen {
-            problems,
+            problems: self.unusable_file(),
             replacing,
         }));
     }
@@ -1407,6 +1522,8 @@ impl App {
     pub fn report(&mut self, report: Report, now: Instant) -> Vec<Effect> {
         self.watching_the_rows(now, |app| {
             let mut effects = app.take_report(report, now);
+            effects.extend(app.drops_what_was_left_behind());
+            effects.extend(app.stores_what_waits(now));
             effects.extend(app.looks_for_sessions_again());
             effects
         })
@@ -1461,10 +1578,9 @@ impl App {
                             // Whatever others write there, this one is in force now.
                             let beside = &mut self.start.beside;
                             beside.retain(|one| one.sentence != Text::BesideCanBeChanged);
-                            self.starts_over();
+                            self.is_stored();
                         }
-                        // The one before is as it was.
-                        Err(said) => self.says(vec![failed(Text::SetupNotStored, &said)]),
+                        Err(said) => self.is_not_stored(&said),
                     }
                 }
                 Vec::new()
@@ -1477,6 +1593,7 @@ impl App {
                 if self.is_answered(Order::Forget) {
                     self.start.setup = setup;
                     self.start.beside = beside;
+                    self.helping.relay.checked = None;
                     self.is_forgotten(why.as_deref());
                 }
                 Vec::new()
@@ -1655,6 +1772,8 @@ impl App {
         }
         self.refresh(now);
         self.driver_failed = true;
+        // Nothing is stored any more that the helper's task might still have checked.
+        self.helping.relay.entered = None;
         self.raise();
         // Of a host that is closed all events came.
         self.heard.cut_off = self.host != HostIs::Absent && !self.heard.has_ended();
@@ -1683,6 +1802,7 @@ impl App {
     /// Takes a pasted setup text, or says why it is none. Nothing of it is kept.
     fn take_setup(&mut self, text: &str, now: Instant) -> Vec<Effect> {
         match RelaySetup::decode(text) {
+            Ok(setup) if self.setup_is_for_the_relay() => self.checks_a_setup_text(setup),
             Ok(setup) => {
                 self.asks_the_disk(Order::Store, now);
                 vec![Effect::StoreSetup(setup.encode())]
@@ -1721,8 +1841,12 @@ impl App {
 
     /// With another setup in force the app is where it starts with that one, wherever
     /// the person went while the disk was late. Not if the driver has failed
-    /// meanwhile.
+    /// meanwhile, nor if they are entering a relay of their own, which takes its place.
     fn starts_over(&mut self) {
+        if matches!(self.screen, Screen::HelperRelay(_)) || self.setup_is_for_the_relay() {
+            self.says(Vec::new());
+            return;
+        }
         if self.problems().is_some() {
             self.screen = self.first_screen();
         }
@@ -1761,12 +1885,18 @@ impl App {
             Screen::Setup(setup) => Some(&mut setup.problems),
             Screen::Settings(settings) => Some(&mut settings.problems),
             Screen::Start(start) => Some(&mut start.problems),
+            Screen::HelperRelay(relay) => Some(&mut relay.problems),
+            Screen::Prepare(prepare) => Some(&mut prepare.problems),
             _ => None,
         }
     }
 
-    /// Says this there, in place of what was said before.
-    fn says(&mut self, now: Vec<Problem>) {
+    /// Says this there, in place of what was said before. The helper's relay goes on
+    /// saying what is wrong with the file, since nothing else there does.
+    fn says(&mut self, mut now: Vec<Problem>) {
+        if matches!(self.screen, Screen::HelperRelay(_)) {
+            now.splice(0..0, self.unusable_file());
+        }
         if let Some(problems) = self.problems() {
             *problems = now;
         }
@@ -2113,7 +2243,11 @@ impl App {
     /// Closing the window ends the host first, and the program once it is closed.
     fn close(&mut self) -> Vec<Effect> {
         let effects = match self.host {
-            HostIs::Absent | HostIs::Overdue => return vec![Effect::Exit],
+            HostIs::Absent | HostIs::Overdue => {
+                let mut effects = self.cancels_the_check();
+                effects.push(Effect::Exit);
+                return effects;
+            }
             HostIs::Running | HostIs::Over => vec![Effect::Disconnect],
             HostIs::Ending => Vec::new(),
         };
@@ -2144,9 +2278,12 @@ impl App {
             }
             // Cancelled. Only one that may still be there is worth a word.
             Screen::Start(_) if host == HostIs::Overdue => self.end(now),
-            Screen::Start(_) | Screen::Setup(_) | Screen::Settings(_) | Screen::AlreadyOpen => {
-                return Vec::new();
-            }
+            Screen::Start(_)
+            | Screen::HelperRelay(_)
+            | Screen::Prepare(_)
+            | Screen::Setup(_)
+            | Screen::Settings(_)
+            | Screen::AlreadyOpen => return Vec::new(),
         };
         self.screen = Screen::Ended(match host {
             HostIs::Overdue => ended.not_closed(),
@@ -2236,15 +2373,19 @@ fn why(error: &ConnectorError) -> Text {
         ConnectorError::Unauthorized => Text::RelayRefusedAccess,
         ConnectorError::Conflict => Text::RelayConflict,
         ConnectorError::Closed => Text::RelayClosed,
-        ConnectorError::Unavailable(trouble, _) => match trouble {
-            Trouble::NameNotFound => Text::TroubleNameNotFound,
-            Trouble::CertificateNotTrusted => Text::TroubleCertificateNotTrusted,
-            Trouble::NotARelay => Text::TroubleNotARelay,
-            Trouble::NoConnection => Text::TroubleNoConnection,
-            Trouble::NoAnswer => Text::TroubleNoAnswer,
-            Trouble::TooManyConnections => Text::TroubleTooManyConnections,
-            Trouble::Other => Text::TroubleOther,
-        },
+        ConnectorError::Unavailable(why, _) => trouble(*why),
+    }
+}
+
+fn trouble(why: Trouble) -> Text {
+    match why {
+        Trouble::NameNotFound => Text::TroubleNameNotFound,
+        Trouble::CertificateNotTrusted => Text::TroubleCertificateNotTrusted,
+        Trouble::NotARelay => Text::TroubleNotARelay,
+        Trouble::NoConnection => Text::TroubleNoConnection,
+        Trouble::NoAnswer => Text::TroubleNoAnswer,
+        Trouble::TooManyConnections => Text::TroubleTooManyConnections,
+        Trouble::Other => Text::TroubleOther,
     }
 }
 
@@ -2479,6 +2620,21 @@ pub(crate) mod tests {
         app
     }
 
+    /// Where "Give help" leads to without a relay.
+    fn at_the_helpers_relay(now: Instant) -> App {
+        let setup = SetupAtStart::Missing;
+        let mut app = App::new(Start { setup, ..start() }, now);
+        nothing(&app.action(Action::GiveHelp, now));
+        app
+    }
+
+    /// And with one.
+    fn preparing(now: Instant) -> App {
+        let mut app = at_start(now);
+        nothing(&app.action(Action::GiveHelp, now));
+        app
+    }
+
     /// Nobody would take the events of a host, or see that the window hangs.
     #[test]
     fn once_the_driver_has_failed_only_closing_is_left() {
@@ -2633,6 +2789,8 @@ pub(crate) mod tests {
             without_setup(now),
             at_settings(now),
             at_start(now),
+            at_the_helpers_relay(now),
+            preparing(now),
             starting(now),
             at_invite(now),
             at_approval(now),
@@ -2647,6 +2805,8 @@ pub(crate) mod tests {
                 Screen::Setup(_)
                 | Screen::Settings(_)
                 | Screen::Start(_)
+                | Screen::HelperRelay(_)
+                | Screen::Prepare(_)
                 | Screen::Starting
                 | Screen::Invite(_)
                 | Screen::Approval(_)

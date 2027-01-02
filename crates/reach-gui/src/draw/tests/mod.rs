@@ -7,6 +7,7 @@ mod command_line;
 mod ended;
 mod every_screen;
 mod folder;
+mod helper_relay;
 mod invite;
 mod rows;
 mod says;

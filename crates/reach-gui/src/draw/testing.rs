@@ -101,6 +101,13 @@ pub(crate) fn names(offer: Offer, frame: &Frame) -> Vec<&'static str> {
         // Like every one.
         Control::EndSession(_) => Text::Disconnect,
         Control::BackToStart => Text::BackToStart,
+        Control::RelayAddress => Text::RelayAddress,
+        Control::TokenField => Text::AccessToken,
+        Control::PasteToken => Text::PasteFromClipboard,
+        Control::UseSetupText => Text::HaveSetupText,
+        Control::TryAgain => Text::TryAgain,
+        Control::StoreAnyway => Text::StoreAnyway,
+        Control::ChangeRelay => Text::ChangeRelay,
     };
     vec![text.in_language(frame.language)]
 }
